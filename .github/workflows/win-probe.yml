@@ -28,7 +28,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           uv python install 3.11
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv venv --python 3.11
+          uv venv --clear --python 3.11
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip install -e .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
