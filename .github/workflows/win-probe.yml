@@ -1,0 +1,152 @@
+name: win-probe
+
+on:
+  push:
+    branches:
+      - feat/windows-support
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  win-probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: "**/pyproject.toml"
+
+      - name: Install Python 3.11 and editable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv python install 3.11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv venv --python 3.11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install -e .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test package, CLI, tkinter, and COM/ctypes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionOut = & .venv\Scripts\fmu.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $versionText = ($versionOut -join "`n")
+          Write-Host $versionText
+          if ($versionText -notmatch "Based on Faster Mac Use by lifan-builds") {
+            throw "Missing ATTRIBUTION in fmu --version output"
+          }
+          if ($versionText -notmatch "AGPL-3\.0-only") {
+            throw "Missing AGPL-3.0-only in fmu --version output"
+          }
+
+          @'
+          import ctypes
+          import ctypes.wintypes as wt
+          import sys
+          import tkinter as tk
+
+          assert sys.version_info >= (3, 11), f"Expected Python >=3.11, got {sys.version}"
+
+          import fmu
+          assert fmu.__version__, "Empty fmu.__version__"
+          assert "lifan-builds" in fmu.ATTRIBUTION, f"Unexpected ATTRIBUTION: {fmu.ATTRIBUTION!r}"
+
+          # Import platform-agnostic modules only (sessions/guard are refactored in M2)
+          import fmu.prefs
+          import fmu.replay
+          import fmu.telemetry
+          import fmu.setup_cmd
+          import playwright.sync_api
+
+          print(f"Imported fmu {fmu.__version__} and platform-agnostic modules OK")
+
+          # Tkinter probe (hidden window, zero focus theft)
+          root = tk.Tk()
+          root.withdraw()
+          root.update_idletasks()
+          root.destroy()
+          print("Tkinter probe OK")
+
+          # Win32 user32 / kernel32 sanity check
+          user32 = ctypes.windll.user32
+          kernel32 = ctypes.windll.kernel32
+
+          pt = wt.POINT()
+          assert user32.GetCursorPos(ctypes.byref(pt)), "GetCursorPos failed"
+
+          fg_hwnd = user32.GetForegroundWindow()
+
+          class LASTINPUTINFO(ctypes.Structure):
+              _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+          lii = LASTINPUTINFO()
+          lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+          assert user32.GetLastInputInfo(ctypes.byref(lii)), "GetLastInputInfo failed"
+          tick = kernel32.GetTickCount()
+          idle_ms = (tick - lii.dwTime) & 0xFFFFFFFF
+          print(f"Win32 probe OK: cursor=({pt.x},{pt.y}) fg_hwnd={fg_hwnd} idle_ms={idle_ms}")
+
+          # COM MTA initialization and UIAutomationCore.dll probe
+          ole32 = ctypes.windll.ole32
+          ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+          ole32.CoInitializeEx.restype = ctypes.c_long
+          hr = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED = 0
+          assert hr in (0, 1), f"CoInitializeEx(MTA) failed with HRESULT=0x{hr & 0xFFFFFFFF:08x}"
+          ole32.CoUninitialize()
+
+          uia_dll = ctypes.WinDLL("UIAutomationCore.dll")
+          assert uia_dll is not None
+          print(f"COM MTA (hr={hr}) & UIAutomationCore.dll probe OK")
+          '@ | & .venv\Scripts\python.exe -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Probe preinstalled Chrome / Edge executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Google\Chrome\Application\chrome.exe"),
+            (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe"),
+            (Join-Path $env:ProgramFiles "Microsoft\Edge\Application\msedge.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),
+            (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\Application\msedge.exe")
+          )
+          $found = @()
+          foreach ($path in $candidates) {
+            if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+              $ver = (Get-Item -LiteralPath $path).VersionInfo.ProductVersion
+              Write-Host "Detected browser: $path (version=$ver)"
+              $found += $path
+            }
+          }
+          if ($found.Count -eq 0) {
+            throw "Neither Chrome nor Edge executable was found on windows-latest runner."
+          }
+
+      - name: Probe Windows.Media.Ocr language packs (informational)
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -Command '
+            try {
+              $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
+              $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+              if ($null -eq $langs -or $langs.Count -eq 0) {
+                Write-Host "OCR informational check: AvailableRecognizerLanguages is empty (expected on Windows Server without FOD OCR packs)."
+              } else {
+                $tags = ($langs | ForEach-Object { $_.LanguageTag }) -join ", "
+                Write-Host "OCR informational check: AvailableRecognizerLanguages = [$tags]"
+              }
+            } catch {
+              Write-Host "OCR informational check: WinRT OcrEngine probe threw: $($_.Exception.Message)"
+            }
+          '
