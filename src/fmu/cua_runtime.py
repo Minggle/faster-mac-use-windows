@@ -129,16 +129,44 @@ class AppHandle:
         app_name: str,
         window: str | None = None,
         agent_id: str = "default",
+        *,
+        defer_init: bool = False,
+        prefer_diff: bool = False,
     ) -> None:
         self.runtime = runtime
         self.app_name = app_name
         self.window = window
         self.agent_id = agent_id
         self._pending_steps: list[dict[str, Any]] = []
-        self.initial_state = self.runtime.mac.execute(
-            {"app": app_name, "window": window, "agent": agent_id}
-        )
+        self._prefer_diff = prefer_diff
+        if defer_init:
+            self._uninitialized = True
+            self._initial_state = ""
+        else:
+            self._uninitialized = False
+            req_init: dict[str, Any] = {"app": app_name, "window": window, "agent": agent_id}
+            if prefer_diff:
+                req_init["diff"] = True
+            self._initial_state = self.runtime.mac.execute(req_init)
         self._fresh = True
+
+    def _ensure_initialized(self) -> None:
+        if self._uninitialized:
+            self._uninitialized = False
+            req_init: dict[str, Any] = {"app": self.app_name, "window": self.window, "agent": self.agent_id}
+            if self._prefer_diff:
+                req_init["diff"] = True
+            self._initial_state = self.runtime.mac.execute(req_init)
+
+    @property
+    def initial_state(self) -> str:
+        self._ensure_initialized()
+        return self._initial_state
+
+    @initial_state.setter
+    def initial_state(self, val: str) -> None:
+        self._uninitialized = False
+        self._initial_state = val
 
     def has_pending(self) -> bool:
         return bool(self._pending_steps)
@@ -294,21 +322,33 @@ class AppHandle:
 
     def flush(self, diff: bool = True) -> str:
         self._fresh = False
+        was_uninit = self._uninitialized
+        self._uninitialized = False
+        eff_diff = diff
+        if was_uninit and not self._prefer_diff and not self._pending_steps:
+            eff_diff = False
         if not self._pending_steps:
-            return self.runtime.mac.execute(
-                {"app": self.app_name, "window": self.window, "agent": self.agent_id, "diff": diff}
+            out = self.runtime.mac.execute(
+                {"app": self.app_name, "window": self.window, "agent": self.agent_id, "diff": eff_diff}
             )
+            if was_uninit:
+                self._initial_state = out
+            return out
         steps = list(self._pending_steps)
         self._pending_steps.clear()
-        return self.runtime.mac.execute(
+        out = self.runtime.mac.execute(
             {
                 "app": self.app_name,
                 "window": self.window,
                 "agent": self.agent_id,
                 "steps": steps,
-                "diff": diff,
+                "diff": False if (was_uninit and not self._prefer_diff) else eff_diff,
             }
         )
+        if was_uninit:
+            self._initial_state = out
+        self._prefer_diff = True
+        return out
 
 
 class _CallableStr(str):
@@ -335,6 +375,8 @@ class TabHandle:
         chrome_tab_id: int | None = None,
         reuse_existing: bool = False,
         require_extension: bool = False,
+        *,
+        defer_init: bool = False,
     ) -> None:
         self.runtime = runtime
         self.tab_id = tab_id
@@ -366,8 +408,29 @@ class TabHandle:
             init_req["reuseExisting"] = True
         if require_extension:
             init_req["requireExtension"] = True
-        self.initial_state = self.runtime.browser.execute_batch(init_req)
+        self._init_req = init_req
+        if defer_init:
+            self._uninitialized = True
+            self._initial_state = ""
+        else:
+            self._uninitialized = False
+            self._initial_state = self.runtime.browser.execute_batch(init_req)
         self._fresh = True
+
+    def _ensure_initialized(self) -> None:
+        if self._uninitialized:
+            self._uninitialized = False
+            self._initial_state = self.runtime.browser.execute_batch(dict(self._init_req))
+
+    @property
+    def initial_state(self) -> str:
+        self._ensure_initialized()
+        return self._initial_state
+
+    @initial_state.setter
+    def initial_state(self, val: str) -> None:
+        self._uninitialized = False
+        self._initial_state = val
 
     def has_pending(self) -> bool:
         return bool(self._pending_steps or self._pending_macros or self._force_ocr)
@@ -376,6 +439,8 @@ class TabHandle:
     def id(self) -> int | str:
         if self.chrome_tab_id is not None:
             return self.chrome_tab_id
+        if self._uninitialized and self.tab_id not in self.runtime.browser._tabs:
+            self._ensure_initialized()
         sess = self.runtime.browser._tabs.get(self.tab_id)
         if sess is not None and sess.is_extension:
             ctid = getattr(sess._raw_page, "chrome_tab_id", None)
@@ -389,6 +454,8 @@ class TabHandle:
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
+        elif self._uninitialized:
+            self._ensure_initialized()
 
     def _live_url(self) -> str:
         live_fn = getattr(self.runtime.browser, "get_live_tab_url", None)
@@ -515,7 +582,7 @@ class TabHandle:
     def waitFor(
         self,
         condition: str | list[str] | dict[str, Any] | None = None,
-        timeoutMs: int | float | None = None,
+        timeoutMs: int | float | dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> TabHandle:
         self._fresh = False
@@ -528,6 +595,9 @@ class TabHandle:
             step["anyText"] = [str(x) for x in condition if x is not None]
         elif isinstance(condition, str) and condition:
             step["target"] = condition
+        if isinstance(timeoutMs, dict):
+            kwargs = {**timeoutMs, **kwargs}
+            timeoutMs = None
         if timeoutMs is not None:
             step["timeoutMs"] = max(0, int(round(float(timeoutMs))))
         for k, v in kwargs.items():
@@ -538,7 +608,7 @@ class TabHandle:
                     step["timeoutMs"] = max(0, int(round(float(v) * 1000.0)))
                 elif k == "timeout":
                     tv = float(v)
-                    step["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 30 else tv)))
+                    step["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
                 elif k == "any_text":
                     step["anyText"] = list(v) if isinstance(v, (list, tuple)) else [str(v)]
                 elif k == "text_gone":
@@ -555,7 +625,7 @@ class TabHandle:
                 step["timeoutMs"] = max(0, int(round(float(raw_s) * 1000.0)))
             elif step.get("timeout") is not None:
                 tv = float(step.pop("timeout"))
-                step["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 30 else tv)))
+                step["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
         self._pending_steps.append(step)
         return self
 
@@ -579,9 +649,45 @@ class TabHandle:
     readText = text
     readMain = text
 
+    def _can_fuse_into_value_eval(self) -> bool:
+        if self._pending_macros or self._force_ocr:
+            return False
+        for st in self._pending_steps:
+            if not isinstance(st, dict):
+                return False
+            op = str(st.get("op") or st.get("action") or "").strip().lower()
+            if st.get("files") or op in (
+                "upload",
+                "goto",
+                "navigate",
+                "open",
+                "screenshot",
+                "viewport",
+                "setviewport",
+                "resetviewport",
+                "errors",
+                "clearerrors",
+                "close",
+            ):
+                return False
+        return True
+
     def textValue(self, selector: str | dict[str, Any] = "", maxChars: int = 4000, **kwargs: Any) -> str:
         self._fresh = False
-        if self.has_pending():
+        sess_cur = self.runtime._agents.get(self.agent_id)
+        if sess_cur is not None:
+            sess_cur.cua._materialize_deferred_handles(exclude=self)
+        init_url: str | None = None
+        fused_pre: list[dict[str, Any]] | None = None
+        if self._can_fuse_into_value_eval():
+            if self._uninitialized:
+                self._uninitialized = False
+                raw_u = self._init_req.get("url")
+                init_url = str(raw_u) if raw_u is not None else None
+            if self._pending_steps:
+                fused_pre = list(self._pending_steps)
+                self._pending_steps.clear()
+        elif self.has_pending() or self._uninitialized:
             flushed = self.flush(diff=True)
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
@@ -593,27 +699,36 @@ class TabHandle:
             cap = int(selector.get("maxChars") or selector.get("max_chars") or cap)
         elif selector:
             sel_str = str(selector)
-        val = self.runtime.browser.evaluate_value(
-            code="",
-            agent=self.agent_id,
-            session=self.tab_id,
-            mode=self.mode,
-            session_name=self.session_name,
-            window=self.window,
-            window_id=self.window_id,
-            chrome_tab_id=self.chrome_tab_id,
-            require_extension=self.require_extension,
-            step_override={"op": "text", "selector": sel_str, "maxChars": cap},
-        )
+        eval_kwargs: dict[str, Any] = {
+            "code": "",
+            "agent": self.agent_id,
+            "session": self.tab_id,
+            "mode": self.mode,
+            "session_name": self.session_name,
+            "window": self.window,
+            "window_id": self.window_id,
+            "chrome_tab_id": self.chrome_tab_id,
+            "require_extension": self.require_extension,
+            "step_override": {"op": "text", "selector": sel_str, "maxChars": cap},
+        }
+        if init_url is not None:
+            eval_kwargs["url"] = init_url
+        if self.reuse_existing:
+            eval_kwargs["reuse_existing"] = True
+        if fused_pre:
+            eval_kwargs["pre_steps"] = fused_pre
+        val = self.runtime.browser.evaluate_value(**eval_kwargs)
         return "" if val is None else str(val)
 
     def eval(self, code: str, options: int | dict[str, Any] | None = None) -> TabHandle:
         self._fresh = False
         step_obj: dict[str, Any] = {"op": "eval", "code": str(code)}
-        if isinstance(options, int):
+        if isinstance(options, int) and not isinstance(options, bool):
             step_obj["maxChars"] = options
-        elif isinstance(options, dict) and options.get("maxChars") is not None:
-            step_obj["maxChars"] = int(options["maxChars"])
+        elif isinstance(options, dict):
+            raw_mc = options.get("maxChars") if options.get("maxChars") is not None else options.get("max_chars")
+            if raw_mc is not None:
+                step_obj["maxChars"] = int(raw_mc)
         self._pending_steps.append(step_obj)
         return self
 
@@ -628,7 +743,20 @@ class TabHandle:
         max_chars: int | None = None,
     ) -> Any:
         self._fresh = False
-        if self.has_pending():
+        sess_cur = self.runtime._agents.get(self.agent_id)
+        if sess_cur is not None:
+            sess_cur.cua._materialize_deferred_handles(exclude=self)
+        init_url: str | None = None
+        fused_pre: list[dict[str, Any]] | None = None
+        if self._can_fuse_into_value_eval():
+            if self._uninitialized:
+                self._uninitialized = False
+                raw_u = self._init_req.get("url")
+                init_url = str(raw_u) if raw_u is not None else None
+            if self._pending_steps:
+                fused_pre = list(self._pending_steps)
+                self._pending_steps.clear()
+        elif self.has_pending() or self._uninitialized:
             flushed = self.flush(diff=True)
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
@@ -642,17 +770,26 @@ class TabHandle:
             ):
                 raw_cap = options.get("maxChars") if options.get("maxChars") is not None else options.get("max_chars")
                 cap = int(raw_cap)
-        val = self.runtime.browser.evaluate_value(
-            code=str(code),
-            agent=self.agent_id,
-            session=self.tab_id,
-            mode=self.mode,
-            session_name=self.session_name,
-            window=self.window,
-            window_id=self.window_id,
-            chrome_tab_id=self.chrome_tab_id,
-            require_extension=self.require_extension,
-        )
+        eval_kwargs: dict[str, Any] = {
+            "code": str(code),
+            "agent": self.agent_id,
+            "session": self.tab_id,
+            "mode": self.mode,
+            "session_name": self.session_name,
+            "window": self.window,
+            "window_id": self.window_id,
+            "chrome_tab_id": self.chrome_tab_id,
+            "require_extension": self.require_extension,
+        }
+        if init_url is not None:
+            eval_kwargs["url"] = init_url
+        if self.reuse_existing:
+            eval_kwargs["reuse_existing"] = True
+        if fused_pre:
+            eval_kwargs["pre_steps"] = fused_pre
+        if cap is not None:
+            eval_kwargs["max_chars"] = cap
+        val = self.runtime.browser.evaluate_value(**eval_kwargs)
         if cap is not None and cap > 0 and isinstance(val, str) and len(val) > cap:
             return val[:cap]
         return val
@@ -729,11 +866,7 @@ class TabHandle:
         full_page: bool = False,
     ) -> str:
         self._fresh = False
-        if self.has_pending():
-            flushed = self.flush(diff=True)
-            sess = self.runtime._get_agent_session(self.agent_id)
-            if sess.active_outputs is not None and flushed:
-                sess.active_outputs.append(flushed)
+        self._flush_pending_for_read()
         shot_path: str | None = None
         fp = bool(fullPage or full_page)
         if isinstance(path, dict):
@@ -772,6 +905,8 @@ class TabHandle:
         mobile: bool | None = None,
         reset: bool = False,
     ) -> TabHandle:
+        if self._uninitialized:
+            self._ensure_initialized()
         self._fresh = False
         w = width
         h = height
@@ -821,11 +956,7 @@ class TabHandle:
         height: int = 812,
     ) -> dict[str, Any]:
         self._fresh = False
-        if self.has_pending():
-            flushed = self.flush(diff=True)
-            sess = self.runtime._get_agent_session(self.agent_id)
-            if sess.active_outputs is not None and flushed:
-                sess.active_outputs.append(flushed)
+        self._flush_pending_for_read()
         if isinstance(widths, dict):
             h = int(widths.get("height") or height)
             w_raw = widths.get("widths")
@@ -839,11 +970,7 @@ class TabHandle:
 
     def errors(self, clear: bool | dict[str, Any] = False) -> list[dict[str, Any]]:
         self._fresh = False
-        if self.has_pending():
-            flushed = self.flush(diff=True)
-            sess = self.runtime._get_agent_session(self.agent_id)
-            if sess.active_outputs is not None and flushed:
-                sess.active_outputs.append(flushed)
+        self._flush_pending_for_read()
         do_clear = bool(clear.get("clear")) if isinstance(clear, dict) else bool(clear)
         return self.runtime.browser.get_tab_errors(self.tab_id, clear=do_clear)
 
@@ -913,13 +1040,20 @@ class TabHandle:
         full_page: bool = False,
     ) -> str:
         self._fresh = False
+        was_uninit = self._uninitialized
+        self._uninitialized = False
         payload: dict[str, Any] = {
             "agent": self.agent_id,
             "session": self.tab_id,
             "mode": self.mode,
             "sessionName": self.session_name,
-            "diff": diff,
+            "diff": False if (was_uninit and not self._pending_steps and diff) else diff,
         }
+        if was_uninit:
+            if "url" in self._init_req:
+                payload["url"] = self._init_req["url"]
+            if self.reuse_existing:
+                payload["reuseExisting"] = True
         if self.window:
             payload["window"] = self.window
         if self.window_id is not None:
@@ -941,6 +1075,8 @@ class TabHandle:
             payload["steps"] = list(self._pending_steps)
             self._pending_steps.clear()
         out = self.runtime.browser.execute_batch(payload)
+        if was_uninit:
+            self._initial_state = out
         if self._pending_macros:
             macros = list(self._pending_macros)
             self._pending_macros.clear()
@@ -1146,6 +1282,8 @@ class CuaNamespace:
         eff_init_url: str | None = actual_url
         if chrome_tid is not None and (not actual_url or actual_url == "about:blank") and "url" not in opts:
             eff_init_url = None
+        sess_obj = self.runtime._agents.get(self.agent_id)
+        defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -1158,11 +1296,20 @@ class CuaNamespace:
             chrome_tab_id=chrome_tid,
             reuse_existing=reuse_existing,
             require_extension=require_ext,
+            defer_init=defer_init,
         )
         self.handles[tab_id] = h
         return h
 
+    def _materialize_deferred_handles(self, exclude: Any = None) -> None:
+        for h in list(self.handles.values()):
+            if h is exclude:
+                continue
+            if isinstance(h, (TabHandle, AppHandle)) and getattr(h, "_uninitialized", False):
+                h._ensure_initialized()
+
     def listTabs(self, query: str | dict[str, Any] = "", **kwargs: Any) -> str:
+        self._materialize_deferred_handles()
         opts: dict[str, Any] = {}
         q_str = ""
         if isinstance(query, dict):
@@ -1253,6 +1400,7 @@ class CuaNamespace:
     set_extension_enabled = setExtensionEnabled
 
     def getTab(self, criteria: dict[str, Any] | str | int | None = None, **kwargs: Any) -> TabHandle:
+        self._materialize_deferred_handles()
         # Direct Chrome integer tabId (`cua.getTab(501)`)
         if isinstance(criteria, int) and not isinstance(criteria, bool) and not kwargs:
             sess = self.runtime.browser.attach_existing_tab(
@@ -1592,16 +1740,27 @@ class CuaNamespace:
         if kwargs.get("window"):
             win_str = str(kwargs["window"])
         key = f"app:{identifier}:{win_str or ''}"
+        sess_obj = self.runtime._agents.get(self.agent_id)
+        defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
         if key not in self.handles:
             self.handles[key] = AppHandle(
-                self.runtime, identifier, window=win_str, agent_id=self.agent_id
+                self.runtime,
+                identifier,
+                window=win_str,
+                agent_id=self.agent_id,
+                defer_init=defer_init,
             )
         else:
             h: AppHandle = self.handles[key]
-            h.initial_state = self.runtime.mac.execute(
-                {"app": identifier, "window": win_str, "agent": self.agent_id}
-            )
-            h._fresh = True
+            h._prefer_diff = True
+            if defer_init:
+                h._uninitialized = True
+                h._fresh = True
+            else:
+                h.initial_state = self.runtime.mac.execute(
+                    {"app": identifier, "window": win_str, "agent": self.agent_id, "diff": True}
+                )
+                h._fresh = True
         return self.handles[key]
 
     def saveMacro(
@@ -1698,6 +1857,7 @@ class CuaNamespace:
         *,
         force: bool = False,
     ) -> str:
+        self._materialize_deferred_handles()
         eff_force = bool(force)
         if isinstance(options, dict):
             eff_force = bool(eff_force or options.get("force"))
@@ -1724,6 +1884,7 @@ class CuaNamespace:
     close_tab = closeTab
 
     def closeMyTabs(self, options: dict[str, Any] | list[Any] | None = None, **kwargs: Any) -> str:
+        self._materialize_deferred_handles()
         opts: dict[str, Any] = {}
         if isinstance(options, dict):
             opts.update(options)
@@ -2281,6 +2442,7 @@ class AgentSession:
     repl_env: dict[str, Any]
     lock: Any
     active_outputs: list[str] | None = None
+    defer_handle_init: bool = False
 
 
 _JS_METHOD_HELPERS: dict[str, str] = {
@@ -3465,11 +3627,15 @@ class FasterMacUseRuntime:
             sess.repl_env["console"] = console
             sess.repl_env["JSON"] = _JSON_PROXY
             sess.active_outputs = outputs
+            sess.defer_handle_init = len(exec_items) > 1
             fresh_before = {
                 id(h)
                 for h in sess.cua.handles.values()
                 if isinstance(h, (AppHandle, TabHandle))
             }
+            _consumes_pending_re = re.compile(
+                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue)\s*\("
+            )
 
             def _emit_expr_val(val: Any) -> None:
                 nonlocal last_handle
@@ -3542,7 +3708,7 @@ class FasterMacUseRuntime:
                         if obj_destr_exec:
                             keys = [k for k in obj_destr_exec.group(1).split(",") if k]
                             rhs = obj_destr_exec.group(2).strip()
-                            if last_handle is not None and last_handle.has_pending():
+                            if last_handle is not None and last_handle.has_pending() and not _consumes_pending_re.search(rhs):
                                 outputs.append(last_handle.flush())
                                 if is_user_stopped():
                                     return USER_STOPPED_ERROR
@@ -3553,7 +3719,7 @@ class FasterMacUseRuntime:
                             raw_lhs = tuple_assign_m.group(1).strip().lstrip("[(").rstrip("])")
                             names = [n.strip() for n in raw_lhs.split(",") if n.strip()]
                             rhs = tuple_assign_m.group(2).strip()
-                            if last_handle is not None and last_handle.has_pending():
+                            if last_handle is not None and last_handle.has_pending() and not _consumes_pending_re.search(rhs):
                                 outputs.append(last_handle.flush())
                                 if is_user_stopped():
                                     return USER_STOPPED_ERROR
@@ -3563,7 +3729,7 @@ class FasterMacUseRuntime:
                         elif assign_m and not stmt.startswith(("if ", "assert ", "return ")):
                             var_name = assign_m.group(1).strip()
                             rhs = assign_m.group(2).strip()
-                            if last_handle is not None and last_handle.has_pending():
+                            if last_handle is not None and last_handle.has_pending() and not _consumes_pending_re.search(rhs):
                                 outputs.append(last_handle.flush())
                                 if is_user_stopped():
                                     return USER_STOPPED_ERROR
@@ -3575,11 +3741,12 @@ class FasterMacUseRuntime:
                                     val._fresh = False
                                     outputs.append(val.initial_state)
                         elif stmt.startswith("return "):
-                            if last_handle is not None and last_handle.has_pending():
+                            ret_expr = stmt[7:].strip()
+                            if last_handle is not None and last_handle.has_pending() and not _consumes_pending_re.search(ret_expr):
                                 outputs.append(last_handle.flush())
                                 if is_user_stopped():
                                     return USER_STOPPED_ERROR
-                            val = eval(stmt[7:].strip(), sess.repl_env)
+                            val = eval(ret_expr, sess.repl_env)
                             if isinstance(val, (AppHandle, TabHandle)):
                                 outputs.append(val.flush())
                                 last_handle = None
@@ -3623,6 +3790,11 @@ class FasterMacUseRuntime:
                         if is_user_stopped():
                             return USER_STOPPED_ERROR
                         outputs.append(h.flush())
+                for h in list(sess.cua.handles.values()):
+                    if isinstance(h, (AppHandle, TabHandle)) and getattr(h, "_uninitialized", False):
+                        if is_user_stopped():
+                            return USER_STOPPED_ERROR
+                        h._ensure_initialized()
                 if last_handle is not None and not outputs and last_handle._fresh:
                     last_handle._fresh = False
                     outputs.append(last_handle.initial_state)
@@ -3633,6 +3805,7 @@ class FasterMacUseRuntime:
                             outputs.append(h.initial_state)
             finally:
                 sess.active_outputs = None
+                sess.defer_handle_init = False
                 reset_telemetry_context(prev_ctx)
 
             result = "\n".join(outputs).strip()
@@ -3945,9 +4118,17 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
 
     lock_path = Path(f"{socket_path}.lock")
     lock_fp = open(lock_path, "a+", encoding="utf-8")
-    try:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    locked = False
+    for _ in range(30):
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+            break
+        except OSError:
+            if Path(socket_path).exists():
+                break
+            time.sleep(0.02)
+    if not locked:
         lock_fp.close()
         return
 
@@ -4021,8 +4202,8 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
 MCP_TOOL_SCHEMA = {
     "name": "cua",
     "description": (
-        "Background Chrome ('Agent' Tab Group) & macOS AX control with multi-cursor isolation, stateful REPL (`code`), "
-        "or `steps` batching and `+/~/-` UID diffs. Zero focus/cursor theft. "
+        "Computer-Use Agent (cua): Background Chrome ('Agent' Tab Group) & macOS Accessibility control with multi-cursor isolation, stateful REPL (`code`), "
+        "declarative `steps` batching, and `+/~/-` UID diffs. Zero focus/cursor theft. "
         "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
         "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
         "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
@@ -4031,21 +4212,21 @@ MCP_TOOL_SCHEMA = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "code": {"type": "string"},
-            "agent": {"type": "string"},
-            "sessionLabel": {"type": "string"},
-            "closeMyTabs": {"type": ["boolean", "object"]},
+            "code": {"type": "string", "description": "Stateful JS/Python REPL script driving cua.createBrowserTab / cua.getTab / cua.getApp"},
+            "agent": {"type": "string", "description": "Optional sub-agent cursor ID"},
+            "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
+            "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},
             "closeAgentTabs": {"type": ["boolean", "object"]},
             "keep": {"type": "array", "items": {"type": ["integer", "string"]}},
             "tabs": {"type": "array", "items": {"type": ["integer", "string"]}},
-            "parallel": {"type": "array", "items": {"type": "object"}},
-            "surface": {"type": "string", "enum": ["web", "browser", "app"]},
-            "app": {"type": "string"},
+            "parallel": {"type": "array", "items": {"type": "object"}, "description": "Concurrent multi-cursor requests"},
+            "surface": {"type": "string", "enum": ["web", "browser", "app"], "description": "Target surface ('web' or macOS 'app')"},
+            "app": {"type": "string", "description": "macOS app name or bundle ID (e.g. 'Calculator')"},
             "window": {"type": "string"},
             "windowId": {"type": "integer"},
             "chromeTabId": {"type": "integer"},
-            "url": {"type": "string"},
-            "mode": {"type": "string", "enum": ["chrome", "extension", "headless"]},
+            "url": {"type": "string", "description": "Target web URL"},
+            "mode": {"type": "string", "enum": ["chrome", "extension", "headless"], "description": "Browser mode ('chrome' MV3 or 'headless')"},
             "requireExtension": {"type": "boolean"},
             "reuseExisting": {"type": "boolean"},
             "listTabs": {"type": ["boolean", "string", "object"]},
@@ -4072,7 +4253,7 @@ MCP_TOOL_SCHEMA = {
             "diff": {"type": "boolean"},
             "fullTable": {"type": "boolean"},
             "fullPage": {"type": "boolean"},
-            "steps": {"type": "array", "items": {"type": "object"}},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value})"},
             "reset": {"type": "boolean"},
         },
     },

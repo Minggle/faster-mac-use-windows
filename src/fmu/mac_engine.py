@@ -416,7 +416,7 @@ class MacNativeEngine:
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         t0 = time.perf_counter()
-        is_control = "liveView" in req or "menuAction" in req or any(
+        is_control = "liveView" in req or "menuAction" in req or "imagePath" in req or any(
             req.get(k) is not None and req.get(k) is not False
             for k in (
                 "reset",

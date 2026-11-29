@@ -318,7 +318,7 @@ def serve_mcp(bin_path: Path | None = None) -> None:
 USAGE_TEXT = """Usage:
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
-  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--skill-only|--all)
+  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all)
   fmu --status            Show macOS menu bar & agent working/stopped status
   fmu --highlight         Flash neon highlight border around active target window on screen
   fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)

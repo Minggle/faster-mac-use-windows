@@ -58,6 +58,39 @@ def install_skill(dest_root: Path, dry_run: bool = False) -> str:
     return _copy_file(SKILL_SOURCE, dest_root / "browser-routing" / "SKILL.md", dry_run)
 
 
+def _build_dsh_entry(use_installed_bin: bool) -> str:
+    if use_installed_bin:
+        cmd_block = '        command: "fmu"\n        args: [ "mcp" ]'
+    else:
+        cmd_block = '        command: "uvx"\n        args: [ "--from", "faster-mac-use", "fmu", "mcp" ]'
+    return (
+        "- insert:\n"
+        "    - id: mcp-faster-mac-use\n"
+        '      name: "@deepseek-ai/dsh-mcp-client"\n'
+        "      config:\n"
+        '        serverName: "faster-mac-use"\n'
+        '        transport: "stdio"\n'
+        f"{cmd_block}\n"
+        "        startupTimeoutMs: 120000\n"
+    )
+
+
+def install_dsh_config(home: Path, dry_run: bool = False, use_installed_bin: bool = False) -> str:
+    patch_file = home / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+    if dry_run:
+        return str(patch_file)
+    patch_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = patch_file.read_text(encoding="utf-8") if patch_file.exists() else ""
+    if "mcp-faster-mac-use" in existing or 'serverName: "faster-mac-use"' in existing or "serverName: faster-mac-use" in existing:
+        return str(patch_file)
+    kept_lines = [ln for ln in existing.splitlines() if ln.strip() != "[]"]
+    prefix = "\n".join(kept_lines).rstrip()
+    entry = _build_dsh_entry(use_installed_bin)
+    new_text = f"{prefix}\n\n{entry}" if prefix else entry
+    patch_file.write_text(new_text, encoding="utf-8")
+    return str(patch_file)
+
+
 def run_setup(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="fmu setup",
@@ -67,15 +100,16 @@ def run_setup(argv: list[str]) -> int:
     parser.add_argument("--claude", action="store_true", help="Install browser-routing into ~/.claude/skills/")
     parser.add_argument("--codex", action="store_true", help="Install browser-routing into ~/.codex/skills/")
     parser.add_argument("--cursor", action="store_true", help="Install browser-routing into ~/.cursor/skills/")
+    parser.add_argument("--dsh", action="store_true", help="Install shared browser-routing skill and register MCP in ~/.dsh/profiles/desktop/cordis.patch.yml")
     parser.add_argument("--skill-only", action="store_true", help="Install only the shared ~/.agents/skills/browser-routing/SKILL.md")
-    parser.add_argument("--all", action="store_true", help="Install shared skill plus Antigravity, Claude Code, Codex, and Cursor targets when present")
-    parser.add_argument("--use-installed-bin", action="store_true", help="Point Antigravity mcp_config.json to `fmu mcp` instead of `uvx --from faster-mac-use fmu mcp`")
+    parser.add_argument("--all", action="store_true", help="Install shared skill plus Antigravity, Claude Code, Codex, Cursor, and DeepSeek Harness targets when present")
+    parser.add_argument("--use-installed-bin", action="store_true", help="Point MCP configs to `fmu mcp` instead of `uvx --from faster-mac-use fmu mcp`")
     parser.add_argument("--dry-run", action="store_true", help="Show target paths without writing files")
     parser.add_argument("--home", type=Path, default=None, help="Override home directory (useful for testing)")
     args = parser.parse_args(argv)
 
     home = (args.home or Path.home()).expanduser().resolve()
-    targets_selected = any((args.antigravity, args.claude, args.codex, args.cursor, args.all))
+    targets_selected = any((args.antigravity, args.claude, args.codex, args.cursor, args.dsh, args.all))
     if args.skill_only and targets_selected:
         parser.error("--skill-only cannot be combined with --all or an agent target")
     explicit = args.skill_only or targets_selected
@@ -84,7 +118,8 @@ def run_setup(argv: list[str]) -> int:
     do_claude = args.claude or ((args.all or not explicit) and (home / ".claude").exists())
     do_codex = args.codex or ((args.all or not explicit) and (home / ".codex").exists())
     do_cursor = args.cursor or ((args.all or not explicit) and (home / ".cursor").exists())
-    do_shared = args.skill_only or args.all or not explicit
+    do_dsh = args.dsh or ((args.all or not explicit) and (home / ".dsh").exists())
+    do_shared = args.skill_only or args.dsh or args.all or not explicit
 
     written: list[str] = []
     notes: list[str] = []
@@ -110,6 +145,10 @@ def run_setup(argv: list[str]) -> int:
         notes.append("Codex MCP: codex mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp")
     if do_cursor:
         written.append(install_skill(home / ".cursor" / "skills", dry_run=args.dry_run))
+    if do_dsh:
+        dsh_path = install_dsh_config(home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin)
+        written.append(dsh_path)
+        notes.append(f"DeepSeek Harness (dsh) MCP ready ({dsh_path}): hot-reloads without restarting dsh.")
 
     action = "Would write" if args.dry_run else "Installed"
     sys.stdout.write(f"# fmu-setup mode={'dry-run' if args.dry_run else 'applied'} files={len(written)}\n")

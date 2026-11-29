@@ -542,9 +542,26 @@ def _normalize_waitfor_timeout_fields(step: dict[str, Any]) -> dict[str, Any]:
             return step
         out = dict(step)
         out.pop("timeout", None)
-        out["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 30 else tv)))
+        out["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
         return out
     return step
+
+
+def _normalize_step_aliases(step: dict[str, Any]) -> dict[str, Any]:
+    out = _normalize_waitfor_timeout_fields(step)
+    sop = str(out.get("op") or out.get("action") or "").strip().lower()
+    if sop in ("eval", "evaluate") and not out.get("code"):
+        for alias in ("js", "script", "expression", "expr"):
+            if out.get(alias) is not None:
+                out = dict(out)
+                out["code"] = str(out.pop(alias))
+                break
+    elif sop in ("click", "move", "hover", "cursor", "point", "select", "upload"):
+        if not any(out.get(k) is not None for k in ("uid", "ref", "target", "selector", "css", "locator", "label", "id", "name", "x", "y")):
+            if out.get("text") is not None:
+                out = dict(out)
+                out["target"] = str(out.pop("text"))
+    return out
 
 
 def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
@@ -552,7 +569,7 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(step, dict):
         return step
     if step.get("op") or step.get("action"):
-        return _normalize_waitfor_timeout_fields(step)
+        return _normalize_step_aliases(step)
     for verb, param_key in _SHORTHAND_STEP_VERBS:
         matched_key = verb if verb in step else (verb.lower() if verb.lower() in step else None)
         if matched_key is None:
@@ -565,8 +582,12 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
                 out.setdefault(rk, rv)
         elif param_key and not isinstance(raw_val, bool) and raw_val is not None:
             out.setdefault(param_key, raw_val)
-        return _normalize_waitfor_timeout_fields(out)
+        return _normalize_step_aliases(out)
     return step
+
+
+MAX_CHUNKED_UPLOAD_BYTES = 150 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024
 
 
 def _build_inline_files_payload(
@@ -773,11 +794,11 @@ def _build_js_eval_candidates(raw_code: str) -> list[str]:
     return candidates
 
 
-_FMU_RUNTIME_VERSION = "0.5.7"
+_FMU_RUNTIME_VERSION = "0.5.9"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.5.7";
+  const FMU_RUNTIME_VERSION = "0.5.9";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1086,14 +1107,35 @@ IN_PAGE_RUNTIME_JS = r"""
       const needle = (textPrefix[1] || textPrefix[2] || textPrefix[3] || "").trim().toLowerCase();
       if (!needle) return null;
       const candidates = getSearchCandidates();
-      let partial = null;
+      let exactInteractive = null;
+      let exactAny = null;
+      let partialInteractive = null;
+      let partialAny = null;
+      const isInteractiveCand = (node) => {
+        const tg = tagOf(node);
+        const rl = String((node.getAttribute && node.getAttribute("role")) || "").toLowerCase();
+        return tg === "button" || tg === "a" || tg === "input" || tg === "select" || tg === "textarea" || tg === "summary"
+          || rl === "button" || rl === "link" || rl === "tab" || rl === "menuitem" || rl === "option";
+      };
       for (const el of candidates) {
         if (!isVisible(el)) continue;
         const txt = cleanStr(el.innerText || el.textContent || getLabel(el, 200), 400).toLowerCase();
-        if (txt === needle) return el;
-        if (!partial && txt.includes(needle)) partial = el;
+        const aliases = getCandidateAliases(el);
+        const valStr = cleanStr(getValue(el), 120).toLowerCase();
+        const isExact = txt === needle || aliases.includes(needle) || (valStr && valStr === needle);
+        const inter = isInteractiveCand(el);
+        if (isExact) {
+          if (inter) exactInteractive = el;
+          else if (!exactAny) exactAny = el;
+          continue;
+        }
+        const isPart = txt.includes(needle) || aliases.some(a => a.includes(needle));
+        if (isPart) {
+          if (inter && !partialInteractive) partialInteractive = el;
+          else if (!partialAny) partialAny = el;
+        }
       }
-      return partial;
+      return exactInteractive || exactAny || partialInteractive || partialAny;
     }
     if (!/:(?:visible|has-text\(|text\()/i.test(raw)) return null;
     let requireVisible = false;
@@ -1130,6 +1172,9 @@ IN_PAGE_RUNTIME_JS = r"""
     if (t.startsWith("@ocr")) return null;
     if (t.startsWith("@u") || t.startsWith("@e") || t.startsWith("@a")) {
       const norm = "@u" + t.slice(2);
+      if (uidToRef.size === 0) {
+        try { collectSnapshot("", 180, true); } catch (_) {}
+      }
       const ref = uidToRef.get(norm);
       if (ref) {
         const el = ref.deref();
@@ -1611,6 +1656,30 @@ IN_PAGE_RUNTIME_JS = r"""
     return linkCount >= 8 ? footerEl : null;
   }
 
+  function getPageNavScope(el, navLinkCache) {
+    if (!el || !el.closest) return null;
+    const navSel = "nav, aside, [role='navigation'], [role='complementary'], #d-sidebar, .sidebar-wrapper, .sidebar-container";
+    const skipAncSel = "dialog, [role='dialog'], [aria-modal='true'], form, [role='tablist'], article";
+    let navEl = el.closest(navSel);
+    if (!navEl) return null;
+    while (navEl.parentElement && navEl.parentElement.closest) {
+      const outer = navEl.parentElement.closest(navSel);
+      if (!outer || outer.closest(skipAncSel)) break;
+      navEl = outer;
+    }
+    if (navEl.closest(skipAncSel)) {
+      return null;
+    }
+    let itemCount = navLinkCache.get(navEl);
+    if (itemCount === undefined) {
+      itemCount = navEl.querySelectorAll
+        ? navEl.querySelectorAll("a[href], button, [role='link'], [role='menuitem']").length
+        : 0;
+      navLinkCache.set(navEl, itemCount);
+    }
+    return itemCount >= 12 ? navEl : null;
+  }
+
   function collectPrimaryStaticEntries(capturedSet, capturedLabels, footerLinkCache, foldFooter, maxStaticItems = 28) {
     const entries = [];
     if (maxStaticItems <= 0 || !document.body) return entries;
@@ -1725,11 +1794,34 @@ IN_PAGE_RUNTIME_JS = r"""
     return entries;
   }
 
+  function collectCanvasImages() {
+    const out = [];
+    const nodes = Array.from(queryAllDeep("canvas"));
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      const uid = getUid(el);
+      const label = getLabel(el, 80);
+      const rect = el.getBoundingClientRect();
+      const cx = Math.round(rect.left);
+      const cy = Math.round(rect.top);
+      const cw = Math.round(rect.width);
+      const ch = Math.round(rect.height);
+      if (cw < 40 || ch < 24) continue;
+      let dataUrl = "";
+      try { dataUrl = el.toDataURL("image/png"); } catch (_) {}
+      if (dataUrl) out.push({ uid, label, x: cx, y: cy, w: cw, h: ch, dataUrl });
+    }
+    return out;
+  }
+
   function collectSnapshot(query = "", maxItems = 180, foldTables = true, fullPage = false, expectedViewportWidth = null) {
     const q = String(query || "").toLowerCase();
     const effectiveMaxItems = (!foldTables || fullPage) ? Math.max(maxItems, 320) : maxItems;
     const foldFooter = Boolean(foldTables && !fullPage && !q);
     const footerLinkCache = new Map();
+    const navLinkCache = new Map();
+    const navPreCount = new Map();
+    const maxVisibleNavItems = 8;
     const sel = "button, a[href], input, select, textarea, canvas, iframe, summary, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='option'], [role='textbox'], [role='searchbox'], [role='combobox'], [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], h1, h2, h3, [data-status], [role='status'], [role='alert'], output, .result, #result, #status";
     const semNodes = Array.from(queryAllDeep(sel));
     const semanticSet = new Set(semNodes);
@@ -1744,9 +1836,10 @@ IN_PAGE_RUNTIME_JS = r"""
     const capturedLabels = [];
     const stagedItems = [];
     const canvases = [];
+    let primaryBudgetUsed = 0;
 
     for (const el of nodes) {
-      if (stagedItems.length >= effectiveMaxItems) break;
+      if (primaryBudgetUsed >= effectiveMaxItems || stagedItems.length >= effectiveMaxItems + 220) break;
       if (!isVisible(el)) continue;
       if (
         el.parentElement
@@ -1769,6 +1862,7 @@ IN_PAGE_RUNTIME_JS = r"""
         if (info.label) capturedLabels.push(info.label);
         const fullLine = `${uid} ${info.body}`;
         stagedItems.push({ el, uid, role: "iframe", label: info.label, val: "", body: info.body, fullLine });
+        primaryBudgetUsed += 1;
         continue;
       }
       const label = getLabel(el, role === "card" ? 140 : 80);
@@ -1782,13 +1876,12 @@ IN_PAGE_RUNTIME_JS = r"""
         const cy = Math.round(rect.top);
         const cw = Math.round(rect.width);
         const ch = Math.round(rect.height);
-        let dataUrl = "";
-        try { dataUrl = el.toDataURL("image/png"); } catch (_) {}
-        canvases.push({ uid, label, x: cx, y: cy, w: cw, h: ch, dataUrl });
+        canvases.push({ uid, label, x: cx, y: cy, w: cw, h: ch });
         const body = `canvas "${label}" (${cx},${cy}) [${cw}x${ch}]`;
         const fullLine = `${uid} ${body}`;
         if (!q || label.toLowerCase().includes(q) || "canvas".includes(q)) {
           stagedItems.push({ el, uid, role: "canvas", label, val: "", body, fullLine });
+          primaryBudgetUsed += 1;
         }
         continue;
       }
@@ -1806,10 +1899,24 @@ IN_PAGE_RUNTIME_JS = r"""
       if (el.disabled) body += " [disabled]";
       const fullLine = `${uid} ${body}`;
       stagedItems.push({ el, uid, role, label, val, body, fullLine });
+      let willFold = false;
+      if (foldFooter && !role.startsWith("input") && role !== "textbox" && role !== "select") {
+        if (getPageFooterScope(el, footerLinkCache)) {
+          willFold = true;
+        } else {
+          const nScope = getPageNavScope(el, navLinkCache);
+          if (nScope) {
+            const seenN = (navPreCount.get(nScope) || 0) + 1;
+            navPreCount.set(nScope, seenN);
+            if (seenN > maxVisibleNavItems) willFold = true;
+          }
+        }
+      }
+      if (!willFold) primaryBudgetUsed += 1;
     }
 
     // Collect concise primary static text & uncovered data-table rows within remaining budget
-    const remainingBudget = Math.min(28, Math.max(0, effectiveMaxItems - stagedItems.length));
+    const remainingBudget = Math.min(28, Math.max(0, effectiveMaxItems - primaryBudgetUsed));
     if (remainingBudget > 0) {
       const staticEntries = collectPrimaryStaticEntries(capturedSet, capturedLabels, footerLinkCache, foldFooter, remainingBudget);
       for (const se of staticEntries) {
@@ -1839,6 +1946,8 @@ IN_PAGE_RUNTIME_JS = r"""
     const tbodyRows = new Map();
     const foldedStats = new Map();
     const footerStats = new Map();
+    const navSeenCounts = new Map();
+    const navStats = new Map();
     const maxVisibleTableRows = 6;
 
     for (const item of stagedItems) {
@@ -1855,6 +1964,22 @@ IN_PAGE_RUNTIME_JS = r"""
           fst.count += 1;
           fst.lastUid = item.uid;
           isFolded = true;
+        } else {
+          const navScope = getPageNavScope(el, navLinkCache);
+          if (navScope) {
+            const seenNav = (navSeenCounts.get(navScope) || 0) + 1;
+            navSeenCounts.set(navScope, seenNav);
+            if (seenNav > maxVisibleNavItems) {
+              let nst = navStats.get(navScope);
+              if (!nst) {
+                nst = { count: 0, firstUid: item.uid, lastUid: item.uid };
+                navStats.set(navScope, nst);
+              }
+              nst.count += 1;
+              nst.lastUid = item.uid;
+              isFolded = true;
+            }
+          }
         }
       }
       if (!isFolded && foldTables && !q) {
@@ -1906,6 +2031,9 @@ IN_PAGE_RUNTIME_JS = r"""
 
     for (const st of foldedStats.values()) {
       lines.push(`# ... +${st.rows.size} rows (${st.firstUid}..${st.lastUid}, ${st.count} items indexed; target by label/UID)`);
+    }
+    for (const nst of navStats.values()) {
+      lines.push(`# nav: +${nst.count} items folded (${nst.firstUid}..${nst.lastUid} indexed; pass fullPage=true or query=... to expand)`);
     }
     for (const fst of footerStats.values()) {
       lines.push(`# footer: +${fst.count} items folded (${fst.firstUid}..${fst.lastUid} indexed; pass fullPage=true or query=... to expand)`);
@@ -2259,8 +2387,22 @@ IN_PAGE_RUNTIME_JS = r"""
       } catch (_) {
         target.value = finalVal;
       }
-      target.dispatchEvent(new InputEvent("input", { bubbles: true, data: finalVal }));
-      target.dispatchEvent(new Event("change", { bubbles: true }));
+      target.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: finalVal }));
+      target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      let curRoot = target.getRootNode ? target.getRootNode() : null;
+      while (curRoot && curRoot.host) {
+        const host = curRoot.host;
+        if (host && typeof host.tagName === "string" && host.tagName.includes("-")) {
+          try {
+            if ("value" in host && host.value !== finalVal) {
+              host.value = finalVal;
+            }
+            host.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: finalVal }));
+            host.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          } catch (_) {}
+        }
+        curRoot = host.getRootNode ? host.getRootNode() : null;
+      }
       store.mutationSeq++;
       return;
     }
@@ -2404,7 +2546,8 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   async function waitForCondition(s) {
-    const timeoutMs = Math.max(0, Math.min(Number(s.timeoutMs ?? s.timeout ?? s.ms ?? 5000), 25000));
+    const rawTimeout = s.timeoutMs ?? (s.timeout != null ? (Number(s.timeout) > 0 && Number(s.timeout) <= 120 ? Number(s.timeout) * 1000 : Number(s.timeout)) : (s.ms ?? 5000));
+    const timeoutMs = Math.max(0, Math.min(Number(rawTimeout), 120000));
     const requireVisible = String(s.state || "visible").toLowerCase() !== "attached";
     const wantUrl = s.url !== undefined ? String(s.url) : "";
     const wantSel = s.selector !== undefined ? String(s.selector) : "";
@@ -2982,7 +3125,10 @@ IN_PAGE_RUNTIME_JS = r"""
     for (let i = 0; i < steps.length; i++) {
       const s = normalizeStepInPage(steps[i] || {});
       let op = String(s.op || s.action || "").trim().toLowerCase();
-      const targetRef = s.uid || s.ref || s.target || s.selector || s.css || s.locator || s.label || s.id || s.name;
+      let targetRef = s.uid || s.ref || s.target || s.selector || s.css || s.locator || s.label || s.id || s.name;
+      if (!targetRef && s.text !== undefined && (op === "click" || op === "move" || op === "hover" || op === "cursor" || op === "point" || op === "select" || op === "upload")) {
+        targetRef = s.text;
+      }
       const stepValue = s.value !== undefined ? s.value : s.text;
         const stepNum = stepOffset + i + 1;
       if (!op) {
@@ -3044,7 +3190,7 @@ IN_PAGE_RUNTIME_JS = r"""
           continue;
         }
         if (op === "eval" || op === "evaluate") {
-          const code = String(s.code || stepValue || "");
+          const code = String(s.code ?? s.js ?? s.script ?? s.expression ?? s.expr ?? stepValue ?? "");
           if (store.strictCsp) {
             escalations.push({ step: stepNum, reason: "eval_csp", code, cached: true, maxChars: s.maxChars });
             continue;
@@ -3590,6 +3736,7 @@ IN_PAGE_RUNTIME_JS = r"""
     version: FMU_RUNTIME_VERSION,
     executeBatch,
     collectSnapshot,
+    collectCanvasImages,
     resolveEl,
     prepIframeTarget,
     invokeWebMcp,
@@ -4089,6 +4236,83 @@ class _ExtensionPageAdapter:
                 pass
         return res or {"url": self.url}
 
+    def _upload_files_chunked(
+        self,
+        selector: str,
+        file_list: list[str],
+        max_total_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        paths = [Path(str(f)).expanduser() for f in file_list]
+        missing = next((p for p in paths if not p.is_file()), None)
+        if missing is not None:
+            raise RuntimeError(f"upload failed: file not found: {missing}")
+        total_bytes = sum(p.stat().st_size for p in paths)
+        max_chunked = MAX_CHUNKED_UPLOAD_BYTES if max_total_bytes is None else max_total_bytes
+        if total_bytes > max_chunked:
+            raise RuntimeError(
+                f"upload failed: {total_bytes / 1048576:.1f} MB across {len(paths)} file(s) exceeds the "
+                f"{max_chunked / 1048576:.0f} MB chunked cap; upload in smaller batches or "
+                'enable "Allow access to file URLs" for the fmu extension in chrome://extensions'
+            )
+        upload_id = f"up-{int(time.time() * 1000)}-{id(paths) & 0xFFFF:x}"
+        chunk_size = UPLOAD_CHUNK_BYTES
+        self._bridge.call_rpc(
+            "uploadFileChunk",
+            {"tabId": self.chrome_tab_id, "uploadId": upload_id, "stage": "begin"},
+            timeout=10.0,
+        )
+        try:
+            for p in paths:
+                mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                self._bridge.call_rpc(
+                    "uploadFileChunk",
+                    {
+                        "tabId": self.chrome_tab_id,
+                        "uploadId": upload_id,
+                        "stage": "fileStart",
+                        "name": p.name,
+                        "type": mime,
+                    },
+                    timeout=10.0,
+                )
+                with p.open("rb") as fp:
+                    while True:
+                        raw_chunk = fp.read(chunk_size)
+                        if not raw_chunk:
+                            break
+                        self._bridge.call_rpc(
+                            "uploadFileChunk",
+                            {
+                                "tabId": self.chrome_tab_id,
+                                "uploadId": upload_id,
+                                "stage": "chunk",
+                                "dataB64": base64.b64encode(raw_chunk).decode("ascii"),
+                            },
+                            timeout=20.0,
+                        )
+            res = self._bridge.call_rpc(
+                "uploadFileChunk",
+                {
+                    "tabId": self.chrome_tab_id,
+                    "uploadId": upload_id,
+                    "stage": "commit",
+                    "selector": selector,
+                },
+                timeout=20.0,
+            )
+            return res if isinstance(res, dict) else {"ok": True}
+        except Exception:
+            try:
+                self._bridge.call_rpc(
+                    "uploadFileChunk",
+                    {"tabId": self.chrome_tab_id, "uploadId": upload_id, "stage": "abort"},
+                    timeout=5.0,
+                    check_stopped=False,
+                )
+            except Exception:
+                pass
+            raise
+
     def set_input_files(self, selector: str, files: str | list[str]) -> dict[str, Any]:
         file_list = [str(files)] if isinstance(files, (str, Path)) else [str(f) for f in files]
         inline_files, inline_skipped = _build_inline_files_payload(file_list)
@@ -4101,12 +4325,17 @@ class _ExtensionPageAdapter:
             rpc_params["inlineFiles"] = inline_files
         if inline_skipped:
             rpc_params["inlineSkipped"] = inline_skipped
-        res = self._bridge.call_rpc(
-            "setInputFiles",
-            rpc_params,
-            timeout=15.0,
-        )
-        return res if isinstance(res, dict) else {"ok": True}
+        try:
+            res = self._bridge.call_rpc(
+                "setInputFiles",
+                rpc_params,
+                timeout=15.0,
+            )
+            return res if isinstance(res, dict) else {"ok": True}
+        except Exception as exc:
+            if not inline_files and "Allow access to file URLs" in str(exc) and "exceeds the" in inline_skipped:
+                return self._upload_files_chunked(selector, file_list)
+            raise
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         expr_str = expression.strip()
@@ -4622,6 +4851,7 @@ class BrowserEngine:
         self._agent_colors: dict[str, str] = {}
         self.clients = SessionRegistry()
         self._strict_csp_hosts: set[str] = set()
+        self._mac_engine_inst: Any = None
         self._state_lock = threading.RLock()
         self._ext_bridge_inst: ExtensionWebSocketBridge | None = None
         self._ext_self_id: str = ""
@@ -4967,25 +5197,36 @@ class BrowserEngine:
                     pass
         return deleted
 
+    def _get_mac_engine(self) -> Any:
+        if self._mac_engine_inst is None:
+            from .mac_engine import MacNativeEngine
+
+            self._mac_engine_inst = MacNativeEngine()
+        return self._mac_engine_inst
+
     def _sync_canvas_ocr(
         self,
         sess: BrowserTabSession,
         canvases: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        if canvases is None:
+        need_images = canvases is None or any(
+            isinstance(c, dict) and not c.get("dataUrl") for c in (canvases or [])
+        )
+        if need_images:
             try:
                 sess.ensure_runtime(force=sess.is_extension)
-                canvases = sess._raw_page.evaluate(
-                    "() => (window.__fmu ? (window.__fmu.collectSnapshot('', 180, true).canvases || []) : [])"
+                fetched = sess._raw_page.evaluate(
+                    "() => (window.__fmu ? (window.__fmu.collectCanvasImages ? window.__fmu.collectCanvasImages() : (window.__fmu.collectSnapshot('', 180, true).canvases || [])) : [])"
                 )
+                if isinstance(fetched, list) and fetched:
+                    canvases = fetched
             except Exception:
-                canvases = []
+                if canvases is None:
+                    canvases = []
         if not canvases or not isinstance(canvases, list):
             return []
 
-        from .mac_engine import MacNativeEngine
-
-        mac_eng = MacNativeEngine()
+        mac_eng = self._get_mac_engine()
         ocr_items: list[dict[str, Any]] = []
         idx = 1
         for c in canvases:
@@ -5401,6 +5642,7 @@ class BrowserEngine:
         require_extension: bool = False,
         reattach: bool = False,
         schedule_preview: bool = True,
+        initial_batch_req: dict[str, Any] | None = None,
     ) -> BrowserTabSession:
         self._cancel_pending_preview()
         with self._state_lock:
@@ -5485,7 +5727,42 @@ class BrowserEngine:
                     rpc_params["reuseExisting"] = True
                 if reattach:
                     rpc_params["reattach"] = True
-                ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=15.0)
+                create_timeout = 15.0
+                if isinstance(initial_batch_req, dict):
+                    b_req = dict(initial_batch_req)
+                    if not _preview_enabled():
+                        b_req["skipPreview"] = True
+                    step_wait_s = 0.0
+                    norm_b_steps: list[Any] = []
+                    for st in b_req.get("steps") or []:
+                        if isinstance(st, dict):
+                            st_norm = normalize_step_dict(st)
+                            sop = str(st_norm.get("op") or st_norm.get("action") or "").lower()
+                            if sop in ("waitfor", "wait_for", "waituntil"):
+                                step_wait_s += max(
+                                    0.2,
+                                    float(st_norm.get("timeoutMs") or st_norm.get("timeout") or st_norm.get("ms") or 5000) / 1000.0,
+                                )
+                            elif sop in ("wait", "sleep", "delay", "settle"):
+                                step_wait_s += max(0.0, float(st_norm.get("ms") or 30) / 1000.0)
+                            norm_b_steps.append(st_norm)
+                        else:
+                            norm_b_steps.append(st)
+                    if norm_b_steps:
+                        b_req["steps"] = norm_b_steps
+                    rpc_params["batchReq"] = b_req
+                    rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
+                    if self._ext_bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
+                        rpc_params["runtimeJs"] = IN_PAGE_RUNTIME_JS
+                    create_timeout = max(18.0, step_wait_s + 15.0)
+                t_create_rpc0 = time.perf_counter()
+                ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=create_timeout)
+                create_rpc_ms = (time.perf_counter() - t_create_rpc0) * 1000.0
+                if "batchResult" in ext_res:
+                    self._ext_bridge._sent_runtime_version = _FMU_RUNTIME_VERSION
+                elif isinstance(ext_res.get("batchError"), str) and "No runtimeJs available" in ext_res["batchError"]:
+                    self._ext_bridge._sent_runtime_version = ""
+                    ext_res.pop("batchError", None)
                 ext_chrome_tid = int(ext_res.get("tabId", chrome_tab_id or 1))
                 chrome_win_id = ext_res.get("windowId")
                 actual_url = str(ext_res.get("url") or effective_url)
@@ -5527,6 +5804,10 @@ class BrowserEngine:
                         self._tab_last_titles[tid] = actual_title
                 if isinstance(ext_res.get("preview"), dict):
                     self._apply_inline_preview(sess, ext_res["preview"], url_hint=actual_url, push_frame=True)
+                if isinstance(ext_res.get("batchResult"), dict):
+                    sess._prefetched_batch = (ext_res["batchResult"], create_rpc_ms)
+                elif isinstance(ext_res.get("batchError"), str) and ext_res["batchError"]:
+                    sess._prefetched_batch_error = ext_res["batchError"]
                 sess.ensure_runtime()
                 return sess
             except Exception as exc:
@@ -5538,7 +5819,19 @@ class BrowserEngine:
             if tab_id:
                 with self._state_lock:
                     self._next_tab_num += 1
-            page = self._context.new_page()
+            if self._is_cdp_chrome and self._raw_browser is not None:
+                browser_cdp = self._raw_browser.new_browser_cdp_session()
+                try:
+                    with self._context.expect_page(timeout=10000) as page_event:
+                        browser_cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+                    page = page_event.value
+                finally:
+                    try:
+                        browser_cdp.detach()
+                    except Exception:
+                        pass
+            else:
+                page = self._context.new_page()
             cdp = self._context.new_cdp_session(page)
             norm_eff_url = _normalize_nav_url(effective_url) if effective_url and effective_url != "about:blank" else "about:blank"
             pw_sess = BrowserTabSession(
@@ -6272,7 +6565,8 @@ class BrowserEngine:
                 "  const __fmuRun = async () => {\n"
                 f"{expr_body}\n"
                 "  };\n"
-                "  const __val = await __fmuRun();\n"
+                "  const __rawVal = await __fmuRun();\n"
+                "  const __val = typeof __rawVal === 'function' ? await __rawVal() : __rawVal;\n"
                 "  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, raw: null };\n"
                 "  if (__val === null || typeof __val === 'string' || typeof __val === 'number' || typeof __val === 'boolean') {\n"
                 "    return { __fmuEvalBox: true, hasValue: true, raw: __val };\n"
@@ -6941,16 +7235,49 @@ class BrowserEngine:
         *,
         agent: str = "default",
         session: str | None = None,
+        url: str | None = None,
         mode: str = "chrome",
         session_name: str = "Agent",
         window: str | None = None,
         window_id: int | None = None,
         chrome_tab_id: int | None = None,
+        reuse_existing: bool = False,
         require_extension: bool = False,
         step_override: dict[str, Any] | None = None,
+        pre_steps: list[dict[str, Any]] | None = None,
+        max_chars: int | None = None,
     ) -> Any:
         if is_user_stopped():
             raise RuntimeError(USER_STOPPED_ERROR)
+
+        def _cap_return_val(val: Any) -> tuple[Any, str, bool]:
+            if val is None:
+                return None, "", False
+            raw_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+            eff_cap: int
+            if max_chars is not None:
+                eff_cap = int(max_chars)
+            else:
+                try:
+                    eff_cap = int(os.environ.get("FMU_MAX_EVAL_CHARS", str(DEFAULT_MAX_EVAL_CHARS)))
+                except ValueError:
+                    eff_cap = DEFAULT_MAX_EVAL_CHARS
+            if eff_cap > 0 and len(raw_str) > eff_cap:
+                if isinstance(val, str):
+                    if max_chars is not None:
+                        capped = val[:eff_cap]
+                    else:
+                        capped = (
+                            f"{val[:eff_cap]}... "
+                            f"[truncated: showing {eff_cap} of {len(val)} chars; set FMU_MAX_EVAL_CHARS to increase]"
+                        )
+                    return capped, capped, True
+                trunc_msg = (
+                    f"{raw_str[:eff_cap]}... "
+                    f"[truncated: showing {eff_cap} of {len(raw_str)} chars; set FMU_MAX_EVAL_CHARS to increase]"
+                )
+                return trunc_msg, trunc_msg, True
+            return val, raw_str, False
 
         def _run_once(force_reattach: bool = False) -> Any:
             t0 = time.perf_counter()
@@ -6958,7 +7285,7 @@ class BrowserEngine:
             default_tab = "t1" if agent_id == "default" else f"{agent_id}:t1"
             tab_id = str(session or default_tab)
             group_color = self._get_agent_color(agent_id)
-            restore_url = self._tab_last_urls.get(tab_id) or "about:blank"
+            restore_url = url if url is not None else (self._tab_last_urls.get(tab_id) or "about:blank")
             req_ext = (
                 bool(require_extension)
                 or mode in ("extension", "chrome-extension", "live")
@@ -6968,7 +7295,12 @@ class BrowserEngine:
                 mode == "chrome"
                 and os.environ.get("FMU_USE_EXTENSION", "1") != "0"
                 and not self._find_chrome_devtools_ws()
-                and (self._is_external_url(restore_url) or window is not None or window_id is not None)
+                and (
+                    self._is_external_url(restore_url)
+                    or window is not None
+                    or window_id is not None
+                    or reuse_existing
+                )
             )
             if (
                 tab_id not in self._tabs
@@ -6984,60 +7316,76 @@ class BrowserEngine:
                     window=window,
                     window_id=window_id,
                     chrome_tab_id=chrome_tab_id,
-                    reuse_existing=force_reattach,
+                    reuse_existing=(reuse_existing or force_reattach),
                     require_extension=req_ext,
-                    reattach=(force_reattach or tab_id not in self._tab_last_urls),
+                    reattach=(force_reattach or (url is None and tab_id not in self._tab_last_urls)),
                     schedule_preview=False,
                 )
             else:
                 sess = self._tabs[tab_id]
+                if (
+                    url
+                    and url != "about:blank"
+                    and url != sess._raw_page.url
+                    and not (reuse_existing and _url_matches_target(sess._raw_page.url, url))
+                ):
+                    norm_u = _normalize_nav_url(url)
+                    if norm_u != sess._raw_page.url:
+                        sess._raw_page.goto(norm_u, wait_until="domcontentloaded", timeout=15000)
+                        sess.last_url = str(getattr(sess._raw_page, "url", "") or norm_u)
+                        self._tab_last_urls[tab_id] = sess.last_url
+                        sess._focus_emulated = False
+                        sess._runtime_ensured = False
             t_att_ms = (time.perf_counter() - t0) * 1000.0
             with sess._exec_lock:
                 sess.enable_background_focus_emulation()
                 sess.ensure_runtime()
+                norm_pre = [normalize_step_dict(dict(ps)) for ps in (pre_steps or []) if isinstance(ps, dict)]
                 step_item = normalize_step_dict(dict(step_override)) if step_override is not None else {"op": "eval", "code": str(code)}
+                all_steps = [*norm_pre, step_item]
                 op_name = str(step_item.get("op") or "eval").lower()
+                ops_list = [str(st.get("op") or st.get("action") or "").lower() for st in all_steps if (st.get("op") or st.get("action"))]
                 cur_host = ""
                 try:
                     cur_host = (urlparse(_normalize_nav_url(sess.last_url)).hostname or "").lower()
                 except ValueError:
                     pass
                 bridge_kind = "mv3" if sess.is_extension else ("cdp" if self._is_cdp_chrome else "playwright")
-                if op_name in ("eval", "evaluate") and cur_host and cur_host in self._strict_csp_hosts:
+                if not norm_pre and op_name in ("eval", "evaluate") and cur_host and cur_host in self._strict_csp_hosts:
                     t_esc0 = time.perf_counter()
                     try:
                         has_val, val = self._eval_step_via_cdp(sess, str(step_item.get("code") or code))
                         esc_ms = (time.perf_counter() - t_esc0) * 1000.0
-                        out_val = val if has_val else None
-                        out_str = "" if out_val is None else (out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False))
-                        record_perf_event(
-                            {
-                                "surface": "web",
-                                "bridge": bridge_kind,
-                                "agent": agent_id,
-                                "session": sess.tab_id,
-                                "target": sanitize_url_target(sess.last_url),
-                                "ops": [op_name],
-                                "step_count": 1,
-                                "els": 0,
-                                "mode_out": "unchanged",
-                                "out_chars": len(out_str),
-                                "est_tokens": max(1, (len(out_str) + 3) // 4) if out_str else 1,
-                                "escalations": ["eval_csp_cached"],
-                                "error_count": 0,
-                                "errors": [],
-                                "timings_ms": {
-                                    "total": round((time.perf_counter() - t0) * 1000.0, 2),
-                                    "tab_attach": round(t_att_ms, 2),
-                                    "bridge_overhead": 0.0,
-                                    "in_page_exec": 0.0,
-                                    "in_page_settle": 0.0,
-                                    "in_page_snap": 0.0,
-                                    "escalation": round(esc_ms, 2),
-                                    "ocr": 0.0,
-                                },
-                            }
-                        )
+                        out_val, out_str, was_trunc = _cap_return_val(val if has_val else None)
+                        ev_rec: dict[str, Any] = {
+                            "surface": "web",
+                            "bridge": bridge_kind,
+                            "agent": agent_id,
+                            "session": sess.tab_id,
+                            "target": sanitize_url_target(sess.last_url),
+                            "ops": [op_name],
+                            "step_count": 1,
+                            "els": 0,
+                            "mode_out": "unchanged",
+                            "out_chars": len(out_str),
+                            "est_tokens": max(1, (len(out_str) + 3) // 4) if out_str else 1,
+                            "escalations": ["eval_csp_cached"],
+                            "error_count": 0,
+                            "errors": [],
+                            "timings_ms": {
+                                "total": round((time.perf_counter() - t0) * 1000.0, 2),
+                                "tab_attach": round(t_att_ms, 2),
+                                "bridge_overhead": 0.0,
+                                "in_page_exec": round(esc_ms, 2),
+                                "in_page_settle": 0.0,
+                                "in_page_snap": 0.0,
+                                "escalation": 0.0,
+                                "ocr": 0.0,
+                            },
+                        }
+                        if was_trunc:
+                            ev_rec["truncated_eval"] = True
+                        record_perf_event(ev_rec)
                         return out_val
                     except Exception as csp_exc:
                         record_perf_event(
@@ -7062,8 +7410,8 @@ class BrowserEngine:
                     sess,
                     {
                         "agent": agent_id,
-                        "steps": [step_item],
-                        "settle": False,
+                        "steps": all_steps,
+                        "settle": bool(norm_pre),
                         "skipSnapshot": True,
                         "returnRawEval": True,
                     },
@@ -7086,7 +7434,7 @@ class BrowserEngine:
                     ret_val = raw_vals[-1]
                 elif isinstance(eval_outs, list) and eval_outs:
                     ret_val = eval_outs[-1]
-                out_str = "" if ret_val is None else (ret_val if isinstance(ret_val, str) else json.dumps(ret_val, ensure_ascii=False))
+                ret_val, out_str, was_trunc = _cap_return_val(ret_val)
                 tm = res.get("timings") if isinstance(res.get("timings"), dict) else {}
                 exec_ms = float(tm.get("execMs") or 0.0)
                 tot_js_ms = float(tm.get("totalInPageMs") or 0.0)
@@ -7098,35 +7446,36 @@ class BrowserEngine:
                     for e in (res.get("escalations") or [])
                     if isinstance(e, dict) and e.get("reason")
                 ]
-                record_perf_event(
-                    {
-                        "surface": "web",
-                        "bridge": bridge_kind,
-                        "agent": agent_id,
-                        "session": sess.tab_id,
-                        "target": sanitize_url_target(sess.last_url),
-                        "ops": [op_name],
-                        "step_count": 1,
-                        "els": 0,
-                        "mode_out": "unchanged",
-                        "out_chars": len(out_str),
-                        "est_tokens": max(1, (len(out_str) + 3) // 4) if out_str else 1,
-                        "escalations": escs_logged,
-                        "error_count": len(errs),
-                        "errors": [sanitize_error(e) for e in errs[:3]],
-                        "timings_ms": {
-                            "total": round((time.perf_counter() - t0) * 1000.0, 2),
-                            "tab_attach": round(t_att_ms, 2),
-                            "bridge_overhead": round(max(0.0, ip_wall_ms - tot_js_ms - nav_w_ms), 2),
-                            "nav_wait": round(nav_w_ms, 2),
-                            "in_page_exec": round(exec_ms, 2),
-                            "in_page_settle": 0.0,
-                            "in_page_snap": 0.0,
-                            "escalation": round(esc_ms, 2),
-                            "ocr": 0.0,
-                        },
-                    }
-                )
+                ev_rec2: dict[str, Any] = {
+                    "surface": "web",
+                    "bridge": bridge_kind,
+                    "agent": agent_id,
+                    "session": sess.tab_id,
+                    "target": sanitize_url_target(sess.last_url),
+                    "ops": ops_list or [op_name],
+                    "step_count": len(all_steps),
+                    "els": 0,
+                    "mode_out": "unchanged",
+                    "out_chars": len(out_str),
+                    "est_tokens": max(1, (len(out_str) + 3) // 4) if out_str else 1,
+                    "escalations": escs_logged,
+                    "error_count": len(errs),
+                    "errors": [sanitize_error(e) for e in errs[:3]],
+                    "timings_ms": {
+                        "total": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "tab_attach": round(t_att_ms, 2),
+                        "bridge_overhead": round(max(0.0, ip_wall_ms - tot_js_ms - nav_w_ms), 2),
+                        "nav_wait": round(nav_w_ms, 2),
+                        "in_page_exec": round(exec_ms, 2),
+                        "in_page_settle": 0.0,
+                        "in_page_snap": 0.0,
+                        "escalation": round(esc_ms, 2),
+                        "ocr": 0.0,
+                    },
+                }
+                if was_trunc:
+                    ev_rec2["truncated_eval"] = True
+                record_perf_event(ev_rec2)
                 if errs:
                     raise RuntimeError("; ".join(str(e) for e in errs))
                 return ret_val
@@ -7397,11 +7746,17 @@ class BrowserEngine:
         if req.get("bridgeStatus"):
             st = self._ext_bridge.get_status()
             fb = f' fallbackReason="{st["portFallbackReason"]}"' if st.get("portFallbackReason") else ""
-            ver = f' version="{st["client"].get("version")}"' if isinstance(st.get("client"), dict) and st["client"].get("version") else ""
+            cli_info = st.get("client") if isinstance(st.get("client"), dict) else {}
+            ver = f' version="{cli_info.get("version")}"' if cli_info.get("version") else ""
+            fa = (
+                f' fileAccess={str(bool(cli_info.get("allowFileSchemeAccess"))).lower()}'
+                if cli_info.get("allowFileSchemeAccess") is not None
+                else ""
+            )
             return (
                 f'# fmu-web bridge connected={str(st["connected"]).lower()} '
                 f'port={st["port"]} preferredPort={st["preferredPort"]} '
-                f'ws="{st["wsUrl"]}"{ver}{fb}'
+                f'ws="{st["wsUrl"]}"{ver}{fa}{fb}'
             )
 
         if req.get("reloadExtension"):
@@ -7635,6 +7990,43 @@ class BrowserEngine:
                     old_sess._raw_page.close()
                 except _BROWSER_OPS_ERRORS:
                     pass
+            active_for_pipe = [s for s in steps if (s.get("op") or s.get("action")) != "close"]
+            has_pipe_boundaries = any(
+                (
+                    s.get("files")
+                    or str(s.get("op") or s.get("action") or "").lower()
+                    in (
+                        "upload",
+                        "goto",
+                        "navigate",
+                        "open",
+                        "screenshot",
+                        "viewport",
+                        "setviewport",
+                        "resetviewport",
+                        "errors",
+                        "clearerrors",
+                    )
+                    or (
+                        str(s.get("op") or s.get("action") or "").lower()
+                        in ("wait", "sleep", "delay", "settle")
+                        and int(s.get("ms") or 0) >= 80
+                    )
+                )
+                for s in active_for_pipe
+            )
+            pipe_req: dict[str, Any] | None = None
+            if not has_pipe_boundaries and req.get("ocr") is not True:
+                pipe_req = {
+                    "agent": agent_id,
+                    "steps": active_for_pipe,
+                    "virtualTools": self.get_macros_for_url(restore_url),
+                    "query": req.get("query") or "",
+                    "diff": req.get("diff"),
+                    "fullTable": req.get("fullTable", False),
+                    "fullPage": bool(req.get("fullPage", False)),
+                    "settle": req.get("settle", True),
+                }
             sess = self._create_tab_inner(
                 url=restore_url,
                 mode=mode,
@@ -7648,6 +8040,7 @@ class BrowserEngine:
                 require_extension=require_ext,
                 reattach=reattach_candidate,
                 schedule_preview=False,
+                initial_batch_req=pipe_req,
             )
         else:
             sess = self._tabs[tab_id]
@@ -7763,6 +8156,10 @@ class BrowserEngine:
         virtual_tools = self.get_macros_for_url(sess.last_url)
 
         full_page = bool(req.get("fullPage", False))
+        explicit_ocr = bool(
+            req.get("ocr") is True
+            or any(str(s.get("op") or s.get("action") or "").lower() == "ocr" for s in active_steps)
+        )
         has_mutating_steps = any(
             str(s.get("op") or s.get("action") or "").lower()
             not in ("wait", "sleep", "delay", "settle", "waitfor", "wait_for", "waituntil", "text", "readtext", "readmain", "errors", "clearerrors")
@@ -7770,15 +8167,27 @@ class BrowserEngine:
         )
 
         if req.get("ocr") is not False and (
-            req.get("ocr") is True
-            or (has_mutating_steps and not sess._ocr_checked and not sess._ocr_populated)
+            explicit_ocr
+            or (
+                has_mutating_steps
+                and not sess._ocr_checked
+                and not sess._ocr_populated
+                and getattr(sess, "_prefetched_batch", None) is None
+            )
         ):
             t_ocr0 = time.perf_counter()
             sess._ocr_checked = True
             try:
-                has_canvas = bool(
-                    sess._raw_page.evaluate("() => document.querySelectorAll('canvas').length > 0")
-                )
+                if explicit_ocr:
+                    has_canvas = bool(
+                        sess._raw_page.evaluate("() => document.querySelectorAll('canvas').length > 0")
+                    )
+                else:
+                    has_canvas = bool(
+                        sess._raw_page.evaluate(
+                            "() => document.querySelectorAll('canvas').length > 0 && document.querySelectorAll(\"button, a[href], input, select, textarea, [role='button'], [role='link']\").length <= 8"
+                        )
+                    )
             except Exception:
                 has_canvas = False
             if has_canvas:
@@ -8110,23 +8519,41 @@ class BrowserEngine:
         else:
             if is_user_stopped():
                 return USER_STOPPED_ERROR
-            t_ip0 = time.perf_counter()
-            res = self._eval_batch_handling_navigation(
-                sess,
-                {
-                    "agent": agent_id,
-                    "steps": active_steps,
-                    "virtualTools": virtual_tools,
-                    "query": req.get("query") or "",
-                    "diff": req.get("diff"),
-                    "fullTable": req.get("fullTable", False),
-                    "fullPage": full_page,
-                    "settle": req.get("settle", True),
-                    "expectedViewportWidth": sess.last_vw if sess._custom_viewport else None,
-                },
-                tab_id=tab_id,
-            )
-            _accum_in_page(res, (time.perf_counter() - t_ip0) * 1000.0)
+            prefetched = getattr(sess, "_prefetched_batch", None)
+            prefetched_err = getattr(sess, "_prefetched_batch_error", None)
+            sess._prefetched_batch = None
+            sess._prefetched_batch_error = None
+            if prefetched_err:
+                raise RuntimeError(str(prefetched_err))
+            if isinstance(prefetched, tuple) and len(prefetched) == 2 and isinstance(prefetched[0], dict):
+                res, pref_rpc_ms = prefetched
+                if res.get("url"):
+                    sess._raw_page.url = str(res["url"])
+                if "title" in res:
+                    sess._raw_page.title = str(res.get("title") or "")
+                tm_pref = res.get("timings") if isinstance(res.get("timings"), dict) else {}
+                js_pref_ms = float(tm_pref.get("totalInPageMs") or 0.0)
+                nav_pref_ms = float(res.get("navWaitMs") or 0.0)
+                tab_attach_ms = max(0.0, tab_attach_ms - js_pref_ms - nav_pref_ms)
+                _accum_in_page(res, js_pref_ms + nav_pref_ms + min(25.0, pref_rpc_ms * 0.1))
+            else:
+                t_ip0 = time.perf_counter()
+                res = self._eval_batch_handling_navigation(
+                    sess,
+                    {
+                        "agent": agent_id,
+                        "steps": active_steps,
+                        "virtualTools": virtual_tools,
+                        "query": req.get("query") or "",
+                        "diff": req.get("diff"),
+                        "fullTable": req.get("fullTable", False),
+                        "fullPage": full_page,
+                        "settle": req.get("settle", True),
+                        "expectedViewportWidth": sess.last_vw if sess._custom_viewport else None,
+                    },
+                    tab_id=tab_id,
+                )
+                _accum_in_page(res, (time.perf_counter() - t_ip0) * 1000.0)
             if res.get("didNavigate"):
                 navigated_in_batch = True
             t_esc0 = time.perf_counter()
@@ -8145,10 +8572,23 @@ class BrowserEngine:
             return USER_STOPPED_ERROR
         sess._ocr_checked = True
 
+        canvases_found = res.get("canvases") if isinstance(res.get("canvases"), list) else []
+        non_ocr_dom_count = max(0, int(res.get("count") or 0) - len(sess._last_ocr_items or []))
+        should_auto_ocr = bool(
+            explicit_ocr
+            or (
+                non_ocr_dom_count <= 8
+                and any(
+                    isinstance(c, dict) and int(c.get("w") or 0) >= 60 and int(c.get("h") or 0) >= 28
+                    for c in canvases_found
+                )
+            )
+        )
         if (
             req.get("ocr") is not False
-            and res.get("canvases")
-            and (has_mutating_steps or not sess._ocr_populated or req.get("ocr") is True)
+            and canvases_found
+            and should_auto_ocr
+            and (has_mutating_steps or not sess._ocr_populated or explicit_ocr)
         ):
             t_ocr1 = time.perf_counter()
             new_ocr = self._sync_canvas_ocr(sess, res.get("canvases"))

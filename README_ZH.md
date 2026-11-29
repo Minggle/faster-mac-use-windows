@@ -33,16 +33,15 @@ codex mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
 
 ### 3. DeepSeek Harness（dsh）桌面版用户
 
-安装 browser-routing 技能到共享目录（dsh 自动读取 `~/.agents/skills`）：
+一键安装 `browser-routing` 技能（`~/.agents/skills`）并写入 `~/.dsh/profiles/desktop/cordis.patch.yml`（保存即热加载、无需重启；新会话中出现 `mcp__faster-mac-use__cua` 工具）：
 
 ```bash
-uvx --from faster-mac-use fmu setup --skill-only
+uvx --from faster-mac-use fmu setup --dsh
 ```
 
-注册 MCP 服务（追加到 `~/.dsh/profiles/desktop/cordis.patch.yml`，保存即热加载、无需重启；新会话中出现 `mcp__faster-mac-use__cua` 工具）：
+也可手动配置（运行 `uvx --from faster-mac-use fmu setup --skill-only` 后在 `~/.dsh/profiles/desktop/cordis.patch.yml` 中添加以下条目，若原文件仅有占位 `[]` 请直接替换）：
 
-```bash
-grep -q "mcp-faster-mac-use" ~/.dsh/profiles/desktop/cordis.patch.yml 2>/dev/null || cat >> ~/.dsh/profiles/desktop/cordis.patch.yml <<'EOF'
+```yaml
 - insert:
     - id: mcp-faster-mac-use
       name: "@deepseek-ai/dsh-mcp-client"
@@ -52,7 +51,6 @@ grep -q "mcp-faster-mac-use" ~/.dsh/profiles/desktop/cordis.patch.yml 2>/dev/nul
         command: "uvx"
         args: [ "--from", "faster-mac-use", "fmu", "mcp" ]
         startupTimeoutMs: 120000
-EOF
 ```
 
 操控已登录 Chrome 后台标签页还需一次性加载仓库内附带的本地未打包 MV3 扩展（`extension/`）：打开 `chrome://extensions` → 开启开发者模式 → 加载已解压的扩展程序 → 选择该 `extension` 目录。

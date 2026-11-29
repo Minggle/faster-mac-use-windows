@@ -49,7 +49,7 @@ function clearTabNavGeneration(tabId) {
 }
 
 const AGENT_TAB_CLAIMS_KEY = "fmuAgentTabClaims";
-const AGENT_GROUP_TITLE_RE = /^(?:(?:🤖\s*)?Agent(?:$|\s)|(?:Devin|Codex|Claude|Antigravity|Gemini|Cursor|OpenCode|Goose|Amp)(?:$|\s+\d+$| · ))/;
+const AGENT_GROUP_TITLE_RE = /^(?:(?:🤖\s*)?Agent(?:$|\s)|(?:Devin|Codex|Claude|Antigravity|Gemini|Cursor|DeepSeek|OpenCode|Goose|Amp)(?:$|\s+\d+$| · ))/;
 const agentTabClaims = new Map();
 let agentTabClaimsLoaded = null;
 
@@ -2146,7 +2146,7 @@ async function evalStepCodeOnTab(tabId, rawCode) {
   let lastErr = null;
   for (let i = 0; i < candidates.length; i++) {
     const body = candidates[i];
-    const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __val = await __fmuRun();\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
+    const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __rawVal = await __fmuRun();\n  const __val = typeof __rawVal === "function" ? await __rawVal() : __rawVal;\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
     try {
       const val = await evalInTab(tabId, expr, true);
       if (val && typeof val === "object" && val.__fmuEvalBox === true) {
@@ -2293,7 +2293,94 @@ async function handleRpc(msg) {
   const { id, method, params = {} } = msg;
   try {
     if (method === "ping") {
-      return { id, result: { pong: true, attachedTabs: Array.from(attachedDebuggers) } };
+      let allowFileSchemeAccess = null;
+      if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
+        try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
+      }
+      return { id, result: { pong: true, attachedTabs: Array.from(attachedDebuggers), allowFileSchemeAccess } };
+    }
+    if (method === "uploadFileChunk") {
+      const { tabId, uploadId, stage, name = "upload.bin", type = "application/octet-stream", dataB64 = "", selector = "" } = params;
+      await ensureDebuggerAndFocusEmulation(tabId);
+      if (stage === "begin") {
+        await evalInTab(
+          tabId,
+          `(() => { window.__fmuChunkedUploads = window.__fmuChunkedUploads || Object.create(null); window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}] = { files: [] }; return true; })()`,
+          false
+        );
+        return { id, result: { ok: true } };
+      }
+      if (stage === "fileStart") {
+        await evalInTab(
+          tabId,
+          `(() => { const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; if (!st) return false; st.files.push({ name: ${JSON.stringify(String(name))}, type: ${JSON.stringify(String(type))}, chunks: [] }); return true; })()`,
+          false
+        );
+        return { id, result: { ok: true } };
+      }
+      if (stage === "chunk") {
+        await evalInTab(
+          tabId,
+          `(() => {
+            const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}];
+            if (!st || !st.files.length) return false;
+            const bin = atob(${JSON.stringify(String(dataB64))});
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            st.files[st.files.length - 1].chunks.push(bytes);
+            return true;
+          })()`,
+          false
+        );
+        return { id, result: { ok: true } };
+      }
+      if (stage === "abort") {
+        try {
+          await evalInTab(
+            tabId,
+            `(() => { if (window.__fmuChunkedUploads) delete window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; return true; })()`,
+            false
+          );
+        } catch (_) {}
+        return { id, result: { ok: true } };
+      }
+      if (stage === "commit") {
+        const rawSel = selector || "input[type='file']";
+        const candidateSelectors = [];
+        if (rawSel.startsWith("[")) candidateSelectors.push(`input[type='file']${rawSel}`);
+        candidateSelectors.push(rawSel);
+        if (rawSel !== "input[type='file']") candidateSelectors.push("input[type='file']");
+        const commitRes = await evalInTab(
+          tabId,
+          `((sels, uid) => {
+            const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[uid];
+            if (window.__fmuChunkedUploads) delete window.__fmuChunkedUploads[uid];
+            if (!st) return { found: false, fileCount: 0 };
+            let el = null;
+            for (const sel of sels) {
+              try { el = document.querySelector(sel); if (el) break; } catch (_) {}
+            }
+            if (!el) return { found: false, fileCount: 0 };
+            const dt = new DataTransfer();
+            for (const f of st.files) {
+              dt.items.add(new File(f.chunks, f.name, { type: f.type, lastModified: Date.now() }));
+            }
+            el.files = dt.files;
+            const count = el.files ? el.files.length : 0;
+            if (count > 0) {
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            return { found: true, fileCount: count };
+          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`,
+          false
+        );
+        if (!commitRes || !commitRes.found || Number(commitRes.fileCount || 0) === 0) {
+          throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}`);
+        }
+        return { id, result: { ok: true, fileCount: commitRes.fileCount, via: "chunkedDataTransfer" } };
+      }
+      throw new Error(`Unknown uploadFileChunk stage: ${stage}`);
     }
     if (method === "reloadExtension") {
       setTimeout(() => {
@@ -2321,18 +2408,49 @@ async function handleRpc(msg) {
         agent = ""
       } = params;
 
-      const foreign = await foreignTabIds(owner);
-      const allTabs = ((chrome.tabs && typeof chrome.tabs.query === "function")
-        ? (await chrome.tabs.query({})) || []
-        : []).filter(t => !foreign.has(t.id));
-      const wf = String(windowFilter || "").trim().toLowerCase();
-      let filterMatchedWindowId = undefined;
+      const finalizeCreateTabResult = async (baseRes) => {
+        if (params.batchReq && baseRes && baseRes.tabId !== undefined) {
+          const subResp = await handleRpc({
+            id,
+            method: "executeBatch",
+            params: {
+              tabId: baseRes.tabId,
+              runtimeJs: params.runtimeJs,
+              runtimeVersion: params.runtimeVersion,
+              batchReq: params.batchReq
+            }
+          });
+          if (subResp && subResp.error) {
+            return { id, result: { ...baseRes, batchError: String(subResp.error.message || subResp.error) } };
+          }
+          if (subResp && subResp.result) {
+            return {
+              id,
+              result: {
+                ...baseRes,
+                url: subResp.result.url || baseRes.url,
+                title: subResp.result.title || baseRes.title,
+                batchResult: subResp.result
+              }
+            };
+          }
+        }
+        if (params.skipPreview !== true && baseRes && baseRes.tabId !== undefined) {
+          scheduleAsyncPreviewPush(baseRes.tabId);
+        }
+        return { id, result: baseRes };
+      };
 
+      const foreign = await foreignTabIds(owner);
       if (explicitChromeTabId !== undefined && explicitChromeTabId !== null) {
         const targetCid = Number(explicitChromeTabId);
-        let directTab = allTabs.find(t => t.id === targetCid) || null;
-        if (!directTab && chrome.tabs && typeof chrome.tabs.get === "function") {
+        let directTab = null;
+        if (chrome.tabs && typeof chrome.tabs.get === "function") {
           try { directTab = await chrome.tabs.get(targetCid); } catch (_) {}
+        }
+        if (!directTab && chrome.tabs && typeof chrome.tabs.query === "function") {
+          const queried = (await chrome.tabs.query({})) || [];
+          directTab = queried.find(t => t.id === targetCid && !foreign.has(t.id)) || null;
         }
         if (!directTab || directTab.id === undefined) {
           throw new Error(`No Chrome tab found with tabId=${targetCid}`);
@@ -2345,22 +2463,22 @@ async function handleRpc(msg) {
         if (params.focusEmulation !== false) {
           try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (_) {}
         }
-        if (params.skipPreview !== true) {
-          scheduleAsyncPreviewPush(directTab.id);
-        }
-        return {
-          id,
-          result: {
-            tabId: directTab.id,
-            windowId: directTab.windowId,
-            groupId,
-            sessionName,
-            reused: true,
-            url: directTab.url || directTab.pendingUrl || "about:blank",
-            title: directTab.title || ""
-          }
-        };
+        return await finalizeCreateTabResult({
+          tabId: directTab.id,
+          windowId: directTab.windowId,
+          groupId,
+          sessionName,
+          reused: true,
+          url: directTab.url || directTab.pendingUrl || "about:blank",
+          title: directTab.title || ""
+        });
       }
+
+      const allTabs = ((chrome.tabs && typeof chrome.tabs.query === "function")
+        ? (await chrome.tabs.query({})) || []
+        : []).filter(t => !foreign.has(t.id));
+      const wf = String(windowFilter || "").trim().toLowerCase();
+      let filterMatchedWindowId = undefined;
 
       if (reattach && (!url || url === "about:blank")) {
         let reattachedTab = null;
@@ -2398,22 +2516,16 @@ async function handleRpc(msg) {
           if (params.focusEmulation !== false) {
             try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (_) {}
           }
-          if (params.skipPreview !== true) {
-            scheduleAsyncPreviewPush(reattachedTab.id);
-          }
-          return {
-            id,
-            result: {
-              tabId: reattachedTab.id,
-              windowId: reattachedTab.windowId,
-              groupId,
-              sessionName,
-              reused: true,
-              reattached: true,
-              url: reattachedTab.url || reattachedTab.pendingUrl || "about:blank",
-              title: reattachedTab.title || ""
-            }
-          };
+          return await finalizeCreateTabResult({
+            tabId: reattachedTab.id,
+            windowId: reattachedTab.windowId,
+            groupId,
+            sessionName,
+            reused: true,
+            reattached: true,
+            url: reattachedTab.url || reattachedTab.pendingUrl || "about:blank",
+            title: reattachedTab.title || ""
+          });
         }
       }
 
@@ -2470,21 +2582,15 @@ async function handleRpc(msg) {
               if (params.focusEmulation !== false) {
                 try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
               }
-              if (params.skipPreview !== true) {
-                scheduleAsyncPreviewPush(match.id);
-              }
-              return {
-                id,
-                result: {
-                  tabId: match.id,
-                  windowId: match.windowId,
-                  groupId,
-                  sessionName,
-                  reused: true,
-                  url: finalReusedUrl,
-                  title: finalReusedTitle
-                }
-              };
+              return await finalizeCreateTabResult({
+                tabId: match.id,
+                windowId: match.windowId,
+                groupId,
+                sessionName,
+                reused: true,
+                url: finalReusedUrl,
+                title: finalReusedTitle
+              });
             }
           }
         }
@@ -2506,21 +2612,15 @@ async function handleRpc(msg) {
           if (params.focusEmulation !== false) {
             try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
           }
-          if (params.skipPreview !== true) {
-            scheduleAsyncPreviewPush(match.id);
-          }
-          return {
-            id,
-            result: {
-              tabId: match.id,
-              windowId: match.windowId,
-              groupId,
-              sessionName,
-              reused: true,
-              url: match.url || match.pendingUrl || normalizeNavUrl(url),
-              title: match.title || ""
-            }
-          };
+          return await finalizeCreateTabResult({
+            tabId: match.id,
+            windowId: match.windowId,
+            groupId,
+            sessionName,
+            reused: true,
+            url: match.url || match.pendingUrl || normalizeNavUrl(url),
+            title: match.title || ""
+          });
         }
       } else if (reuseExisting && (!url || url === "about:blank")) {
         const { groupId: existingGid } = await findGroupWindowId(sessionName, explicitWindowId);
@@ -2540,21 +2640,15 @@ async function handleRpc(msg) {
             if (params.focusEmulation !== false) {
               try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
             }
-            if (params.skipPreview !== true) {
-              scheduleAsyncPreviewPush(match.id);
-            }
-            return {
-              id,
-              result: {
-                tabId: match.id,
-                windowId: match.windowId,
-                groupId,
-                sessionName,
-                reused: true,
-                url: match.url || match.pendingUrl || "about:blank",
-                title: match.title || ""
-              }
-            };
+            return await finalizeCreateTabResult({
+              tabId: match.id,
+              windowId: match.windowId,
+              groupId,
+              sessionName,
+              reused: true,
+              url: match.url || match.pendingUrl || "about:blank",
+              title: match.title || ""
+            });
           }
         }
       }
@@ -2637,20 +2731,14 @@ async function handleRpc(msg) {
         }
         rememberAgentTabUrl(tab.id, finalUrl);
         stopLiveScreencast(tab.id);
-        if (params.skipPreview !== true) {
-          scheduleAsyncPreviewPush(tab.id);
-        }
-        return {
-          id,
-          result: {
-            tabId: tab.id,
-            windowId: effectiveWinId,
-            groupId,
-            sessionName,
-            url: finalUrl,
-            title: finalTitle
-          }
-        };
+        return await finalizeCreateTabResult({
+          tabId: tab.id,
+          windowId: effectiveWinId,
+          groupId,
+          sessionName,
+          url: finalUrl,
+          title: finalTitle
+        });
       } finally {
         if (trackDownloadAction) endAgentDownloadAction();
       }
@@ -2964,9 +3052,29 @@ async function handleRpc(msg) {
             initializedRuntimeTabs.set(tabId, effectiveRuntimeVer);
           }
         }
+        const stepBudgetMs = Array.isArray(payloadObj && payloadObj.steps)
+          ? payloadObj.steps.reduce((acc, st) => {
+              if (!st || typeof st !== "object") return acc;
+              const op = String(st.op || st.action || "").trim().toLowerCase();
+              if (op === "waitfor" || op === "wait_for" || op === "waituntil") {
+                const rawT = Number(st.timeoutMs ?? (st.timeout != null ? (Number(st.timeout) > 0 && Number(st.timeout) <= 120 ? Number(st.timeout) * 1000 : Number(st.timeout)) : (st.ms ?? 5000)));
+                return acc + Math.max(200, Number.isFinite(rawT) ? rawT : 5000);
+              }
+              if (op === "wait" || op === "sleep" || op === "delay" || op === "settle") {
+                const rawMs = Number(st.ms ?? 30);
+                return acc + Math.max(0, Number.isFinite(rawMs) ? rawMs : 30);
+              }
+              return acc;
+            }, 0)
+          : 0;
+        const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + 10000);
         const batchExpr = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
         try {
-          return await evalInTab(tabId, batchExpr, true);
+          return await withTimeout(
+            evalInTab(tabId, batchExpr, true),
+            batchEvalTimeoutMs,
+            `Tab ${tabId} (${curTabUrl || "about:blank"}) timed out during executeBatch after ${batchEvalTimeoutMs}ms`
+          );
         } catch (runErr) {
           const msg = String((runErr && runErr.message) || runErr || "");
           if (
@@ -2976,7 +3084,11 @@ async function handleRpc(msg) {
             initializedRuntimeTabs.delete(tabId);
             await evalInTab(tabId, effectiveRuntimeJs, false);
             initializedRuntimeTabs.set(tabId, effectiveRuntimeVer);
-            return await evalInTab(tabId, batchExpr, true);
+            return await withTimeout(
+              evalInTab(tabId, batchExpr, true),
+              batchEvalTimeoutMs,
+              `Tab ${tabId} (${curTabUrl || "about:blank"}) timed out during executeBatch after ${batchEvalTimeoutMs}ms`
+            );
           }
           throw runErr;
         }
@@ -3012,9 +3124,10 @@ async function handleRpc(msg) {
         const preEvals = [];
         const preRaws = [];
         const preErrors = [];
+        const tCsp0 = performance.now();
         for (let idx = 0; idx < origSteps.length; idx++) {
           const stp = origSteps[idx] || {};
-          const code = String(stp.code ?? stp.value ?? stp.text ?? "");
+          const code = String(stp.code ?? stp.js ?? stp.script ?? stp.expression ?? stp.value ?? stp.text ?? "");
           try {
             const evalBox = await evalStepCodeOnTab(tabId, code);
             if (evalBox && evalBox.hasValue) preEvals.push(evalBox.text);
@@ -3025,6 +3138,7 @@ async function handleRpc(msg) {
             preErrors.push(`step ${idx + 1} (eval): ${(evalErr && evalErr.message) || evalErr}`);
           }
         }
+        const cspExecMs = Math.round((performance.now() - tCsp0) * 100) / 100;
         if (reqPayload && reqPayload.skipSnapshot) {
           batchRes = {
             url: curTabUrl,
@@ -3034,12 +3148,18 @@ async function handleRpc(msg) {
             rawEvalValues: preRaws,
             escalations: [{ reason: "eval_csp_cached", handled: true }],
             canvases: [],
-            timings: { execMs: 0, settleMs: 0, snapMs: 0, totalInPageMs: 0 },
+            timings: { execMs: cspExecMs, settleMs: 0, snapMs: 0, totalInPageMs: cspExecMs },
             lines: []
           };
         } else {
           batchRes = await injectAndRunBatch({ ...reqPayload, steps: [], hadPreSteps: true });
           if (batchRes && typeof batchRes === "object") {
+            const prevTm = batchRes.timings || {};
+            batchRes.timings = {
+              ...prevTm,
+              execMs: Math.round(((Number(prevTm.execMs) || 0) + cspExecMs) * 100) / 100,
+              totalInPageMs: Math.round(((Number(prevTm.totalInPageMs) || 0) + cspExecMs) * 100) / 100
+            };
             batchRes.errors = preErrors.concat(Array.isArray(batchRes.errors) ? batchRes.errors : []);
             batchRes.evalOutputs = preEvals.concat(Array.isArray(batchRes.evalOutputs) ? batchRes.evalOutputs : []);
             batchRes.rawEvalValues = preRaws.concat(Array.isArray(batchRes.rawEvalValues) ? batchRes.rawEvalValues : []);
@@ -3642,10 +3762,17 @@ function connectRelay() {
   isConnecting = true;
   try {
     ws = new WebSocket(relayUrl);
-    ws.onopen = () => {
+    ws.onopen = async () => {
       isConnecting = false;
       try {
-        ws.send(JSON.stringify({ type: "hello", client: "fmu-mv3-extension", version: "0.5.7" }));
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.5.9";
+        let allowFileSchemeAccess = null;
+        if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
+          try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess }));
+        }
       } catch (_) {}
     };
     ws.onmessage = async (ev) => {

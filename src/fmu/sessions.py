@@ -23,6 +23,7 @@ HARNESS_NAMES = {
     "agy": "Antigravity",
     "gemini": "Gemini",
     "cursor-agent": "Cursor",
+    "dsh": "DeepSeek",
     "opencode": "OpenCode",
     "goose": "Goose",
     "amp": "Amp",

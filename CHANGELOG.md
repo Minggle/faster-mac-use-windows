@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.9 (2026-11-29)
+
+### Added
+- **One-command DeepSeek Harness (`dsh`) setup (`fmu setup --dsh`)**: Added `--dsh` (and `--all` auto-detection) to install `browser-routing` into `~/.agents/skills/` and idempotently register `faster-mac-use` in `~/.dsh/profiles/desktop/cordis.patch.yml` (stripping default standalone `[]` placeholders so YAML stays valid and hot-reloads without restarting `dsh`), alongside `"dsh": "DeepSeek"` session attribution (thanks `@Minggle`, #1).
+- **Lazy `TabHandle`/`AppHandle` & fused `evalValue`/`textValue`**: Multi-statement REPL calls now defer handle initialization and fuse `createBrowserTab` + pending `waitFor`/`click`/`fill` steps + trailing `.eval(...)`/`.text(...)` into a single `evaluate_value` batch without intermediate DOM snapshots/diffs, while pipelining MV3 `createBrowserTab` + initial `executeBatch` in one WebSocket turn.
+- **Chunked CDP file upload up to 150 MB & `fileAccess` bridge status**: When Chrome's `"Allow access to file URLs"` toggle is off and a file exceeds the single-message inline cap, `fmu` streams 2 MB chunks into `File` + `DataTransfer` over CDP (`uploadFileChunk`), and reports `fileAccess=true|false` in `cua.getBridgeStatus()`.
+- **Silent Agent-tab download capture & 18-site live CUA benchmark**: Silently captures downloads triggered in Agent tabs (`~/.fmu/downloads` / `FMU_DOWNLOAD_DIR`) while suppressing Chrome's Save As modal and Download Bubble UI, and ships `benchmarks/run_live_cua_benchmark.py`.
+- **`<nav>` / `<aside>` / sidebar folding & step aliases**: Folds heavy navigation/sidebar containers (`>= 12` links/buttons, including SPA `#d-sidebar` wrappers) beyond the first 8 items without starving `<main>`, accepts `text=` on `click`/`move`/`select`/`upload` and `js=`/`script=`/`expression=` on `eval`, and expands `waitFor` seconds normalization + in-page `waitForCondition` ceiling to `120s` (including 2-arg `waitFor(cond, {timeout})`).
+
+### Fixed
+- **Token & `<canvas>` OCR overhead**: Enforced `FMU_MAX_EVAL_CHARS` (`16,000` chars) by default in `evaluate_value`, skipped eager `canvas.toDataURL("image/png")` and auto-Vision OCR on standard DOM pages (`> 8` semantic controls) unless `ocr` is requested, excluded `"imagePath"` OCR calls from `app:ax` telemetry, and defaulted repeat `cua.getApp()` calls to `diff=True` (`<1 ms` `AXObserver` diffs).
+- **Strict-CSP quoted arrow `eval`, Lit Shadow-DOM `.fill()`, & daemon/MV3 hardening**: Invoked returned functions (`typeof v === "function"`) on strict-CSP `eval` (`evalStepCodeOnTab` and `_eval_step_via_cdp`) with real `execMs` telemetry, synced custom-element shadow host `.value` with `composed: true` `input`/`change` events on `.fill()`, created background CDP targets (`Target.createTarget(background=True)`), bounded `executeBatch` eval timeouts, and hardened `serve_runtime_daemon` `flock` handoff on restart.
+
 ## 0.5.8 (2026-11-26)
 
 ### Added

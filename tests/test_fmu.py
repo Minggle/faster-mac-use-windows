@@ -2670,9 +2670,11 @@ setInterval(() => {{}}, 1000);
             text=True,
         )
         try:
+            from fmu import __version__
+
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             bridge_st = self.rt.execute({"bridgeStatus": True})
-            self.assertIn('version="0.5.7"', bridge_st)
+            self.assertIn(f'version="{__version__}"', bridge_st)
 
             tabs_list = self.rt.execute({"code": 'return await cua.listTabs("hertz");'})
             self.assertIn('@tab id=501', tabs_list)
@@ -3633,9 +3635,22 @@ setInterval(() => {{}}, 1000);
                     self.assertNotIn('Allow access to file URLs', up_ok)
                     self.assertNotIn("! errors:", up_ok)
 
+                    from fmu import browser_engine as _be_mod
+
                     big_upload_file = tmp_path / "too_big.bin"
                     big_upload_file.write_bytes(b"0" * 2048)
-                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)):
+                    # Exceeding single-shot inline cap (1024) succeeds via chunkedDataTransfer fallback
+                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_be_mod, "UPLOAD_CHUNK_BYTES", 700):
+                        up_chunked_ok = self.rt.execute(
+                            {
+                                "mode": "chrome",
+                                "session": "t_up",
+                                "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
+                            }
+                        )
+                    self.assertNotIn("! errors:", up_chunked_ok)
+                    # Exceeding MAX_CHUNKED_UPLOAD_BYTES reports clear cap diagnostic
+                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_be_mod, "MAX_CHUNKED_UPLOAD_BYTES", 1500):
                         up_big = self.rt.execute(
                             {
                                 "mode": "chrome",
@@ -3643,7 +3658,7 @@ setInterval(() => {{}}, 1000);
                                 "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
                             }
                         )
-                    self.assertIn("inline cap; upload in smaller batches", up_big)
+                    self.assertIn("chunked cap; upload in smaller batches", up_big)
 
                     # (d) Strict-CSP host cache: 1st eval escalates (eval_csp), 2nd eval pre-routes via CDP (eval_csp_cached)
                     csp1 = self.rt.execute(
@@ -5153,12 +5168,14 @@ class TestReplTabErgonomics(unittest.TestCase):
             tab._pending_steps.clear()
             tab.waitFor({"text": "Ready", "timeout": 15})
             tab.waitFor("Loaded", timeout=10)
+            tab.waitFor("Deploy45", timeout=45)
+            tab.waitFor({"text": "Deploy60", "timeout": 60})
             tab.waitFor("Done", timeout_s=8)
             tab.waitFor("Exact", timeoutMs=90)
             tab.waitFor("Large", timeout=4000)
             self.assertEqual(
                 [s["timeoutMs"] for s in tab._pending_steps],
-                [15000, 10000, 8000, 90, 4000],
+                [15000, 10000, 45000, 60000, 8000, 90, 4000],
             )
 
             # Raw JSON step normalization also converts small timeout (seconds) -> timeoutMs
@@ -6502,6 +6519,184 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
                 os.environ.pop("FMU_DOWNLOAD_DIR", None)
             else:
                 os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            rt.shutdown()
+
+    def test_perf_and_reliability_wave_lazy_fusion_csp_arrow_nav_fold_lit_fill_and_dsh_setup(self) -> None:
+        import re as _re
+        from fmu import __version__
+        from fmu.browser_engine import _FMU_RUNTIME_VERSION, normalize_step_dict
+        from fmu.sessions import HARNESS_NAMES
+        from fmu.setup_cmd import run_setup
+
+        # 1. Release version parity across pyproject.toml, __init__.py, server.json, manifest.json, plugin.json, Formula, and runtime JS
+        pyproj_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        pyproj_ver = _re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, _re.M).group(1)
+        manifest_ver = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"]
+        plugin_ver = json.loads((ROOT / "src" / "fmu" / "bundle" / "antigravity" / "plugin.json").read_text(encoding="utf-8"))["version"]
+        formula_ver = _re.search(r'^\s*version\s+"([^"]+)"', (ROOT / "Formula" / "faster-mac-use.rb").read_text(encoding="utf-8"), _re.M).group(1)
+        server_json = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, pyproj_ver)
+        self.assertEqual(manifest_ver, __version__)
+        self.assertEqual(plugin_ver, __version__)
+        self.assertEqual(formula_ver, __version__)
+        self.assertEqual(_FMU_RUNTIME_VERSION, __version__)
+        self.assertEqual(server_json["version"], __version__)
+        self.assertEqual(server_json["packages"][0]["version"], __version__)
+
+        # 2. DeepSeek Harness (dsh) setup (--dsh & --all) safely replaces standalone [] and is idempotent
+        self.assertEqual(HARNESS_NAMES.get("dsh"), "DeepSeek")
+        with tempfile.TemporaryDirectory() as tmp_home_str:
+            tmp_home = Path(tmp_home_str)
+            dsh_patch = tmp_home / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+            dsh_patch.parent.mkdir(parents=True, exist_ok=True)
+            dsh_patch.write_text("# default empty patch\n[]\n", encoding="utf-8")
+            rc = run_setup(["--dsh", "--home", str(tmp_home)])
+            self.assertEqual(rc, 0)
+            patched_txt = dsh_patch.read_text(encoding="utf-8")
+            self.assertNotIn("[]", patched_txt)
+            self.assertIn("# default empty patch", patched_txt)
+            self.assertEqual(patched_txt.count("id: mcp-faster-mac-use"), 1)
+            self.assertIn("@deepseek-ai/dsh-mcp-client", patched_txt)
+            self.assertTrue((tmp_home / ".agents" / "skills" / "browser-routing" / "SKILL.md").is_file())
+            # Idempotent re-run
+            run_setup(["--dsh", "--home", str(tmp_home)])
+            self.assertEqual(dsh_patch.read_text(encoding="utf-8").count("id: mcp-faster-mac-use"), 1)
+
+        # 3. Step aliases (click text=, eval js=, waitFor 45s/60s/120s)
+        self.assertEqual(
+            normalize_step_dict({"op": "click", "text": "faster-mac-use"})["target"],
+            "faster-mac-use",
+        )
+        self.assertEqual(
+            normalize_step_dict({"op": "eval", "js": "return 42"})["code"],
+            "return 42",
+        )
+        self.assertEqual(
+            normalize_step_dict({"op": "waitFor", "text": "Done", "timeout": 60})["timeoutMs"],
+            60000,
+        )
+        self.assertEqual(
+            normalize_step_dict({"waitFor": {"text": "Done", "timeout": 120}})["timeoutMs"],
+            120000,
+        )
+
+        # 4. Lazy TabHandle + fused evalValue (1 RPC, 0 wasted snapshot/diff) + repeat getApp diff=True
+        mock_rt = FasterMacUseRuntime()
+        mock_rt.browser = mock.MagicMock()
+        mock_rt.browser._tabs = {}
+        mock_rt.browser._tab_last_urls = {}
+        mock_rt.browser._tab_last_titles = {}
+        mock_rt.browser.group_title.return_value = "Agent"
+        mock_rt.browser.clients.lookup.return_value = (None, "")
+        mock_rt.browser.execute_batch.return_value = "# web tab=t1 els=1"
+        mock_rt.browser.evaluate_value.return_value = "FUSED_OK"
+        mock_rt.mac = mock.MagicMock()
+        mock_rt.mac.execute.return_value = '# app="Calculator" els=1'
+        try:
+            fused_out = mock_rt.execute(
+                {
+                    "code": (
+                        'const t = await cua.createBrowserTab("chrome", "https://example.com");\n'
+                        'await t.waitFor("Loaded", { timeout: 45 });\n'
+                        'return await t.eval("() => document.title");'
+                    )
+                }
+            )
+            self.assertEqual(fused_out, "FUSED_OK")
+            self.assertEqual(mock_rt.browser.execute_batch.call_count, 0)
+            self.assertEqual(mock_rt.browser.evaluate_value.call_count, 1)
+            ev_kw = mock_rt.browser.evaluate_value.call_args.kwargs
+            self.assertEqual(ev_kw["url"], "https://example.com")
+            self.assertEqual(ev_kw["pre_steps"], [{"op": "waitFor", "target": "Loaded", "timeoutMs": 45000}])
+
+            # Repeat cua.getApp() passes diff=True to leverage <1ms AXObserver diff
+            mock_rt.cua.getApp("Calculator")
+            self.assertNotIn("diff", mock_rt.mac.execute.call_args[0][0])
+            mock_rt.cua.getApp("Calculator")
+            self.assertIs(mock_rt.mac.execute.call_args[0][0].get("diff"), True)
+        finally:
+            mock_rt._pool.shutdown(wait=False)
+
+        # 5. Live headless + strict-CSP + <nav> folding + decorative <canvas> OCR skip + Lit shadow-host .fill() + evaluate_value cap
+        rt = FasterMacUseRuntime()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                rich_html = Path(td) / "rich_page.html"
+                nav_links = "\n".join(f'<a href="#n{i}">Sidebar Link {i}</a>' for i in range(1, 25))
+                main_btns = "\n".join(f'<button type="button">Main Action {i}</button>' for i in range(1, 12))
+                rich_html.write_text(
+                    f"""<!doctype html><html><head><title>Rich App</title></head><body>
+                    <aside>{nav_links}</aside>
+                    <main>
+                      <h1>Primary Workspace</h1>
+                      {main_btns}
+                      <canvas id="decor-chart" width="300" height="120"></canvas>
+                      <faceplate-textarea-input id="lit-host"></faceplate-textarea-input>
+                      <button id="submit-post" disabled>Post</button>
+                    </main>
+                    <script>
+                      const host = document.getElementById("lit-host");
+                      let hostVal = "";
+                      Object.defineProperty(host, "value", {{
+                        get() {{ return hostVal; }},
+                        set(v) {{ hostVal = String(v); }}
+                      }});
+                      const sr = host.attachShadow({{ mode: "open" }});
+                      const ta = document.createElement("textarea");
+                      ta.setAttribute("aria-label", "Post title");
+                      sr.appendChild(ta);
+                      host.addEventListener("input", () => {{
+                        if (host.value.length > 0) document.getElementById("submit-post").disabled = false;
+                      }});
+                    </script>
+                    </body></html>""",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(rt.browser, "_sync_canvas_ocr", wraps=rt.browser._sync_canvas_ocr) as spy_ocr:
+                    snap_out = rt.execute(
+                        {
+                            "mode": "headless",
+                            "url": rich_html.resolve().as_uri(),
+                            "diff": False,
+                            "steps": [
+                                {"op": "fill", "target": "Post title", "value": "Hello Lit Shadow"},
+                                {"op": "click", "text": "Main Action 3"},
+                                {"op": "eval", "js": "return JSON.stringify({hostVal: document.getElementById('lit-host').value, disabled: document.getElementById('submit-post').disabled})"},
+                            ],
+                        }
+                    )
+                    # Decorative <canvas> on a 35+ element DOM page must NOT trigger _sync_canvas_ocr automatically
+                    self.assertEqual(spy_ocr.call_count, 0)
+                self.assertIn("# nav: +16 items folded", snap_out)
+                self.assertIn("Main Action 11", snap_out)
+                self.assertIn('"hostVal":"Hello Lit Shadow"', snap_out)
+                self.assertIn('"disabled":false', snap_out)
+
+                # evaluate_value enforces FMU_MAX_EVAL_CHARS by default
+                capped_val = rt.browser.evaluate_value("'Z'.repeat(20000)", mode="headless")
+                self.assertIn("[truncated: showing 16000 of 20000 chars", capped_val)
+
+                # Strict-CSP quoted arrow callback ("() => document.title") invokes the function instead of stringifying it
+                csp_html = Path(td) / "strict_csp.html"
+                csp_html.write_text(
+                    '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src \'none\'"><title>Strict CSP App</title></head><body><p>Locked</p></body></html>',
+                    encoding="utf-8",
+                )
+                csp_url = f"file://{csp_html.resolve()}"
+                csp_arrow_out = rt.execute(
+                    {
+                        "code": (
+                            f'const ct = await cua.createBrowserTab("headless", "{csp_url}");\n'
+                            'const first = await ct.eval("() => document.title");\n'
+                            'const second = await ct.eval("() => document.title + \':cached\'");\n'
+                            "return JSON.stringify({ first, second });"
+                        )
+                    }
+                )
+                csp_parsed = json.loads(csp_arrow_out)
+                self.assertEqual(csp_parsed["first"], "Strict CSP App")
+                self.assertEqual(csp_parsed["second"], "Strict CSP App:cached")
+        finally:
             rt.shutdown()
 
 
