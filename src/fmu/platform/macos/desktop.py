@@ -1,0 +1,454 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""macOS Accessibility desktop engine backend (persistent Unix-socket client for fmu-ax)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from fmu import stop_control
+from fmu.telemetry import record_perf_event, sanitize_error
+
+PKG_DIR = Path(__file__).resolve().parents[2]
+ROOT = PKG_DIR.parents[1]
+DEFAULT_SOCK = "/tmp/fmu-ax.sock"
+
+_daemon_boot_lock = threading.Lock()
+
+
+def default_ax_socket_path() -> str:
+    explicit = os.environ.get("FMU_AX_SOCK", "").strip()
+    if explicit:
+        return str(Path(explicit).expanduser())
+    fmu_home = os.environ.get("FMU_HOME", "").strip()
+    if fmu_home:
+        return str(Path(fmu_home).expanduser() / "fmu-ax.sock")
+    return DEFAULT_SOCK
+
+
+def _shim_attr(name: str, default: Any) -> Any:
+    shim = sys.modules.get("fmu.mac_engine")
+    if shim is not None and hasattr(shim, name):
+        return getattr(shim, name)
+    return default
+
+
+def _resolve_ax_binary(
+    root_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> Path:
+    pkg_dir = _shim_attr("PKG_DIR", PKG_DIR)
+    root = _shim_attr("ROOT", ROOT)
+    subproc = _shim_attr("subprocess", subprocess)
+
+    pkg_swift = pkg_dir / "native" / "fmu_ax.swift"
+    if root_dir is not None:
+        repo_bin = root_dir / "bin" / "fmu-ax"
+        repo_swift = root_dir / "src" / "fmu" / "native" / "fmu_ax.swift"
+        swift_src = repo_swift if repo_swift.is_file() else pkg_swift
+        in_checkout = repo_swift.is_file()
+    elif (pkg_dir.parent / "fmu-ax").is_file() or (pkg_dir.parent / "agy-ax").is_file():
+        repo_bin = pkg_dir.parent / "fmu-ax"
+        swift_src = pkg_swift
+        in_checkout = pkg_swift.is_file()
+    else:
+        repo_bin = root / "bin" / "fmu-ax"
+        repo_swift = root / "src" / "fmu" / "native" / "fmu_ax.swift"
+        swift_src = pkg_swift if pkg_swift.is_file() else repo_swift
+        in_checkout = repo_swift.is_file()
+
+    user_cache_bin = (
+        cache_dir
+        or Path(os.environ.get("FMU_HOME", str(Path.home() / ".fmu"))).expanduser() / "bin"
+    ) / "fmu-ax"
+
+    if repo_bin.is_file():
+        if not swift_src.is_file() or repo_bin.stat().st_mtime >= swift_src.stat().st_mtime:
+            if root_dir is None:
+                try:
+                    if user_cache_bin.is_file() and user_cache_bin.stat().st_mtime < repo_bin.stat().st_mtime:
+                        shutil.copy2(repo_bin, user_cache_bin)
+                except OSError:
+                    pass
+            return repo_bin
+
+    if root_dir is None and not in_checkout:
+        which_bin = shutil.which("fmu-ax")
+        if which_bin and Path(which_bin).is_file():
+            return Path(which_bin)
+
+    target_bin = repo_bin if in_checkout else user_cache_bin
+    if target_bin.is_file() and (
+        not swift_src.is_file() or target_bin.stat().st_mtime >= swift_src.stat().st_mtime
+    ):
+        return target_bin
+
+    if swift_src.is_file():
+        try:
+            target_bin.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            target_bin = user_cache_bin
+            target_bin.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            subproc.run(
+                ["swiftc", "-O", str(swift_src), "-o", str(target_bin)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if root_dir is None and target_bin == repo_bin:
+                try:
+                    if user_cache_bin.parent.is_dir():
+                        shutil.copy2(repo_bin, user_cache_bin)
+                except OSError:
+                    pass
+        except FileNotFoundError as exc:
+            if target_bin.is_file():
+                return target_bin
+            if repo_bin.is_file():
+                return repo_bin
+            raise RuntimeError(
+                f"Cannot compile {swift_src}: 'swiftc' not found. "
+                "Install Xcode Command Line Tools with: xcode-select --install"
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            if target_bin.is_file():
+                return target_bin
+            if repo_bin.is_file():
+                return repo_bin
+            err_detail = (exc.stderr or "").strip()
+            raise RuntimeError(
+                f"Failed to compile {swift_src} with swiftc: {err_detail}"
+            ) from exc
+        if target_bin.is_file():
+            return target_bin
+    return repo_bin if repo_bin.is_file() else target_bin
+
+
+class MacNativeEngine:
+    """Drives macOS apps, menus, and dialogs in the background without moving the cursor or stealing focus."""
+
+    bounds_agents: set[str] | frozenset[str] = frozenset()
+
+    def __init__(self, socket_path: str | None = None, *, in_daemon: bool = False) -> None:
+        self._explicit_socket_path = socket_path
+        self._in_daemon = in_daemon
+        self._daemon_proc: subprocess.Popen[bytes] | None = None
+        self._cached_ax_bin: Path | None = None
+        self._last_bin_check_mono: float = 0.0
+
+    @property
+    def socket_path(self) -> str:
+        return self._explicit_socket_path or default_ax_socket_path()
+
+    @socket_path.setter
+    def socket_path(self, value: str | None) -> None:
+        self._explicit_socket_path = value
+
+    def ensure_daemon(self) -> bool:
+        resolve_fn = _shim_attr("_resolve_ax_binary", _resolve_ax_binary)
+        subproc = _shim_attr("subprocess", subprocess)
+        now_mono = time.monotonic()
+        if (
+            self._cached_ax_bin is not None
+            and (now_mono - self._last_bin_check_mono) < 2.0
+            and self._can_connect()
+        ):
+            return False
+        with _daemon_boot_lock:
+            now_mono = time.monotonic()
+            ax_bin = resolve_fn()
+            self._cached_ax_bin = ax_bin
+            self._last_bin_check_mono = now_mono
+            if not ax_bin.is_file():
+                raise FileNotFoundError(f"Native binary not found at {ax_bin}")
+            sock_path = Path(self.socket_path)
+            if not sock_path.parent.exists():
+                sock_path.parent.mkdir(parents=True, exist_ok=True)
+            owner_marker = Path(f"{self.socket_path}.bin")
+            identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
+            if self._can_connect():
+                try:
+                    if owner_marker.read_text(encoding="utf-8") == identity:
+                        return False
+                except OSError:
+                    pass
+            if self._daemon_proc and self._daemon_proc.poll() is None:
+                self._daemon_proc.terminate()
+            subproc.run(
+                ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            sock_path.unlink(missing_ok=True)
+            launchctl_bin = Path("/bin/launchctl")
+            spawn_cmd = (
+                [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
+                if launchctl_bin.is_file()
+                else [str(ax_bin), "--daemon", self.socket_path]
+            )
+            spawn_env = None
+            if self.socket_path == DEFAULT_SOCK:
+                spawn_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
+                }
+            elif os.environ.get("FMU_HOME", "").strip():
+                extra_env: dict[str, str] = {}
+                if not os.environ.get("FMU_STOP_FILE", "").strip():
+                    extra_env["FMU_STOP_FILE"] = str(stop_control.get_stop_file())
+                if not os.environ.get("FMU_PREFS", "").strip():
+                    from fmu.prefs import prefs_path
+
+                    extra_env["FMU_PREFS"] = str(prefs_path())
+                if extra_env:
+                    spawn_env = {**os.environ, **extra_env}
+            proc = subproc.Popen(
+                spawn_cmd,
+                env=spawn_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            proc._child_created = False  # Detach intentional background daemon from Popen.__del__ warning
+            self._daemon_proc = proc
+            owner_marker.write_text(identity, encoding="utf-8")
+            for _ in range(80):
+                if self._can_connect():
+                    return True
+                time.sleep(0.02)
+            return True
+
+    def _can_connect(self) -> bool:
+        if not Path(self.socket_path).exists():
+            return False
+        for attempt in range(2):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(0.35)
+                s.connect(self.socket_path)
+                s.close()
+                return True
+            except OSError:
+                s.close()
+                if attempt == 0:
+                    time.sleep(0.015)
+        return False
+
+    def execute(self, req: dict[str, Any], *, _retried_tcc: bool = False) -> str:
+        subproc = _shim_attr("subprocess", subprocess)
+        if req.get("agent") in self.bounds_agents:
+            req = {**req, "bounds": True}
+        t0 = time.perf_counter()
+        is_control = "liveView" in req or "menuAction" in req or any(
+            req.get(k) is not None and req.get(k) is not False
+            for k in (
+                "reset",
+                "stop",
+                "resume",
+                "statusBar",
+                "clickStatusBar",
+                "highlightWindow",
+                "togglePreview",
+                "toggleZoom",
+                "menuOutline",
+                "dumpUiSnapshots",
+                "statusUpdate",
+                "getCursors",
+            )
+        )
+        if not is_control and stop_control.is_user_stopped():
+            return stop_control.USER_STOPPED_ERROR
+        if "steps" in req and req["steps"] is not None:
+            if not isinstance(req["steps"], list):
+                return "Error: 'steps' must be a JSON array of step objects"
+            from fmu.browser_engine import normalize_step_dict
+
+            norm_steps_list: list[dict[str, Any]] = []
+            for idx, st in enumerate(req["steps"]):
+                if not isinstance(st, dict):
+                    return f"Error: step {idx + 1} must be a JSON object"
+                norm_steps_list.append(normalize_step_dict(st))
+            req = {**req, "steps": norm_steps_list}
+        _other_payload = (
+            "liveView" in req
+            or "menuAction" in req
+            or any(
+                req.get(k) is not None and req.get(k) is not False
+                for k in (
+                    "app",
+                    "window",
+                    "url",
+                    "query",
+                    "steps",
+                    "imagePath",
+                    "ocr",
+                    "showDocs",
+                    "stop",
+                    "resume",
+                    "statusBar",
+                    "clickStatusBar",
+                    "highlightWindow",
+                    "togglePreview",
+                    "toggleZoom",
+                    "menuOutline",
+                    "dumpUiSnapshots",
+                    "statusUpdate",
+                )
+            )
+        )
+        if (
+            bool(req.get("getCursors"))
+            and not _other_payload
+            and not (req.get("reset") is not None and req.get("reset") is not False)
+            and not self._can_connect()
+        ):
+            return "# cursors count=0"
+        if (
+            bool(req.get("reset"))
+            and not _other_payload
+            and not (req.get("getCursors") is not None and req.get("getCursors") is not False)
+            and not self._can_connect()
+        ):
+            return "# fmu-ax state reset"
+        was_cold = not Path(self.socket_path).exists()
+        t_boot0 = time.perf_counter()
+        restarted = bool(self.ensure_daemon())
+        was_cold = was_cold or restarted
+        daemon_boot_ms = (time.perf_counter() - t_boot0) * 1000.0
+        payload = (json.dumps(req) + "\n").encode("utf-8")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(1.5)
+            try:
+                s.connect(self.socket_path)
+            except OSError:
+                s.close()
+                self._last_bin_check_mono = 0.0
+                self.ensure_daemon()
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1.5)
+                s.connect(self.socket_path)
+            s.sendall(payload)
+            try:
+                s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            chunks: list[bytes] = []
+            s.settimeout(0.05)
+            deadline = time.perf_counter() + 15.0
+            while True:
+                if not is_control and stop_control.is_user_stopped():
+                    return stop_control.USER_STOPPED_ERROR
+                try:
+                    buf = s.recv(16384)
+                except socket.timeout:
+                    if time.perf_counter() >= deadline:
+                        raise TimeoutError("Timed out waiting for fmu-ax response")
+                    continue
+                if not buf:
+                    break
+                chunks.append(buf)
+            out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        finally:
+            s.close()
+
+        if "AXIsProcessTrusted=false" in out and not was_cold and not _retried_tcc:
+            subproc.run(
+                ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            Path(self.socket_path).unlink(missing_ok=True)
+            self._last_bin_check_mono = 0.0
+            return self.execute(req, _retried_tcc=True)
+
+        if not is_control:
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            first_line = out.splitlines()[0] if out else ""
+            ms_m = re.search(r"\bms=([\d.]+)", first_line)
+            els_m = re.search(r"\bels=(\d+)", first_line)
+            native_ax_ms = float(ms_m.group(1)) if ms_m else 0.0
+            els_count = int(els_m.group(1)) if els_m else 0
+            ipc_overhead_ms = max(0.0, total_ms - daemon_boot_ms - native_ax_ms)
+            steps_list = req.get("steps") or []
+            if "= unchanged" in out:
+                mode_out = "unchanged"
+            elif req.get("diff") is True or any(l.startswith(("+ ", "~ ", "- ")) for l in out.splitlines()[1:6]):
+                mode_out = "diff"
+            else:
+                mode_out = "snapshot"
+            errs = [
+                sanitize_error(l[len("! errors: "):] if l.startswith("! errors: ") else l)
+                for l in out.splitlines()
+                if l.startswith(("! errors:", "Error:"))
+            ]
+            record_perf_event(
+                {
+                    "surface": "app",
+                    "bridge": "ax",
+                    "agent": str(req.get("agent") or "default"),
+                    "target": str(req.get("app") or ""),
+                    "ops": [
+                        str(st.get("op") or st.get("action") or "").lower()
+                        for st in steps_list
+                        if isinstance(st, dict) and (st.get("op") or st.get("action"))
+                    ],
+                    "step_count": len(steps_list),
+                    "els": els_count,
+                    "mode_out": mode_out,
+                    "out_chars": len(out),
+                    "est_tokens": max(1, (len(out) + 3) // 4),
+                    "cold_start": was_cold,
+                    "error_count": len(errs),
+                    "errors": errs[:3],
+                    "timings_ms": {
+                        "total": round(total_ms, 2),
+                        "daemon_boot": round(daemon_boot_ms, 2),
+                        "native_ax": round(native_ax_ms, 2),
+                        "ipc_overhead": round(ipc_overhead_ms, 2),
+                    },
+                },
+                sync=not self._in_daemon,
+            )
+        return out
+
+    def reset(self, bounds_agents: set[str] | None = None) -> str:
+        if bounds_agents is not None:
+            self.bounds_agents = bounds_agents
+        if not self._can_connect():
+            return "# fmu-ax state reset"
+        return self.execute({"reset": True})
+
+    def shutdown(self, stop_daemon: bool = False) -> None:
+        if stop_daemon:
+            if self._daemon_proc and self._daemon_proc.poll() is None:
+                self._daemon_proc.terminate()
+            if self.socket_path != DEFAULT_SOCK:
+                _shim_attr("subprocess", subprocess).run(
+                    ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            for p in (Path(self.socket_path), Path(f"{self.socket_path}.bin")):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass

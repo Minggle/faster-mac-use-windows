@@ -9,23 +9,30 @@ import os
 from pathlib import Path
 from typing import Any
 
-_cache: tuple[float, dict[str, Any]] = (-1.0, {})
+_cache: tuple[str, float, dict[str, Any]] = ("", -1.0, {})
 
 
 def prefs_path() -> Path:
-    return Path(os.environ.get("FMU_PREFS") or Path.home() / ".fmu" / "prefs.json")
+    explicit = os.environ.get("FMU_PREFS", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    fmu_home = os.environ.get("FMU_HOME", "").strip()
+    base = Path(fmu_home).expanduser() if fmu_home else (Path.home() / ".fmu")
+    return base / "prefs.json"
 
 
 def load_prefs() -> dict[str, Any]:
     global _cache
+    path = prefs_path()
+    path_key = str(path)
     try:
-        mtime = prefs_path().stat().st_mtime
+        mtime = path.stat().st_mtime
     except OSError:
         return {}
-    if mtime != _cache[0]:
+    if path_key != _cache[0] or mtime != _cache[1]:
         try:
-            data = json.loads(prefs_path().read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
-        _cache = (mtime, data if isinstance(data, dict) else {})
-    return _cache[1]
+        _cache = (path_key, mtime, data if isinstance(data, dict) else {})
+    return _cache[2]

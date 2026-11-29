@@ -3,77 +3,41 @@
 """50Hz Background Intrusion Guard: Verifies zero cursor movement and zero focus changes during runs."""
 
 from __future__ import annotations
-import ctypes
+
 from dataclasses import dataclass
 import math
-import subprocess
 import threading
-import time
 
-_cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-
-
-class _CGPoint(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-
-
-_cg.CGEventCreate.argtypes = [ctypes.c_void_p]
-_cg.CGEventCreate.restype = ctypes.c_void_p
-_cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
-_cg.CGEventGetLocation.restype = _CGPoint
-_cg.CFRelease.argtypes = [ctypes.c_void_p]
-_cg.CFRelease.restype = None
-_cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-_cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
-
-_kCGEventSourceStateHIDSystemState = 1
-_kCGEventLeftMouseDown = 1
-_kCGEventRightMouseDown = 3
-_kCGEventMouseMoved = 5
-_kCGEventLeftMouseDragged = 6
-_kCGEventKeyDown = 10
-_kCGEventFlagsChanged = 12
+from fmu.platform import get_platform_backend
 
 
 def get_cursor_position() -> tuple[float, float]:
-    ev = _cg.CGEventCreate(None)
-    if not ev:
-        raise RuntimeError("CGEventCreate returned NULL; cursor probe unavailable")
-    try:
-        pt = _cg.CGEventGetLocation(ev)
-        return (float(pt.x), float(pt.y))
-    finally:
-        _cg.CFRelease(ev)
+    pos = get_platform_backend().intrusion_probe.cursor_position()
+    if pos is None:
+        raise RuntimeError("Cursor probe unavailable")
+    return pos
 
 
 def human_hid_moved_recently(window_sec: float = 0.08) -> bool:
     """Returns True if physical HID hardware (trackpad/mouse) generated a move event within window_sec."""
-    t_move = float(_cg.CGEventSourceSecondsSinceLastEventType(_kCGEventSourceStateHIDSystemState, _kCGEventMouseMoved))
-    t_drag = float(_cg.CGEventSourceSecondsSinceLastEventType(_kCGEventSourceStateHIDSystemState, _kCGEventLeftMouseDragged))
-    return min(t_move, t_drag) <= window_sec
+    probe = get_platform_backend().intrusion_probe
+    pointer_fn = getattr(probe, "seconds_since_last_pointer_input", None)
+    secs = pointer_fn() if callable(pointer_fn) else probe.seconds_since_last_physical_input()
+    if secs is None:
+        return False
+    return secs <= window_sec
 
 
 def human_hid_interacted_recently(window_sec: float = 0.45) -> bool:
     """Returns True if physical HID hardware generated mouse or keyboard input within window_sec."""
-    events = (
-        _kCGEventLeftMouseDown,
-        _kCGEventRightMouseDown,
-        _kCGEventMouseMoved,
-        _kCGEventLeftMouseDragged,
-        _kCGEventKeyDown,
-        _kCGEventFlagsChanged,
-    )
-    return min(
-        float(_cg.CGEventSourceSecondsSinceLastEventType(_kCGEventSourceStateHIDSystemState, ev))
-        for ev in events
-    ) <= window_sec
+    secs = get_platform_backend().intrusion_probe.seconds_since_last_physical_input()
+    if secs is None:
+        return False
+    return secs <= window_sec
 
 
 def get_frontmost_app_id() -> str:
-    try:
-        return subprocess.check_output(["/usr/bin/lsappinfo", "front"], text=True, timeout=0.5).strip()
-    except (subprocess.SubprocessError, OSError):
-        return ""
+    return get_platform_backend().intrusion_probe.frontmost_app_identity() or ""
 
 
 @dataclass

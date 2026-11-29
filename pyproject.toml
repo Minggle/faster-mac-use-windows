@@ -14,6 +14,8 @@ authors = [{ name = "lifan-builds" }]
 keywords = ["mcp", "computer-use", "macos", "accessibility", "browser-automation", "cua", "ai-agents", "webmcp"]
 dependencies = [
   "playwright>=1.40.0",
+  "comtypes>=1.4.0; sys_platform == 'win32'",
+  "pillow>=10.0.0; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -30,7 +32,13 @@ Documentation = "https://github.com/lifan-builds/faster-mac-use/blob/main/docs/a
 fmu = "fmu.cli:main"
 
 [tool.setuptools]
-packages = ["fmu", "fmu.extension"]
+packages = [
+  "fmu",
+  "fmu.platform",
+  "fmu.platform.macos",
+  "fmu.platform.windows",
+  "fmu.extension",
+]
 
 [tool.setuptools.package-dir]
 fmu = "src/fmu"
@@ -48,4 +56,15 @@ fmu = [
   "manifest.json",
   "background.js",
   "content.js",
+]
+
+[tool.pytest.ini_options]
+markers = [
+  "tier1: Tier 1 feature coverage E2E tests",
+  "tier2: Tier 2 boundary and edge-case E2E tests",
+  "tier3: Tier 3 pairwise cross-feature E2E tests",
+  "tier4: Tier 4 real-world application scenario E2E tests",
+  "cross_platform: Platform-neutral E2E tests runnable on Windows, macOS, and Linux",
+  "windows: Native Windows UIA/Win32/Edge/Chrome E2E tests",
+  "macos: Native macOS AX/AppKit E2E tests",
 ]

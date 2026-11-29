@@ -4,16 +4,15 @@
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.util
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-import struct
 import threading
 import time
 import zlib
+
+from fmu.platform import get_platform_backend
 
 HARNESS_NAMES = {
     "devin": "Devin",
@@ -30,44 +29,36 @@ HARNESS_NAMES = {
 
 CHROME_GROUP_COLORS = ["blue", "purple", "cyan", "green", "orange", "pink", "yellow", "red"]
 
-_PROC_PIDTBSDINFO = 3
-_PROC_PIDVNODEPATHINFO = 9
-_BSDINFO_SIZE = 136
-_VNODEPATHINFO_SIZE = 2352
-_libproc = ctypes.CDLL(ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib")
-
 
 @dataclass(frozen=True)
 class ProcInfo:
     pid: int
     ppid: int
     name: str
-    start: int
+    start: float | int
 
 
 def proc_info(pid: int) -> ProcInfo | None:
-    buf = ctypes.create_string_buffer(_BSDINFO_SIZE)
-    if _libproc.proc_pidinfo(pid, _PROC_PIDTBSDINFO, ctypes.c_uint64(0), buf, _BSDINFO_SIZE) != _BSDINFO_SIZE:
+    info = get_platform_backend().process_inspector.proc_info(pid)
+    if info is None:
         return None
-    raw = buf.raw
-    return ProcInfo(
-        pid=pid,
-        ppid=struct.unpack_from("I", raw, 16)[0],
-        name=raw[64:96].split(b"\0", 1)[0].decode("utf-8", "replace"),
-        start=struct.unpack_from("Q", raw, 120)[0],
-    )
+    return ProcInfo(pid=info[0], ppid=info[1], name=info[2], start=info[3])
 
 
 def proc_cwd(pid: int) -> str:
-    buf = ctypes.create_string_buffer(_VNODEPATHINFO_SIZE)
-    if _libproc.proc_pidinfo(pid, _PROC_PIDVNODEPATHINFO, ctypes.c_uint64(0), buf, _VNODEPATHINFO_SIZE) != _VNODEPATHINFO_SIZE:
-        return ""
-    return buf.raw[152 : 152 + 1024].split(b"\0", 1)[0].decode("utf-8", "replace")
+    return get_platform_backend().process_inspector.proc_cwd(pid) or ""
 
 
-def peer_pid(conn: object) -> int:
-    """PID of the process on the other end of a connected AF_UNIX socket (macOS LOCAL_PEERPID)."""
-    return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
+def peer_pid(conn: object) -> int | None:
+    """PID of the process on the other end of a connected IPC socket, if supported."""
+    return get_platform_backend().process_inspector.resolve_peer_pid(conn)
+
+
+def _normalize_proc_name(name: str) -> str:
+    low = str(name or "").strip().lower()
+    if low.endswith(".exe"):
+        low = low[:-4]
+    return low
 
 
 def project_name(cwd: str) -> str | None:
@@ -84,7 +75,7 @@ def project_name(cwd: str) -> str | None:
 class CallerIdentity:
     harness: str
     host_pid: int
-    host_start: int
+    host_start: float | int
     project: str | None
 
     @property
@@ -92,24 +83,26 @@ class CallerIdentity:
         return f"{self.harness.lower()}:{self.host_pid}:{self.host_start}:{self.project or ''}"
 
 
-def resolve_caller(pid: int, label: str | None = None) -> CallerIdentity | None:
+def resolve_caller(pid: int | None, label: str | None = None) -> CallerIdentity | None:
     """Walk up from the calling process to the nearest agent harness process.
 
     Commands an agent runs through its terminal tool execute in that session's workspace, so their cwd names the
     project. Tool servers the harness spawns directly (MCP stdio) inherit the harness's own cwd, so they only
     identify the harness unless the caller passes an explicit `sessionLabel`.
     """
+    if pid is None or pid <= 0:
+        return None
     cur = proc_info(pid)
     for _ in range(32):
         if cur is None or (cur.pid == os.getpid() and cur.pid != pid):
             return None
-        harness = HARNESS_NAMES.get(cur.name.lower())
+        harness = HARNESS_NAMES.get(_normalize_proc_name(cur.name))
         if harness:
             if label:
                 project: str | None = label
             else:
                 peer_cwd = proc_cwd(pid)
-                project = project_name(peer_cwd) if peer_cwd != proc_cwd(cur.pid) else None
+                project = project_name(peer_cwd) if (peer_cwd and peer_cwd != proc_cwd(cur.pid)) else None
             return CallerIdentity(harness, cur.pid, cur.start, project)
         if cur.ppid <= 1:
             return None

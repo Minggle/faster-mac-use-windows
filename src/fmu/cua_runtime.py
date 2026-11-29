@@ -8,18 +8,17 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
-import socket
 import sys
 import textwrap
 import time
 from typing import Any
 
-from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
-from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _normalize_nav_url, _url_matches_target
-from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
-from .mac_engine import (
+from .cli import execute_via_daemon
+from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _url_matches_target
+from .platform import DesktopBackend, get_platform_backend
+from .sessions import AgentClient, CallerIdentity, resolve_caller
+from .stop_control import (
     USER_STOPPED_ERROR,
-    MacNativeEngine,
     clear_user_stop,
     engage_user_stop,
     get_menubar_status,
@@ -135,7 +134,7 @@ class AppHandle:
         self.window = window
         self.agent_id = agent_id
         self._pending_steps: list[dict[str, Any]] = []
-        self.initial_state = self.runtime.mac.execute(
+        self.initial_state = self.runtime.desktop.execute(
             {"app": app_name, "window": window, "agent": agent_id}
         )
         self._fresh = True
@@ -259,7 +258,7 @@ class AppHandle:
         step: dict[str, Any] = {"op": "screenshot"}
         if shot_path:
             step["value"] = shot_path
-        out = self.runtime.mac.execute(
+        out = self.runtime.desktop.execute(
             {
                 "app": self.app_name,
                 "window": self.window,
@@ -295,12 +294,12 @@ class AppHandle:
     def flush(self, diff: bool = True) -> str:
         self._fresh = False
         if not self._pending_steps:
-            return self.runtime.mac.execute(
+            return self.runtime.desktop.execute(
                 {"app": self.app_name, "window": self.window, "agent": self.agent_id, "diff": diff}
             )
         steps = list(self._pending_steps)
         self._pending_steps.clear()
-        return self.runtime.mac.execute(
+        return self.runtime.desktop.execute(
             {
                 "app": self.app_name,
                 "window": self.window,
@@ -1262,6 +1261,7 @@ class CuaNamespace:
             )
             if sess is not None:
                 return self._bind_existing_session(sess)
+            self.runtime._prune_closed_tab_handles()
             raise RuntimeError(
                 f"Chrome tab {int(criteria)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
             )
@@ -1293,6 +1293,7 @@ class CuaNamespace:
                 )
                 if sess is not None:
                     return self._bind_existing_session(sess)
+                self.runtime._prune_closed_tab_handles()
                 found_num_h = self._lookup_handle_by_id(stripped)
                 if found_num_h is not None:
                     return found_num_h
@@ -1360,6 +1361,7 @@ class CuaNamespace:
                 )
                 if sess is not None:
                     return self._bind_existing_session(sess)
+                self.runtime._prune_closed_tab_handles()
                 raise RuntimeError(
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
                 )
@@ -1598,7 +1600,7 @@ class CuaNamespace:
             )
         else:
             h: AppHandle = self.handles[key]
-            h.initial_state = self.runtime.mac.execute(
+            h.initial_state = self.runtime.desktop.execute(
                 {"app": identifier, "window": win_str, "agent": self.agent_id}
             )
             h._fresh = True
@@ -1632,20 +1634,23 @@ class CuaNamespace:
     def getCursors(self) -> str:
         return self.runtime.get_cursors()
 
+    def _desktop_socket_path(self) -> str | None:
+        return self.runtime._desktop_socket_path()
+
     def getStatus(self) -> str:
-        return get_menubar_status(socket_path=self.runtime.mac.socket_path)
+        return get_menubar_status(socket_path=self._desktop_socket_path())
 
     def highlightWindow(self) -> str:
-        return highlight_target_window(socket_path=self.runtime.mac.socket_path)
+        return highlight_target_window(socket_path=self._desktop_socket_path())
 
     def toggleZoom(self) -> str:
-        return self.runtime.mac.execute({"toggleZoom": True})
+        return self.runtime.desktop.execute({"toggleZoom": True})
 
     def stop(self, reason: str = "User stopped fmu") -> str:
-        return engage_user_stop(reason=reason, socket_path=self.runtime.mac.socket_path)
+        return engage_user_stop(reason=reason, socket_path=self._desktop_socket_path())
 
     def resume(self) -> str:
-        return clear_user_stop(socket_path=self.runtime.mac.socket_path)
+        return clear_user_stop(socket_path=self._desktop_socket_path())
 
     def _resolve_tab_refs(self, raw: Any) -> tuple[set[int], set[str]]:
         chrome_ids: set[int] = set()
@@ -2900,15 +2905,31 @@ class FasterMacUseRuntime:
         self._threading = threading
         self._global_lock = threading.RLock()
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="fmu-agent")
-        self.mac = MacNativeEngine(in_daemon=True)
-        self.browser = BrowserEngine()
+        backend = get_platform_backend()
+        self.desktop: DesktopBackend = backend.create_desktop(in_daemon=True)
+        self.browser = BrowserEngine(backend=backend)
         self.bounds_agents: set[str] = set()
-        self.mac.bounds_agents = self.browser.bounds_agents = self.bounds_agents
+        self.desktop.bounds_agents = self.browser.bounds_agents = self.bounds_agents
         self._agents: dict[str, AgentSession] = {}
         default_sess = self._get_agent_session("default")
         self.cua = default_sess.cua
         self.context_tracker = default_sess.context_tracker
         self._repl_env = default_sess.repl_env
+
+    @property
+    def mac(self) -> DesktopBackend:
+        return self.desktop
+
+    @mac.setter
+    def mac(self, value: DesktopBackend) -> None:
+        self.desktop = value
+
+    def _desktop_socket_path(self) -> str | None:
+        if hasattr(self.desktop, "_explicit_socket_path"):
+            raw = getattr(self.desktop, "_explicit_socket_path", None)
+            return raw if isinstance(raw, str) and raw else None
+        raw = getattr(self.desktop, "socket_path", None)
+        return raw if isinstance(raw, str) else None
 
     def _get_agent_session(self, agent_id: str = "default") -> AgentSession:
         key = str(agent_id or "default").strip() or "default"
@@ -2930,9 +2951,9 @@ class FasterMacUseRuntime:
         web_cursors = dict(self.browser.cursors)
         mac_lines: list[str] = []
         try:
-            mac_raw = self.mac.execute({"getCursors": True})
+            mac_raw = self.desktop.execute({"getCursors": True})
             mac_lines = [l for l in mac_raw.splitlines() if l.startswith("@cursor ")]
-        except (OSError, RuntimeError, TimeoutError):
+        except (OSError, RuntimeError, TimeoutError, NotImplementedError):
             mac_lines = []
         out_lines: list[str] = []
         for aid in sorted(web_cursors.keys()):
@@ -3739,10 +3760,10 @@ class FasterMacUseRuntime:
             return execute_via_daemon(req, Path(__file__).resolve().parent / "cli.py")
 
         if req.get("clickStatusBar"):
-            return self.mac.execute({"clickStatusBar": True})
+            return self.desktop.execute({"clickStatusBar": True})
 
         if req.get("stop"):
-            return engage_user_stop(socket_path=self.mac.socket_path)
+            return engage_user_stop(socket_path=self._desktop_socket_path())
 
         if req.get("resume"):
             has_action = bool(
@@ -3752,30 +3773,30 @@ class FasterMacUseRuntime:
                 if is_user_stopped():
                     return USER_STOPPED_ERROR
             else:
-                res_out = clear_user_stop(socket_path=self.mac.socket_path)
+                res_out = clear_user_stop(socket_path=self._desktop_socket_path())
                 if not req.get("reset"):
                     return res_out
 
         if req.get("statusBar") or req.get("getStatus"):
-            return get_menubar_status(socket_path=self.mac.socket_path)
+            return get_menubar_status(socket_path=self._desktop_socket_path())
 
         if req.get("highlightWindow"):
-            return highlight_target_window(socket_path=self.mac.socket_path)
+            return highlight_target_window(socket_path=self._desktop_socket_path())
 
         if "liveView" in req:
-            return self.mac.execute({"liveView": bool(req["liveView"])})
+            return self.desktop.execute({"liveView": bool(req["liveView"])})
 
         if req.get("menuOutline") or req.get("menuAction"):
-            return self.mac.execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
+            return self.desktop.execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
 
         if req.get("togglePreview"):
-            return self.mac.execute({"togglePreview": True})
+            return self.desktop.execute({"togglePreview": True})
 
         if req.get("toggleZoom"):
-            return self.mac.execute({"toggleZoom": True})
+            return self.desktop.execute({"toggleZoom": True})
 
         if req.get("dumpUiSnapshots"):
-            return self.mac.execute({"dumpUiSnapshots": str(req["dumpUiSnapshots"])})
+            return self.desktop.execute({"dumpUiSnapshots": str(req["dumpUiSnapshots"])})
 
         if req.get("bridgeStatus"):
             return self.browser.execute_batch({"bridgeStatus": True})
@@ -3884,13 +3905,13 @@ class FasterMacUseRuntime:
 
         if req.get("reset"):
             if explicit_agent and agent_id not in ("default", "all"):
-                self.mac.execute({"reset": True, "agent": agent_id})
+                self.desktop.execute({"reset": True, "agent": agent_id})
                 self.browser.reset(agent=agent_id)
                 with self._global_lock:
                     for key in [k for k in self._agents if k == agent_id or k.startswith(f"{agent_id}.")]:
                         self._agents.pop(key, None)
                 return f"# fmu runtime reset agent={agent_id}"
-            self.mac.reset()
+            self.desktop.reset()
             self.browser.reset()
             with self._global_lock:
                 self._agents.clear()
@@ -3914,13 +3935,13 @@ class FasterMacUseRuntime:
             raw_surface = str(req.get("surface") or ("app" if "app" in req else "web")).lower()
             surface = "web" if raw_surface in ("web", "browser") else raw_surface
             if surface == "app":
-                out = self.mac.execute({**req, "agentLabel": self.browser.group_title(agent_id)})
+                out = self.desktop.execute({**req, "agentLabel": self.browser.group_title(agent_id)})
                 sess.context_tracker.record_turn(f"app:{req.get('app', '')}", out)
                 return out
 
             out = self.browser.execute_batch(req)
             if req.get("fallbackApp") and ("! errors:" in out or req.get("escalateToMac")):
-                mac_out = self.mac.execute(
+                mac_out = self.desktop.execute(
                     {
                         "agent": agent_id,
                         "app": req["fallbackApp"],
@@ -3935,87 +3956,33 @@ class FasterMacUseRuntime:
         from fmu.telemetry import flush_telemetry
 
         self.browser.shutdown()
-        self.mac.shutdown()
+        self.desktop.shutdown()
         flush_telemetry()
 
 
-def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
-    import fcntl
+def serve_runtime_daemon(socket_path: str | None = None) -> None:
     import threading
 
-    lock_path = Path(f"{socket_path}.lock")
-    lock_fp = open(lock_path, "a+", encoding="utf-8")
-    try:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        lock_fp.close()
-        return
-
-    sock_file = Path(socket_path)
-    sock_file.unlink(missing_ok=True)
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(socket_path)
-    srv.listen(32)
-    runtime = FasterMacUseRuntime()
-    runtime._is_mcp_stdio = False
-    runtime.browser.ensure_bridge()
+    backend = get_platform_backend()
+    ipc = backend.make_runtime_ipc(socket_path)
+    runtime_box: list[FasterMacUseRuntime] = []
     stop_ev = threading.Event()
 
-    def _handle_client(conn: socket.socket) -> None:
-        try:
-            chunks: list[bytes] = []
-            while True:
-                buf = conn.recv(16384)
-                if not buf:
-                    break
-                chunks.append(buf)
-                if buf.endswith(b"\n"):
-                    break
-            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-            if not raw:
-                return
-            req = json.loads(raw)
-            if req.get("shutdown_daemon"):
-                conn.sendall(b"# fmu daemon stopped\n")
-                stop_ev.set()
-                try:
-                    s_wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s_wake.connect(socket_path)
-                    s_wake.close()
-                except OSError:
-                    pass
-                return
-            ident = resolve_caller(peer_pid(conn), label=str(req.get("sessionLabel") or "").strip() or None)
-            resp = runtime.execute_for_client(req, ident)
-            conn.sendall((resp + "\n").encode("utf-8"))
-        except Exception as exc:
-            try:
-                conn.sendall(f"Error: {exc}\n".encode("utf-8"))
-            except OSError:
-                pass
-        finally:
-            conn.close()
+    def _on_ready() -> None:
+        rt = FasterMacUseRuntime()
+        rt._is_mcp_stdio = False
+        rt.browser.ensure_bridge()
+        runtime_box.append(rt)
+
+    def _handle_req(req: dict[str, Any], pid: int | None) -> dict[str, Any]:
+        ident = resolve_caller(pid, label=str(req.get("sessionLabel") or "").strip() or None)
+        return {"text": runtime_box[0].execute_for_client(req, ident)}
 
     try:
-        while not stop_ev.is_set():
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                break
-            if stop_ev.is_set():
-                conn.close()
-                break
-            threading.Thread(target=_handle_client, args=(conn,), daemon=True).start()
+        ipc.serve(_handle_req, stop_ev, on_ready=_on_ready)
     finally:
-        srv.close()
-        sock_file.unlink(missing_ok=True)
-        runtime.shutdown()
-        try:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
-        except (OSError, ValueError):
-            pass
-        lock_fp.close()
-        lock_path.unlink(missing_ok=True)
+        if runtime_box:
+            runtime_box[0].shutdown()
 
 
 MCP_TOOL_SCHEMA = {

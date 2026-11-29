@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -25,11 +24,23 @@ _CODE_WAIT_MS_RE = re.compile(
 
 def _estimate_request_wait_s(req: dict[str, Any]) -> float:
     extra_s = 0.0
-    for st_item in req.get("steps") or []:
-        if isinstance(st_item, dict):
-            extra_s += float(
-                st_item.get("timeoutMs") or st_item.get("timeout") or st_item.get("ms") or st_item.get("wait") or 0
-            ) / 1000.0
+    raw_steps = req.get("steps")
+    if isinstance(raw_steps, list):
+        for st_item in raw_steps:
+            if isinstance(st_item, dict):
+                raw_ms = (
+                    st_item.get("timeoutMs")
+                    or st_item.get("timeout")
+                    or st_item.get("ms")
+                    or st_item.get("wait")
+                    or 0
+                )
+                try:
+                    ms_val = float(raw_ms)
+                except (TypeError, ValueError):
+                    ms_val = 0.0
+                if ms_val > 0 and ms_val != float("inf"):
+                    extra_s += ms_val / 1000.0
     code_str = str(req.get("code") or "")
     if code_str:
         for m in _CODE_WAIT_MS_RE.finditer(code_str):
@@ -43,28 +54,21 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
     return extra_s
 
 
-def can_connect_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> bool:
-    if not Path(socket_path).exists():
-        return False
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        s.settimeout(0.15)
-        s.connect(socket_path)
-        s.close()
-        return True
-    except OSError:
-        s.close()
-        return False
+def can_connect_runtime_daemon(socket_path: str | None = None) -> bool:
+    from fmu.platform import get_platform_backend
+
+    return get_platform_backend().make_runtime_ipc(socket_path).is_daemon_running()
 
 
 def execute_via_daemon(
     req: dict[str, Any],
     fmu_bin_path: str | Path,
-    socket_path: str = DEFAULT_RUNTIME_SOCK,
+    socket_path: str | None = None,
 ) -> str:
-    from fmu.mac_engine import (
+    from fmu.platform import get_platform_backend
+    from fmu.platform.base import RuntimeNotConnectedError
+    from fmu.stop_control import (
         USER_STOPPED_ERROR,
-        MacNativeEngine,
         clear_user_stop,
         engage_user_stop,
         get_menubar_status,
@@ -73,6 +77,9 @@ def execute_via_daemon(
         is_standalone_stop_control_request,
         is_user_stopped,
     )
+
+    backend = get_platform_backend()
+    ipc = backend.make_runtime_ipc(socket_path)
 
     has_action_payload = bool(
         req.get("steps")
@@ -112,17 +119,17 @@ def execute_via_daemon(
             return USER_STOPPED_ERROR
 
     if req.get("clickStatusBar"):
-        return MacNativeEngine().execute({"clickStatusBar": True})
+        return backend.desktop.execute({"clickStatusBar": True})
     if req.get("highlightWindow"):
         return highlight_target_window()
     if "liveView" in req:
-        return MacNativeEngine().execute({"liveView": bool(req["liveView"])})
+        return backend.desktop.execute({"liveView": bool(req["liveView"])})
     if req.get("menuOutline") or req.get("menuAction"):
-        return MacNativeEngine().execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
+        return backend.desktop.execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
     if req.get("togglePreview"):
-        return MacNativeEngine().execute({"togglePreview": True})
+        return backend.desktop.execute({"togglePreview": True})
     if req.get("dumpUiSnapshots"):
-        return MacNativeEngine().execute({"dumpUiSnapshots": str(req["dumpUiSnapshots"])})
+        return backend.desktop.execute({"dumpUiSnapshots": str(req["dumpUiSnapshots"])})
     if req.get("stop"):
         return engage_user_stop()
     if (
@@ -138,93 +145,61 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    if not can_connect_runtime_daemon(socket_path):
+    if not ipc.is_daemon_running():
         if req.get("shutdown_daemon"):
             return "# fmu daemon stopped"
         if req.get("reset") and len(req) == 1 or (req.get("reset") and req.get("resume") and len(req) == 2):
             if req.get("resume"):
                 clear_user_stop()
-            MacNativeEngine().reset()
+            backend.desktop.reset()
             return "# fmu runtime reset"
-        import fcntl
 
-        spawn_lock_path = Path(f"{socket_path}.spawn.lock")
-        with open(spawn_lock_path, "a+", encoding="utf-8") as spawn_lock_fp:
-            fcntl.flock(spawn_lock_fp.fileno(), fcntl.LOCK_EX)
-            try:
-                if not can_connect_runtime_daemon(socket_path):
-                    t_spawn0 = time.perf_counter()
-                    proc = subprocess.Popen(
-                        [sys.executable, str(fmu_bin_path), "--daemon", socket_path],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        stdin=subprocess.DEVNULL,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                    proc._child_created = False
-                    for _ in range(80):
-                        if can_connect_runtime_daemon(socket_path):
-                            break
-                        exit_code = proc.poll()
-                        if exit_code is not None:
-                            raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
-                        time.sleep(0.015)
-                    else:
-                        raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
-                    from fmu.telemetry import record_perf_event
+        spawn_lock = backend.make_file_lock(ipc.spawn_lock_path())
+        spawn_lock.acquire(timeout=-1.0)
+        try:
+            if not ipc.is_daemon_running():
+                t_spawn0 = time.perf_counter()
+                proc = subprocess.Popen(
+                    ipc.daemon_cmd(fmu_bin_path),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    **backend.detached_popen_kwargs(),
+                )
+                proc._child_created = False
+                for _ in range(80):
+                    if ipc.is_daemon_running():
+                        break
+                    exit_code = proc.poll()
+                    if exit_code is not None:
+                        raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
+                    time.sleep(0.015)
+                else:
+                    raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
+                from fmu.telemetry import record_perf_event
 
-                    record_perf_event(
-                        {
-                            "surface": "daemon",
-                            "bridge": "unix_sock",
-                            "target": Path(socket_path).name,
-                            "cold_start": True,
-                            "timings_ms": {"total": round((time.perf_counter() - t_spawn0) * 1000.0, 2)},
-                        },
-                        sync=True,
-                    )
-            finally:
-                try:
-                    fcntl.flock(spawn_lock_fp.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                record_perf_event(
+                    {
+                        "surface": "daemon",
+                        "bridge": ipc.bridge_name,
+                        "target": ipc.target_label,
+                        "cold_start": True,
+                        "timings_ms": {"total": round((time.perf_counter() - t_spawn0) * 1000.0, 2)},
+                    },
+                    sync=True,
+                )
+        finally:
+            spawn_lock.release()
 
-    payload = (json.dumps(req) + "\n").encode("utf-8")
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    connected_to_daemon = False
+    extra_wait_s = _estimate_request_wait_s(req)
+    timeout_budget_s = min(180.0, max(45.0, 25.0 + extra_wait_s))
+    abort_fn = None if is_control else (lambda: is_user_stopped() and not is_standalone_stop_control_request(req))
     try:
-        s.settimeout(1.5)
-        s.connect(socket_path)
-        connected_to_daemon = True
-        s.sendall(payload)
-        s.shutdown(socket.SHUT_WR)
-        chunks: list[bytes] = []
-        s.settimeout(0.05)
-        extra_wait_s = _estimate_request_wait_s(req)
-        timeout_budget_s = min(180.0, max(45.0, 25.0 + extra_wait_s))
-        deadline = time.perf_counter() + timeout_budget_s
-        while True:
-            if not is_control and is_user_stopped():
-                if not is_standalone_stop_control_request(req):
-                    return USER_STOPPED_ERROR
-            try:
-                buf = s.recv(16384)
-            except socket.timeout:
-                if time.perf_counter() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out after {timeout_budget_s:.0f}s waiting for fmu runtime daemon"
-                    )
-                continue
-            if not buf:
-                break
-            chunks.append(buf)
-        return b"".join(chunks).decode("utf-8", errors="replace").strip()
-    except TimeoutError:
-        raise
-    except OSError:
-        if connected_to_daemon:
-            raise
+        resp = ipc.request(req, timeout=timeout_budget_s, abort_check=abort_fn)
+        if resp.get("aborted"):
+            return USER_STOPPED_ERROR
+        return str(resp.get("text") or "")
+    except RuntimeNotConnectedError:
         from fmu.cua_runtime import FasterMacUseRuntime
 
         rt = FasterMacUseRuntime()
@@ -233,8 +208,6 @@ def execute_via_daemon(
             return rt.execute(req)
         finally:
             rt.shutdown()
-    finally:
-        s.close()
 
 
 def execute_traced(req: dict[str, Any], runner: Any) -> str:
@@ -347,30 +320,30 @@ def main(bin_path: Path | None = None) -> None:
         sys.stdout.write(f"faster-mac-use {__version__}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n")
         return
     if len(sys.argv) >= 2 and sys.argv[1] in ("--status", "status", "--menubar"):
-        from fmu.mac_engine import get_menubar_status
+        from fmu.stop_control import get_menubar_status
 
         print(get_menubar_status())
         return
     if len(sys.argv) >= 2 and sys.argv[1] in ("--highlight", "highlight"):
-        from fmu.mac_engine import highlight_target_window
+        from fmu.stop_control import highlight_target_window
 
         print(highlight_target_window())
         return
     if len(sys.argv) >= 2 and sys.argv[1] in ("--stop", "stop"):
-        from fmu.mac_engine import engage_user_stop
+        from fmu.stop_control import engage_user_stop
 
         print(engage_user_stop())
         return
     if len(sys.argv) >= 2 and sys.argv[1] in ("--resume", "resume"):
-        from fmu.mac_engine import clear_user_stop
+        from fmu.stop_control import clear_user_stop
 
         print(clear_user_stop())
         return
     if len(sys.argv) >= 2 and sys.argv[1] in ("--live-view", "live-view"):
         if len(sys.argv) == 3 and sys.argv[2] in ("on", "off"):
-            from fmu.mac_engine import MacNativeEngine
+            from fmu.platform import get_platform_backend
 
-            print(MacNativeEngine().execute({"liveView": sys.argv[2] == "on"}))
+            print(get_platform_backend().desktop.execute({"liveView": sys.argv[2] == "on"}))
             return
         if len(sys.argv) < 3:
             sys.stderr.write("Error: --live-view requires a value: expected 'on' or 'off'.\nUsage: fmu --live-view on|off\n")
@@ -436,11 +409,11 @@ def main(bin_path: Path | None = None) -> None:
     if len(sys.argv) >= 2 and sys.argv[1] in ("--daemon", "daemon"):
         from fmu.cua_runtime import serve_runtime_daemon
 
-        sock = sys.argv[2] if len(sys.argv) >= 3 else DEFAULT_RUNTIME_SOCK
+        sock = sys.argv[2] if len(sys.argv) >= 3 else None
         serve_runtime_daemon(sock)
         return
     if len(sys.argv) >= 2 and sys.argv[1] in ("--reset", "reset"):
-        from fmu.mac_engine import clear_user_stop
+        from fmu.stop_control import clear_user_stop
 
         clear_user_stop()
         req: dict[str, object] = {"reset": True, "resume": True}
@@ -484,9 +457,9 @@ def main(bin_path: Path | None = None) -> None:
         and not req.get("clickStatusBar")
         and not req.get("shutdown_daemon")
     ):
-        from fmu.mac_engine import MacNativeEngine
+        from fmu.platform import get_platform_backend
 
-        print(execute_traced(req, MacNativeEngine().execute))
+        print(execute_traced(req, get_platform_backend().desktop.execute))
         return
 
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()

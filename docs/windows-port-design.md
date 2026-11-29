@@ -40,9 +40,9 @@
 | **1** | **控件树采集与批量属性读取**<br>`fmu_ax.swift:594-694` | `AXUIElement` + `AXUIElementCopyMultipleAttributeValues` 一次拉取 7 属性（Role, Title, Description, Value, Enabled, Position, Size）；分配 `@aN` / `@oN` / `@xy` UID（上限 `maxRefCache = 4000`），20 个交互角色过滤 | **`UIAutomationCore.dll` (`comtypes`) + `IUIAutomationCacheRequest`（专用无窗 COM MTA 线程）** | 在 `COINIT_MULTITHREADED` 线程通过 `FindAllBuildCache` / `TreeWalker.*BuildCache` 预取 `Name`, `ControlType`, `AutomationId`, `BoundingRectangle`, `IsEnabled`, `IsOffscreen`, `RuntimeId` 及 Pattern 属性；映射并保持 `@aN` / `@oN` / `@xy` 响应契约 |
 | **2** | **懒加载无障碍树唤醒**<br>`fmu_ax.swift:792-800` | 对新 `pid` 设置 `AXManualAccessibility = true` 与 `AXEnhancedUserInterface = true` 唤醒 Chromium/Electron/WebKit 控件树 | **标准 `IUIAutomation` 自动唤醒 / `--force-renderer-accessibility`** | Windows Chromium/Electron 在收到 `IUIAutomation` 客户端请求时通常自动构建无障碍树；对于专用浏览器，保持默认跳过网页 DOM（对应 `skipWebArea`），统一走 CDP / MV3 扩展通道 |
 | **3** | **增量脏节点事件监听**<br>`fmu_ax.swift:506-533, 702-790, 4812-4855` | 独立 `CFRunLoop` 线程 `"fmu-ax-observer"` 注册 `AXObserver` 9 类通知（Value/Title/Destroy/Create/Window/Focus/Selected/Layout），局部刷新脏叶节点 | **UIA 推送式事件处理器**：`AddAutomationEventHandler`、`AddPropertyChangedEventHandler`、`AddStructureChangedEventHandler` | 注册在专用 COM MTA 线程；回调仅更新 `pidMutationSeq` / `dirtyElements`，严禁在回调内重入调用树遍历或阻塞 UI；退出/reset 时调用 `RemoveAllEventHandlers` |
-| **4** | **控件动作与安全设值**<br>`fmu_ax.swift:879-974, 2046-2069, 4954-5404` | `kAXPressAction` / `kAXConfirmAction` / `kAXValueAttribute` / `kAXSelectedTextRangeAttribute` + `kAXSelectedTextAttribute`；非主窗口禁用 `CGEvent` 键盘注入 | **UIA Control Patterns 优先 + 经典 Win32 后台消息显式降级**：<br>1) UIA：`InvokePattern`, `ValuePattern`, `SelectionItemPattern`, `TogglePattern`, `ExpandCollapsePattern`, `ScrollPattern`, `RangeValuePattern`, `TextPattern`<br>2) 仅经典 Win32 子窗口（如 `Button`/`Edit`）：`SendMessageTimeoutW(..., SMTO_ABORTIFHUNG)` / `PostMessageW` 发送 `BM_CLICK (0x00F5)`、`WM_SETTEXT (0x000C)` | **明确禁用 `WM_KEYDOWN` / `WM_CHAR` 通用降级**：WinUI 3 / WPF / Electron 依赖焦点与 Dispatcher/Blink 输入管线，后台 `WM_KEYDOWN`/`WM_CHAR` 易被忽略或状态错乱。既不支持 UIA Pattern 也不在安全白名单内的控件直接抛出 `UnsupportedBackgroundControlError` |
+| **4** | **控件动作与安全设值**<br>`fmu_ax.swift:879-974, 4954-5404` | `kAXPressAction` / `kAXConfirmAction` / `kAXValueAttribute` / `kAXSelectedTextRangeAttribute` + `kAXSelectedTextAttribute`；非主窗口禁用 `CGEvent` 键盘注入 | **UIA Control Patterns 优先 + 经典 Win32 后台消息显式降级**：<br>1) UIA：`InvokePattern`, `ValuePattern`, `SelectionItemPattern`, `TogglePattern`, `ExpandCollapsePattern`, `ScrollPattern`, `RangeValuePattern`, `TextPattern`<br>2) 仅经典 Win32 子窗口（如 `Button`/`Edit`）：`SendMessageTimeoutW(..., SMTO_ABORTIFHUNG)` / `PostMessageW` 发送 `BM_CLICK (0x00F5)`、`WM_SETTEXT (0x000C)` | **明确禁用 `WM_KEYDOWN` / `WM_CHAR` 通用降级**：WinUI 3 / WPF / Electron 依赖焦点与 Dispatcher/Blink 输入管线，后台 `WM_KEYDOWN`/`WM_CHAR` 易被忽略或状态错乱。既不支持 UIA Pattern 也不在安全白名单内的控件直接抛出 `UnsupportedBackgroundControlError` |
 | **5** | **PID 级后台键鼠与 `keyMap`**<br>`fmu_ax.swift:1599-1658, 4925-4928` | `CGEvent.postToPid(pid)` 后台投递点击、滚轮、`keyMap` 组合键与 16 UTF-16 分块文本 | **UIA Pattern 优先（`ValuePattern` / `ScrollPattern` / `TextPattern`）**；禁用全局注入 | Windows 不存在通用跨框架的 `postToPid` 等价 API：严禁回退 `SendInput` / `SetCursorPos` / `keybd_event` / `mouse_event`；仅对允许后台滚动/点击的经典 `HWND`（如 `WM_MOUSEWHEEL` 指向具体子窗口且经验证不激活窗口）有限支持，其余抛 `UnsupportedBackgroundControlError` |
-| **6** | **应用菜单栏遍历与触发**<br>`fmu_ax.swift:920-970, 5050-5100` | 读取 `kAXMenuBarAttribute` 递归遍历 `AXMenu` / `AXMenuItem` 并触发 `kAXPressAction` | **UIA `MenuBar` / `MenuItem`（`ExpandCollapsePattern` + `InvokePattern`）或经典 Win32 `GetMenu` + `WM_COMMAND`** | 现代 Ribbon / 自定义自绘菜单若无 UIA `InvokePattern` 且无标准 `HMENU`，按规则抛 `UnsupportedBackgroundControlError`，不弹出抢焦点菜单 |
+| **6** | **应用菜单栏遍历与触发**<br>`fmu_ax.swift:2046-2069, 5031-5040` | 读取 `kAXMenuBarAttribute` 递归遍历 `AXMenu` / `AXMenuItem` 并触发 `kAXPressAction` | **UIA `MenuBar` / `MenuItem`（`ExpandCollapsePattern` + `InvokePattern`）或经典 Win32 `GetMenu` + `WM_COMMAND`** | 现代 Ribbon / 自定义自绘菜单若无 UIA `InvokePattern` 且无标准 `HMENU`，按规则抛 `UnsupportedBackgroundControlError`，不弹出抢焦点菜单 |
 | **7** | **应用发现、窗口枚举与后台启动**<br>`fmu_ax.swift:976-1006, 1169-1403` | `CGWindowListCopyWindowInfo` + `NSWorkspace.runningApplications` + `/usr/bin/open -g -a` + `kill(pid, 0)` | **`EnumWindows` + `DwmGetWindowAttribute(DWMWA_CLOAKED=14)` + `GetWindowThreadProcessId` + `QueryFullProcessImageNameW` + `IUIAutomation`**；后台启动用 **`CreateProcessW` + `STARTUPINFOW(STARTF_USESHOWWINDOW, SW_SHOWNOACTIVATE / SW_SHOWMINNOACTIVE)`** | 过滤 `DWMWA_CLOAKED != 0` 的虚拟桌面隐藏/挂起 UWP 窗口；通过 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess` 校验存活；后台启动严禁拉起前台焦点 |
 | **8** | **后台窗口截屏与 DPI 适配**<br>`fmu_ax.swift:1916-1974` | `ScreenCaptureKit` (`SCShareableContent` + `SCScreenshotManager.captureImage`) | **`user32.PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` + `gdi32` (`CreateCompatibleDC` / `CreateDIBSection`) + `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`** | 可在不激活、不置前的情况下完整抓取**被其他窗口遮挡**的 DirectComposition / Chromium / WPF / tkinter 窗口；截屏前强制检查 `IsIconic(hwnd)`（最小化显式报错），并结合 `GetDpiForWindow(hwnd)` 保证坐标缩放一致 |
 | **9** | **图像与窗口 OCR**<br>`fmu_ax.swift:1865-1914, 1976-2044`; `browser_engine.py:4970-5042` | Apple `Vision` (`VNRecognizeTextRequest` `.fast` / `.accurate`)，输出 `@ocrN canvas-text "..." (x,y) [wxh]` | **`OcrBackend` → `Windows.Media.Ocr.OcrEngine`**（WinRT `TryCreateFromUserProfileLanguages()` / `SoftwareBitmap` + `RecognizeAsync()`） | 保持 `_OCR_LINE_RE` 兼容输出格式；启动时检测 `AvailableRecognizerLanguages`，若处于无 FOD 语言包的环境（如 `windows-latest` Server Runner），返回明确结构化能力缺失错误，不静默崩溃 |
@@ -86,16 +86,16 @@
 - **系统机制**：部分现代 WinUI 3 / DirectX / 游戏 / 自绘 Canvas / 未暴露可写 Pattern 的自定义控件既无 `InvokePattern`/`ValuePattern` 等可操作接口，又不响应经典 Win32 `BM_CLICK`/`WM_SETTEXT`（如直接依赖焦点与物理输入的 `Chrome_RenderWidgetHostHWND` 或自定义绘制面板）。
 - **处理策略**：**严格抛出 `UnsupportedBackgroundControlError`**，附带控件 `ControlType`、`ClassName`、已支持 Pattern 列表与建议（如网页应使用 `surface="web"`），**严禁**回退到 `SetForegroundWindow`、`SetCursorPos`、`SendInput` 或通用 `WM_KEYDOWN`/`WM_CHAR`。
 
-### 3.7 `launchctl asuser` & `swiftc` 按需编译 vs Windows 零编译纯 Python 架构
-- **macOS 机制**：`mac_engine.py:235-374` 在运行时检查并调用 `swiftc -O` 编译 `fmu_ax.swift`，并通过 `/bin/launchctl asuser <uid>` 在图形用户会话下启动 `fmu-ax`。
-- **Windows 边界**：Windows 无需安装 MSVC / Swift 编译器；Windows 后端采用纯 Python 标准库 `ctypes`（`user32`, `gdi32`, `kernel32`, `iphlpapi`, `dwmapi`）+ `comtypes`（动态绑定系统自带 `UIAutomationCore.dll`）实现零编译运行，进程默认即在当前交互式桌面会话运行，无需类似 `launchctl asuser` 的会话跳转（但在 Windows Service Session 0 下不可访问交互式桌面，属运行上下文限制）。
+### 3.7 `launchctl asuser`、`pkill` & `swiftc` 按需编译 vs Windows 零编译纯 Python 架构
+- **macOS 机制**：`mac_engine.py:235-374` 在运行时检查并调用 `swiftc -O` 编译 `fmu_ax.swift`，并通过 `/bin/launchctl asuser <uid>` 在图形用户会话下启动 `fmu-ax`，同时在 `mac_engine.py:362,493` 通过 `pkill -f "fmu-ax --daemon ..."` 清理旧/未授权（TCC）守护进程。
+- **Windows 边界**：Windows 无需安装 MSVC / Swift 编译器；Windows 后端采用纯 Python 标准库 `ctypes`（`user32`, `gdi32`, `kernel32`, `iphlpapi`, `dwmapi`）+ `comtypes`（动态绑定系统自带 `UIAutomationCore.dll`）实现零编译运行，进程默认即在当前交互式桌面会话运行，无需类似 `launchctl asuser` 的会话跳转（但在 Windows Service Session 0 下不可访问交互式桌面，属运行上下文限制）；守护进程独占与失效清理通过 `LockFileEx` 锁与进程 PID/句柄生命周期管理实现，无需 `pkill`。
 
 ### 3.8 `windows-latest` Server Runner 固有限制归类预案（R5 预留）
 GitHub Actions `windows-latest` 当前为 **Windows Server 2025（OS 10.0.26100）** 非交互式云服务器镜像，存在以下客观环境约束：
 1. **无物理多显示器拓扑**：仅单虚拟显示适配器，跨屏坐标与多屏 DPI 切换无法真实覆写。
 2. **默认 100% 缩放（96 DPI）**：Per-Monitor DPI v2 真实高缩放（125%/150%/200%）需真机桌面验证。
 3. **非交互 UAC 提权环境**：无法在 CI 中交互式点击 UAC 同意框验证 UIPI 跨权限场景。
-4. **OCR FOD 语言包默认缺失**：Windows Server 镜像默认未安装 `Language.OCR~~~en-US~0.0.1.0` 等 Features on Demand，导致 `[Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages` 为空。
+4. **OCR FOD 语言包受限**：M1 探针在 `windows-latest`（Server 2025）上实测 `AvailableRecognizerLanguages = [en-US]`，但非英语语言包（如 `zh-Hans` / `ja-JP`）及未预装 FOD 的 Windows Server 镜像仍可能缺少对应 OCR 语言包。
 
 > **验收纪律**：上述 4 项在 M4 验收报告中必须单独归类为**“待真机人工验证项”**，不得通过伪造 mock 或静默 `skip`/`xfail` 混入核心 CI 通过项；核心 CI 测试中对于 OCR 缺失语言包等预期边界应验证后端返回明确的结构化能力边界提示而非崩溃。
 
@@ -158,8 +158,9 @@ class UnsupportedBackgroundControlError(RuntimeError):
 
 
 class DesktopBackend(Protocol):
-    def execute(self, req: dict[str, Any]) -> dict[str, Any]: ...
-    def reset(self) -> None: ...
+    bounds_agents: set[str]
+    def execute(self, req: dict[str, Any]) -> str: ...
+    def reset(self, bounds_agents: set[str] | None = None) -> None: ...
     def shutdown(self) -> None: ...
 
 

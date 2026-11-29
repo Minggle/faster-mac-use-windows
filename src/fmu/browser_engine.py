@@ -13,15 +13,15 @@ import queue
 import re
 import socket
 import struct
-import sys
 import threading
 import time
 from urllib.parse import urlparse
 from typing import Any, Callable
 
+from fmu.platform import PlatformBackend, get_platform_backend
 from fmu.prefs import load_prefs
 from fmu.sessions import SessionRegistry
-from fmu.mac_engine import (
+from fmu.stop_control import (
     USER_STOPPED_ERROR,
     interruptible_sleep,
     is_user_stopped,
@@ -222,7 +222,7 @@ def _parse_cdp_key_spec(raw_key: str) -> dict[str, Any]:
             elif m == "shift":
                 modifiers |= 8
             elif m == "cmdorctrl":
-                modifiers |= 4 if sys.platform == "darwin" else 2
+                modifiers |= get_platform_backend().browser_paths.cmd_or_ctrl_cdp_modifier()
     else:
         main = key_str
 
@@ -469,10 +469,13 @@ def _write_web_preview_b64(b64_data: str | None) -> str | None:
         raw = base64.b64decode(b64_data)
         if len(raw) < 48:
             return None
+        final_path = get_platform_backend().status_notifier.preview_image_path()
+        if final_path is None:
+            return None
+        final_path.parent.mkdir(parents=True, exist_ok=True)
         with _PREVIEW_FILE_LOCK:
             _PREVIEW_SEQ = (_PREVIEW_SEQ + 1) % 1_000_000
-            tmp_path = Path(f"/tmp/fmu-preview-web-{os.getpid()}-{_PREVIEW_SEQ & 3}.tmp.jpg")
-            final_path = Path("/tmp/fmu-preview-web.jpg")
+            tmp_path = final_path.parent / f"fmu-preview-web-{os.getpid()}-{_PREVIEW_SEQ & 3}.tmp.jpg"
             tmp_path.write_bytes(raw)
             os.replace(tmp_path, final_path)
             return str(final_path)
@@ -3643,7 +3646,7 @@ class ExtensionWebSocketBridge:
 
     def _start_server(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        get_platform_backend().browser_paths.configure_exclusive_tcp_socket(srv)
         bound = False
         last_err: Exception | None = None
         for attempt in range(3):
@@ -3669,7 +3672,7 @@ class ExtensionWebSocketBridge:
             return
         test_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            test_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            get_platform_backend().browser_paths.configure_exclusive_tcp_socket(test_srv)
             test_srv.bind(("127.0.0.1", self.preferred_port))
         except OSError:
             test_srv.close()
@@ -3886,28 +3889,26 @@ class ExtensionWebSocketBridge:
             p = Path(env_dir).expanduser()
             p.mkdir(parents=True, exist_ok=True)
             return p
-        prefs_path = Path.home() / "Library" / "Application Support" / "Google" / "Chrome" / "Default" / "Preferences"
-        try:
-            if prefs_path.is_file():
-                prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
-                default_dir = str(((prefs.get("download") or {}).get("default_directory")) or "").strip()
-                if default_dir:
-                    cand = Path(default_dir).expanduser()
-                    if cand.is_dir():
-                        return cand
-        except Exception:
-            pass
+        paths = get_platform_backend().browser_paths
+        for browser_name in ("chrome", "edge"):
+            prefs_path = paths.find_browser_preferences(browser_name)
+            try:
+                if prefs_path is not None and prefs_path.is_file():
+                    prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+                    default_dir = str(((prefs.get("download") or {}).get("default_directory")) or "").strip()
+                    if default_dir:
+                        cand = Path(default_dir).expanduser()
+                        if cand.is_dir():
+                            return cand
+            except Exception:
+                pass
         fallback = Path.home() / "Downloads"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
 
     @staticmethod
     def _sanitize_download_filename(raw_name: str) -> str:
-        base = os.path.basename(str(raw_name or "").replace("\\", "/")).strip()
-        base = re.sub(r"[\x00-\x1f\x7f]+", "", base)
-        if not base or base in (".", ".."):
-            return "download"
-        return base
+        return get_platform_backend().browser_paths.sanitize_download_filename(raw_name)
 
     def _handle_save_agent_download(self, conn: socket.socket, msg: dict[str, Any]) -> None:
         req_id = msg.get("reqId")
@@ -4508,7 +4509,7 @@ class BrowserTabSession:
                 _SCREENSHOT_SEQ += 1
                 seq = _SCREENSHOT_SEQ
             safe_tab = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self.tab_id)
-            dest = Path(f"/tmp/fmu-screenshot-{safe_tab}-{seq}.png")
+            dest = self._engine._backend.browser_paths.temp_dir() / f"fmu-screenshot-{safe_tab}-{seq}.png"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw)
         img_w = self.last_vw or 1280
@@ -4608,7 +4609,8 @@ class BrowserTabSession:
 class BrowserEngine:
     bounds_agents: set[str] | frozenset[str] = frozenset()
 
-    def __init__(self) -> None:
+    def __init__(self, *, backend: PlatformBackend | None = None) -> None:
+        self._backend: PlatformBackend = backend or get_platform_backend()
         self._pw: Any = None
         self._raw_browser: Any = None
         self._context: Any = None
@@ -4813,7 +4815,12 @@ class BrowserEngine:
     @staticmethod
     def _macros_dir() -> Path:
         custom = os.environ.get("FMU_MACROS_DIR", "").strip()
-        base = Path(custom).expanduser() if custom else (Path.home() / ".fmu" / "macros")
+        if custom:
+            base = Path(custom).expanduser()
+        else:
+            fmu_home = os.environ.get("FMU_HOME", "").strip()
+            home_dir = Path(fmu_home).expanduser() if fmu_home else (Path.home() / ".fmu")
+            base = home_dir / "macros"
         base.mkdir(parents=True, exist_ok=True)
         return base
 
@@ -4971,6 +4978,8 @@ class BrowserEngine:
         self,
         sess: BrowserTabSession,
         canvases: list[dict[str, Any]] | None = None,
+        *,
+        explicit_ocr: bool = False,
     ) -> list[dict[str, Any]]:
         if canvases is None:
             try:
@@ -4983,9 +4992,8 @@ class BrowserEngine:
         if not canvases or not isinstance(canvases, list):
             return []
 
-        from .mac_engine import MacNativeEngine
-
-        mac_eng = MacNativeEngine()
+        ocr_backend = self._backend.ocr
+        tmp_dir = self._backend.browser_paths.temp_dir()
         ocr_items: list[dict[str, Any]] = []
         idx = 1
         for c in canvases:
@@ -5000,34 +5008,36 @@ class BrowserEngine:
                 continue
             safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "_", sess.tab_id)
             safe_cuid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(c.get("uid") or "c1"))
-            tmp_png = Path(f"/tmp/fmu-canvas-{safe_tid}-{safe_cuid}.png")
+            tmp_png = tmp_dir / f"fmu-canvas-{safe_tid}-{safe_cuid}.png"
             try:
+                tmp_png.parent.mkdir(parents=True, exist_ok=True)
                 tmp_png.write_bytes(png_bytes)
-                raw_ocr = mac_eng.execute(
-                    {
-                        "imagePath": str(tmp_png),
-                        "clipX": float(c.get("x", 0)),
-                        "clipY": float(c.get("y", 0)),
-                        "clipW": float(c.get("w", 0)),
-                        "clipH": float(c.get("h", 0)),
-                    }
+                recognized = ocr_backend.recognize_image(
+                    str(tmp_png),
+                    clip={
+                        "x": float(c.get("x", 0)),
+                        "y": float(c.get("y", 0)),
+                        "w": float(c.get("w", 0)),
+                        "h": float(c.get("h", 0)),
+                    },
                 )
-                for line in raw_ocr.splitlines():
-                    m = _OCR_LINE_RE.match(line.strip())
-                    if m:
-                        _, lbl, x_s, y_s, w_s, h_s = m.groups()
-                        ocr_items.append(
-                            {
-                                "uid": f"@ocr{idx}",
-                                "label": lbl,
-                                "x": int(x_s),
-                                "y": int(y_s),
-                                "w": int(w_s or 0),
-                                "h": int(h_s or 0),
-                                "canvasUid": str(c.get("uid") or ""),
-                            }
-                        )
-                        idx += 1
+                for item in recognized:
+                    ocr_items.append(
+                        {
+                            "uid": f"@ocr{idx}",
+                            "label": str(item.get("label") or ""),
+                            "x": int(item.get("x", 0)),
+                            "y": int(item.get("y", 0)),
+                            "w": int(item.get("w", 0)),
+                            "h": int(item.get("h", 0)),
+                            "canvasUid": str(c.get("uid") or ""),
+                        }
+                    )
+                    idx += 1
+            except NotImplementedError:
+                if explicit_ocr:
+                    raise
+                break
             except _BROWSER_OPS_ERRORS:
                 pass
         try:
@@ -5149,13 +5159,56 @@ class BrowserEngine:
         except Exception:
             return False
 
-    def _is_session_alive(self, sess: BrowserTabSession) -> bool:
+    def _is_session_alive(self, sess: BrowserTabSession, *, check_remote: bool = False) -> bool:
         try:
             if sess.is_extension:
-                return self._ext_bridge.is_connected() and not bool(sess._raw_page.is_closed())
+                local_ok = self._ext_bridge.is_connected() and not bool(sess._raw_page.is_closed())
+                if not local_ok or not check_remote:
+                    return local_ok
+                return self._verify_extension_tab_alive(sess)
             return self._is_browser_alive() and not bool(sess._raw_page.is_closed())
         except Exception:
             return False
+
+    def _verify_extension_tab_alive(self, sess: BrowserTabSession) -> bool:
+        ctid = getattr(sess._raw_page, "chrome_tab_id", None)
+        if ctid is None or not self._ext_bridge.is_connected():
+            return False
+        alive = False
+        try:
+            info = self._ext_bridge.call_rpc(
+                "getTabInfo",
+                {"tabId": int(ctid)},
+                timeout=2.0,
+                check_stopped=False,
+            )
+            alive = isinstance(info, dict) and bool(info.get("found"))
+        except Exception as exc:
+            if "Unknown extension RPC method" in str(exc):
+                try:
+                    info = self._ext_bridge.call_rpc(
+                        "getTab",
+                        {"chromeTabId": int(ctid), "allowMissing": True, "focusEmulation": False},
+                        timeout=2.0,
+                        check_stopped=False,
+                    )
+                    alive = (
+                        isinstance(info, dict)
+                        and bool(info.get("found"))
+                        and int(info.get("tabId") or 0) == int(ctid)
+                    )
+                except _BROWSER_OPS_ERRORS:
+                    alive = False
+            else:
+                alive = False
+        if not alive:
+            try:
+                sess._raw_page._closed = True
+            except Exception:
+                pass
+            with self._state_lock:
+                self._tabs.pop(sess.tab_id, None)
+        return alive
 
     def _evict_dead_browser(self) -> None:
         self._tabs = {k: v for k, v in self._tabs.items() if v.is_extension and self._is_session_alive(v)}
@@ -5207,15 +5260,11 @@ class BrowserEngine:
                     return self._raw_browser
                 except _BROWSER_OPS_ERRORS:
                     pass
-        headless_shells = sorted(
-            (Path.home() / "Library" / "Caches" / "ms-playwright").glob(
-                "chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"
-            )
-        )
+        paths = self._backend.browser_paths
         chrome_bin = (
-            str(headless_shells[-1])
-            if headless_shells
-            else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            paths.find_playwright_headless_shell()
+            or paths.find_browser_executable("chrome")
+            or paths.find_browser_executable("edge")
         )
         launch_kwargs: dict[str, Any] = {
             "headless": True,
@@ -5226,7 +5275,7 @@ class BrowserEngine:
                 "--silent-debugger-extension-api",
             ],
         }
-        if Path(chrome_bin).is_file():
+        if chrome_bin and Path(chrome_bin).is_file():
             launch_kwargs["executable_path"] = chrome_bin
         self._raw_browser = self._pw.chromium.launch(**launch_kwargs)
         self._context = self._raw_browser.new_context(viewport={"width": 1280, "height": 800})
@@ -5616,13 +5665,18 @@ class BrowserEngine:
         scope: str | None = None,
     ) -> BrowserTabSession | None:
         if chrome_tab_id is not None:
-            for existing in list(self._tabs.values()):
+            target_ctid = int(chrome_tab_id)
+            for existing_tid, existing in list(self._tabs.items()):
                 if (
                     existing.is_extension
-                    and self._is_session_alive(existing)
-                    and getattr(existing._raw_page, "chrome_tab_id", None) == int(chrome_tab_id)
+                    and getattr(existing._raw_page, "chrome_tab_id", None) == target_ctid
                 ):
-                    return existing
+                    if self._is_session_alive(existing, check_remote=True):
+                        return existing
+                    with self._state_lock:
+                        self._tabs.pop(existing_tid, None)
+                    if self._ext_bridge.is_connected():
+                        return None
         if os.environ.get("FMU_USE_EXTENSION", "1") == "0":
             return None
         if not self._ext_bridge.is_connected():
@@ -5667,6 +5721,8 @@ class BrowserEngine:
             return None
 
         matched_chrome_tid = int(ext_res["tabId"])
+        if chrome_tab_id is not None and matched_chrome_tid != int(chrome_tab_id):
+            return None
         actual_url = str(ext_res.get("url") or "about:blank")
         actual_title = str(ext_res.get("title") or "")
         chrome_win_id = ext_res.get("windowId")
@@ -6607,7 +6663,7 @@ class BrowserEngine:
         *,
         target_frame: Any = None,
     ) -> None:
-        select_all_key = "Meta+a" if sys.platform == "darwin" else "Control+a"
+        select_all_key = self._backend.browser_paths.select_all_chord()
         self._dispatch_cdp_key(sess, select_all_key)
         self._dispatch_cdp_key(sess, "Backspace")
         self._dispatch_cdp_key(sess, "Delete")
@@ -7340,13 +7396,14 @@ class BrowserEngine:
             if USER_STOPPED_ERROR in msg or is_user_stopped():
                 return USER_STOPPED_ERROR
             if "MV3 extension not connected on ws://" in msg:
+                raw_steps = req.get("steps")
                 record_perf_event(
                     {
                         "surface": "web",
                         "bridge": "mv3",
                         "agent": str(req.get("agent") or "default"),
                         "target": sanitize_url_target(req.get("url")),
-                        "step_count": len(req.get("steps") or []),
+                        "step_count": len(raw_steps) if isinstance(raw_steps, list) else 0,
                         "error_count": 1,
                         "errors": [sanitize_error(msg)],
                         "timings_ms": {"total": round((time.perf_counter() - t0) * 1000.0, 2)},
@@ -7374,13 +7431,14 @@ class BrowserEngine:
                 if not self._is_browser_alive():
                     self._evict_dead_browser()
                 return self._execute_batch_inner(req)
+            raw_steps = req.get("steps")
             record_perf_event(
                 {
                     "surface": "web",
                     "bridge": str(req.get("mode") or "chrome"),
                     "agent": str(req.get("agent") or "default"),
                     "target": sanitize_url_target(req.get("url")),
-                    "step_count": len(req.get("steps") or []),
+                    "step_count": len(raw_steps) if isinstance(raw_steps, list) else 0,
                     "error_count": 1,
                     "errors": [sanitize_error(msg)],
                     "timings_ms": {"total": round((time.perf_counter() - t0) * 1000.0, 2)},
@@ -7498,10 +7556,17 @@ class BrowserEngine:
         chrome_tab_id = int(req["chromeTabId"]) if req.get("chromeTabId") is not None else None
         reuse_existing = bool(req.get("reuseExisting"))
         url = req.get("url")
-        steps = [
-            normalize_step_dict(s) if isinstance(s, dict) else s
-            for s in (req.get("steps") or [])
-        ]
+        raw_steps = req.get("steps")
+        if raw_steps is None:
+            steps: list[dict[str, Any]] = []
+        elif not isinstance(raw_steps, list):
+            return "Error: 'steps' must be a JSON array of step objects"
+        else:
+            steps = []
+            for idx, s in enumerate(raw_steps):
+                if not isinstance(s, dict):
+                    return f"Error: step {idx + 1} must be a JSON object"
+                steps.append(normalize_step_dict(s))
 
         if any((s.get("op") or s.get("action")) == "close" for s in steps) and len(steps) == 1:
             return self._close_tab_inner(tab_id)
@@ -7782,7 +7847,7 @@ class BrowserEngine:
             except Exception:
                 has_canvas = False
             if has_canvas:
-                self._sync_canvas_ocr(sess)
+                self._sync_canvas_ocr(sess, explicit_ocr=(req.get("ocr") is True))
             ocr_ms += (time.perf_counter() - t_ocr0) * 1000.0
 
         meta_lines: list[str] = []
@@ -8151,7 +8216,7 @@ class BrowserEngine:
             and (has_mutating_steps or not sess._ocr_populated or req.get("ocr") is True)
         ):
             t_ocr1 = time.perf_counter()
-            new_ocr = self._sync_canvas_ocr(sess, res.get("canvases"))
+            new_ocr = self._sync_canvas_ocr(sess, res.get("canvases"), explicit_ocr=(req.get("ocr") is True))
             try:
                 refreshed = sess._raw_page.evaluate(
                     "opts => window.__fmu.refreshAfterOcr(opts)",

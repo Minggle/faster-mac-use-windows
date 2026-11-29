@@ -18,7 +18,6 @@ from pathlib import Path
 import queue
 import re
 import threading
-import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,7 +35,20 @@ _NON_NETWORK_SCHEMES = {
     "vbscript",
 }
 _SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
-_PATH_TOKEN_RE = re.compile(r"/(?:Users|private|var|tmp)/[^\s\"';)]+")
+_QUOTED_PATH_RE = re.compile(
+    r'"(?:[A-Za-z]:[\\/]|\\\\[^\\\s"\';)]+[\\/]|/(?:Users|private|var|tmp|home)/)[^"\r\n]*"'
+    r"|'(?:[A-Za-z]:[\\/]|\\\\[^\\\s\"';)]+[\\/]|/(?:Users|private|var|tmp|home)/)[^'\r\n]*'"
+)
+_PATH_SEGMENT_WORD = r"(?:[^\s\"';():\\/]|:(?=[^\s\"';()\\/])|\([^\r\n\"';()\\/]*\))+"
+_PATH_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s\"';)]+[\\/]|/(?:Users|private|var|tmp|home)/)"
+    + _PATH_SEGMENT_WORD
+    + r"(?:(?: +"
+    + _PATH_SEGMENT_WORD
+    + r")*[\\/]+"
+    + _PATH_SEGMENT_WORD
+    + r")*[\\/]?"
+)
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)\b(cvv|cvc|password|passcode|pin|secret|token|otp)\b(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
 )
@@ -178,6 +190,7 @@ def _is_luhn_payment_card(raw: str) -> bool:
 def sanitize_error(err: Any) -> str:
     """Strip local filesystem paths, payment cards, and secrets so logs never leak sensitive values."""
     msg = str(err or "").replace("\n", " ").strip()
+    msg = _QUOTED_PATH_RE.sub(lambda m: f"{m.group(0)[0]}<path>{m.group(0)[-1]}", msg)
     msg = _PATH_TOKEN_RE.sub("<path>", msg)
     msg = _BEARER_TOKEN_RE.sub(r"\1<redacted-secret>", msg)
     msg = _SECRET_TOKEN_RE.sub("<redacted-secret>", msg)

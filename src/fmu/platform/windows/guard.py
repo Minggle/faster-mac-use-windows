@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Windows IntrusionProbe using lazy user32/kernel32 Win32 APIs."""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+class WindowsIntrusionProbe:
+    """Win32 cursor, 32-bit wrap-safe input idle time, and foreground window probe."""
+
+    def cursor_position(self) -> tuple[float, float] | None:
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        pt = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        return (float(pt.x), float(pt.y))
+
+    def seconds_since_last_physical_input(self) -> float | None:
+        import ctypes.wintypes as wt
+
+        class _LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        tick = int(kernel32.GetTickCount())
+        idle_ms = (tick - int(lii.dwTime)) & 0xFFFFFFFF
+        return idle_ms / 1000.0
+
+    def frontmost_app_identity(self) -> str | None:
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+        hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            return None
+
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return f"hwnd:{hwnd}"
+
+        exe_name = ""
+        hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if hproc:
+            try:
+                buf_len = wt.DWORD(512)
+                buf = ctypes.create_unicode_buffer(buf_len.value)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(buf_len)):
+                    exe_name = Path(buf.value).name.lower()
+            finally:
+                kernel32.CloseHandle(hproc)
+        return f"{pid.value}:{exe_name}" if exe_name else f"pid:{pid.value}:hwnd:{hwnd}"
