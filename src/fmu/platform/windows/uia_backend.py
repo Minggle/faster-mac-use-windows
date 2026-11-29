@@ -179,7 +179,8 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _BS_TYPEMASK = 0x0000000F
 _BS_OWNERDRAW = 0x0000000B
-_BM_CLICK = 0x00F5
+_BM_GETCHECK = 0x00F0
+_BM_SETCHECK = 0x00F1
 _WM_SETTEXT = 0x000C
 _WM_GETTEXT = 0x000D
 _WM_GETTEXTLENGTH = 0x000E
@@ -1158,11 +1159,29 @@ class Win32Helper:
         if cls_name.lower() != "button":
             return False
         style = self.get_window_style(child_hwnd)
-        if (style & _BS_TYPEMASK) == _BS_OWNERDRAW:
+        button_type = style & _BS_TYPEMASK
+        if button_type == _BS_OWNERDRAW:
             raise UnsupportedBackgroundControlError(
-                f"Owner-drawn Win32 Button (BS_OWNERDRAW, hwnd={child_hwnd}) does not support safe background BM_CLICK."
+                f"Owner-drawn Win32 Button (BS_OWNERDRAW, hwnd={child_hwnd}) does not support background control."
             )
-        self.send_message_timeout(child_hwnd, _BM_CLICK, 0, 0)
+        # BM_CLICK and the classic UIA Invoke provider synthesize button input,
+        # which can activate the parent window. Notify the owner directly instead.
+        # Only emulate state transitions whose standard Button semantics are known.
+        if button_type not in (0, 1, 2, 3, 5, 6):
+            raise UnsupportedBackgroundControlError(
+                f"Win32 Button style {button_type} has no verified background command path."
+            )
+        if button_type in (3, 6):  # BS_AUTOCHECKBOX / BS_AUTO3STATE
+            current = self.send_message_timeout(child_hwnd, _BM_GETCHECK)
+            next_state = (current + 1) % (3 if button_type == 6 else 2)
+            self.send_message_timeout(child_hwnd, _BM_SETCHECK, next_state)
+        apis = self._load()
+        user32, wintypes = apis["user32"], apis["wintypes"]
+        parent = int(user32.GetParent(wintypes.HWND(child_hwnd)) or 0)
+        if not parent:
+            return False
+        ctrl_id = int(user32.GetDlgCtrlID(wintypes.HWND(child_hwnd))) & 0xFFFF
+        self.send_message_timeout(parent, _WM_COMMAND, ctrl_id, child_hwnd)  # BN_CLICKED = 0
         return True
 
     def win32_control_set_text(self, child_hwnd: int, top_hwnd: int, value: str) -> bool:
@@ -1976,6 +1995,17 @@ class UiaBackend:
                     child_hwnd = 0
 
             if op == "click":
+                if self.win32.win32_control_click(child_hwnd, top_hwnd):
+                    return
+                if rec is not None and rec.role == "row":
+                    # A standard ListBox item has no HWND of its own. Its UIA
+                    # SelectionItem provider can require focus; use the owning
+                    # ListBox's selection message and notification in that case.
+                    parent_el = uia.ControlViewWalker.GetParentElement(el)
+                    if parent_el is not None:
+                        parent_hwnd = int(parent_el.CurrentNativeWindowHandle or 0)
+                        if self.win32.win32_control_select(parent_hwnd, top_hwnd, rec.label):
+                            return
                 for pat_id, iface_name, method in (
                     (uia_mod.UIA_InvokePatternId, "IUIAutomationInvokePattern", "Invoke"),
                     (uia_mod.UIA_TogglePatternId, "IUIAutomationTogglePattern", "Toggle"),
@@ -2025,6 +2055,8 @@ class UiaBackend:
             if op == "set":
                 val_str = "" if value is None else str(value)
                 want_clean = clean_text(val_str)
+                if self.win32.win32_control_set_text(child_hwnd, top_hwnd, val_str):
+                    return
 
                 def _readback_matches() -> bool:
                     if child_hwnd and clean_text(self.win32.get_control_text(child_hwnd)) == want_clean:

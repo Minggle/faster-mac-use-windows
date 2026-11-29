@@ -1001,6 +1001,22 @@ class TestE3HeadlessBrowserTier2(unittest.TestCase):
             self.assertNotIn("! errors:", nav_out)
             self.assertIn("CONFIRMED:ORD-991", nav_out)
 
+            # A form navigation can invalidate the context after the click was
+            # dispatched. The remaining read must survive and return the full
+            # receipt, including fields beyond the compact snapshot's text cap.
+            form = rt.cua.createBrowserTab("headless", srv.url("/forms"))
+            receipt = (
+                form.fill("Full Name", "Navigation receipt")
+                .fill("Notes", "x" * 200)
+                .select("Role", "admin")
+                .click("Submit Form")
+                .waitFor("Form Submitted")
+                .text("#form-result")
+                .diff()
+            )
+            self.assertNotIn("! errors:", receipt)
+            self.assertIn('"role": "admin"', receipt)
+
 
 # ============================================================================
 # E4: MV3 Extension Bridge (Real Chromium via RealExtensionBrowser)

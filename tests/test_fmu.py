@@ -311,7 +311,9 @@ class TestFasterMacUse(unittest.TestCase):
         """
         out = self.rt.execute({"code": hybrid_code})
         self.assertIn("ENT-1000-OK", out)
-        self.assertIn('val="‎8"', out)
+        # Calculator versions differ in whether AX prefixes numbers with LRM.
+        # Assert the exact numeric value independently of that display marker.
+        self.assertIn('val="8"', out.replace("\u200e", ""))
 
         # Verify CLI backward-compatible flags (--reset, stdin JSON, --mcp)
         fmu_bin = str(ROOT / "bin" / "fmu")

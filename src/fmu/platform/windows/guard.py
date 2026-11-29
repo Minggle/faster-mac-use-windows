@@ -45,10 +45,21 @@ class WindowsIntrusionProbe:
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
 
-        hwnd = int(user32.GetForegroundWindow())
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wt.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wt.DWORD
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        hwnd = int(user32.GetForegroundWindow() or 0)
         if not hwnd:
             time.sleep(0.005)
-            hwnd = int(user32.GetForegroundWindow())
+            hwnd = int(user32.GetForegroundWindow() or 0)
         if not hwnd:
             return None
 

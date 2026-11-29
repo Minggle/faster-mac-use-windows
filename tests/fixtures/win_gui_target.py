@@ -222,13 +222,16 @@ class TargetGuiApp:
         BS_AUTOCHECKBOX = 0x00000003
         ES_AUTOHSCROLL = 0x0080
         LBS_NOTIFY = 0x0001
-        DEFAULT_GUI_FONT = 17
         COLOR_BTNFACE_BRUSH = ctypes.cast(ctypes.c_void_p(16), wintypes.HBRUSH)
 
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         self._hinst = kernel32.GetModuleHandleW(None)
-        self._gui_font = gdi32.GetStockObject(DEFAULT_GUI_FONT)
+        # Use a readable TrueType font rather than the legacy bitmap stock font:
+        # Windows OCR cannot reliably read its thin glyphs on Server runners.
+        self._gui_font = gdi32.CreateFontW(
+            -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"
+        )
         self._canvas_font = gdi32.CreateFontW(
             -15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"
         )
@@ -688,11 +691,12 @@ class TargetGuiApp:
                 sys.stdout.flush()
             except Exception:
                 pass
-            if self._canvas_font:
-                try:
-                    self._gdi32.DeleteObject(self._canvas_font)
-                except Exception:
-                    pass
+            for font in (self._canvas_font, self._gui_font):
+                if font:
+                    try:
+                        self._gdi32.DeleteObject(font)
+                    except Exception:
+                        pass
 
 
 def main() -> None:

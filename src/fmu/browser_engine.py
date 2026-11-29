@@ -4613,23 +4613,22 @@ class BrowserTabSession:
             return
         if self._runtime_ensured and not force:
             return
-        try:
-            self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
-            self._runtime_ensured = True
-        except Exception as exc:
-            if not _is_navigation_error(exc):
-                raise
-            if not self.is_extension:
-                try:
+        # A redirect chain may destroy several execution contexts. Retrying only
+        # once races the second redirect; never replay page actions here.
+        for attempt in range(5):
+            try:
+                self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
+                self._runtime_ensured = True
+                return
+            except Exception as exc:
+                if not _is_navigation_error(exc) or attempt == 4:
+                    raise
+                if not self.is_extension:
                     self._raw_page.wait_for_load_state("domcontentloaded", timeout=10000)
-                except _BROWSER_OPS_ERRORS:
-                    pass
-                self._focus_emulated = False
-                self.enable_background_focus_emulation()
-            else:
-                time.sleep(0.1)
-            self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
-            self._runtime_ensured = True
+                    self._focus_emulated = False
+                    self.enable_background_focus_emulation()
+                else:
+                    time.sleep(0.1)
 
 
 class BrowserEngine:
@@ -6895,7 +6894,11 @@ class BrowserEngine:
                         for stp in cur_steps[nav_trigger_idx + 1 :]
                         if str(stp.get("op") or stp.get("action") or "").lower() in post_nav_safe_ops
                     ]
-                else:
+                elif not all(
+                    str(stp.get("op") or stp.get("action") or "").lower()
+                    in {"waitfor", "wait_for", "waituntil", "text", "readtext", "readmain", "snapshot", "diff"}
+                    for stp in cur_steps
+                ):
                     step_offset += len(cur_steps)
                     cur_steps = []
                 had_pre_steps = True
