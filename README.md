@@ -2,6 +2,8 @@
 
 [中文说明 (README_ZH.md)](README_ZH.md)
 
+> **Windows port preview:** this contribution branch adds a native Windows backend alongside macOS. Install from this checkout using the instructions below; the PyPI commands in the upstream quickstart do not install this branch. Windows acceptance is still in progress; see the [validation report](docs/windows-validation.md).
+
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
 `fmu` lets AI agents drive your logged-in Chrome tabs and native macOS apps in the background — now bundled with the **[`browser-routing` skill](.agents/skills/browser-routing/SKILL.md)** and a **one-command Antigravity plugin**. Your mouse stays where you left it (`0.0 px` drift), your active window keeps focus, Chrome 144 shows zero remote-debugging popups, and each step returns a few hundred tokens of `+`/`~`/`-` `@uid` text diffs instead of a screenshot.
@@ -122,6 +124,34 @@ fmu replay ~/.fmu/logs/perf-2026-11-26.jsonl   # perf logs render as a latency t
 - **Stateful Python/JS REPL, WebMCP macros & context compaction ([`cua_runtime.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cua_runtime.py))**: Exposes a single `cua` MCP tool (`268`-token schema) supporting stateful REPL scripts (`cua.createBrowserTab`, `cua.getTab`, `cua.getApp`), declarative `steps` batches, reusable per-domain Virtual WebMCP macros (`~/.fmu/macros/`), concurrent swarms (`{"parallel": [...]}`), and 18-token tombstones that mask superseded snapshots so long runs stay linear in tokens.
 
 ## Install and CLI usage
+
+### Windows development build (PowerShell)
+
+Use an interactive Windows desktop with Python 3.11 and [uv](https://docs.astral.sh/uv/). From this checkout on `feat/windows-support`:
+
+```powershell
+uv venv --python 3.11
+uv pip install -e .
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\fmu.exe --version
+'{"code":"let tab = await cua.createBrowserTab(\"headless\", \"https://example.com\"); return await tab.snapshot();"}' | .\.venv\Scripts\fmu.exe
+```
+
+Windows dependencies (`comtypes`, Pillow and WinRT OCR packages) install automatically through platform markers. No Swift or MSVC compilation is required. For native inspection, open the target application and pass its window title or executable name, for example `' {"surface":"app","app":"notepad"} ' | .\.venv\Scripts\fmu.exe` after opening Notepad.
+
+For an MCP client, set `command` to the **absolute path** of this checkout's `.venv\Scripts\fmu.exe` and `args` to `["mcp"]`. Antigravity users can run `.\.venv\Scripts\fmu.exe setup --antigravity --use-installed-bin`, then replace the generated `command: "fmu"` with that absolute executable path so Antigravity uses the development build even when the virtual environment is not activated.
+
+To reuse a logged-in Chrome or Edge session, enable Developer mode at `chrome://extensions` or `edge://extensions` and load this checkout's `extension/` directory as an unpacked extension. Start the runtime and check the bridge:
+
+```powershell
+'{"code":"return await cua.getBridgeStatus();"}' | .\.venv\Scripts\fmu.exe
+```
+
+The bridge should report `connected=true`. Use `mode="extension"` (or `cua.createBrowserTab("extension", url)`) for this channel. Allow access to file URLs in the extension's settings when uploading local files. Headless mode requires no extension.
+
+Native Windows actions use UI Automation patterns and explicitly supported background Win32 control messages. Unsupported custom controls raise `UnsupportedBackgroundControlError`; the backend does not fall back to global keyboard/mouse injection. Screenshots require non-minimized windows; protected content and some GPU-rendered applications may not support `PrintWindow`. Elevated applications are subject to UIPI, OCR requires an installed Windows OCR language pack, and macOS Live View/Continuity features are unavailable. Multi-monitor DPI and elevated-window behavior still require manual hardware validation. See the [design and boundaries](docs/windows-port-design.md) and [current test evidence](docs/windows-validation.md).
+
+### macOS installation
 
 Install `fmu` permanently with `uv`, `pip`, or Homebrew (first macOS run compiles the universal2 `fmu-ax` helper automatically):
 

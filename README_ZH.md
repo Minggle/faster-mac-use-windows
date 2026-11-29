@@ -2,6 +2,40 @@
 
 [English README](README.md)
 
+> **Windows 移植预览版：** 当前贡献分支在 macOS 后端之外新增了 Windows 原生后端。请按下方说明从本地仓库安装；上游快速安装中的 PyPI 命令不会安装本分支。Windows 验收尚未完成，详见[验证记录](docs/windows-validation.md)。
+
+## Windows 安装与使用（PowerShell）
+
+需要交互式 Windows 桌面、Python 3.11 和 [uv](https://docs.astral.sh/uv/)。在本仓库的 `feat/windows-support` 分支目录执行：
+
+```powershell
+uv venv --python 3.11
+uv pip install -e .
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\fmu.exe --version
+'{"code":"let tab = await cua.createBrowserTab(\"headless\", \"https://example.com\"); return await tab.snapshot();"}' | .\.venv\Scripts\fmu.exe
+```
+
+安装器会自动安装 Windows 专用的 `comtypes`、Pillow 和 WinRT OCR 依赖，无需 Swift 或 MSVC。打开记事本后可用下面的命令读取原生控件树：
+
+```powershell
+'{"surface":"app","app":"notepad"}' | .\.venv\Scripts\fmu.exe
+```
+
+MCP 客户端的 `command` 应设为本仓库 `.venv\Scripts\fmu.exe` 的**绝对路径**，`args` 为 `["mcp"]。Antigravity 用户可先执行 `.\.venv\Scripts\fmu.exe setup --antigravity --use-installed-bin`，再把生成配置中的 `command: "fmu"` 替换成该绝对路径，确保客户端启动的是开发版本。
+
+使用已登录的 Chrome / Edge 时，在 `chrome://extensions` / `edge://extensions` 开启开发者模式，加载本仓库的 `extension/` 目录。运行下面命令启动桥接并确认 `connected=true`：
+
+```powershell
+'{"code":"return await cua.getBridgeStatus();"}' | .\.venv\Scripts\fmu.exe
+```
+
+该通道使用 `mode="extension"` 或 `cua.createBrowserTab("extension", url)`。上传本地文件时，需要在扩展设置中允许访问文件网址；无头模式不需要扩展。
+
+Windows 原生控制优先使用 UIA Pattern 和明确支持的后台 Win32 消息；不支持的控件返回 `UnsupportedBackgroundControlError`。截图要求窗口未最小化，受保护内容及部分 GPU 应用可能不支持 `PrintWindow`。高权限窗口受 UIPI 隔离；OCR 需要 Windows OCR 语言包；macOS Live View、Continuity 不适用于 Windows。多显示器、高 DPI、提权窗口等仍需人工真机验证，见[设计文档](docs/windows-port-design.md)与[验证记录](docs/windows-validation.md)。
+
+Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)
+
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use)
 
 `faster-mac-use` (`fmu`) 是一个面向 macOS 的后台多光标浏览器与原生应用控制引擎，现已直接捆绑 **[`browser-routing` 路由技能](.agents/skills/browser-routing/SKILL.md)** 和 **Antigravity 一键原生插件**。Agent 在 Chrome 后台 `"Agent"` 标签组和原生 Mac 软件里并行操作时，你的物理鼠标纹丝不动（`0.0 px` 偏移）、当前窗口不丢焦点、Chrome 144 无远程调试弹窗，每步返回几百 token 的 `+/~/-` `@uid` 增量 diff，而不是整张截图或几十万 token 的完整 DOM 树。

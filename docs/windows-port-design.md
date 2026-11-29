@@ -1,6 +1,6 @@
 # `faster-mac-use` 跨平台抽象与原生 Windows 移植设计文档
 
-> **状态**：Milestone 1 设计基线（基于 `main` 提交 `c11126ee517262b1a3a3f09a038eabf6192d9fbd` 全量源码审计）  
+> **状态**：M1–M3 实现已落地，M4 修复与验收进行中；本文件保留设计基线，实际测试证据见 [windows-validation.md](windows-validation.md)。设计基于 `main` 提交 `c11126ee517262b1a3a3f09a038eabf6192d9fbd` 的源码审计。
 > **目标仓库**：`Minggle/faster-mac-use-windows`（分支 `feat/windows-support`，兼容上游 `lifan-builds/faster-mac-use` PR 贡献）  
 > **许可证与署名**：`AGPL-3.0-only`（含 Section 7 `ATTRIBUTION.md` 要求）
 
