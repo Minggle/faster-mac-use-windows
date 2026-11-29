@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-> **Windows 移植预览版：** 当前贡献分支在 macOS 后端之外新增了 Windows 原生后端。请按下方说明从本地仓库安装；上游快速安装中的 PyPI 命令不会安装本分支。Windows 验收尚未完成，详见[验证记录](docs/windows-validation.md)。
+> **Windows 移植预览版：** 当前贡献分支在 macOS 后端之外新增了 Windows 原生后端。请按下方说明从本地仓库安装；上游快速安装中的 PyPI 命令不会安装本分支。自动验收已通过：Windows CI 117 项、本地跨平台与对抗测试 99 项、macOS 回归 74 项。测试证据与待真机人工验证项见[验证记录](docs/windows-validation.md)。
 
 ## Windows 安装与使用（PowerShell）
 

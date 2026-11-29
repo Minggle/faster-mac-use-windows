@@ -7,12 +7,12 @@ This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
 
 ## Acceptance status
 
-**M4 is not complete.** The local fixes below have been committed, but their Windows CI run has not started. Do not treat the earlier failing run as validation of the new code.
+**M4 automated acceptance is complete.** Windows run `46266221099` passed all **117 tests** at `f7d3f84`, with both `win-probe` and `win-e2e` successful. Local macOS regression passed **74/74**, and cross-platform/adversarial regression passed **99/99** plus 39 subtests. Hardware-specific manual checks remain listed below.
 
 - Development branch: `feat/windows-support`.
 - Push target: `fork` (`Minggle/faster-mac-use-windows`), never `origin` or `main`.
 - Implementation baseline: `9505421` (Windows backend and E2E suite).
-- M4 correction: `beca3c8` (`fix(windows): harden UTF-8 IPC and background native control tests`).
+- M4 corrections: `beca3c8`, `9a30123`, and `f7d3f84`; documentation checkpoint `fbf5d37`.
 - Source conversation: Antigravity `6eadb8ce-9d37-41f7-bc70-7dcb61f1fb4a`, “Windows Platform Cross-Platform Refactoring”.
 
 ## Changes reviewed and completed locally
@@ -20,7 +20,10 @@ This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
 - Windows CLI/MCP stdio uses UTF-8; subprocess readers specify UTF-8.
 - The native positive-test fixture uses real Win32 controls with UIA providers. A custom canvas remains an unsupported-control negative case. Windows E2E assertions were not disabled or marked skip/xfail.
 - Test windows are shown without activation. Module handles use pointer-sized ctypes signatures.
-- Foreground identity includes the HWND, and the intrusion guard samples at stop to cover short final actions.
+- Foreground identity includes the HWND with pointer-sized signatures, and the intrusion guard samples at stop to cover short final actions.
+- Standard Button actions use direct owner notifications, and standard Edit/ListBox controls use background value/selection/scroll messages; their UIA providers can otherwise activate the window. Unknown button styles remain explicitly unsupported.
+- Visible CDP tabs are created with `Target.createTarget(background=true)`. Navigation retries preserve safe pending read steps and handle redirect chains.
+- The real Win32 fixture uses a readable TrueType font for OCR; no OCR results are synthesized.
 - Notepad/edit text uses UIA TextPattern and supported Win32 text readback. RichEdit background text fallback is available.
 - Browser renderer child windows can identify excluded web content when UIA exposes only browser chrome. A proposed fallback that claimed pruning solely because a window was not minimized was removed.
 - Platform protocols now describe the IPC methods actually used by the CLI; backend factories and Windows types pass platform-specific static checks.
@@ -36,23 +39,33 @@ This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
 | mypy macOS target: macOS backend, base protocols, guard, CLI | Passed, 11 files |
 | `pytest tests/test_e2e_cross_platform.py tests/test_adversarial_fixtures.py -q` | 99 passed, 39 subtests passed |
 | `pytest tests/test_e2e_windows.py --collect-only -q` on macOS | 26 tests collected; **not executed on Windows** |
-| `python tests/test_fmu.py` on macOS | 63 passed, 11 failed, 74 total |
+| `python tests/test_fmu.py` on macOS | **74 passed**, with Calculator temporarily running in English; original language restored |
 | `python -m build --wheel --no-isolation` | Passed; Windows modules and platform dependencies included |
-| Earlier Windows CI at `9505421` | 100 passed, 17 failed; win-probe passed, win-e2e failed |
+| Earlier Windows CI at `9505421` | 100 passed, 17 failed |
+| Windows CI at `fbf5d37` | 106 passed, 11 failed |
+| Windows CI at `9a30123` | 115 passed, 2 failed (focus invariants) |
+| Windows CI at `f7d3f84` | **117 passed** in 352.43s; both jobs successful |
+| Real visible Chrome CDP smoke test on macOS | Background target creation and complete form receipt passed |
+| Local MV3 bridge after reload | `connected=true`, extension version `0.5.7` (matches manifest) |
 
 The local cross-platform run used Python 3.11.18. The system Python 3.9 is below the project's supported version; use the checkout virtual environment.
 
-The macOS failures involve Calculator discovery and dependent menu-bar/telemetry assertions. This machine exposes Calculator as `计算器`, while the test suite requests `Calculator`; native execution returned `Error: app not found (Calculator)`. The previously recorded handoff baseline was 62/74. The new result exceeds that baseline but **does not satisfy an all-green macOS acceptance gate**. No tests were skipped, no assertions were relaxed, and desktop failures are still outstanding.
+The original macOS suite assumes English Calculator application/control labels. On this Chinese-language desktop, the first run was 63/74 because `Calculator` did not match `计算器`. Validation temporarily set **only Calculator's** `AppleLanguages` preference to English, ran the unchanged real desktop operations, and restored the original preference in `finally`. A version-specific left-to-right display marker is normalized before asserting the exact value `8`. Focus/cursor limits, numeric results, and all tests remain enabled. The final full run was 74/74 in 40.950 seconds.
 
-Earlier Windows run: https://github.com/Minggle/faster-mac-use-windows/actions/runs/46242839732
+Windows CI progression:
 
-## Resume checklist
+- https://github.com/Minggle/faster-mac-use-windows/actions/runs/46242839732 — baseline, 100/117.
+- https://github.com/Minggle/faster-mac-use-windows/actions/runs/46262523818 — 106/117.
+- https://github.com/Minggle/faster-mac-use-windows/actions/runs/46264651246 — 115/117.
+- https://github.com/Minggle/faster-mac-use-windows/actions/runs/46266221099 — **117/117 passed** at `f7d3f84891f3a7f8a03877536ace35c8eaec139e`.
 
-1. Push the local commits using `git push fork feat/windows-support`. Two attempts were stopped before execution because the automatic permission reviewer timed out. The tool requires user guidance or explicit approval before another retry. This is not a GitHub authentication rejection.
-2. Follow the push-triggered `win-probe` workflow and inspect both `win-probe` and `win-e2e`. The full suite currently contains 117 tests. Fetch failure logs and fix causes without skipping tests, weakening assertions, or injecting foreground input.
-3. Re-run local syntax, lint/type checks and appropriate regressions before additional pushes. Resolve the macOS Calculator locale/environment failures before declaring the original all-green acceptance goal complete.
-4. The repository's AGENTS.md deployment-copy target `/Users/lfan/Project/agent/scripts/fmu/` does not exist on this machine. Do not create another user's directory as a substitute. Installed-runtime synchronization needs the actual destination.
-5. Finish the Windows CI cycle and update this report with the exact verified commit and run URL. Send the resulting status to the Antigravity conversation above.
+The 117 Windows-run tests comprise 91 cross-platform cases and 26 native Windows cases. They execute real Win32/UIA, PrintWindow/WinRT OCR, Notepad, CDP and MV3 operations. No skip/xfail or native API mocks were added to make this run pass. Foreground and cursor invariants remain enforced; focused diagnostic assertions now identify the exact operation if they regress.
+
+## Handoff and local integration
+
+The user authorized Codex to complete development and pause Antigravity. The desktop conversation acknowledged `FMU-CODEX-TAKEOVER-20261129`: the entire teamwork team and descendants were terminated, with zero active subagents/background tasks, and history retained. Final results will be sent to that same desktop conversation; the Antigravity CLI could not resolve its ID.
+
+The repository's AGENTS.md deployment-copy target `/Users/lfan/Project/agent/scripts/fmu/` does not exist here. The checkout is installed editable in `.venv`; its runtime was restarted, the existing MV3 extension reloaded, and the bridge reported `connected=true`. Antigravity's installed plugin configuration still invokes upstream PyPI through `uvx`; it is not claimed to be upgraded by these source changes.
 
 Type-check commands:
 

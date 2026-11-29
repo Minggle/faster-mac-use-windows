@@ -1,12 +1,21 @@
 # `faster-mac-use` 跨平台抽象与原生 Windows 移植设计文档
 
-> **状态**：M1–M3 实现已落地，M4 修复与验收进行中；本文件保留设计基线，实际测试证据见 [windows-validation.md](windows-validation.md)。设计基于 `main` 提交 `c11126ee517262b1a3a3f09a038eabf6192d9fbd` 的源码审计。
+> **状态**：M1–M4 实现与自动验收已完成（Windows CI 117/117、本地 macOS 74/74）；本文件保留设计基线，实际测试证据见 [windows-validation.md](windows-validation.md)。设计基于 `main` 提交 `c11126ee517262b1a3a3f09a038eabf6192d9fbd` 的源码审计。
 > **目标仓库**：`Minggle/faster-mac-use-windows`（分支 `feat/windows-support`，兼容上游 `lifan-builds/faster-mac-use` PR 贡献）  
 > **许可证与署名**：`AGPL-3.0-only`（含 Section 7 `ATTRIBUTION.md` 要求）
 
 ---
 
 ## 1. 设计目标、核心原则与兼容性契约
+
+### 2026-11-29 实测后的实现修订
+
+本文件下方的 M1 技术映射表保留原设计背景，以下修订以真实 Windows 测试结果为准：
+
+- 经典 Win32 Button 的 UIA `Invoke` / `BM_CLICK` 会触发窗口激活，因此实际实现对已知标准按钮优先发送 `WM_COMMAND/BN_CLICKED`，自动复选框同步 `BM_GETCHECK/BM_SETCHECK`。Owner-drawn 和未验证按钮样式显式拒绝。
+- 标准 Edit / RichEdit、ListBox 的设值、选择和滚动使用对应后台消息。其他框架仍通过 UIA Pattern 控制，未支持的操作显式报错，不回退到全局输入。
+- 连接可见 Chrome / Edge 的 CDP 通道使用 `Target.createTarget(background=true)`，避免 Playwright 默认建页激活窗口。
+- UIA 线程、WinRT OCR、后台截图、进程/IPC、停止门控与浏览器双通道已经实现；最终通过数量、提交与 CI 链接以 [验证记录](windows-validation.md) 为准。
 
 ### 1.1 核心设计原则
 
