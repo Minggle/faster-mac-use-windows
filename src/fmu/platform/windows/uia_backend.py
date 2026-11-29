@@ -2260,6 +2260,30 @@ class UiaBackend:
         x: int | None,
         y: int | None,
     ) -> None:
+        # Classic UIA Scroll providers can call SetFocus. Address the known
+        # child control directly with scroll messages instead of invoking them.
+        for node in nodes:
+            if not node.child_hwnd or node.child_hwnd == top_hwnd:
+                continue
+            cls_name = self.win32.get_class_name(node.child_hwnd).lower()
+            if cls_name != "listbox" and cls_name not in _WIN32_EDIT_CLASSES:
+                continue
+            if x is not None and y is not None and not (
+                node.x <= x <= node.x + node.w and node.y <= y <= node.y + node.h
+            ):
+                continue
+            # Edit controls without scrollbars are not a scroll target.
+            style = self.win32.get_window_style(node.child_hwnd)
+            if dy and not (style & 0x00200000):  # WS_VSCROLL
+                continue
+            if dx and not (style & 0x00100000):  # WS_HSCROLL
+                continue
+            for delta, msg in ((dy, _WM_VSCROLL), (dx, _WM_HSCROLL)):
+                if delta:
+                    amount = (3 if delta < 0 else 2) if abs(delta) >= 300 else (1 if delta < 0 else 0)
+                    self.win32.send_message_timeout(node.child_hwnd, msg, amount)
+            return
+
         def _uia_scroll(uia: Any) -> bool:
             _ = uia
             uia_mod = self.com.uia_module

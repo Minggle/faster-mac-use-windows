@@ -580,12 +580,18 @@ class TestWindowsE2EE5NativeUIA(unittest.TestCase):
                 self.assertNotEqual(idx1.splitlines()[0], idx2.splitlines()[0])
 
                 main_app = rt.cua.getApp("FMU E2E Target App", window="FMU E2E Target App")
-                act_out = (
-                    main_app.click("Enable Feature")
-                    .click("Beta")
-                    .scroll(dy=-120)
-                    .diff()
-                )
+                action_outputs = []
+                for action, label in (
+                    (lambda: main_app.click("Enable Feature"), "toggle"),
+                    (lambda: main_app.click("Beta"), "select"),
+                    (lambda: main_app.scroll(dy=-120), "scroll"),
+                ):
+                    action_outputs.append(action().diff())
+                    self.assertEqual(
+                        Win32Inspect.get_foreground_window(), pair.distraction_hwnd,
+                        f"Foreground changed after {label}",
+                    )
+                act_out = "\n".join(action_outputs)
             rep = guard.stop()
 
             self.assertNotIn("! errors:", act_out)
@@ -1471,8 +1477,10 @@ class TestWindowsE2ETier4Workflows(unittest.TestCase):
                             }
                         )
                         np_after = rt.execute({"surface": "app", "app": "Notepad", "diff": False})
+                        self.assertEqual(Win32Inspect.get_foreground_window(), dist_hwnd, "Notepad took focus")
 
                         tab = rt.cua.createBrowserTab("chrome", server.url("/forms"))
+                        self.assertEqual(Win32Inspect.get_foreground_window(), dist_hwnd, "CDP tab creation took focus")
                         cdp_out = (
                             tab.fill("Full Name", "WF02 Edge CDP User")
                             .fill("Notes", "Real CDP background ok")
@@ -1482,6 +1490,7 @@ class TestWindowsE2ETier4Workflows(unittest.TestCase):
                             .text("#form-result")
                             .flush()
                         )
+                        self.assertEqual(Win32Inspect.get_foreground_window(), dist_hwnd, "CDP form actions took focus")
                     rep = guard.stop()
 
                     self.assertNotIn("! errors:", np_out)

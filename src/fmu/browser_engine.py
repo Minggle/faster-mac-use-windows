@@ -5612,7 +5612,18 @@ class BrowserEngine:
             if tab_id:
                 with self._state_lock:
                     self._next_tab_num += 1
-            page = self._context.new_page()
+            if self._is_cdp_chrome:
+                # Playwright new_page activates a visible browser tab. CDP's
+                # background flag creates a target without raising its window.
+                browser_cdp = self._raw_browser.new_browser_cdp_session()
+                try:
+                    with self._context.expect_page(timeout=10000) as page_event:
+                        browser_cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+                    page = page_event.value
+                finally:
+                    browser_cdp.detach()
+            else:
+                page = self._context.new_page()
             cdp = self._context.new_cdp_session(page)
             norm_eff_url = _normalize_nav_url(effective_url) if effective_url and effective_url != "about:blank" else "about:blank"
             pw_sess = BrowserTabSession(
