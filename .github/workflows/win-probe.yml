@@ -12,6 +12,7 @@ permissions:
 jobs:
   win-probe:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -118,18 +119,102 @@ jobs:
           assert paths.find_browser_executable("auto"), "Expected Chrome or Edge via WindowsBrowserPaths"
           print("WindowsBrowserPaths checks OK")
 
-          # Windows M2 honest stubs must raise NotImplementedError for UIA / OCR
-          for label, fn in (
-              ("WindowsDesktopBackend", lambda: backend.desktop.execute({"app": "Notepad"})),
-              ("WindowsOcrBackend", lambda: backend.ocr.recognize_image("missing.png")),
-          ):
+          # Windows M3 real capabilities: WinRT OCR, comtypes UIA, 64-bit ctypes structs, ProcessInspector
+          import os
+          import tempfile
+          import threading
+          from pathlib import Path
+          from PIL import Image
+          from winrt.windows.graphics.imaging import (
+              BitmapAlphaMode,
+              BitmapPixelFormat,
+              SoftwareBitmap,
+          )
+          from winrt.windows.media.ocr import OcrEngine
+          from winrt.windows.storage.streams import Buffer
+
+          assert int(BitmapPixelFormat.BGRA8) == 87
+          assert int(BitmapAlphaMode.PREMULTIPLIED) == 0
+          ocr_langs = [lang.language_tag for lang in OcrEngine.available_recognizer_languages]
+          assert len(ocr_langs) >= 1, "Expected at least one Windows.Media.Ocr recognizer language pack"
+          print(f"WinRT OCR imports OK; languages={ocr_langs}")
+
+          with tempfile.TemporaryDirectory() as tmp_ocr:
+              blank_png = Path(tmp_ocr) / "blank_64x64.png"
+              Image.new("RGB", (64, 64), "white").save(blank_png)
+              assert backend.ocr.recognize_image(str(blank_png)) == [], (
+                  "Expected empty OCR list on blank 64x64 PNG"
+              )
               try:
-                  fn()
-              except NotImplementedError:
+                  backend.ocr.recognize_image(str(Path(tmp_ocr) / "missing_64x64.png"))
+              except FileNotFoundError:
                   pass
               else:
-                  raise AssertionError(f"{label} did not raise NotImplementedError")
-          print("Windows M2 stub NotImplementedError checks OK")
+                  raise AssertionError("WindowsOcrBackend did not raise FileNotFoundError on missing image")
+          print("WindowsOcrBackend blank PNG & missing-file checks OK")
+
+          # Probe comtypes CUIAutomation8 / IUIAutomation2 on a dedicated MTA thread
+          uia_probe_err: list[BaseException] = []
+
+          def _probe_uia_mta() -> None:
+              try:
+                  sys.coinit_flags = 0
+                  ole32_t = ctypes.windll.ole32
+                  ole32_t.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                  ole32_t.CoInitializeEx.restype = ctypes.c_long
+                  hr_t = ole32_t.CoInitializeEx(None, 0)
+                  assert hr_t in (0, 1), f"CoInitializeEx(MTA) failed: 0x{hr_t & 0xFFFFFFFF:08x}"
+                  try:
+                      import comtypes
+                      import comtypes.client
+
+                      uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+                      uia = comtypes.client.CreateObject(
+                          uia_mod.CUIAutomation8._reg_clsid_,
+                          interface=uia_mod.IUIAutomation2,
+                          clsctx=comtypes.CLSCTX_INPROC_SERVER,
+                      )
+                      assert uia is not None
+                      _ = (uia.ConnectionTimeout, uia.TransactionTimeout)
+                  finally:
+                      ole32_t.CoUninitialize()
+              except BaseException as exc:  # pragma: no cover
+                  uia_probe_err.append(exc)
+
+          t_uia = threading.Thread(target=_probe_uia_mta, daemon=True)
+          t_uia.start()
+          t_uia.join(timeout=15.0)
+          assert not t_uia.is_alive(), "Timed out probing CUIAutomation8/IUIAutomation2"
+          if uia_probe_err:
+              raise uia_probe_err[0]
+          print("comtypes CUIAutomation8/IUIAutomation2 MTA probe OK")
+
+          # 64-bit Win32 ctypes struct layout & WindowsProcessInspector checks
+          from fmu.platform.windows.process import (
+              MIB_TCPROW_OWNER_PID,
+              MIB_TCPTABLE_OWNER_PID,
+              PROCESSENTRY32W,
+              WindowsProcessInspector,
+          )
+
+          assert ctypes.sizeof(ctypes.c_size_t) == 8, "Expected 64-bit Windows process"
+          assert ctypes.sizeof(MIB_TCPROW_OWNER_PID) == 24
+          assert MIB_TCPTABLE_OWNER_PID.table.offset == 4
+          assert ctypes.sizeof(PROCESSENTRY32W) == 568, (
+              f"Unexpected 64-bit PROCESSENTRY32W size: {ctypes.sizeof(PROCESSENTRY32W)}"
+          )
+          assert PROCESSENTRY32W.th32DefaultHeapID.offset == 16
+          assert PROCESSENTRY32W.szExeFile.offset == 44
+
+          proc_insp = WindowsProcessInspector()
+          my_proc = proc_insp.proc_info(os.getpid())
+          assert my_proc is not None, "WindowsProcessInspector().proc_info(os.getpid()) returned None"
+          p_pid, p_ppid, p_name, p_start = my_proc
+          assert p_pid == os.getpid() and p_ppid > 0
+          assert "python" in p_name.lower(), f"Unexpected process exe name: {p_name!r}"
+          assert isinstance(p_start, float) and p_start > 1_500_000_000.0
+          assert proc_insp.proc_cwd(os.getpid()) == os.getcwd()
+          print(f"WindowsProcessInspector OK: pid={p_pid} ppid={p_ppid} exe={p_name}")
 
           # Telemetry path redaction for Windows drive letters, UNC paths, and multi-space unquoted paths
           redacted = fmu.telemetry.sanitize_error(
@@ -263,6 +348,170 @@ jobs:
           uia_dll = ctypes.WinDLL("UIAutomationCore.dll")
           assert uia_dll is not None
           print(f"COM MTA (hr={hr}) & UIAutomationCore.dll probe OK")
+
+          # Non-destructive Tkinter win_gui_target.py UIA tree inspection (M4 CI diagnostic)
+          import queue as _queue
+          import re as _re
+          import time as _time
+          from fmu.platform.windows.uia_backend import UiaBackend as _UiaBackend
+
+          tk_proc = subprocess.Popen(
+              [sys.executable, "tests/fixtures/win_gui_target.py", "--title", "FMU Probe Tkinter Target"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          uia_insp = _UiaBackend()
+          try:
+              ready_line = ""
+              startup_lines = []
+              ready_q: _queue.Queue[str | None] = _queue.Queue()
+
+              def _read_tk_stdout() -> None:
+                  assert tk_proc.stdout is not None
+                  try:
+                      for raw_line in tk_proc.stdout:
+                          ready_q.put(raw_line)
+                          if raw_line.strip().startswith("READY "):
+                              return
+                  except Exception:
+                      pass
+                  finally:
+                      ready_q.put(None)
+
+              t_ready = threading.Thread(target=_read_tk_stdout, daemon=True)
+              t_ready.start()
+              deadline = _time.monotonic() + 15.0
+              while _time.monotonic() < deadline:
+                  rem = max(0.01, deadline - _time.monotonic())
+                  try:
+                      line = ready_q.get(timeout=min(0.25, rem))
+                  except _queue.Empty:
+                      if tk_proc.poll() is not None and not t_ready.is_alive():
+                          break
+                      continue
+                  if line is None:
+                      break
+                  stripped = line.strip()
+                  startup_lines.append(stripped)
+                  if stripped.startswith("READY "):
+                      ready_line = stripped
+                      break
+              assert ready_line, (
+                  f"win_gui_target.py did not emit READY within 15s (rc={tk_proc.poll()}, output={startup_lines})"
+              )
+              m_hwnd = _re.search(r"\bhwnd=(\d+)", ready_line)
+              m_pid = _re.search(r"\bpid=(\d+)", ready_line)
+              assert m_hwnd and m_pid, f"Malformed READY line: {ready_line!r}"
+              tk_hwnd = int(m_hwnd.group(1))
+              tk_pid = int(m_pid.group(1))
+              print(f"win_gui_target.py launched: {ready_line}")
+
+              def _inspect_raw_tk_uia(uia):
+                  uia_mod = uia_insp.com.uia_module
+                  root_el = uia.ElementFromHandle(tk_hwnd)
+                  if root_el is None:
+                      return ["<ElementFromHandle returned None>"]
+                  walker = uia.ControlViewWalker
+                  pattern_checks = (
+                      ("Invoke", uia_mod.UIA_InvokePatternId),
+                      ("Value", uia_mod.UIA_ValuePatternId),
+                      ("Toggle", uia_mod.UIA_TogglePatternId),
+                      ("SelectionItem", uia_mod.UIA_SelectionItemPatternId),
+                      ("ExpandCollapse", uia_mod.UIA_ExpandCollapsePatternId),
+                      ("LegacyIAccessible", uia_mod.UIA_LegacyIAccessiblePatternId),
+                  )
+                  out_lines = []
+
+                  def _walk_raw(el, depth):
+                      if len(out_lines) >= 120 or depth > 6:
+                          return
+                      try:
+                          ct = int(el.CurrentControlType or 0)
+                      except Exception:
+                          ct = 0
+                      try:
+                          cls = str(el.CurrentClassName or "")
+                      except Exception:
+                          cls = ""
+                      try:
+                          nm = str(el.CurrentName or "")
+                      except Exception:
+                          nm = ""
+                      try:
+                          aid = str(el.CurrentAutomationId or "")
+                      except Exception:
+                          aid = ""
+                      try:
+                          nh = int(el.CurrentNativeWindowHandle or 0)
+                      except Exception:
+                          nh = 0
+                      pats = []
+                      for pname, pid_val in pattern_checks:
+                          try:
+                              if el.GetCurrentPattern(pid_val) is not None:
+                                  pats.append(pname)
+                          except Exception:
+                              pass
+                      indent = "  " * depth
+                      out_lines.append(
+                          f"{indent}- ct={ct} cls={cls!r} name={nm!r} aid={aid!r} hwnd={nh} pats={pats}"
+                      )
+                      try:
+                          ch = walker.GetFirstChildElement(el)
+                      except Exception:
+                          ch = None
+                      while ch is not None and len(out_lines) < 120:
+                          _walk_raw(ch, depth + 1)
+                          try:
+                              ch = walker.GetNextSiblingElement(ch)
+                          except Exception:
+                              break
+
+                  _walk_raw(root_el, 0)
+                  return out_lines
+
+              raw_tree = uia_insp.com.submit(_inspect_raw_tk_uia, timeout=10.0)
+              print(f"win_gui_target.py raw UIA ControlView tree ({len(raw_tree)} nodes):")
+              for ln in raw_tree:
+                  print("  " + ln)
+
+              fmu_nodes, _ = uia_insp.walk_window(tk_hwnd, "probe:tk", tk_pid)
+              print(f"win_gui_target.py UiaBackend.walk_window ({len(fmu_nodes)} nodes):")
+              for nd in fmu_nodes:
+                  print(
+                      f"  {nd.compact_line} [ct={nd.control_type} cls={nd.class_name!r} hwnd={nd.child_hwnd}]"
+                  )
+          finally:
+              try:
+                  uia_insp.shutdown()
+              except Exception:
+                  pass
+              try:
+                  if tk_proc.poll() is None:
+                      try:
+                          if tk_proc.stdin is not None:
+                              tk_proc.stdin.write('{"cmd": "quit"}\n')
+                              tk_proc.stdin.flush()
+                          tk_proc.wait(timeout=5.0)
+                      except Exception:
+                          tk_proc.terminate()
+                          try:
+                              tk_proc.wait(timeout=3.0)
+                          except Exception:
+                              tk_proc.kill()
+                              try:
+                                  tk_proc.wait(timeout=5.0)
+                              except Exception:
+                                  pass
+              finally:
+                  for _pipe in (tk_proc.stdin, tk_proc.stdout):
+                      if _pipe is not None:
+                          try:
+                              _pipe.close()
+                          except Exception:
+                              pass
           '@ | & .venv\Scripts\python.exe -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -307,3 +556,37 @@ jobs:
               Write-Host "OCR informational check: WinRT OcrEngine probe threw: $($_.Exception.Message)"
             }
           '
+
+  win-e2e:
+    needs: win-probe
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: "**/pyproject.toml"
+
+      - name: Install Python 3.11, editable package, pytest, and Chromium
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv python install 3.11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv venv --clear --python 3.11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install -e . pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --no-sync python -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows E2E and cross-platform suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv run --no-sync pytest tests/test_e2e_cross_platform.py tests/test_e2e_windows.py -v --tb=short
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

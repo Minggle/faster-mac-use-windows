@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, TextIO
 
 from fmu.platform.base import DEFAULT_WINDOWS_RUNTIME_ADDR, RuntimeNotConnectedError
+from fmu.platform.windows.process import WindowsProcessInspector
 
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
@@ -303,76 +304,78 @@ class LoopbackTcpIPC:
 
         self.discovery_file.parent.mkdir(parents=True, exist_ok=True)
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-        if excl_opt is not None:
-            srv.setsockopt(socket.SOL_SOCKET, excl_opt, 1)
-        srv.bind((self.bind_host, self.bind_port))
-        srv.listen(32)
-        actual_port = int(srv.getsockname()[1])
-        token = secrets.token_hex(24)
-
+        inspector = WindowsProcessInspector()
         tmp_disc = self.discovery_file.with_name(f"{self.discovery_file.name}.{os.getpid()}.tmp")
-        tmp_disc.write_text(
-            json.dumps(
-                {
-                    "host": self.bind_host,
-                    "port": actual_port,
-                    "pid": os.getpid(),
-                    "token": token,
-                }
+        try:
+            excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl_opt is not None:
+                srv.setsockopt(socket.SOL_SOCKET, excl_opt, 1)
+            srv.bind((self.bind_host, self.bind_port))
+            srv.listen(32)
+            actual_port = int(srv.getsockname()[1])
+            token = secrets.token_hex(24)
+
+            if on_ready is not None:
+                on_ready()
+
+            tmp_disc.write_text(
+                json.dumps(
+                    {
+                        "host": self.bind_host,
+                        "port": actual_port,
+                        "pid": os.getpid(),
+                        "token": token,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
             )
-            + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp_disc, self.discovery_file)
+            os.replace(tmp_disc, self.discovery_file)
 
-        if on_ready is not None:
-            on_ready()
-
-        def _handle_client(conn: socket.socket) -> None:
-            try:
-                chunks: list[bytes] = []
-                while True:
-                    buf = conn.recv(16384)
-                    if not buf:
-                        break
-                    chunks.append(buf)
-                    if buf.endswith(b"\n"):
-                        break
-                raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-                if not raw:
-                    return
-                req = json.loads(raw)
-                if not isinstance(req, dict):
-                    conn.sendall(b"Error: Invalid request\n")
-                    return
-                provided = str(req.pop("_fmu_token", "") or "")
-                if not hmac.compare_digest(provided, token):
-                    conn.sendall(b"Error: Unauthorized runtime IPC token\n")
-                    return
-                if req.get("shutdown_daemon"):
-                    conn.sendall(b"# fmu daemon stopped\n")
-                    stop_event.set()
+            def _handle_client(conn: socket.socket) -> None:
+                try:
+                    chunks: list[bytes] = []
+                    while True:
+                        buf = conn.recv(16384)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                        if buf.endswith(b"\n"):
+                            break
+                    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                    if not raw:
+                        return
+                    req = json.loads(raw)
+                    if not isinstance(req, dict):
+                        conn.sendall(b"Error: Invalid request\n")
+                        return
+                    provided = str(req.pop("_fmu_token", "") or "")
+                    if not hmac.compare_digest(provided, token):
+                        conn.sendall(b"Error: Unauthorized runtime IPC token\n")
+                        return
+                    if req.get("shutdown_daemon"):
+                        conn.sendall(b"# fmu daemon stopped\n")
+                        stop_event.set()
+                        try:
+                            s_wake = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                            s_wake.settimeout(0.5)
+                            s_wake.connect((self.bind_host, actual_port))
+                            s_wake.close()
+                        except OSError:
+                            pass
+                        return
+                    peer_pid = inspector.resolve_peer_pid(conn)
+                    resp = handler(req, peer_pid)
+                    text = str(resp.get("text") or "")
+                    conn.sendall((text + "\n").encode("utf-8"))
+                except Exception as exc:
                     try:
-                        s_wake = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s_wake.settimeout(0.5)
-                        s_wake.connect((self.bind_host, actual_port))
-                        s_wake.close()
+                        conn.sendall(f"Error: {exc}\n".encode("utf-8"))
                     except OSError:
                         pass
-                    return
-                resp = handler(req, None)
-                text = str(resp.get("text") or "")
-                conn.sendall((text + "\n").encode("utf-8"))
-            except Exception as exc:
-                try:
-                    conn.sendall(f"Error: {exc}\n".encode("utf-8"))
-                except OSError:
-                    pass
-            finally:
-                conn.close()
+                finally:
+                    conn.close()
 
-        try:
             while not stop_event.is_set():
                 try:
                     conn, _ = srv.accept()
@@ -384,6 +387,10 @@ class LoopbackTcpIPC:
                 threading.Thread(target=_handle_client, args=(conn,), daemon=True).start()
         finally:
             srv.close()
+            try:
+                tmp_disc.unlink(missing_ok=True)
+            except OSError:
+                pass
             try:
                 self.discovery_file.unlink(missing_ok=True)
             except OSError:

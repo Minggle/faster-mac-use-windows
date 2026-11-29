@@ -3133,7 +3133,7 @@ IN_PAGE_RUNTIME_JS = r"""
           continue;
         }
 
-        const el = resolveEl(targetRef);
+        let el = resolveEl(targetRef);
         if (!el) {
           const ocrItem = resolveOcrTarget(targetRef);
           if (ocrItem) {
@@ -3171,6 +3171,10 @@ IN_PAGE_RUNTIME_JS = r"""
           }
           if (!s.optional) errors.push(`step ${stepNum} (${op}): target not found (${targetRef})`);
           continue;
+        }
+
+        if (op === "select" && tagOf(el) === "label" && el.control) {
+          el = el.control;
         }
 
         const scrollEl = (window.getComputedStyle(el).display === "contents" && el.firstElementChild) ? el.firstElementChild : el;
@@ -3281,21 +3285,43 @@ IN_PAGE_RUNTIME_JS = r"""
           el.focus({ preventScroll: true });
           setNativeValue(el, stepValue ?? "", Boolean(s.append));
         } else if (op === "select") {
+          if (tagOf(el) !== "select") {
+            if (!s.optional) {
+              errors.push(`step ${stepNum} (${op}): target '${targetRef}' resolved to <${tagOf(el) || "unknown"}>, expected <select>`);
+            }
+            continue;
+          }
           el.focus({ preventScroll: true });
           const desired = String(stepValue ?? "");
           let matched = false;
+          let selectedOptVal = "";
           if (el.options) {
             for (const opt of el.options) {
               if (opt.value === desired || cleanStr(opt.text).toLowerCase() === desired.toLowerCase()) {
-                el.value = opt.value;
+                selectedOptVal = opt.value;
                 matched = true;
                 break;
               }
             }
           }
-          if (!matched) el.value = desired;
+          if (!matched) {
+            if (!s.optional) {
+              errors.push(`step ${stepNum} (${op}): option '${desired}' not found in <select> (${targetRef})`);
+            }
+            continue;
+          }
+          const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+          const selProto = win.HTMLSelectElement && win.HTMLSelectElement.prototype;
+          const selDesc = selProto ? Object.getOwnPropertyDescriptor(selProto, "value") : null;
+          try {
+            if (selDesc && selDesc.set) selDesc.set.call(el, selectedOptVal);
+            else el.value = selectedOptVal;
+          } catch (_) {
+            el.value = selectedOptVal;
+          }
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
+          store.mutationSeq++;
         }
       } catch (err) {
         errors.push(`step ${stepNum} (${op}): ${err.message || err}`);

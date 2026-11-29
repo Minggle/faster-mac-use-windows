@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+import time
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -45,6 +46,9 @@ class WindowsIntrusionProbe:
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
 
         hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            time.sleep(0.005)
+            hwnd = int(user32.GetForegroundWindow())
         if not hwnd:
             return None
 
