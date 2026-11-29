@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -1979,6 +1978,8 @@ class TestE8LifecycleTelemetryReplayTier2(unittest.TestCase):
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     env=env.env,
                     timeout=5.0,
                 )
@@ -2098,7 +2099,6 @@ class TestTier3CrossFeature(unittest.TestCase):
                 self.assertEqual(sd.returncode, 0)
 
     def test_t3_04_e4_e8_mv3_reserved_download_and_sanitized_telemetry(self) -> None:
-        from fmu.platform import get_platform_backend
         from fmu.platform.windows.paths import WindowsBrowserPaths
         from fmu.telemetry import flush_telemetry, load_perf_events
 

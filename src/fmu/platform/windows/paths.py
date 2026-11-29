@@ -40,7 +40,7 @@ def _lookup_app_paths_registry(exe_name: str) -> str | None:
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         try:
             with winreg.OpenKey(root, subkey) as key:
-                val, _ = winreg.QueryValueEx(key, None)
+                val, _ = winreg.QueryValueEx(key, "")
                 if isinstance(val, str) and val.strip():
                     cand = Path(val.strip().strip('"'))
                     if cand.is_file():

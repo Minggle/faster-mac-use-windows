@@ -12,7 +12,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
-import os
 from pathlib import Path
 import re
 import struct
@@ -35,7 +34,6 @@ from e2e_harness import (  # noqa: E402
     E2EEnv,
     E2EFixtureServer,
     RealCdpBrowser,
-    find_real_browser_executable,
     run_cli,
     runtime_session,
     tier_marker,

@@ -67,4 +67,4 @@ class WindowsIntrusionProbe:
                     exe_name = Path(buf.value).name.lower()
             finally:
                 kernel32.CloseHandle(hproc)
-        return f"{pid.value}:{exe_name}" if exe_name else f"pid:{pid.value}:hwnd:{hwnd}"
+        return f"{pid.value}:{exe_name}:hwnd:{hwnd}" if exe_name else f"pid:{pid.value}:hwnd:{hwnd}"

@@ -181,7 +181,12 @@ _BS_TYPEMASK = 0x0000000F
 _BS_OWNERDRAW = 0x0000000B
 _BM_CLICK = 0x00F5
 _WM_SETTEXT = 0x000C
+_WM_GETTEXT = 0x000D
+_WM_GETTEXTLENGTH = 0x000E
 _WM_COMMAND = 0x0111
+_EM_SETSEL = 0x00B1
+_EM_REPLACESEL = 0x00C2
+_ES_PASSWORD = 0x0020
 _WM_VSCROLL = 0x0115
 _WM_HSCROLL = 0x0114
 _WM_MOUSEWHEEL = 0x020A
@@ -365,8 +370,8 @@ def compute_uid_diff(old_nodes: list[NodeRecord], new_nodes: list[NodeRecord]) -
 
 def append_node_boxes(lines: list[str], nodes: list[NodeRecord]) -> list[str]:
     by_uid: dict[str, NodeRecord] = {}
-    for n in nodes:
-        by_uid.setdefault(n.uid, n)
+    for node in nodes:
+        by_uid.setdefault(node.uid, node)
     out: list[str] = []
     for line in lines:
         body = line
@@ -652,6 +657,9 @@ class Win32Helper:
             user32.GetWindowTextLengthW.restype = ctypes.c_int
             user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
             user32.GetWindowTextW.restype = ctypes.c_int
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, LPARAM)
+            user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, LPARAM]
+            user32.EnumChildWindows.restype = wintypes.BOOL
             user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
             user32.GetClassNameW.restype = ctypes.c_int
             user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -730,6 +738,7 @@ class Win32Helper:
                 "DWORD_PTR": DWORD_PTR,
                 "WPARAM": WPARAM,
                 "LPARAM": LPARAM,
+                "WNDENUMPROC": WNDENUMPROC,
             }
             return self._apis
 
@@ -798,6 +807,53 @@ class Win32Helper:
         buf = ctypes.create_unicode_buffer(cap)
         copied = int(user32.GetWindowTextW(hwnd_ptr, buf, cap))
         return buf.value[:copied] if copied > 0 else ""
+
+    def get_control_text(self, hwnd: int) -> str:
+        """Read cross-process child control text reliably via WM_GETTEXTLENGTH/WM_GETTEXT."""
+        if not hwnd:
+            return ""
+        apis = self._load()
+        ctypes = apis["ctypes"]
+        try:
+            length = int(self.send_message_timeout(hwnd, _WM_GETTEXTLENGTH, 0, 0))
+        except OSError:
+            return self.get_window_text(hwnd)
+        if length <= 0:
+            return ""
+        cap = min(max(length + 2, 256), 1048576)
+        buf = ctypes.create_unicode_buffer(cap)
+        addr = ctypes.cast(buf, ctypes.c_void_p).value or 0
+        try:
+            copied = int(self.send_message_timeout(hwnd, _WM_GETTEXT, cap, addr))
+        except OSError:
+            return self.get_window_text(hwnd)
+        return buf.value[:copied] if copied > 0 else ""
+
+    def has_browser_render_child(self, hwnd: int) -> bool:
+        """Detect browser renderer child HWNDs even when renderer UIA accessibility is lazy."""
+        if not hwnd:
+            return False
+        apis = self._load()
+        user32 = apis["user32"]
+        wintypes = apis["wintypes"]
+        WNDENUMPROC = apis["WNDENUMPROC"]
+        found = False
+
+        @WNDENUMPROC
+        def _cb(ch_hwnd: Any, _lparam: int) -> bool:
+            nonlocal found
+            if ch_hwnd:
+                cls_name = self.get_class_name(int(ch_hwnd))
+                if cls_name in ("Chrome_RenderWidgetHostHWND", "MozillaContentWindowClass"):
+                    found = True
+                    return False
+            return True
+
+        try:
+            user32.EnumChildWindows(wintypes.HWND(int(hwnd)), _cb, 0)
+        except Exception:
+            return False
+        return found
 
     def get_class_name(self, hwnd: int) -> str:
         apis = self._load()
@@ -1116,8 +1172,20 @@ class Win32Helper:
         if cls_low not in _WIN32_EDIT_CLASSES:
             return False
         self.send_text_timeout(child_hwnd, value)
-        readback = self.get_window_text(child_hwnd)
-        return clean_text(readback) == clean_text(value)
+        want_clean = clean_text(value)
+        readback = self.get_control_text(child_hwnd)
+        if clean_text(readback) == want_clean:
+            return True
+        if cls_low.startswith("richedit"):
+            apis = self._load()
+            ctypes = apis["ctypes"]
+            self.send_message_timeout(child_hwnd, _EM_SETSEL, 0, -1)
+            buf = ctypes.create_unicode_buffer(value)
+            addr = ctypes.cast(buf, ctypes.c_void_p).value or 0
+            self.send_message_timeout(child_hwnd, _EM_REPLACESEL, 0, addr)
+            readback = self.get_control_text(child_hwnd)
+            return clean_text(readback) == want_clean
+        return False
 
     def win32_control_select(self, child_hwnd: int, top_hwnd: int, item_value: str) -> bool:
         if not child_hwnd or child_hwnd == top_hwnd:
@@ -1381,6 +1449,7 @@ class UiaBackend:
             "UIA_IsExpandCollapsePatternAvailablePropertyId",
             "UIA_IsScrollPatternAvailablePropertyId",
             "UIA_IsRangeValuePatternAvailablePropertyId",
+            "UIA_IsTextPatternAvailablePropertyId",
             "UIA_IsWindowPatternAvailablePropertyId",
             "UIA_IsLegacyIAccessiblePatternAvailablePropertyId",
         )
@@ -1400,6 +1469,7 @@ class UiaBackend:
             "UIA_ExpandCollapsePatternId",
             "UIA_ScrollPatternId",
             "UIA_RangeValuePatternId",
+            "UIA_TextPatternId",
             "UIA_WindowPatternId",
             "UIA_LegacyIAccessiblePatternId",
         )
@@ -1543,7 +1613,15 @@ class UiaBackend:
         except Exception:
             return 0, 0, 0, 0
 
-    def _extract_cached_value(self, el: Any, uia_mod: Any, role: str) -> str:
+    def _extract_cached_value(
+        self,
+        el: Any,
+        uia_mod: Any,
+        role: str,
+        *,
+        child_hwnd: int = 0,
+        class_name: str = "",
+    ) -> str:
         val = ""
         try:
             if getattr(el, "CachedIsValuePatternAvailable", False):
@@ -1575,6 +1653,30 @@ class UiaBackend:
                             val = "selected"
             except Exception:
                 pass
+        if not val and role in ("document", "textfield", "textarea"):
+            txt_iface = getattr(uia_mod, "IUIAutomationTextPattern", None)
+            txt_pat_id = getattr(uia_mod, "UIA_TextPatternId", None)
+            if txt_iface is not None and txt_pat_id is not None:
+                try:
+                    has_text_pat = bool(getattr(el, "CachedIsTextPatternAvailable", False))
+                    raw_txt = el.GetCachedPattern(txt_pat_id) if has_text_pat else None
+                    if not raw_txt and (has_text_pat or role == "document"):
+                        raw_txt = el.GetCurrentPattern(txt_pat_id)
+                    if raw_txt:
+                        tp = raw_txt.QueryInterface(txt_iface)
+                        doc_range = tp.DocumentRange
+                        if doc_range is not None:
+                            val = clean_text(doc_range.GetText(500))
+                except Exception:
+                    pass
+        if not val and role in ("document", "textfield", "textarea") and child_hwnd:
+            cls_low = class_name.strip().lower() or self.win32.get_class_name(child_hwnd).lower()
+            if cls_low in _WIN32_EDIT_CLASSES:
+                try:
+                    if (self.win32.get_window_style(child_hwnd) & _ES_PASSWORD) == 0:
+                        val = clean_text(self.win32.get_control_text(child_hwnd))[:500]
+                except Exception:
+                    pass
         return val
 
     def _extract_label(
@@ -1685,8 +1787,14 @@ class UiaBackend:
                     is_offscreen = self._safe_cached_bool(child, "CachedIsOffscreen", False)
                     enabled = self._safe_cached_bool(child, "CachedIsEnabled", True)
                     x, y, w, h = self._read_cached_rect(child)
-                    value = self._extract_cached_value(child, uia_mod, role)
                     child_hwnd = self._safe_cached_int(child, "CachedNativeWindowHandle", 0)
+                    value = self._extract_cached_value(
+                        child,
+                        uia_mod,
+                        role,
+                        child_hwnd=child_hwnd,
+                        class_name=cls_name,
+                    )
 
                     should_emit = (role in INTERACTIVE_ROLES) or (role == "custom" and bool(label))
                     if is_offscreen and role == "statictext" and not label:
@@ -1740,6 +1848,13 @@ class UiaBackend:
                         break
 
             _visit_children(root_el, 1)
+            if skip_web_area:
+                with self.state.lock:
+                    already_pruned = win_key in self.state.pruned_web_area_windows
+                if not already_pruned:
+                    if self.win32.has_browser_render_child(hwnd):
+                        with self.state.lock:
+                            self.state.pruned_web_area_windows.add(win_key)
             return nodes, elements
 
         return self.com.submit(_walk, timeout=8.0)
@@ -1909,16 +2024,33 @@ class UiaBackend:
 
             if op == "set":
                 val_str = "" if value is None else str(value)
+                want_clean = clean_text(val_str)
+
+                def _readback_matches() -> bool:
+                    if child_hwnd and clean_text(self.win32.get_control_text(child_hwnd)) == want_clean:
+                        return True
+                    txt_iface = getattr(uia_mod, "IUIAutomationTextPattern", None)
+                    txt_pat_id = getattr(uia_mod, "UIA_TextPatternId", None)
+                    if txt_iface is not None and txt_pat_id is not None:
+                        try:
+                            tp = self._get_pattern(el, txt_pat_id, txt_iface)
+                            if tp is not None:
+                                doc_range = tp.DocumentRange
+                                if doc_range is not None:
+                                    got_txt = clean_text(doc_range.GetText(len(val_str) + 64))
+                                    if got_txt == want_clean:
+                                        return True
+                        except Exception:
+                            pass
+                    return False
+
                 val_iface = getattr(uia_mod, "IUIAutomationValuePattern", None)
                 if val_iface is not None:
                     vp = self._get_pattern(el, uia_mod.UIA_ValuePatternId, val_iface)
                     if vp is not None and not bool(vp.CurrentIsReadOnly):
                         vp.SetValue(val_str)
                         readback = clean_text(vp.CurrentValue)
-                        if readback == clean_text(val_str):
-                            return
-                        # Still check Win32 text readback in case control updates asynchronously
-                        if child_hwnd and clean_text(self.win32.get_window_text(child_hwnd)) == clean_text(val_str):
+                        if readback == want_clean or _readback_matches():
                             return
 
                 if rec is not None and rec.role == "slider":
@@ -1930,6 +2062,8 @@ class UiaBackend:
                             return
 
                 if self.win32.win32_control_set_text(child_hwnd, top_hwnd, val_str):
+                    return
+                if _readback_matches():
                     return
 
                 raise UnsupportedBackgroundControlError(

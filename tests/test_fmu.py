@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from typing import Any
 from unittest import mock
 
 os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-suite.sock")

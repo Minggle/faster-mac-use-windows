@@ -1234,6 +1234,8 @@ class RealCdpBrowser:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         deadline = time.perf_counter() + self.startup_timeout
@@ -1480,6 +1482,7 @@ class WinGuiPair:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             env=env,
         )
 
@@ -1696,6 +1699,7 @@ def run_cli(
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
         env=proc_env,
         cwd=str(ROOT),
         timeout=timeout,
@@ -1731,6 +1735,7 @@ class McpStdioClient:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             env=self._env,
             cwd=str(ROOT),
         )

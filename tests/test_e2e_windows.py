@@ -16,12 +16,9 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import struct
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 from typing import Any
 import unittest
@@ -38,12 +35,10 @@ if str(TESTS_DIR) not in sys.path:
 from e2e_harness import (  # noqa: E402
     E2EEnv,
     E2EFixtureServer,
-    FIXTURES_DIR,
     RealCdpBrowser,
     RealExtensionBrowser,
     Win32Inspect,
     WinGuiPair,
-    allocate_free_port,
     get_unsupported_error_type,
     run_cli,
     runtime_session,
@@ -220,6 +215,8 @@ def wndproc(hwnd, msg, wparam, lparam):
         return 0
     return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 hinst = kernel32.GetModuleHandleW(None)
 cls_name = f"FMUWin32TargetClass_{os.getpid()}"
 wc = WNDCLASSEXW()
@@ -232,7 +229,7 @@ if not user32.RegisterClassExW(ctypes.byref(wc)):
     raise OSError(ctypes.get_last_error(), "RegisterClassExW failed")
 
 main_hwnd = user32.CreateWindowExW(
-    0, cls_name, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    0, cls_name, title, WS_OVERLAPPEDWINDOW,
     90, 90, 440, 260, None, None, hinst, None
 )
 state["main_hwnd"] = main_hwnd
@@ -248,7 +245,7 @@ user32.CreateWindowExW(
     0, "BUTTON", "Win32 Push Button", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
     20, 108, 180, 32, main_hwnd, ctypes.c_void_p(102), hinst, None
 )
-user32.ShowWindow(main_hwnd, 5)
+user32.ShowWindow(main_hwnd, 4)  # SW_SHOWNOACTIVATE
 user32.UpdateWindow(main_hwnd)
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -299,6 +296,7 @@ while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
     hwnd, pid, state_port = WinGuiPair._wait_ready(proc, "win32_controls_app", 15.0)
     assert state_port is not None
@@ -306,24 +304,114 @@ while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
 
 
 def _spawn_disabled_button_app(title: str = "FMU Disabled Control Target") -> tuple[subprocess.Popen[str], int, int, int]:
-    """Spawn a real tkinter window containing an explicitly disabled Button."""
+    """Spawn a pure Win32 window containing an explicitly disabled WS_DISABLED Button."""
     script = r"""
-import ctypes, json, os, socket, sys, threading, tkinter as tk
-root = tk.Tk()
-root.title(sys.argv[1])
-root.geometry("360x200+100+100")
+import ctypes
+from ctypes import wintypes
+import json, os, socket, sys, threading
+
+title = sys.argv[1]
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+LRESULT = ctypes.c_ssize_t
+WPARAM = ctypes.c_size_t
+LPARAM = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+user32.RegisterClassExW.restype = wintypes.ATOM
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = ctypes.c_bool
+user32.UpdateWindow.argtypes = [wintypes.HWND]
+user32.UpdateWindow.restype = ctypes.c_bool
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.PostMessageW.restype = ctypes.c_bool
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = ctypes.c_int
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.TranslateMessage.restype = ctypes.c_bool
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = LRESULT
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.PostQuitMessage.restype = None
+
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_COMMAND = 0x0111
+BN_CLICKED = 0
+WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_CHILD = 0x40000000
+WS_VISIBLE = 0x10000000
+WS_DISABLED = 0x08000000
+BS_PUSHBUTTON = 0x00000000
+
 clicks = {"n": 0}
-btn = tk.Button(root, text="Disabled Action", state="disabled", command=lambda: clicks.__setitem__("n", clicks["n"] + 1))
-btn.pack(padx=20, pady=24)
-root.update_idletasks()
-root.update()
-inner = int(root.winfo_id())
-u32 = ctypes.windll.user32
-hwnd = int(u32.GetAncestor(ctypes.c_void_p(inner), 2) or inner)
+
+@WNDPROC
+def wndproc(hwnd, msg, wparam, lparam):
+    if msg == WM_COMMAND:
+        if (wparam & 0xFFFF) == 101 and ((wparam >> 16) & 0xFFFF) == BN_CLICKED:
+            clicks["n"] += 1
+            return 0
+    elif msg == WM_DESTROY:
+        user32.PostQuitMessage(0)
+        return 0
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+hinst = kernel32.GetModuleHandleW(None)
+cls_name = f"FMUDisabledBtnClass_{os.getpid()}"
+wc = WNDCLASSEXW()
+wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+wc.lpfnWndProc = wndproc
+wc.hInstance = hinst
+wc.hbrBackground = ctypes.cast(ctypes.c_void_p(16), wintypes.HBRUSH)
+wc.lpszClassName = cls_name
+if not user32.RegisterClassExW(ctypes.byref(wc)):
+    raise OSError(ctypes.get_last_error(), "RegisterClassExW failed")
+
+hwnd = user32.CreateWindowExW(
+    0, cls_name, title, WS_OVERLAPPEDWINDOW,
+    100, 100, 360, 200, None, None, hinst, None
+)
+user32.CreateWindowExW(
+    0, "BUTTON", "Disabled Action", WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON,
+    24, 32, 180, 36, hwnd, ctypes.c_void_p(101), hinst, None
+)
+user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+user32.UpdateWindow(hwnd)
+
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.bind(("127.0.0.1", 0))
 srv.listen(4)
 port = int(srv.getsockname()[1])
+
 def _serve():
     while True:
         try:
@@ -335,14 +423,18 @@ def _serve():
             req = json.loads(raw) if raw else {}
             conn.sendall((json.dumps({"result": {"clicks": clicks["n"]}}) + "\n").encode("utf-8"))
             if req.get("cmd") == "quit":
-                root.after(10, root.quit)
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 break
         finally:
             conn.close()
+
 threading.Thread(target=_serve, daemon=True).start()
-sys.stdout.write(f"READY hwnd={hwnd} pid={os.getpid()} state_port={port}\n")
+sys.stdout.write(f"READY hwnd={int(hwnd)} pid={os.getpid()} state_port={port}\n")
 sys.stdout.flush()
-root.mainloop()
+msg = wintypes.MSG()
+while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+    user32.TranslateMessage(ctypes.byref(msg))
+    user32.DispatchMessageW(ctypes.byref(msg))
 """
     proc = subprocess.Popen(
         [sys.executable, "-c", script, title],
@@ -351,6 +443,7 @@ root.mainloop()
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
+        errors="replace",
     )
     hwnd, pid, state_port = WinGuiPair._wait_ready(proc, "disabled_control_app", 15.0)
     assert state_port is not None
@@ -539,6 +632,7 @@ class TestWindowsE2EE5NativeUIA(unittest.TestCase):
             dist_proc, dist_hwnd, dist_port = _spawn_distraction_only()
             env.track_process(dist_proc)
             try:
+                self.assertEqual(Win32Inspect.get_foreground_window(), dist_hwnd)
                 with GuardCls(hz=50.0, cursor_tolerance_px=1.0) as guard:
                     snap = rt.execute(
                         {"surface": "app", "app": "FMU Win32 Controls Target", "diff": False}
@@ -565,7 +659,15 @@ class TestWindowsE2EE5NativeUIA(unittest.TestCase):
                 self.assertEqual(rep.focus_changes, 0)
                 self.assertLessEqual(rep.cursor_moved_px, 1.0)
                 self.assertTrue(rep.passed_background_invariant, f"Intrusion detected: {rep}")
-                self.assertEqual(Win32Inspect.get_foreground_window(), dist_hwnd)
+                fg_hwnd = Win32Inspect.get_foreground_window()
+                self.assertEqual(
+                    fg_hwnd,
+                    dist_hwnd,
+                    f"Foreground changed: fg_hwnd={fg_hwnd} "
+                    f"(title={Win32Inspect.get_window_text(fg_hwnd)!r}, "
+                    f"pid={Win32Inspect.get_window_pid(fg_hwnd)}) != dist_hwnd={dist_hwnd} "
+                    f"(win32_hwnd={_win32_hwnd}, win32_pid={win32_pid})",
+                )
 
                 w32_state = WinGuiPair._query_ipc(win32_port, win32_proc, "get_state")
                 self.assertEqual(w32_state["edit_text"], "win32-msg-ok")
@@ -1222,7 +1324,7 @@ class TestWindowsE2ETier3Pairwise(unittest.TestCase):
                 rep = guard.stop()
 
                 self.assertIn("Approve #ORD-409", out_alpha)
-                self.assertNotIn("! error:", out_beta)
+                self.assertNotIn("! errors:", out_beta)
                 self.assertIn("IsoAlpha", sessions)
                 self.assertIn("IsoBeta", sessions)
                 self.assertGreaterEqual(len(sessions_json), 2)

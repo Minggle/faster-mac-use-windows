@@ -22,7 +22,8 @@ class RuntimeNotConnectedError(ConnectionError):
 
 
 class DesktopBackend(Protocol):
-    bounds_agents: set[str]
+    @property
+    def bounds_agents(self) -> set[str] | frozenset[str]: ...
 
     def execute(self, req: dict[str, Any]) -> str: ...
 
@@ -32,9 +33,22 @@ class DesktopBackend(Protocol):
 
 
 class RuntimeIPC(Protocol):
+    bridge_name: str
+    target_label: str
+
+    def spawn_lock_path(self) -> Path: ...
+
+    def daemon_cmd(self, entry: str | Path) -> list[str]: ...
+
     def is_daemon_running(self) -> bool: ...
 
-    def request(self, payload: dict[str, Any], timeout: float = 45.0) -> dict[str, Any]: ...
+    def request(
+        self,
+        payload: dict[str, Any],
+        timeout: float = 45.0,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]: ...
 
     def serve(
         self,

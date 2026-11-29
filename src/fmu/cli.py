@@ -166,7 +166,7 @@ def execute_via_daemon(
                     stdin=subprocess.DEVNULL,
                     **backend.detached_popen_kwargs(),
                 )
-                proc._child_created = False
+                proc._child_created = False  # type: ignore[attr-defined]  # Detach from Popen finalizer.
                 for _ in range(80):
                     if ipc.is_daemon_running():
                         break
@@ -223,7 +223,22 @@ def execute_traced(req: dict[str, Any], runner: Any) -> str:
     return out
 
 
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdio streams to UTF-8 on Windows to avoid cp1252 encode/decode errors."""
+    if sys.platform != "win32":
+        return
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def serve_mcp(bin_path: Path | None = None) -> None:
+    _ensure_utf8_stdio()
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
     while True:
         raw = sys.stdin.readline()
@@ -311,6 +326,7 @@ USAGE_TEXT = """Usage:
 
 
 def main(bin_path: Path | None = None) -> None:
+    _ensure_utf8_stdio()
     if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE_TEXT)
         return

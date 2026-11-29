@@ -447,7 +447,7 @@ class WindowsDesktopBackend:
                 sx = int(step["x"]) if step.get("x") is not None else None
                 sy = int(step["y"]) if step.get("y") is not None else None
                 dx = int(step.get("dx") or 0)
-                dy = int(step.get("dy")) if step.get("dy") is not None else -320
+                dy = int(step["dy"]) if step.get("dy") is not None else -320
                 try:
                     self._backend.perform_scroll(
                         top_hwnd=win_cand.hwnd,

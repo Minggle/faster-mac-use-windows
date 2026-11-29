@@ -168,7 +168,7 @@ class BackgroundIntrusionGuard:
             if self._thread.is_alive():
                 with self._lock:
                     self._worker_failed = True
-        if not self._worker_failed and self.samples == 0:
+        if not self._worker_failed:
             try:
                 self._sample_step(check_focus=True)
             except Exception:
