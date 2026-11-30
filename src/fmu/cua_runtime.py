@@ -3988,7 +3988,7 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
 MCP_TOOL_SCHEMA = {
     "name": "cua",
     "description": (
-        "Background Chrome ('Agent' Tab Group) & macOS AX control with multi-cursor isolation, stateful REPL (`code`), "
+        "Background Chrome ('Agent' Tab Group), Windows UIA and macOS AX control with multi-cursor isolation, stateful REPL (`code`), "
         "or `steps` batching and `+/~/-` UID diffs. Zero focus/cursor theft. "
         "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
         "`{app|url, steps, agent}`, or `{parallel:[...]}`. "

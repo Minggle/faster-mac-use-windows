@@ -11,6 +11,7 @@ MV3 & Edge-Chrome CDP tests on Windows.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 import json
 import os
@@ -23,6 +24,7 @@ import time
 from typing import Any
 import unittest
 import zlib
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
@@ -44,6 +46,15 @@ from e2e_harness import (  # noqa: E402
     runtime_session,
     tier_marker,
 )
+
+
+def setUpModule() -> None:
+    if os.environ.get("FMU_INTERACTIVE_TEST_DESKTOP") != "1":
+        raise RuntimeError(
+            "Native acceptance tests take focus and move the cursor during fixture setup. "
+            "Run only on a dedicated test desktop with FMU_INTERACTIVE_TEST_DESKTOP=1; "
+            "do not run on a desktop in active use."
+        )
 
 
 def _guard_cls() -> type[Any]:
@@ -291,6 +302,7 @@ while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
 """
     proc = subprocess.Popen(
         [sys.executable, "-c", win32_script, title],
+        creationflags=subprocess.CREATE_NO_WINDOW,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -438,6 +450,7 @@ while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
 """
     proc = subprocess.Popen(
         [sys.executable, "-c", script, title],
+        creationflags=subprocess.CREATE_NO_WINDOW,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -481,19 +494,64 @@ def _find_window_for_pid(pid: int, timeout: float = 10.0) -> int:
     raise TimeoutError(f"No visible titled window appeared for pid={pid} within {timeout}s")
 
 
+@contextmanager
+def _owned_notepad(env: E2EEnv):
+    """Find the real modern/classic Notepad by our unique document, not its launcher PID."""
+    from fmu.platform.windows.uia_backend import UiaBackend
+    backend = UiaBackend()
+    before = {win.pid for win in backend.win32.enumerate_windows() if win.exe_stem.lower() == "notepad"}
+    document = env.root / f"fmu-notepad-{uuid.uuid4().hex}.txt"
+    document.write_text("", encoding="utf-8")
+    proc = subprocess.Popen(["notepad.exe", str(document)], creationflags=subprocess.CREATE_NO_WINDOW)
+    owned = None
+    try:
+        deadline = time.perf_counter() + 15
+        while time.perf_counter() < deadline:
+            matches = [win for win in backend.win32.enumerate_windows()
+                       if win.exe_stem.lower() == "notepad" and document.stem in win.title]
+            if len(matches) == 1:
+                owned = matches[0]
+                break
+            time.sleep(0.05)
+        if owned is None:
+            raise TimeoutError(f"Notepad did not expose our test document {document.name}")
+        yield owned
+    finally:
+        # Also discover windows created just before a startup failure.
+        matches = [win for win in backend.win32.enumerate_windows()
+                   if win.exe_stem.lower() == "notepad" and document.stem in win.title]
+        for win in matches:
+            backend.win32.send_message_timeout(win.hwnd, 0x0010, 0)  # WM_CLOSE
+            # Modern Notepad can hand off to a new process, while the launcher
+            # already exited. Terminate only a process created by this fixture,
+            # never one that had a user window before the test.
+            if win.pid not in before:
+                subprocess.run(["taskkill", "/PID", str(win.pid), "/F"], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=5)
+        backend.shutdown()
+
+
 def _spawn_distraction_only() -> tuple[subprocess.Popen[str], int, int]:
     """Launch standalone foreground distraction window and anchor cursor inside it."""
     proc = WinGuiPair._spawn_gui("win_gui_distraction.py", [])
-    hwnd, _pid, state_port = WinGuiPair._wait_ready(proc, "win_gui_distraction.py", 15.0)
-    assert state_port is not None
-    if not Win32Inspect.wait_foreground_window(hwnd, timeout=5.0):
-        raise RuntimeError(f"Failed to lock foreground on distraction hwnd={hwnd}")
-    left, top, right, bottom = Win32Inspect.get_window_rect(hwnd)
-    ax = left + max(60, (right - left) // 2)
-    ay = top + max(80, min(140, (bottom - top) // 3))
-    if not Win32Inspect.set_cursor_pos(ax, ay):
-        raise RuntimeError(f"SetCursorPos({ax}, {ay}) failed")
-    return proc, hwnd, state_port
+    state_port = None
+    try:
+        hwnd, _pid, state_port = WinGuiPair._wait_ready(proc, "win_gui_distraction.py", 15.0)
+        assert state_port is not None
+        if not Win32Inspect.wait_foreground_window(hwnd, timeout=5.0):
+            raise RuntimeError(f"Failed to lock foreground on distraction hwnd={hwnd}")
+        left, top, right, bottom = Win32Inspect.get_window_rect(hwnd)
+        ax = left + max(60, (right - left) // 2)
+        ay = top + max(80, min(140, (bottom - top) // 3))
+        if not Win32Inspect.set_cursor_pos(ax, ay):
+            raise RuntimeError(f"SetCursorPos({ax}, {ay}) failed")
+        return proc, hwnd, state_port
+    except BaseException:
+        WinGuiPair._shutdown_gui(proc, state_port, "win_gui_distraction.py")
+        raise
 
 
 class TestWindowsE2EE5NativeUIA(unittest.TestCase):
@@ -707,6 +765,7 @@ class TestWindowsE2EE5NativeUIA(unittest.TestCase):
             old_pid = pair.target_pid
             pair.target_proc.kill()
             pair.target_proc.wait(timeout=5.0)
+            pair.target_proc.communicate(timeout=3.0)
             pair.target_proc = None
 
             relaunched = WinGuiPair._spawn_gui("win_gui_target.py", [])
@@ -818,6 +877,7 @@ class TestWindowsE2EE5NativeUIA(unittest.TestCase):
             assert pair.target_proc is not None
             pair.target_proc.kill()
             pair.target_proc.wait(timeout=5.0)
+            pair.target_proc.communicate(timeout=3.0)
             pair.target_proc = None
 
             t0 = time.perf_counter()
@@ -998,9 +1058,8 @@ class TestWindowsE2EE6ScreenshotAndOCR(unittest.TestCase):
             self.assertEqual(Path(saved_path).resolve(), shot_file.resolve())
             self.assertTrue(shot_file.is_file())
             w, h = _parse_png_info(shot_file)
-            self.assertGreaterEqual(w, 400)
-            self.assertLess(w, 720, f"Width {w} looks like distraction window instead of 480px target")
-            self.assertGreaterEqual(h, 300)
+            left, top, right, bottom = Win32Inspect.get_window_rect(pair.target_hwnd)
+            self.assertEqual((w, h), (right - left, bottom - top))
             self.assertGreater(shot_file.stat().st_size, 1024)
 
             self.assertIn("# image-ocr", ocr_img)
@@ -1444,11 +1503,7 @@ class TestWindowsE2ETier4Workflows(unittest.TestCase):
     @tier_marker("tier4", "windows")
     def test_wf02_windows_inbox_notepad_and_real_edge_chrome_cdp_background(self) -> None:
         GuardCls = _guard_cls()
-        with E2EEnv() as env, E2EFixtureServer() as server:
-            notepad_proc = subprocess.Popen(["notepad.exe"])
-            env.track_process(notepad_proc)
-            _find_window_for_pid(notepad_proc.pid, timeout=10.0)
-
+        with E2EEnv() as env, E2EFixtureServer() as server, _owned_notepad(env) as notepad:
             with RealCdpBrowser(
                 browser="auto",
                 window_size=(720, 520),
@@ -1459,7 +1514,7 @@ class TestWindowsE2ETier4Workflows(unittest.TestCase):
                 env.track_process(dist_proc)
                 try:
                     with GuardCls(hz=50.0, cursor_tolerance_px=1.0) as guard:
-                        np_snap = rt.execute({"surface": "app", "app": "Notepad", "diff": False})
+                        np_snap = rt.execute({"surface": "app", "app": "Notepad", "window": notepad.title, "diff": False})
                         self.assertIn("@a", np_snap)
                         edit_uid = (
                             _extract_uid_for_line(np_snap, "edit")
@@ -1472,11 +1527,12 @@ class TestWindowsE2ETier4Workflows(unittest.TestCase):
                             {
                                 "surface": "app",
                                 "app": "Notepad",
+                                "window": notepad.title,
                                 "steps": [{"op": "set", "uid": edit_uid, "value": "FMU_WF02_NOTEPAD_BG"}],
                                 "diff": True,
                             }
                         )
-                        np_after = rt.execute({"surface": "app", "app": "Notepad", "diff": False})
+                        np_after = rt.execute({"surface": "app", "app": "Notepad", "window": notepad.title, "diff": False})
                         self.assertEqual(Win32Inspect.get_foreground_window(), dist_hwnd, "Notepad took focus")
 
                         tab = rt.cua.createBrowserTab("chrome", server.url("/forms"))
@@ -1509,9 +1565,6 @@ class TestWindowsE2ETier4Workflows(unittest.TestCase):
                     self.assertEqual(dist_state["key_events"], 0)
                 finally:
                     WinGuiPair._shutdown_gui(dist_proc, dist_port, "win_gui_distraction.py")
-                    if notepad_proc.poll() is None:
-                        notepad_proc.kill()
-                        notepad_proc.wait(timeout=3.0)
 
 
 if __name__ == "__main__":

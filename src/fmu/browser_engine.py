@@ -3897,12 +3897,14 @@ class ExtensionWebSocketBridge:
                     self._client_sock = None
                     self._sent_runtime_version = ""
                     self._ready_event.clear()
-            with self._pending_lock:
-                for _, (ev, box) in list(self._pending.items()):
-                    if not box:
-                        box.extend([None, "Extension WebSocket disconnected"])
-                    ev.set()
-                self._pending.clear()
+                    # A superseded socket must not fail RPCs already sent to
+                    # its replacement connection.
+                    with self._pending_lock:
+                        for _, (ev, box) in list(self._pending.items()):
+                            if not box:
+                                box.extend([None, "Extension WebSocket disconnected"])
+                            ev.set()
+                        self._pending.clear()
             try:
                 conn.close()
             except OSError:

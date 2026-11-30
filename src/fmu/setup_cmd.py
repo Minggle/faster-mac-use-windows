@@ -30,12 +30,19 @@ def _write_json(payload: dict, dst: Path, dry_run: bool) -> str:
 
 
 def _build_mcp_config(use_installed_bin: bool) -> dict:
-    if use_installed_bin:
+    # A desktop MCP host need not inherit the activated virtualenv's PATH.
+    # Windows preview installs must also not silently launch the upstream package.
+    if use_installed_bin or sys.platform == "win32":
+        executable = Path(sys.executable).absolute()
+        candidates = [executable.parent / ("fmu.exe" if sys.platform == "win32" else "fmu")]
+        if sys.platform == "win32":
+            candidates.append(executable.parent / "Scripts" / "fmu.exe")
+        installed = next((path for path in candidates if path.is_file()), None)
         return {
             "mcpServers": {
                 "faster-mac-use": {
-                    "command": "fmu",
-                    "args": ["mcp"],
+                    "command": str(installed or executable),
+                    "args": ["mcp"] if installed else ["-m", "fmu", "mcp"],
                 }
             }
         }
@@ -69,7 +76,7 @@ def run_setup(argv: list[str]) -> int:
     parser.add_argument("--cursor", action="store_true", help="Install browser-routing into ~/.cursor/skills/")
     parser.add_argument("--skill-only", action="store_true", help="Install only the shared ~/.agents/skills/browser-routing/SKILL.md")
     parser.add_argument("--all", action="store_true", help="Install shared skill plus Antigravity, Claude Code, Codex, and Cursor targets when present")
-    parser.add_argument("--use-installed-bin", action="store_true", help="Point Antigravity mcp_config.json to `fmu mcp` instead of `uvx --from faster-mac-use fmu mcp`")
+    parser.add_argument("--use-installed-bin", action="store_true", help="Use the current Python environment's absolute FMU command (default on Windows)")
     parser.add_argument("--dry-run", action="store_true", help="Show target paths without writing files")
     parser.add_argument("--home", type=Path, default=None, help="Override home directory (useful for testing)")
     args = parser.parse_args(argv)

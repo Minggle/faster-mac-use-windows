@@ -5838,7 +5838,10 @@ setInterval(() => {{}}, 1000);
             self.assertTrue((fake_home / ".claude" / "skills" / "browser-routing" / "SKILL.md").is_file())
             self.assertTrue((fake_home / ".codex" / "skills" / "browser-routing" / "SKILL.md").is_file())
             mcp_cfg = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(mcp_cfg["mcpServers"]["faster-mac-use"]["command"], "uvx")
+            if sys.platform == "win32":
+                self.assertTrue(Path(mcp_cfg["mcpServers"]["faster-mac-use"]["command"]).is_absolute())
+            else:
+                self.assertEqual(mcp_cfg["mcpServers"]["faster-mac-use"]["command"], "uvx")
 
     def test_cli_ux_audit_extension_bundling_and_flags(self) -> None:
         import tomllib

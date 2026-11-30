@@ -18,10 +18,21 @@ class WindowsIntrusionProbe:
         import ctypes.wintypes as wt
 
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        pt = wt.POINT()
-        if not user32.GetCursorPos(ctypes.byref(pt)):
-            return None
-        return (float(pt.x), float(pt.y))
+        # GetCursorPos is DPI-virtualized. UIA initializes per-monitor awareness
+        # lazily, which otherwise looks like a physical jump on scaled displays.
+        user32.GetPhysicalCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+        user32.GetPhysicalCursorPos.restype = wt.BOOL
+        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        previous = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        try:
+            pt = wt.POINT()
+            if not user32.GetPhysicalCursorPos(ctypes.byref(pt)):
+                return None
+            return (float(pt.x), float(pt.y))
+        finally:
+            if previous:
+                user32.SetThreadDpiAwarenessContext(previous)
 
     def seconds_since_last_physical_input(self) -> float | None:
         import ctypes.wintypes as wt

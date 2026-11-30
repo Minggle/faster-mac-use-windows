@@ -91,6 +91,15 @@ def allocate_free_port(host: str = "127.0.0.1") -> int:
         sock.close()
 
 
+def browser_fixture_headless() -> bool:
+    """Real extensions work in new headless Chromium; visible fixtures opt in."""
+    return os.environ.get("FMU_INTERACTIVE_TEST_DESKTOP") != "1" or (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
 def make_runtime() -> Any:
     """Instantiate FasterMacUseRuntime cleanly."""
     from fmu.cua_runtime import FasterMacUseRuntime
@@ -1022,7 +1031,7 @@ class RealExtensionBrowser:
             args.append(f"--window-position={int(self.window_pos[0])},{int(self.window_pos[1])}")
 
         headless = False
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        if browser_fixture_headless():
             args.append("--headless=new")
 
         bridge = None
@@ -1225,12 +1234,13 @@ class RealCdpBrowser:
             cmd.append(f"--window-size={int(self.window_size[0])},{int(self.window_size[1])}")
         if self.window_pos is not None:
             cmd.append(f"--window-position={int(self.window_pos[0])},{int(self.window_pos[1])}")
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        if browser_fixture_headless():
             cmd.append("--headless=new")
         cmd.append("about:blank")
 
         self.proc = subprocess.Popen(
             cmd,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -1373,8 +1383,24 @@ class Win32Inspect:
     def set_foreground_window(cls, hwnd: int) -> bool:
         u32 = cls._user32()
         h = ctypes.c_void_p(int(hwnd))
-        u32.BringWindowToTop(h)
-        return bool(u32.SetForegroundWindow(h))
+        # Test setup only: a desktop-hosted runner may not own the foreground
+        # input queue. Attach briefly to establish the controlled distraction
+        # window before starting the guard; never use this in the FMU backend.
+        u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        u32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+        u32.AttachThreadInput.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_bool]
+        u32.AttachThreadInput.restype = ctypes.c_bool
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentThreadId.restype = ctypes.c_uint32
+        current = kernel32.GetCurrentThreadId()
+        foreground = u32.GetWindowThreadProcessId(u32.GetForegroundWindow(), None)
+        attached = foreground != current and bool(u32.AttachThreadInput(current, foreground, True))
+        try:
+            u32.BringWindowToTop(h)
+            return bool(u32.SetForegroundWindow(h))
+        finally:
+            if attached:
+                u32.AttachThreadInput(current, foreground, False)
 
     @classmethod
     def wait_foreground_window(cls, hwnd: int, timeout: float = 5.0) -> bool:
@@ -1484,6 +1510,7 @@ class WinGuiPair:
             encoding="utf-8",
             errors="replace",
             env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
 
     @staticmethod
@@ -1573,6 +1600,8 @@ class WinGuiPair:
         return self._query_ipc(self.distraction_state_port, self.distraction_proc, "get_state")
 
     def __enter__(self) -> WinGuiPair:
+        if os.environ.get("FMU_INTERACTIVE_TEST_DESKTOP") != "1":
+            raise RuntimeError("WinGuiPair requires an isolated test desktop (FMU_INTERACTIVE_TEST_DESKTOP=1)")
         try:
             self.target_proc = self._spawn_gui("win_gui_target.py", self.target_args)
             self.target_hwnd, self.target_pid, self.target_state_port = self._wait_ready(
@@ -1703,6 +1732,7 @@ def run_cli(
         env=proc_env,
         cwd=str(ROOT),
         timeout=timeout,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
 
 
@@ -1738,6 +1768,7 @@ class McpStdioClient:
             errors="replace",
             env=self._env,
             cwd=str(ROOT),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         self._reader_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader_thread.start()

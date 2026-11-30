@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/windows-support
+      - codex/windows-antigravity-hardening
   workflow_dispatch:
 
 permissions:
@@ -585,8 +586,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Windows E2E and cross-platform suites
+        env:
+          FMU_INTERACTIVE_TEST_DESKTOP: "1"
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          uv run --no-sync pytest tests/test_e2e_cross_platform.py tests/test_e2e_windows.py -v --tb=short
+          uv run --no-sync pytest tests/test_e2e_cross_platform.py tests/test_e2e_windows.py tests/test_windows_desktop_safety.py tests/test_bridge_background.py -v --tb=short
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

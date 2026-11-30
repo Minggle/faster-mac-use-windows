@@ -22,7 +22,9 @@ uv pip install -e .
 '{"surface":"app","app":"notepad"}' | .\.venv\Scripts\fmu.exe
 ```
 
-MCP 客户端的 `command` 应设为本仓库 `.venv\Scripts\fmu.exe` 的**绝对路径**，`args` 为 `["mcp"]。Antigravity 用户可先执行 `.\.venv\Scripts\fmu.exe setup --antigravity --use-installed-bin`，再把生成配置中的 `command: "fmu"` 替换成该绝对路径，确保客户端启动的是开发版本。
+Antigravity 用户执行 `.\.venv\Scripts\fmu.exe setup --antigravity` 即可。Windows 安装器自动将当前环境的 FMU **绝对路径**写入插件 MCP 配置，无需激活虚拟环境或手工改路径。也可使用 `python -m fmu`。PowerShell 传 JSON 推荐使用 stdin 管道形式。
+
+原生验收测试会在准备阶段设置前台窗口和光标，必须在无人使用的独立测试桌面运行，并显式设置 `FMU_INTERACTIVE_TEST_DESKTOP=1`。日常使用的桌面不要运行整套原生验收；该标志不影响 FMU 正常后台操作。
 
 使用已登录的 Chrome / Edge 时，在 `chrome://extensions` / `edge://extensions` 开启开发者模式，加载本仓库的 `extension/` 目录。运行下面命令启动桥接并确认 `connected=true`：
 

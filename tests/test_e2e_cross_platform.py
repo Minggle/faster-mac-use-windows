@@ -43,6 +43,7 @@ from e2e_harness import (  # noqa: E402
     McpStdioClient,
     RealExtensionBrowser,
     allocate_free_port,
+    browser_fixture_headless,
     find_playwright_chromium_executable,
     run_cli,
     runtime_session,
@@ -191,7 +192,7 @@ def _chromium_with_extra_extensions(
             "--window-size=640,480",
             "--window-position=60,60",
         ]
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        if browser_fixture_headless():
             args.append("--headless=new")
 
         bridge = runtime.browser.ensure_bridge()
@@ -352,8 +353,22 @@ class TestE1CliAttributionTier1(unittest.TestCase):
             ):
                 self.assertTrue((plugin_dir / rel).is_file(), f"Missing plugin artifact: {rel}")
             mcp_cfg = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(mcp_cfg["mcpServers"]["faster-mac-use"]["command"], "fmu")
-            self.assertEqual(mcp_cfg["mcpServers"]["faster-mac-use"]["args"], ["mcp"])
+            server = mcp_cfg["mcpServers"]["faster-mac-use"]
+            self.assertTrue(Path(server["command"]).is_absolute())
+            # Exercise the generated command as a desktop host would: no venv
+            # activation and a working directory unrelated to the checkout.
+            detached_env = dict(env.env)
+            detached_env.pop("VIRTUAL_ENV", None)
+            detached_env["PATH"] = os.path.dirname(os.__file__)
+            result = subprocess.run(
+                [server["command"], *server["args"]],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n",
+                capture_output=True, text=True, encoding="utf-8", timeout=20,
+                cwd=home_agy, env=detached_env,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["result"]["serverInfo"]["name"], "faster-mac-use")
 
     def test_e1_t1_06_setup_dry_run(self) -> None:
         with E2EEnv() as env:
@@ -1270,29 +1285,29 @@ class TestE4Mv3ExtensionTier2(unittest.TestCase):
                 tab.click("Download 26MB").wait(400).flush()
                 self.assertEqual(len(rt.browser._ext_bridge.recent_downloads), 0)
 
-                # Also verify bridge server directly rejects >25 MiB saveAgentDownload payloads
-                port = rt.browser.bridge_port
-                ws = _ws_connect_localhost(port)
-                try:
-                    oversized_b64 = base64.b64encode(b"Z" * (25 * 1024 * 1024 + 1024)).decode("ascii")
-                    _ws_send_masked_text(
-                        ws,
-                        json.dumps(
-                            {
-                                "type": "saveAgentDownload",
-                                "reqId": 99,
-                                "filename": "huge.bin",
-                                "dataBase64": oversized_b64,
-                                "url": srv.url("/download/oversized"),
-                            }
-                        ),
-                    )
-                    ack = json.loads(_ws_recv_text(ws))
-                    self.assertEqual(ack["type"], "saveAgentDownloadAck")
-                    self.assertFalse(ack["ok"])
-                    self.assertIn("26214400 byte limit", ack["error"])
-                finally:
-                    ws.close()
+            # Also verify bridge server directly rejects >25 MiB saveAgentDownload payloads
+            port = rt.browser.bridge_port
+            ws = _ws_connect_localhost(port)
+            try:
+                oversized_b64 = base64.b64encode(b"Z" * (25 * 1024 * 1024 + 1024)).decode("ascii")
+                _ws_send_masked_text(
+                    ws,
+                    json.dumps(
+                        {
+                            "type": "saveAgentDownload",
+                            "reqId": 99,
+                            "filename": "huge.bin",
+                            "dataBase64": oversized_b64,
+                            "url": srv.url("/download/oversized"),
+                        }
+                    ),
+                )
+                ack = json.loads(_ws_recv_text(ws))
+                self.assertEqual(ack["type"], "saveAgentDownloadAck")
+                self.assertFalse(ack["ok"])
+                self.assertIn("26214400 byte limit", ack["error"])
+            finally:
+                ws.close()
 
     def test_e4_t2_07_port_conflict_fallback_reason(self) -> None:
         occupied_port = allocate_free_port()
@@ -1975,7 +1990,8 @@ class TestE8LifecycleTelemetryReplayTier2(unittest.TestCase):
             if sys.platform != "win32":
                 cmd.append(str(env.runtime_sock))
             p1 = env.track_process(
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env.env)
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env.env,
+                                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
             )
             try:
                 # Wait for first daemon readiness
@@ -1998,6 +2014,7 @@ class TestE8LifecycleTelemetryReplayTier2(unittest.TestCase):
                     errors="replace",
                     env=env.env,
                     timeout=5.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                 )
                 self.assertEqual(dup.returncode, 0)
                 self.assertIsNone(p1.poll(), "Primary daemon must stay running after duplicate attempt")
@@ -2112,7 +2129,7 @@ class TestTier3CrossFeature(unittest.TestCase):
                 self.assertIn("<animate ", svg_out.read_text(encoding="utf-8"))
             finally:
                 sd = run_cli("--shutdown", env=env)
-                self.assertEqual(sd.returncode, 0)
+                self.assertEqual(sd.returncode, 0, sd.stderr)
 
     def test_t3_04_e4_e8_mv3_reserved_download_and_sanitized_telemetry(self) -> None:
         from fmu.platform.windows.paths import WindowsBrowserPaths
@@ -2189,6 +2206,7 @@ class TestTier3CrossFeature(unittest.TestCase):
                         }
                     )
                     self.assertIn("! errors: step 1 (click): target not found", err_call["result"]["content"][0]["text"])
+                    self.assertTrue(err_call["result"]["isError"])
             finally:
                 run_cli("--shutdown", env=env)
 
@@ -2247,7 +2265,10 @@ class TestTier3CrossFeature(unittest.TestCase):
                         {
                             "mode": "extension",
                             "url": srv.url("/pricing"),
-                            "steps": [{"op": "click", "target": "Generate Quote Token"}],
+                            "steps": [
+                                {"op": "click", "target": "Generate Quote Token"},
+                                {"op": "waitFor", "text": "ENT-1000-OK", "timeoutMs": 3000},
+                            ],
                         },
                         ident_b,
                     )

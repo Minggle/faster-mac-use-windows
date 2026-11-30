@@ -1,11 +1,110 @@
 # Windows port validation and handoff
 
-Updated: 2026-11-29 (Asia/Shanghai).
+Updated: 2026-11-30 (Asia/Shanghai).
 
 Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use).
 This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
 
-## Acceptance status
+## 2026-11-30 Windows desktop follow-up (Antigravity only)
+
+The historical CI results below describe the previous commit, not the current
+working changes. Full acceptance of the current changes is **not yet complete**.
+
+This host uses Python 3.11.9 and 150% display scaling. Antigravity's installed
+plugin already pointed at `E:\My_Code_Space\faster-mac-use-windows\.venv\Scripts\fmu.exe`.
+The two reported conversations were inspected read-only. They included an
+incorrect run of the macOS acceptance suite, PowerShell JSON argument quoting
+errors, and an earlier bridge-port conflict.
+
+Corrections in the working tree:
+
+- Windows setup now writes an absolute executable for the current environment;
+  it never silently chooses upstream `uvx` on Windows. `python -m fmu` works.
+- Antigravity routing instructions and MCP descriptions include Windows UIA,
+  supported background operations, stdin JSON usage and platform boundaries.
+- MCP native/browser operation errors set `isError=true` rather than reporting
+  successful tool execution with an error body.
+- Cursor observation uses a stable per-monitor thread DPI context and restores
+  it. Lazy UIA DPI initialization previously produced a false 225.62px jump.
+- PrintWindow captures in the target's DPI context, scales to physical pixels,
+  and uses the full window frame consistently with OCR. At 150%, OCR previously
+  mapped the Submit button onto the status label; the real OCR-click test now
+  passes without input injection.
+- Test processes no longer create console windows. Failed fixture startup cleans
+  up owned windows. Modern Notepad is located by a unique test document rather
+  than its short-lived launcher PID.
+- Native fixtures **require `FMU_INTERACTIVE_TEST_DESKTOP=1`**. They deliberately
+  change focus/cursor during setup and may only run on an idle dedicated test
+  desktop. Never enable that flag on the user's active desktop. CI sets it on
+  its own Windows runner. This gate does not affect the production backend.
+- The oversized-download socket test closes its temporary extension browser
+  before connecting a raw test client, avoiding the real extension's reconnect
+  race. A superseded bridge socket no longer fails the replacement's RPCs.
+
+Observed validation:
+
+| Check | Result |
+| --- | --- |
+| Original native baseline | 26 tests, 23 errors; mostly fixture foreground setup |
+| Original cross-platform baseline | 91 tests, one oversized-download socket error |
+| Native run after DPI/fixture fixes | 25/26; remaining modern Notepad launcher issue |
+| Targeted modern Notepad + real CDP workflow after fix | Passed |
+| Last full native run on active desktop | 24/26; protected input gained a space and focus-negative assertion failed; not accepted as a clean run |
+| Targeted oversized-download regression | Passed |
+| Final CLI/REPL/headless/screenshot selection | 46/46 in 121.057s; no visible browsers |
+| Setup, MCP handshake and error propagation selection | 3/3 |
+| Read-only desktop safety tests | 3/3; native-suite gate runs zero fixture tests |
+| Installed Antigravity MCP command smoke test | Handshake, real headless pricing interaction, `ENT-1000-OK` receipt and owned-tab close all passed |
+| Python compileall and git diff whitespace check | Passed |
+
+The user reported disruption from the acceptance fixtures. Those runs were
+stopped/finished and their leftover windows closed. No further focus-changing
+tests may run on this desktop. All post-correction checks above are headless or
+read-only. Native full-suite acceptance must be rerun on a dedicated desktop;
+macOS regressions and multi-monitor/other DPI combinations remain unverified.
+
+The five Antigravity plugin files were updated in place after saving a backup
+under `reports/antigravity-before-20261130/`. No other harness was installed or
+configured. The editable runtime was restarted; existing Antigravity MCP
+processes may need to reconnect to load the updated stdio handler.
+
+The bridge initially reported `connected=false`: the extension was registered
+in Chrome's Default profile while only Edge was running. The user subsequently
+opened Chrome. The bridge now reports `connected=true`, port 19222, extension
+0.5.7. Using the installed Antigravity MCP command, a real inactive Chrome tab
+completed a local form with Chinese and English text, returned the exact receipt,
+and closed successfully. The 24-sample intrusion report showed 0 focus changes,
+0.0px cursor drift and a passing background invariant. No existing user tabs
+were operated on. Evidence: `chrome-background-smoke.log`.
+
+Follow-up work uses real Chromium MV3 extensions in **new headless mode by
+default**, including the extra-extension helper and CDP fixtures. Visible
+browser fixtures require the dedicated-desktop opt-in. The full 91-case suite
+can therefore run without opening browser windows. This still exercises the
+real extension service worker, debugger input and download APIs; it does not
+replace dedicated-desktop native focus acceptance.
+
+Additional regressions exposed a cold-start timeout: the daemon was allowed
+only approximately 1.2 seconds to initialize. Startup now polls readiness up to
+a 10-second monotonic deadline and still detects early process exit. A real
+daemon bootstrap delayed by 1.6 seconds passes. The read-only Windows regression
+suite now passes 4 tests. A real loopback transport regression also verifies
+that an unrelated failed handshake cannot fail an active extension RPC.
+
+The concurrent-session fixture schedules its response in requestAnimationFrame.
+Its test now explicitly waits for the expected success text, while retaining the
+receipt and session-isolation assertions. A generic extra animation-frame wait
+was tried but did not remove the intermittent failure and was removed; production
+DOM-settling timing remains unchanged. The complete headless cross-platform run
+then passed **91/91 in 277.145s** (`windows-cross-headless-final2.log`). Because
+the animation-frame experiment was removed while that process was running,
+the unchanged production timing is also verified by a separate targeted run of
+the concurrent-session tests. A fresh isolated CI run remains the final authority
+for the exact committed sources.
+
+Local logs are retained under `reports/windows-20261130/` (ignored diagnostics).
+
+## Historical acceptance status (2026-11-29)
 
 **M4 automated acceptance is complete.** Windows run `46266221099` passed all **117 tests** at `f7d3f84`, with both `win-probe` and `win-e2e` successful. Local macOS regression passed **74/74**, and cross-platform/adversarial regression passed **99/99** plus 39 subtests. Hardware-specific manual checks remain listed below.
 

@@ -21,7 +21,6 @@ _RESERVED_DOS_NAMES = frozenset(
     }
 )
 _ILLEGAL_WIN_CHARS = set('<>:"|?*')
-_DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _PW_RENDERFULLCONTENT = 2
 _BI_RGB = 0
 _DIB_RGB_COLORS = 0
@@ -65,7 +64,7 @@ def validate_screenshot_path(requested_path: str | None, *, pid: int = 0) -> Pat
 
 
 def get_window_bounds(hwnd: int) -> tuple[int, int, int, int]:
-    """Return (x, y, w, h) for ``hwnd`` via DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS) or GetWindowRect."""
+    """Return the full PrintWindow frame in physical screen pixels."""
     import ctypes
     from ctypes import wintypes
 
@@ -73,41 +72,17 @@ def get_window_bounds(hwnd: int) -> tuple[int, int, int, int]:
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowRect.restype = wintypes.BOOL
 
-    rect = wintypes.RECT()
-    hwnd_ptr = wintypes.HWND(int(hwnd))
-    got_dwm = False
+    user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    previous = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     try:
-        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=False)  # type: ignore[attr-defined]
-        dwmapi.DwmGetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
-        hr = int(
-            dwmapi.DwmGetWindowAttribute(
-                hwnd_ptr,
-                _DWMWA_EXTENDED_FRAME_BOUNDS,
-                ctypes.byref(rect),
-                ctypes.sizeof(wintypes.RECT),
-            )
-        )
-        if hr == 0 and (rect.right - rect.left) > 0 and (rect.bottom - rect.top) > 0:
-            got_dwm = True
-    except OSError:
-        got_dwm = False
-
-    if not got_dwm:
-        if not user32.GetWindowRect(hwnd_ptr, ctypes.byref(rect)):
-            err = ctypes.get_last_error()
-            raise OSError(err, f"GetWindowRect failed for hwnd={hwnd}")
-
-    x = int(rect.left)
-    y = int(rect.top)
-    w = int(rect.right - rect.left)
-    h = int(rect.bottom - rect.top)
-    return x, y, w, h
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            raise OSError(ctypes.get_last_error(), f"GetWindowRect failed for hwnd={hwnd}")
+        return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+    finally:
+        if previous:
+            user32.SetThreadDpiAwarenessContext(previous)
 
 
 def capture_window_png(
@@ -194,6 +169,19 @@ def capture_window_png(
     if w <= 0 or h <= 0:
         raise RuntimeError(f"Target window hwnd={hwnd} has invalid dimensions {w}x{h}")
 
+    # WM_PRINT renders in the target's own logical units. A DPI-unaware
+    # application at 150% draws 480 pixels for a 720-pixel screen frame.
+    # Capture at its native size, then map back to the physical UIA geometry.
+    physical_size = (w, h)
+    user32.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
+    user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
+    user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    target_context = user32.GetWindowDpiAwarenessContext(hwnd_ptr)
+    previous_context = user32.SetThreadDpiAwarenessContext(target_context) if target_context else None
+
     hdc_win: Any = None
     hdc_mem: Any = None
     hbmp: Any = None
@@ -201,6 +189,10 @@ def capture_window_png(
     tmp_path: Path | None = None
 
     try:
+        native_rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd_ptr, ctypes.byref(native_rect)):
+            raise OSError(ctypes.get_last_error(), f"GetWindowRect failed for hwnd={hwnd}")
+        w, h = native_rect.right - native_rect.left, native_rect.bottom - native_rect.top
         hdc_win = user32.GetWindowDC(hwnd_ptr)
         if not hdc_win:
             raise OSError(ctypes.get_last_error(), f"GetWindowDC failed for hwnd={hwnd}")
@@ -241,6 +233,8 @@ def capture_window_png(
         gdi32.GdiFlush()
         buf = ctypes.string_at(bits_ptr.value, w * h * 4)
         img = Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).convert("RGB")
+        if img.size != physical_size:
+            img = img.resize(physical_size, Image.Resampling.LANCZOS)
 
         fd, tmp_name = tempfile.mkstemp(
             dir=str(dest.parent),
@@ -252,7 +246,7 @@ def capture_window_png(
         img.save(tmp_path, format="PNG")
         os.replace(tmp_path, dest)
         tmp_path = None
-        return str(dest), int(w), int(h)
+        return str(dest), physical_size[0], physical_size[1]
     except Exception:
         if tmp_path is not None:
             try:
@@ -261,6 +255,8 @@ def capture_window_png(
                 pass
         raise
     finally:
+        if previous_context:
+            user32.SetThreadDpiAwarenessContext(previous_context)
         if old_obj and hdc_mem:
             try:
                 gdi32.SelectObject(hdc_mem, old_obj)

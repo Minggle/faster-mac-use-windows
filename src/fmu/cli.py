@@ -167,13 +167,17 @@ def execute_via_daemon(
                     **backend.detached_popen_kwargs(),
                 )
                 proc._child_created = False  # type: ignore[attr-defined]  # Detach from Popen finalizer.
-                for _ in range(80):
+                # Windows cold imports/antivirus scanning can exceed 1.2s.
+                # Poll readiness, not a fixed count whose budget varies with
+                # the transport probe cost. Warm calls never take this path.
+                startup_deadline = time.monotonic() + 10.0
+                while time.monotonic() < startup_deadline:
                     if ipc.is_daemon_running():
                         break
                     exit_code = proc.poll()
                     if exit_code is not None:
                         raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
-                    time.sleep(0.015)
+                    time.sleep(0.025)
                 else:
                     raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
                 from fmu.telemetry import record_perf_event
@@ -282,7 +286,7 @@ def serve_mcp(bin_path: Path | None = None) -> None:
             args = params.get("arguments", {})
             try:
                 text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
-                is_err = text.startswith("Error: [USER_STOPPED]")
+                is_err = any(line.startswith(("Error:", "! errors:")) for line in text.splitlines())
             except Exception as exc:
                 text = f"Error: {exc}"
                 is_err = True
@@ -304,7 +308,8 @@ def serve_mcp(bin_path: Path | None = None) -> None:
 
 
 USAGE_TEXT = """Usage:
-  fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
+  fmu '<json>'            Execute a web, native desktop, REPL, or parallel CUA request
+  '<json>' | fmu          Read JSON from stdin (recommended in Windows PowerShell)
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--skill-only|--all)
   fmu --status            Show macOS menu bar & agent working/stopped status
@@ -317,7 +322,7 @@ USAGE_TEXT = """Usage:
   fmu replay <trace.jsonl> [-o out.html|out.svg]
                           Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay
                           with @uid bounds, +/~/- diff counts, and per-step ms HUD
-  fmu --reset             Reset warm browser & macOS AX daemon state
+  fmu --reset             Reset warm browser & native desktop daemon state
   fmu --shutdown          Stop background runtime daemon
   fmu --daemon [sock]     Run the warm runtime socket daemon
   fmu --version           Show version

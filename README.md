@@ -139,7 +139,9 @@ uv pip install -e .
 
 Windows dependencies (`comtypes`, Pillow and WinRT OCR packages) install automatically through platform markers. No Swift or MSVC compilation is required. For native inspection, open the target application and pass its window title or executable name, for example `' {"surface":"app","app":"notepad"} ' | .\.venv\Scripts\fmu.exe` after opening Notepad.
 
-For an MCP client, set `command` to the **absolute path** of this checkout's `.venv\Scripts\fmu.exe` and `args` to `["mcp"]`. Antigravity users can run `.\.venv\Scripts\fmu.exe setup --antigravity --use-installed-bin`, then replace the generated `command: "fmu"` with that absolute executable path so Antigravity uses the development build even when the virtual environment is not activated.
+Run `.\.venv\Scripts\fmu.exe setup --antigravity` on Windows. The installer writes an absolute command for the current environment, so the desktop host does not require virtualenv activation or a manual path edit. `python -m fmu` is also supported. Prefer JSON on stdin in PowerShell.
+
+Native acceptance fixtures deliberately set foreground focus and cursor position. Run them only on a dedicated idle test desktop with `FMU_INTERACTIVE_TEST_DESKTOP=1`, never on a desktop in active use. This gate does not affect normal FMU background operations.
 
 To reuse a logged-in Chrome or Edge session, enable Developer mode at `chrome://extensions` or `edge://extensions` and load this checkout's `extension/` directory as an unpacked extension. Start the runtime and check the bridge:
 
