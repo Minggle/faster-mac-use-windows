@@ -7,8 +7,19 @@ This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
 
 ## 2026-11-30 Windows desktop follow-up (Antigravity only)
 
-The historical CI results below describe the previous commit, not the current
-working changes. Full acceptance of the current changes is **not yet complete**.
+The Windows/Antigravity follow-up passed isolated Windows CI at code commit
+`13fc1ad4f06d6a848e6dea44898dc609fe5a1883`: **122/122 tests** in 346.93 seconds,
+with both `win-probe` and `win-e2e` successful. This comprises 91 cross-platform
+tests, 26 real native Windows tests, four read-only Windows regressions and one
+real loopback transport regression. No skips/xfails were added.
+
+Evidence: https://github.com/Minggle/faster-mac-use-windows/actions/runs/46378198341
+
+Changes are on `codex/windows-antigravity-hardening` in
+`Minggle/faster-mac-use-windows`; no upstream branch or default branch was changed.
+Historical and intermediate failures below are retained to distinguish them
+from the final isolated acceptance. Hardware-specific coverage limitations at
+the end of this document still apply; this Windows host cannot rerun macOS.
 
 This host uses Python 3.11.9 and 150% display scaling. Antigravity's installed
 plugin already pointed at `E:\My_Code_Space\faster-mac-use-windows\.venv\Scripts\fmu.exe`.
@@ -56,12 +67,14 @@ Observed validation:
 | Read-only desktop safety tests | 3/3; native-suite gate runs zero fixture tests |
 | Installed Antigravity MCP command smoke test | Handshake, real headless pricing interaction, `ENT-1000-OK` receipt and owned-tab close all passed |
 | Python compileall and git diff whitespace check | Passed |
+| Final isolated Windows CI at `13fc1ad` | **122/122 passed**, native focus/cursor/OCR and modern Notepad included |
 
 The user reported disruption from the acceptance fixtures. Those runs were
 stopped/finished and their leftover windows closed. No further focus-changing
 tests may run on this desktop. All post-correction checks above are headless or
-read-only. Native full-suite acceptance must be rerun on a dedicated desktop;
-macOS regressions and multi-monitor/other DPI combinations remain unverified.
+read-only. Native full-suite acceptance subsequently passed on the dedicated
+GitHub Windows runner. macOS regressions and multi-monitor/other DPI combinations
+remain unverified for this follow-up.
 
 The five Antigravity plugin files were updated in place after saving a backup
 under `reports/antigravity-before-20261130/`. No other harness was installed or
@@ -99,8 +112,9 @@ DOM-settling timing remains unchanged. The complete headless cross-platform run
 then passed **91/91 in 277.145s** (`windows-cross-headless-final2.log`). Because
 the animation-frame experiment was removed while that process was running,
 the unchanged production timing is also verified by a separate targeted run of
-the concurrent-session tests. A fresh isolated CI run remains the final authority
-for the exact committed sources.
+the concurrent-session tests. Isolated CI subsequently passed all 122 tests at
+the exact code commit `13fc1ad`, including the concurrent-session test and daemon
+shutdown lifecycle.
 
 Local logs are retained under `reports/windows-20261130/` (ignored diagnostics).
 
