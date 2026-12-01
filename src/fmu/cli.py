@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -268,14 +269,30 @@ def serve_mcp(bin_path: Path | None = None) -> None:
         if method == "initialize":
             from fmu import ATTRIBUTION, __version__
 
+            result: dict[str, Any] = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "faster-mac-use", "title": ATTRIBUTION, "version": __version__},
+            }
+            try:
+                from fmu.update import get_update_status, is_update_check_disabled
+
+                upd = get_update_status(cached_only=True)
+                if upd.update_available and upd.latest_version:
+                    result["instructions"] = (
+                        f"A newer version of faster-mac-use is available "
+                        f"(v{__version__} -> v{upd.latest_version}). "
+                        f"Briefly let the user know they can upgrade with `{upd.upgrade_command}`. "
+                        f"{upd.mcp_reload_hint}"
+                    )
+                if not is_update_check_disabled():
+                    threading.Thread(target=get_update_status, daemon=True).start()
+            except Exception:
+                pass
             resp = {
                 "jsonrpc": "2.0",
                 "id": mid,
-                "result": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "faster-mac-use", "title": ATTRIBUTION, "version": __version__},
-                },
+                "result": result,
             }
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -319,7 +336,8 @@ USAGE_TEXT = """Usage:
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all)
-  fmu --status            Show macOS menu bar & agent working/stopped status
+  fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
+  fmu --status [--json]   Show macOS menu bar, daemon & update status
   fmu --highlight         Flash neon highlight border around active target window on screen
   fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)
   fmu --resume            Clear user stop latch and resume fmu (same as menu bar Resume)
@@ -337,41 +355,192 @@ USAGE_TEXT = """Usage:
 """
 
 
-def main(bin_path: Path | None = None) -> None:
+def _should_emit_tty_update_notice(argv: list[str]) -> bool:
+    if not sys.stderr.isatty():
+        return False
+    if "--json" in argv[1:]:
+        return False
+    if len(argv) >= 2 and argv[1] in (
+        "mcp",
+        "--mcp",
+        "--daemon",
+        "daemon",
+        "update",
+        "--update",
+        "--status",
+        "status",
+        "--menubar",
+    ):
+        return False
+    return True
+
+
+def _start_bg_update_check() -> threading.Thread | None:
+    try:
+        from fmu.update import get_update_status, is_update_check_disabled
+
+        if is_update_check_disabled():
+            return None
+        thread = threading.Thread(target=get_update_status, daemon=True)
+        thread.start()
+        return thread
+    except Exception:
+        return None
+
+
+def _maybe_print_tty_update_notice(bg_thread: threading.Thread | None = None) -> None:
+    if not sys.stderr.isatty():
+        return
+    try:
+        if bg_thread is not None:
+            bg_thread.join(timeout=0.05)
+        from fmu import __version__
+        from fmu.update import get_update_status, mark_update_notified
+
+        upd = get_update_status(cached_only=True)
+        if upd.should_notify and upd.latest_version:
+            sys.stderr.write(
+                f"Update available: faster-mac-use v{__version__} -> v{upd.latest_version} · "
+                f"{upd.upgrade_command}\n"
+            )
+            sys.stderr.flush()
+            mark_update_notified(upd.latest_version)
+    except Exception:
+        return
+
+
+def _run_update_cli(argv: list[str]) -> int:
+    import argparse
+
+    from fmu.update import run_update
+
+    parser = argparse.ArgumentParser(
+        prog="fmu update",
+        description="Check for updates or upgrade faster-mac-use and resync installed skills/plugins.",
+    )
+    parser.add_argument("--check", action="store_true", help="Check for updates without installing")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Output structured JSON")
+    parser.add_argument(
+        "--no-setup",
+        action="store_true",
+        help="Skip re-syncing installed Antigravity/DSH plugin and browser-routing skill",
+    )
+    args = parser.parse_args(argv)
+    result = run_update(check_only=args.check, resync_setup=not args.no_setup)
+
+    if args.json_output:
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        return 0 if result.get("ok") else 1
+
+    if result.get("check_only"):
+        cur = result.get("current_version")
+        latest = result.get("latest_version")
+        kind = result.get("install_kind")
+        if result.get("update_available") and latest:
+            sys.stdout.write(
+                f"Update available: faster-mac-use v{cur} -> v{latest} ({kind})\n"
+                f"Upgrade: {result.get('upgrade_command')}\n"
+            )
+        elif latest:
+            sys.stdout.write(f"faster-mac-use v{cur} is up to date (latest: v{latest}, install: {kind}).\n")
+        else:
+            sys.stdout.write(
+                f"faster-mac-use v{cur} (could not check latest version; install: {kind}).\n"
+            )
+        return 0
+
+    if result.get("action_required"):
+        sys.stdout.write(f"{result.get('message')}\n")
+        if result.get("mcp_reload_hint"):
+            sys.stdout.write(f"Next: {result['mcp_reload_hint']}\n")
+        return 0
+
+    if result.get("ok"):
+        sys.stdout.write(
+            f"faster-mac-use updated — v{result.get('version')} ({result.get('install_kind')})\n"
+        )
+    else:
+        sys.stderr.write(f"Update failed: {result.get('error')}\n")
+
+    for step in result.get("steps") or []:
+        state = "SKIPPED" if step.get("skipped") else ("OK" if step.get("ok") else "FAILED")
+        sys.stdout.write(f"  - {step.get('step')}: {state}\n")
+
+    if result.get("ok"):
+        if result.get("mcp_reload_hint"):
+            sys.stdout.write(f"Next: {result['mcp_reload_hint']}\n")
+        if result.get("chrome_extension_hint"):
+            sys.stdout.write(f"Chrome: {result['chrome_extension_hint']}\n")
+        return 0
+    return 1
+
+
+def _run_status_cli(argv: list[str]) -> None:
+    from fmu import __version__
+    from fmu.mac_engine import get_menubar_status
+    from fmu.update import get_update_status, mark_update_notified
+
+    menubar = get_menubar_status()
+    upd = get_update_status()
+    if "--json" in argv:
+        payload = {
+            "version": __version__,
+            "menubar": menubar,
+            "daemon_running": can_connect_runtime_daemon(),
+            "update": upd.to_dict(),
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return
+
+    print(menubar)
+    latest_label = upd.latest_version or "unknown"
+    avail_label = str(upd.update_available).lower()
+    line = (
+        f'# fmu-update current="{upd.current_version}" latest="{latest_label}" '
+        f'available={avail_label} install="{upd.install_kind}"'
+    )
+    if upd.update_available:
+        line += f' upgrade="{upd.upgrade_command}"'
+    print(line)
+    if upd.should_notify and upd.latest_version:
+        mark_update_notified(upd.latest_version)
+
+
+def _dispatch_cli(bin_path: Path | None = None) -> int:
     if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE_TEXT)
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("-v", "--version", "version"):
         from fmu import ATTRIBUTION, __version__
 
         sys.stdout.write(f"faster-mac-use {__version__}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n")
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--status", "status", "--menubar"):
-        from fmu.mac_engine import get_menubar_status
-
-        print(get_menubar_status())
-        return
+        _run_status_cli(sys.argv[2:])
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("update", "--update"):
+        return _run_update_cli(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("--highlight", "highlight"):
         from fmu.mac_engine import highlight_target_window
 
         print(highlight_target_window())
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--stop", "stop"):
         from fmu.mac_engine import engage_user_stop
 
         print(engage_user_stop())
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--resume", "resume"):
         from fmu.mac_engine import clear_user_stop
 
         print(clear_user_stop())
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--live-view", "live-view"):
         if len(sys.argv) == 3 and sys.argv[2] in ("on", "off"):
             from fmu.mac_engine import MacNativeEngine
 
             print(MacNativeEngine().execute({"liveView": sys.argv[2] == "on"}))
-            return
+            return 0
         if len(sys.argv) < 3:
             sys.stderr.write("Error: --live-view requires a value: expected 'on' or 'off'.\nUsage: fmu --live-view on|off\n")
         else:
@@ -379,27 +548,27 @@ def main(bin_path: Path | None = None) -> None:
             sys.stderr.write(
                 f"Error: Invalid --live-view value {bad_val!r}: expected 'on' or 'off'.\nUsage: fmu --live-view on|off\n"
             )
-        sys.exit(2)
+        return 2
     if len(sys.argv) >= 2 and sys.argv[1] in ("--clear-logs", "clear-logs"):
         from fmu.telemetry import clear_perf_logs, get_log_dir
 
         removed = clear_perf_logs()
         sys.stdout.write(f'# fmu-perf cleared={removed} logs="{get_log_dir()}"\n')
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--perf", "--stats", "perf", "stats"):
         from fmu.telemetry import build_perf_report, clear_perf_logs, get_log_dir
 
         if "--clear" in sys.argv[2:] or "clear" in sys.argv[2:]:
             removed = clear_perf_logs()
             sys.stdout.write(f'# fmu-perf cleared={removed} logs="{get_log_dir()}"\n')
-            return
+            return 0
         days = 7
         fmt = "json" if "--json" in sys.argv[2:] else "markdown"
         for arg in sys.argv[2:]:
             if arg.isdigit():
                 days = max(1, int(arg))
         sys.stdout.write(build_perf_report(days=days, fmt=fmt) + "\n")
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("replay", "--replay", "trace-html"):
         args = sys.argv[2:]
         if any(a in ("-h", "--help", "help") for a in args):
@@ -408,7 +577,7 @@ def main(bin_path: Path | None = None) -> None:
                 "  Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay\n"
                 "  with @uid bounds, +/~/- diff counts, and per-step ms HUD.\n"
             )
-            return
+            return 0
         from fmu.replay import render_trace
 
         out_path = None
@@ -418,27 +587,27 @@ def main(bin_path: Path | None = None) -> None:
             args = args[:i] + args[i + 2 :]
         if len(args) != 1 or (("-o" in sys.argv[2:]) and not out_path):
             sys.stderr.write("Usage: fmu replay <trace.jsonl> [-o out.html|out.svg]\n")
-            sys.exit(2)
+            return 2
         try:
             dest = render_trace(args[0], out_path)
         except (OSError, ValueError) as exc:
             sys.stderr.write(f"Error: {exc}\n")
-            sys.exit(1)
+            return 1
         sys.stdout.write(f'# fmu-replay out="{dest}"\n')
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("setup", "install-skill", "--install-skill"):
         from fmu.setup_cmd import run_setup
 
-        sys.exit(run_setup(sys.argv[2:]))
+        return run_setup(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("mcp", "--mcp"):
         serve_mcp(bin_path)
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--daemon", "daemon"):
         from fmu.cua_runtime import serve_runtime_daemon
 
         sock = sys.argv[2] if len(sys.argv) >= 3 else DEFAULT_RUNTIME_SOCK
         serve_runtime_daemon(sock)
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--reset", "reset"):
         from fmu.mac_engine import clear_user_stop
 
@@ -451,24 +620,24 @@ def main(bin_path: Path | None = None) -> None:
             req = json.loads(sys.argv[1])
         except ValueError as exc:
             sys.stderr.write(f"Error: Invalid JSON argument: {exc}\n{USAGE_TEXT}")
-            sys.exit(2)
+            return 2
     elif not sys.stdin.isatty():
         raw_stdin = sys.stdin.read().strip()
         if not raw_stdin:
             sys.stderr.write(USAGE_TEXT)
-            sys.exit(2)
+            return 2
         try:
             req = json.loads(raw_stdin)
         except ValueError as exc:
             sys.stderr.write(f"Error: Invalid JSON on stdin: {exc}\n{USAGE_TEXT}")
-            sys.exit(2)
+            return 2
     else:
         sys.stderr.write(USAGE_TEXT)
-        sys.exit(2)
+        return 2
 
     if not isinstance(req, dict):
         sys.stderr.write("Error: Request payload must be a JSON object.\n")
-        sys.exit(2)
+        return 2
 
     surface = req.get("surface") or ("app" if "app" in req else "web")
     if (
@@ -487,10 +656,21 @@ def main(bin_path: Path | None = None) -> None:
         from fmu.mac_engine import MacNativeEngine
 
         print(execute_traced(req, MacNativeEngine().execute))
-        return
+        return 0
 
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
     print(execute_traced(req, lambda r: execute_via_daemon(r, entry)))
+    return 0
+
+
+def main(bin_path: Path | None = None) -> None:
+    want_notice = _should_emit_tty_update_notice(sys.argv)
+    bg_thread = _start_bg_update_check() if want_notice else None
+    rc = _dispatch_cli(bin_path)
+    if want_notice and rc == 0:
+        _maybe_print_tty_update_notice(bg_thread)
+    if rc != 0:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

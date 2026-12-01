@@ -155,7 +155,7 @@ uv tool install faster-mac-use      # or: pip install faster-mac-use
 # Homebrew:    brew install --Formula ./Formula/faster-mac-use.rb
 ```
 
-Once installed globally, you can run `fmu setup --antigravity --use-installed-bin` or invoke `fmu` directly from the shell.
+Once installed globally, you can run `fmu setup --antigravity --use-installed-bin` or invoke `fmu` directly from the shell. Run `fmu update` (`fmu update --check` to check only) to upgrade `fmu`, resync installed skills/plugins, and restart the warm daemon.
 
 ### Load the bundled Chrome MV3 extension (for logged-in Chrome tabs)
 
