@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.11 (2026-12-01)
+
+### Added
+- **Cached update checks, `fmu update`, and MCP update hints**: Added non-blocking cached version checks, one-command `fmu update` (`--check`, `--json`, `--no-setup`), `--status` structured update metadata, and MCP `initialize` upgrade instructions.
+
+### Fixed
+- **iPhone Mirroring (`ContinuityHIDSession`) offscreen activation & stale overlay filtering**: Activated, unhid, and unminimized offscreen (`kCGWindowIsOnscreen == 0`) iPhone Mirroring windows before dispatching HID clicks, and filtered stale hidden `"iPhone in Use"` / `"Connect"` AX overlay nodes when live Vision OCR shows active iOS UI.
+- **iPhone Mirroring keyboard Shift leak & `Cmd+V`**: Switched `ContinuityHIDSession` to a `.privateState` `CGEventSource` with explicit modifier `flagsChanged` press/release events (including device-dependent left-modifier masks) and explicit `flags = []` on unshifted keys, fixing Shift leaking across uppercase typing (e.g. `"Secret2"` -> `"SECRET@"`) and `Cmd+V` sending literal `'v'`.
+- **Daemon child reaping, MCP JSON-RPC validation, `tiktoken`, and CDP `Shift+a`**: Replaced `proc._child_created = False` with background daemon reaper threads so spawned `fmu`/`fmu-ax` launchers never leak `<defunct>` zombies; hardened `serve_mcp` against non-dict JSON, `params: null`, non-dict `arguments`, and unknown tool names; switched `estimate_tokens` to `_ENC.encode_ordinary` so literal `<|endoftext|>` in page text never raises `ValueError`; and applied Shift uppercasing to single ASCII letters in `parseCdpKeySpec` / `_parse_cdp_key_spec`.
+
 ## 0.5.10 (2026-11-30)
 
 - Fixed window selection for macOS screenshots and OCR when an app has multiple windows, including the live iPhone Mirroring window and its hidden setup window.
