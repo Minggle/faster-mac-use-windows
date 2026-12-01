@@ -34,7 +34,22 @@ Antigravity 用户执行 `.\.venv\Scripts\fmu.exe setup --antigravity` 即可。
 
 该通道使用 `mode="extension"` 或 `cua.createBrowserTab("extension", url)`。上传本地文件时，需要在扩展设置中允许访问文件网址；无头模式不需要扩展。
 
-Windows 原生控制优先使用 UIA Pattern 和明确支持的后台 Win32 消息；不支持的控件返回 `UnsupportedBackgroundControlError`。截图要求窗口未最小化，受保护内容及部分 GPU 应用可能不支持 `PrintWindow`。高权限窗口受 UIPI 隔离；OCR 需要 Windows OCR 语言包；macOS Live View、Continuity 不适用于 Windows。多显示器、高 DPI、提权窗口等仍需人工真机验证，见[设计文档](docs/windows-port-design.md)与[验证记录](docs/windows-validation.md)。
+Windows 原生控制优先使用 UIA Pattern 和明确支持的后台 Win32 消息；不支持的控件返回 `UnsupportedBackgroundControlError`。截图要求窗口未最小化，受保护内容及部分 GPU 应用可能不支持 `PrintWindow`。高权限窗口受 UIPI 隔离；OCR 需要 Windows OCR 语言包；Windows Live View 已有独立原生实现；Apple Continuity / iPhone Mirroring 仍为 macOS 专属。多显示器、高 DPI、提权窗口等仍需人工真机验证，见[设计文档](docs/windows-port-design.md)与[验证记录](docs/windows-validation.md)。
+
+### Windows Live View 小窗口
+
+默认关闭。需要观察后台操作时，在 Antigravity 调用 `cua.liveView(true)` 或传入 `{"liveView": true}`；关闭时用 `cua.liveView(false)` / `{"liveView": false}`。PowerShell 等价命令：
+
+```powershell
+.\.venv\Scripts\fmu.exe --live-view on
+.\.venv\Scripts\fmu.exe --live-view off
+```
+
+小窗口显示浏览器或原生应用的后台画面、当前目标、会话和虚拟操作位置；支持 Stop / Resume、Zoom、Menu、Hide、Quit。拖动标题区可调整位置。窗口采用 `WS_EX_NOACTIVATE`，显示、刷新和控制按钮不会把键盘焦点从正在使用的应用抢走。托盘左键切换预览，右键打开控制面板。Hide 只隐藏预览；Quit 退出预览并关闭 FMU 守护进程。
+
+菜单提供重置状态、会话列表、关闭指定会话的 Agent 标签、关闭全部 Agent 标签、恢复位置及原生目标高亮。关闭 Agent 标签仍受既有用户标签保护规则限制。用 `{"dumpUiSnapshots":"C:/path/to/output"}` 导出状态、源预览和可见的小窗截图。
+
+实时原生预览要求目标窗口没有最小化；每约 500ms 后台捕获一次。浏览器预览复用现有截图/帧通道。受保护、最小化或不支持后台捕获的内容会显示错误，不会将目标置前或恢复窗口。多屏和其他 DPI 组合仍需对应硬件验证。
 
 Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)
 

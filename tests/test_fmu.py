@@ -28,6 +28,17 @@ from fmu.guard import BackgroundIntrusionGuard  # noqa: E402
 from test_app_server import BenchWebServer  # noqa: E402
 
 
+def node_command(test: unittest.TestCase, source: str) -> list[str]:
+    """Avoid Windows' command-line length limit for embedded MV3 fixtures."""
+    if sys.platform != 'win32':
+        return ['node', '-e', source]
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.cjs', delete=False) as stream:
+        stream.write(source)
+        path = Path(stream.name)
+    test.addCleanup(path.unlink, missing_ok=True)
+    return ['node', str(path)]
+
+
 class TestFasterMacUse(unittest.TestCase):
     server: BenchWebServer
     rt: FasterMacUseRuntime
@@ -4849,10 +4860,19 @@ class TestTraceReplay(unittest.TestCase):
             trace = self._write_trace(tmp)
             original = trace.read_bytes()
             symlink = Path(tmp) / "symlink.html"
-            symlink.symlink_to(trace)
             hardlink = Path(tmp) / "hardlink.svg"
             os.link(trace, hardlink)
-            for dest in (trace, symlink, hardlink):
+            destinations = [trace, hardlink]
+            try:
+                symlink.symlink_to(trace)
+            except OSError as exc:
+                if sys.platform != 'win32' or exc.winerror != 1314:
+                    raise
+                # Standard Windows users may lack symlink privilege; still
+                # exercise the same-file guard against a real NTFS hard link.
+            else:
+                destinations.append(symlink)
+            for dest in destinations:
                 with self.subTest(dest=dest):
                     with self.assertRaisesRegex(ValueError, "overwrite the input trace"):
                         render_trace(trace, dest)
@@ -5359,7 +5379,8 @@ globalThis.chrome = {{
 {bg_js_patched}
 setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(["node", "-e", harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        node_proc = subprocess.Popen(node_command(self, harness), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             start = proc_info(os.getpid()).start
@@ -5633,7 +5654,8 @@ globalThis.chrome = {{
 {bg_js_patched}
 setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(["node", "-e", mv3_redirect_harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        node_proc = subprocess.Popen(node_command(self, mv3_redirect_harness), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             init_u = rt.execute({"code": "t = cua.getTab(chromeTabId=701)\nt.url()"})
@@ -5847,6 +5869,8 @@ setInterval(() => {{}}, 1000);
         import tomllib
 
         fmu_bin = str(ROOT / "bin" / "fmu")
+        fmu_command = [sys.executable, fmu_bin] if sys.platform == 'win32' else [fmu_bin]
+        process_options = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
 
         # 1. pyproject.toml bundles extension/ in Python package data & README documents Load unpacked
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -5866,7 +5890,7 @@ setInterval(() => {{}}, 1000);
         self.assertIn("fmu.extension", readme_text)
 
         # 2. Top-level --help synopsis includes --cursor
-        help_proc = subprocess.run([fmu_bin, "--help"], capture_output=True, text=True, check=False)
+        help_proc = subprocess.run([*fmu_command, "--help"], capture_output=True, text=True, check=False, **process_options)
         self.assertEqual(help_proc.returncode, 0)
         self.assertIn("--cursor", help_proc.stdout)
 
@@ -5876,7 +5900,7 @@ setInterval(() => {{}}, 1000);
             (["--live-view", "maybe"], "maybe"),
             (["--live-view"], "requires a value"),
         ]:
-            proc = subprocess.run([fmu_bin, *bad_args], capture_output=True, text=True, check=False)
+            proc = subprocess.run([*fmu_command, *bad_args], capture_output=True, text=True, check=False, **process_options)
             self.assertEqual(proc.returncode, 2, f"args={bad_args} stdout={proc.stdout} stderr={proc.stderr}")
             self.assertNotIn("Invalid JSON", proc.stderr)
             self.assertIn(expected_token, proc.stderr)
@@ -5885,7 +5909,7 @@ setInterval(() => {{}}, 1000);
 
         # 4. fmu replay --help / -h shows replay synopsis and exits 0
         for flag in ("--help", "-h"):
-            rep_help = subprocess.run([fmu_bin, "replay", flag], capture_output=True, text=True, check=False)
+            rep_help = subprocess.run([*fmu_command, "replay", flag], capture_output=True, text=True, check=False, **process_options)
             self.assertEqual(rep_help.returncode, 0, rep_help.stderr)
             self.assertIn("Usage: fmu replay <trace.jsonl>", rep_help.stdout)
             self.assertEqual(rep_help.stderr, "")
@@ -5893,10 +5917,11 @@ setInterval(() => {{}}, 1000);
         # 5. fmu setup --dry-run uses --home path and does not claim plugin is ready
         with tempfile.TemporaryDirectory() as tmp:
             dry_proc = subprocess.run(
-                [fmu_bin, "setup", "--antigravity", "--home", tmp, "--dry-run"],
+                [*fmu_command, "setup", "--antigravity", "--home", tmp, "--dry-run"],
                 capture_output=True,
                 text=True,
                 check=False,
+                **process_options,
             )
             self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
             self.assertIn("Would install Antigravity plugin", dry_proc.stdout)
@@ -6177,10 +6202,11 @@ runScenario().then(res => {
 });
 """
         proc = subprocess.run(
-            ["node", "-e", harness + "\n" + bg_js_unit + "\n" + runner],
+            node_command(self, harness + "\n" + bg_js_unit + "\n" + runner),
             capture_output=True,
             text=True,
             timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
         )
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
         res = json.loads(proc.stdout)
@@ -6479,10 +6505,11 @@ async function run() {{
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
                 node_proc = subprocess.run(
-                    ["node", "-e", harness],
+                    node_command(self, harness),
                     capture_output=True,
                     text=True,
                     timeout=15.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
                 )
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
                 res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]

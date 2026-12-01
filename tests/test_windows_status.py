@@ -3,22 +3,51 @@
 """Status contract tests without creating visible windows."""
 import json
 import unittest
+import time
 from concurrent.futures import ThreadPoolExecutor
-from e2e_harness import E2EEnv
+from e2e_harness import E2EEnv, E2EFixtureServer, run_cli
 from fmu.platform.windows.status import WindowsStatusNotifier, state_dir, read_json, update_json
 from fmu.prefs import load_prefs
 from fmu.stop_control import engage_user_stop, clear_user_stop, is_user_stopped
 
 
 class WindowsStatusTests(unittest.TestCase):
-    def test_controls_persist_and_never_claim_a_suppressed_window_is_visible(self):
-        with E2EEnv(env_overrides={'FMU_MENUBAR':'1', 'FMU_HUD':'0'}):
+    def test_menu_sessions_close_only_owned_tabs_and_quit_runtime(self):
+        with E2EEnv(env_overrides={'FMU_MENUBAR':'1','FMU_HUD':'0'}) as env, E2EFixtureServer() as server:
             notifier=WindowsStatusNotifier()
+            self.assertEqual(notifier.status_action({'menuAction':'Agent Sessions'}),'[]')
+            try:
+                result=run_cli(json.dumps({'sessionLabel':'ui-menu-test','code':
+                    f'let t = await cua.createBrowserTab("headless", "{server.url("/forms")}"); return await t.snapshot();'}),env=env)
+                self.assertEqual(result.returncode,0,result.stderr)
+                sessions=json.loads(notifier.status_action({'menuAction':'Agent Sessions'}))
+                target=next(s for s in sessions if 'ui-menu-test' in s['label'])
+                self.assertEqual(target['tabs'],1)
+                notifier.status_action({'menuAction':'Close Session '+target['id']})
+                sessions=json.loads(notifier.status_action({'menuAction':'Agent Sessions'}))
+                self.assertEqual(next(s for s in sessions if s['id']==target['id'])['tabs'],0)
+                notifier.status_action({'menuAction':'Quit fmu'})
+                self.assertFalse(load_prefs()['liveView'])
+                from fmu.platform import get_platform_backend
+                ipc=get_platform_backend().make_runtime_ipc()
+                deadline=time.monotonic()+8
+                while ipc.is_daemon_running() and time.monotonic()<deadline:
+                    time.sleep(.05)
+                self.assertFalse(ipc.is_daemon_running())
+            finally:
+                run_cli('--shutdown',env=env)
+
+    def test_controls_persist_and_never_claim_a_suppressed_window_is_visible(self):
+        with E2EEnv(env_overrides={'FMU_MENUBAR':'1', 'FMU_HUD':'0', 'FMU_PREVIEW':'1'}):
+            notifier=WindowsStatusNotifier()
+            from fmu.browser_engine import _preview_enabled
+            self.assertFalse(_preview_enabled())
             self.assertIn('liveView=false',notifier.status_action({'statusBar':True}))
             out=notifier.status_action({'liveView':True})
             self.assertIn('liveView=true',out)
             self.assertIn('visible=false',out)
             self.assertTrue(load_prefs()['liveView'])
+            self.assertTrue(_preview_enabled())
             notifier.status_action({'toggleZoom':True})
             self.assertTrue(load_prefs()['liveZoom'])
             self.assertIn('stopped=true',engage_user_stop())
@@ -50,6 +79,24 @@ class WindowsStatusTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(lambda n:update_json(path,{str(n):n}),range(16)))
             self.assertEqual(read_json(path),{str(n):n for n in range(16)})
+
+    def test_target_changes_clear_previous_preview_errors_and_cursor(self):
+        with E2EEnv(env_overrides={'FMU_MENUBAR':'1','FMU_HUD':'0'}):
+            notifier=WindowsStatusNotifier()
+            notifier.notify_status('working',{'surface':'app','target':'old','targetHwnd':123,
+                'targetPid':456,'previewPath':'old.png','previewError':'closed','cursorX':20})
+            notifier.notify_status('working',{'surface':'app','target':'new',
+                'previewPath':'','previewError':''})
+            data=read_json(state_dir()/'status.json')
+            self.assertEqual(data['previewPath'],'')
+            self.assertEqual(data['previewError'],'')
+            notifier.notify_status('working',{'surface':'web','target':'browser',
+                'previewPath':None,'cursorX':None})
+            data=read_json(state_dir()/'status.json')
+            self.assertEqual(data['targetHwnd'],0)
+            self.assertEqual(data['targetPid'],0)
+            self.assertIsNone(data['previewPath'])
+            self.assertIsNone(data['cursorX'])
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

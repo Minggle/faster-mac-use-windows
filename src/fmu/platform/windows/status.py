@@ -104,7 +104,8 @@ class WindowsStatusNotifier:
             return
         data = dict(detail or {})
         data.pop('sync', None)
-        data = {k: v for k, v in data.items() if v is not None and v != ''}
+        # Empty values explicitly clear the previous target's preview/error.
+        # Browser notifications also use None to clear an absent preview/cursor.
         # Browser frames must never retain a previous native-window identity.
         if data.get('surface') == 'web':
             data.update(targetHwnd=0, targetPid=0)
@@ -129,17 +130,29 @@ class WindowsStatusNotifier:
         _ = socket_path
         if action.get('menuOutline'):
             return ('Stop\nResume\nLive View\nZoom\nHighlight Target\nReset Position\n'
-                    'Reset Agent State\nAgent Sessions\nClose All Agent Tabs\nQuit')
+                    'Reset Agent State\nAgent Sessions\nClose All Agent Tabs\nQuit fmu\nQuit')
         if action.get('menuAction'):
-            name = str(action['menuAction']).strip().lower()
+            command = str(action['menuAction']).strip()
+            name = command.lower()
+            if name in ('quit fmu', 'quit'):
+                from fmu.platform import get_platform_backend
+                ipc = get_platform_backend().make_runtime_ipc()
+                try:
+                    if ipc.is_daemon_running():
+                        result = str(ipc.request({'shutdown_daemon':True},timeout=5).get('text', ''))
+                        if result.startswith('Error:'):
+                            return result
+                finally:
+                    self.status_action({'quitUi':True})
+                return self._status()
             if name in ('reset agent state', 'agent sessions', 'close all agent tabs') or name.startswith('close session '):
                 from fmu.platform import get_platform_backend
                 ipc = get_platform_backend().make_runtime_ipc()
                 if not ipc.is_daemon_running():
-                    return '# fmu-runtime idle; no active sessions'
+                    return '[]' if name == 'agent sessions' else '# fmu-runtime idle; no active sessions'
                 request = ({'reset':True,'resume':True} if name == 'reset agent state' else
-                           {'agentSessions':True} if name == 'agent sessions' else
-                           {'closeAgentTabs':True,'owner':name[len('close session '):]} if name.startswith('close session ') else
+                           {'agentSessions':{'format':'json'}} if name == 'agent sessions' else
+                           {'closeAgentTabs':True,'owner':command[len('close session '):]} if name.startswith('close session ') else
                            {'closeAgentTabs':True,'all':True})
                 return str(ipc.request(request,timeout=10).get('text',''))
             mapping = {'stop': {'stop': True}, 'resume': {'resume': True},
@@ -184,8 +197,17 @@ class WindowsStatusNotifier:
             destination.mkdir(parents=True, exist_ok=True)
             data = read_json(state_dir() / 'status.json')
             update_json(destination / 'status.json', data)
+            helper = read_json(state_dir() / 'helper.json')
+            update_json(destination / 'helper.json', helper)
+            if (helper.get('visible') and time.time()-float(helper.get('heartbeat',0)) < 3
+                    and helper.get('target') == data.get('target')):
+                data = {**data, 'previewPath': helper.get('previewPath'),
+                        'previewError': helper.get('previewError')}
             image = Path(str(data.get('previewPath') or state_dir() / 'missing'))
-            if image.is_file():
+            if image.is_file() and not data.get('previewError'):
                 shutil.copyfile(image, destination / ('preview' + image.suffix))
+            if helper.get('visible') and time.time()-float(helper.get('heartbeat',0)) < 3:
+                from fmu.platform.windows.screenshot import capture_window_png
+                capture_window_png(int(helper['hwnd']), str(destination/'live-view.png'))
             return f'# fmu-ui snapshots={json.dumps(str(destination))}'
         return self._status()

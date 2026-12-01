@@ -594,6 +594,16 @@ jobs:
           uv run --no-sync pytest tests/test_e2e_cross_platform.py tests/test_e2e_windows.py tests/test_windows_desktop_safety.py tests/test_bridge_background.py tests/test_windows_status.py tests/test_windows_live_view.py -v --tb=short
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Run portable CLI, replay, and MV3 regressions directly
+        env:
+          FMU_MENUBAR: "0"
+          FMU_HUD: "0"
+          FMU_PREVIEW: "0"
+        shell: pwsh
+        run: |
+          uv run --no-sync python -X utf8 tests/test_fmu.py TestTraceReplay TestTraceBoundsLive TestReplTabErgonomics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Preserve isolated Live View screenshots
         if: always()
         uses: actions/upload-artifact@v4

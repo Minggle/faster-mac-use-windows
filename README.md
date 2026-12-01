@@ -223,3 +223,9 @@ Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use
 Copyright © 2026 [lifan-builds](https://github.com/lifan-builds). Pull requests are welcome under [CONTRIBUTING.md](https://github.com/lifan-builds/faster-mac-use/blob/main/CONTRIBUTING.md) with a one-time [CLA](https://github.com/lifan-builds/faster-mac-use/blob/main/CLA.md). For licensing outside AGPL, open an issue.
 
 <!-- mcp-name: io.github.lifan-builds/faster-mac-use -->
+
+### Windows Live View
+
+Windows has a native, opt-in non-activating preview panel. Use `cua.liveView(true)` or `{"liveView": true}` through MCP, or `fmu --live-view on`; use `false` / `off` to hide it. It shows browser/native previews, the current agent and operation, and a virtual cursor. Stop/Resume, zoom, a draggable header, tray controls, session management and native-target highlighting are provided. Hide preserves automation; Quit closes the UI and runtime. `dumpUiSnapshots` exports status and available images.
+
+It does not restore minimized targets or fall back to foreground input. Capture limitations are explicit. Visible acceptance runs only on the dedicated CI desktop. See [Windows UI coverage](docs/windows-ui-parity.md).

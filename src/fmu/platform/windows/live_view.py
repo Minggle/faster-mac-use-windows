@@ -6,6 +6,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import json
 import os
+import queue
 from pathlib import Path
 import time
 import threading
@@ -93,9 +94,16 @@ class LiveView:
         self.visible = False
         self.moving = False
         self.menu_open = False
+        self.menu_version = 0
         self.action_result = ''
+        self.session_items = None
+        self.session_page = 0
+        self.action_pending = False
+        self.action_results = queue.Queue()
         self.highlight = None
         self.last_native = 0.0
+        self.native_target = None
+        self.native_preview = {}
         self.instance = self.k.GetModuleHandleW(None)
         self.callback = WNDPROC(self.window_proc)
         cls = WNDCLASS(0, self.callback, 0, 0, self.instance, None, None, None, None, 'FmuWindowsLiveView')
@@ -116,6 +124,28 @@ class LiveView:
         self.tick()
 
     def tick(self):
+        # Workers perform IPC only; the window thread owns all rendered state.
+        while True:
+            try:
+                command, result, menu_version = self.action_results.get_nowait()
+            except queue.Empty:
+                break
+            self.action_pending = False
+            if command != 'Quit fmu' and menu_version != self.menu_version:
+                continue
+            self.action_result = result
+            if self.menu_open and command == 'Agent Sessions':
+                try:
+                    rows = json.loads(result)
+                    if not isinstance(rows, list):
+                        raise ValueError('Invalid session list')
+                    self.session_items = rows
+                    self.session_page = 0
+                    self.action_result = f'{len(rows)} sessions'
+                except (ValueError, TypeError):
+                    self.action_result = result if result.startswith('Error:') else 'Error: invalid session list'
+            elif command.startswith('Close Session '):
+                self.session_items = None
         prefs = load_prefs()
         data = read_json(state_dir() / 'status.json')
         if data.get('quit'):
@@ -138,7 +168,12 @@ class LiveView:
             self.u.ShowWindow(self.hwnd, 4 if show else 0)
             self.visible = show
         # Capture only the explicitly selected native target. No restoring/minimizing/focusing.
-        if show and data.get('surface') == 'app' and data.get('targetHwnd') and time.monotonic()-self.last_native > 0.5:
+        target = (data.get('targetHwnd'), data.get('targetPid')) if data.get('surface') == 'app' else None
+        if target != self.native_target:
+            self.native_target = target
+            self.native_preview = {}
+            self.last_native = 0.0
+        if show and target and target[0] and time.monotonic()-self.last_native > 0.5:
             self.last_native = time.monotonic()
             try:
                 from fmu.platform.windows.screenshot import capture_window_png
@@ -147,11 +182,12 @@ class LiveView:
                 self.u.GetWindowThreadProcessId(hwnd, c.byref(pid))
                 if pid.value != int(data.get('targetPid', 0)):
                     raise RuntimeError('Target window closed or changed')
-                path, _, _ = capture_window_png(hwnd, str(state_dir() / 'native-preview.png'))
-                data['previewPath'] = path
-                data['previewError'] = ''
+                # The runtime owns native-preview.png; avoid two writers sharing it.
+                path, _, _ = capture_window_png(hwnd, str(state_dir() / 'native-live-preview.png'))
+                self.native_preview = {'previewPath': path, 'previewError': ''}
             except Exception as exc:
-                data['previewError'] = str(exc)
+                self.native_preview = {'previewPath': '', 'previewError': str(exc)}
+        data.update(self.native_preview)
         if show:
             self.render(data, width, height)
             self.u.InvalidateRect(self.hwnd, None, False)
@@ -159,12 +195,17 @@ class LiveView:
         update_json(state_dir() / 'helper.json', {'ready': True, 'pid': os.getpid(), 'hwnd': int(self.hwnd),
                     'heartbeat': time.time(), 'visible': self.visible, 'tray': self.tray_added,
                     'width': width, 'height': height,
+                    'target': data.get('target',''), 'previewPath': data.get('previewPath',''),
+                    'menuOpen': self.menu_open, 'actionPending': self.action_pending,
+                    'actionResult': self.action_result,
+                    'sessionCount': len(self.session_items) if self.session_items is not None else None,
                     'previewError': data.get('previewError', '')})
 
     def render(self, data, width, height):
         image = Image.new('RGB', (width,height), '#111827')
         draw = ImageDraw.Draw(image)
-        font_path = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts/segoeui.ttf'
+        fonts = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts'
+        font_path = fonts / ('msyh.ttc' if (fonts/'msyh.ttc').is_file() else 'segoeui.ttf')
         font = ImageFont.truetype(str(font_path), 15) if font_path.is_file() else ImageFont.load_default()
         from fmu.stop_control import is_user_stopped
         stopped = is_user_stopped()
@@ -189,11 +230,18 @@ class LiveView:
         draw.text((12,height-78), (self.action_result or f'{data.get("agent","default")}  {data.get("op","")}')[:70], font=font, fill='#94a3b8')
         self.buttons=[]
         if self.menu_open:
-            for index,title in enumerate(['Live View','Highlight Target','Reset Position','Reset Agent State','Agent Sessions','Close All Agent Tabs']):
+            entries=[(title,'menu:'+title) for title in ['Live View','Highlight Target','Reset Position','Reset Agent State','Agent Sessions','Close All Agent Tabs']]
+            if self.session_items is not None:
+                entries=[('Back to controls','back')]
+                start=self.session_page*4
+                entries += [(str(item.get('label','Agent'))[:32]+f' ({item.get("tabs",0)} tabs) — Close',
+                             'menu:Close Session '+str(item['id'])) for item in self.session_items[start:start+4]]
+                if len(self.session_items)>4:entries.append(('Next sessions','nextSessions'))
+            for index,(title,command) in enumerate(entries):
                 rect=(12,62+index*28,width-12,86+index*28)
                 draw.rounded_rectangle(rect,4,fill='#334155')
                 draw.text((24,rect[1]+2),title,font=font,fill='white')
-                self.buttons.append((rect,'menu:'+title))
+                self.buttons.append((rect,command))
         for index,(title,action) in enumerate([('Resume' if stopped else 'Stop','resume' if stopped else 'stop'),('Zoom','toggleZoom'),('Menu','menu'),('Hide','hide'),('Quit','quitUi')]):
             left=12+index*((width-24)//5)
             rect=(left,height-48,left+(width-36)//5,height-14)
@@ -210,8 +258,15 @@ class LiveView:
             return
         from fmu.platform.windows.screenshot import get_window_bounds
         try:
-            x,y,width,height=get_window_bounds(int(data['targetHwnd']))
+            hwnd = int(data['targetHwnd'])
+            pid = w.DWORD()
+            self.u.GetWindowThreadProcessId(hwnd, c.byref(pid))
+            if not pid.value or pid.value != int(data.get('targetPid', 0)):
+                raise RuntimeError('Target window closed or changed')
+            x,y,width,height=get_window_bounds(hwnd)
         except Exception:
+            if self.highlight:
+                self.u.DestroyWindow(self.highlight);self.highlight=None
             return
         if not self.highlight:
             self.highlight=self.u.CreateWindowExW(0x080000A0,'FmuWindowsLiveView','FMU Target Highlight',0x80000000,x,y,width,height,None,None,self.instance,None)
@@ -255,16 +310,20 @@ class LiveView:
                     if rect[0]<=x<=rect[2] and rect[1]<=y<=rect[3]:
                         if action=='menu':
                             self.menu_open=not self.menu_open
+                            self.menu_version+=1
+                            self.session_items=None
                             self.action_result=''
+                        elif action=='back':self.session_items=None
+                        elif action=='nextSessions':
+                            self.session_page=(self.session_page+1)%max(1,(len(self.session_items)+3)//4)
                         elif action.startswith('menu:'):
-                            def perform(command=action[5:]):
-                                try:
-                                    self.action_result=str(self.notifier.status_action({'menuAction':command}))
-                                except Exception as exc:
-                                    self.action_result=f'Error: {exc}'
-                            threading.Thread(target=perform,daemon=True).start()
+                            self.start_action(action[5:])
+                        elif action=='quitUi':
+                            self.start_action('Quit fmu')
                         else:
-                            if action in ('hide','quitUi'):self.menu_open=False
+                            if action=='hide':
+                                self.menu_open=False
+                                self.menu_version+=1
                             self.notifier.status_action({'liveView':False} if action=='hide' else {action:True})
                         self.tick();break
                 return 0
@@ -272,8 +331,12 @@ class LiveView:
                 if lp==0x202:self.notifier.status_action({'togglePreview':True})
                 elif lp==0x205:
                     self.menu_open=not self.menu_open
+                    self.menu_version+=1
+                    self.session_items=None
                 self.tick();return 0
             if msg==0x10:
+                self.menu_open=False
+                self.menu_version+=1
                 self.notifier.status_action({'liveView':False});self.u.ShowWindow(hwnd,0);self.visible=False;return 0
             if msg==2 and hwnd==getattr(self,'hwnd',None):
                 self.u.KillTimer(hwnd,1)
@@ -283,6 +346,22 @@ class LiveView:
         except Exception:
             (state_dir()/'error.log').write_text(traceback.format_exc(),encoding='utf8')
         return self.u.DefWindowProcW(hwnd,msg,wp,lp)
+
+    def start_action(self, command):
+        if self.action_pending:
+            return
+        self.action_pending = True
+        self.action_result = 'Working...'
+        menu_version = self.menu_version
+
+        def perform():
+            try:
+                result = str(self.notifier.status_action({'menuAction': command}))
+            except Exception as exc:
+                result = f'Error: {exc}'
+            self.action_results.put((command, result, menu_version))
+
+        threading.Thread(target=perform, daemon=True).start()
 
     def paint_frame(self, dc):
         width,height=self.size
