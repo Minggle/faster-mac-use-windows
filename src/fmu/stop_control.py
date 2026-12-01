@@ -14,9 +14,9 @@ from typing import Any
 from fmu.platform import get_platform_backend
 
 USER_STOPPED_ERROR = (
-    "Error: [USER_STOPPED] User clicked Stop in the macOS menu bar. "
+    "Error: [USER_STOPPED] User stopped fmu. "
     "Do NOT retry or call fmu again; stop immediately and report to the user. "
-    "(Click Resume on the fmu menu bar item or run 'fmu --resume' to re-enable.)"
+    "(Use the fmu Resume control or run 'fmu --resume' to re-enable.)"
 )
 
 _STANDALONE_STOP_CONTROL_RE = re.compile(

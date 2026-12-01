@@ -13,6 +13,7 @@ import queue
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -458,7 +459,7 @@ def _preview_enabled() -> bool:
     if os.environ.get("FMU_PREVIEW") == "0" or os.environ.get("FMU_MENUBAR") == "0":
         return False
     prefs = load_prefs()
-    return prefs.get("liveView", True) is not False and prefs.get("livePreview", True) is not False
+    return prefs.get("liveView", sys.platform != "win32") is not False and prefs.get("livePreview", True) is not False
 
 
 def _write_web_preview_b64(b64_data: str | None) -> str | None:

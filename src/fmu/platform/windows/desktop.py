@@ -227,7 +227,8 @@ class WindowsDesktopBackend:
             or req.get("statusUpdate") is not None
         ):
             if not str(req.get("app") or "").strip() and not req.get("imagePath"):
-                return stop_control.get_menubar_status()
+                from fmu.platform.windows.status import WindowsStatusNotifier
+                return WindowsStatusNotifier().status_action(req)
 
         has_get_cursors = bool(req.get("getCursors"))
         has_reset = req.get("reset") is not None and req.get("reset") is not False
@@ -316,6 +317,12 @@ class WindowsDesktopBackend:
 
         raw_agent = str(req.get("agent") or req.get("cursor") or "default").strip()
         agent_id = raw_agent or "default"
+        from fmu.platform.windows.status import WindowsStatusNotifier
+        notifier = WindowsStatusNotifier()
+        if notifier.available():
+            notifier.notify_status("working", {"surface": "app", "target": app_name,
+                "targetHwnd": win_cand.hwnd, "targetPid": win_cand.pid, "agent": agent_id,
+                "previewPath": "", "previewError": "", "op": "snapshot"})
         query_str = str(req.get("query") or "").strip()
         has_query = bool(query_str)
 
@@ -369,6 +376,8 @@ class WindowsDesktopBackend:
             if stop_control.is_user_stopped():
                 return stop_control.USER_STOPPED_ERROR
             op = str(step.get("_eff_op") or "").strip().lower()
+            if notifier.available():
+                notifier.notify_status("working", {"op": op, "stepCount": idx + 1})
             is_optional = bool(step.get("optional"))
             if not op:
                 step_errors.append(
@@ -887,6 +896,24 @@ class WindowsDesktopBackend:
             node_lines = append_node_boxes(node_lines, current_nodes + prev_nodes)
 
         out_lines.extend(node_lines)
+        if notifier.available():
+            bx, by, bw, bh = get_window_bounds(win_cand.hwnd)
+            detail: dict[str, Any] = {"surface": "app", "target": app_name, "agent": agent_id,
+                "targetHwnd": win_cand.hwnd, "targetPid": win_cand.pid, "winW": bw, "winH": bh,
+                "frame": [bx, by, bw, bh], "previewNodes": [
+                    {"uid": n.uid, "label": n.label, "x": n.x-bx, "y": n.y-by, "w": n.w, "h": n.h}
+                    for n in current_nodes], "op": "done"}
+            if cur_state:
+                detail.update(cursorX=cur_state.x-bx, cursorY=cur_state.y-by, cursorLabel=cur_state.label)
+            from fmu.prefs import load_prefs
+            if load_prefs().get("liveView", False):
+                try:
+                    dest = notifier.preview_image_path().with_name("native-preview.png")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    detail["previewPath"], _, _ = capture_window_png(win_cand.hwnd, str(dest), pid=win_cand.pid)
+                except Exception as exc:
+                    detail["previewError"] = str(exc)
+            notifier.notify_status("error" if step_errors else "idle", detail)
         return "\n".join(out_lines)
 
     def _match_ocr_record(
