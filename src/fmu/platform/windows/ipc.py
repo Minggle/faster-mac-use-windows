@@ -355,6 +355,9 @@ class LoopbackTcpIPC:
                         return
                     if req.get("shutdown_daemon"):
                         conn.sendall(b"# fmu daemon stopped\n")
+                        # Finish the response before daemon teardown can end
+                        # this worker; otherwise Windows may send a TCP reset.
+                        conn.shutdown(socket.SHUT_WR)
                         stop_event.set()
                         try:
                             s_wake = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

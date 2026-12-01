@@ -70,6 +70,23 @@ class WindowsDesktopSafety(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Based on Faster Mac Use by lifan-builds", result.stdout)
 
+    def test_shutdown_delivers_response_before_daemon_exit(self):
+        import time
+        from e2e_harness import E2EEnv
+        from fmu.cli import execute_via_daemon
+        from fmu.platform import get_platform_backend
+
+        for _ in range(3):
+            with E2EEnv():
+                entry=ROOT/'src/fmu/cli.py'
+                execute_via_daemon({'bridgeStatus': True},entry)
+                ipc=get_platform_backend().make_runtime_ipc()
+                self.assertEqual(ipc.request({'shutdown_daemon': True})['text'],'# fmu daemon stopped')
+                deadline=time.monotonic()+8
+                while ipc.is_daemon_running() and time.monotonic()<deadline:
+                    time.sleep(.05)
+                self.assertFalse(ipc.is_daemon_running())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
