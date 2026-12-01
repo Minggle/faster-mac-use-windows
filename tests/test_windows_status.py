@@ -4,6 +4,7 @@
 import json
 import unittest
 import time
+import os
 from concurrent.futures import ThreadPoolExecutor
 from e2e_harness import E2EEnv, E2EFixtureServer, run_cli
 from fmu.platform.windows.status import WindowsStatusNotifier, state_dir, read_json, update_json
@@ -17,9 +18,20 @@ class WindowsStatusTests(unittest.TestCase):
             notifier=WindowsStatusNotifier()
             self.assertEqual(notifier.status_action({'menuAction':'Agent Sessions'}),'[]')
             try:
-                result=run_cli(json.dumps({'sessionLabel':'ui-menu-test','code':
-                    f'let t = await cua.createBrowserTab("headless", "{server.url("/forms")}"); return await t.snapshot();'}),env=env)
-                self.assertEqual(result.returncode,0,result.stderr)
+                # Give the real test daemon a stable harness identity even on
+                # CI, where the process tree contains no installed Agent app.
+                entry=env.root/'antigravity_fixture.py'
+                entry.write_text(
+                    'from fmu import cua_runtime, cli\n'
+                    'from fmu.sessions import CallerIdentity, proc_info\n'
+                    f'host=proc_info({os.getpid()})\n'
+                    'cua_runtime.resolve_caller=lambda pid,label=None: '
+                    'CallerIdentity("Antigravity",host.pid,host.start,label or "ui-menu-test")\n'
+                    'cli.main()\n',encoding='utf8')
+                from fmu.cli import execute_via_daemon
+                result=execute_via_daemon({'sessionLabel':'ui-menu-test','code':
+                    f'let t = await cua.createBrowserTab("headless", "{server.url("/forms")}"); return await t.snapshot();'},entry)
+                self.assertNotIn('Error:',result)
                 sessions=json.loads(notifier.status_action({'menuAction':'Agent Sessions'}))
                 target=next(s for s in sessions if 'ui-menu-test' in s['label'])
                 self.assertEqual(target['tabs'],1)

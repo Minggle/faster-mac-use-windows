@@ -52,9 +52,15 @@ class WindowsLiveViewTests(unittest.TestCase):
                     destination=Path('reports/live-view-ci')
                     destination.mkdir(parents=True,exist_ok=True)
                     capture_window_png(hwnd,str(destination/'native-preview-panel.png'))
-                    from fmu.platform.windows.ocr import WindowsOcrBackend
-                    text=' '.join(item['label'] for item in WindowsOcrBackend().recognize_image(str(destination/'native-preview-panel.png')))
-                    self.assertIn('Submit',text)
+                    # Match the rendered preview to the real source pixels.
+                    # OCR cannot reliably read controls shrunk into a compact panel.
+                    from PIL import Image, ImageChops, ImageStat
+                    preview=read_json(state_dir()/'helper.json')['previewPath']
+                    with Image.open(preview) as source, Image.open(destination/'native-preview-panel.png') as panel:
+                        expected=source.convert('RGB')
+                        expected.thumbnail((416,200))
+                        actual=panel.convert('RGB').crop((12,62,12+expected.width,62+expected.height))
+                        self.assertLess(max(ImageStat.Stat(ImageChops.difference(actual,expected)).mean),5)
                     self.assertIn('Submit',rt.execute({'surface':'app','app':'FMU E2E Target App'}))
                     # Exercise actual window message hit-testing, not notifier mocks.
                     u.SendMessageW(hwnd,0x202,0,(315<<16)|40)
