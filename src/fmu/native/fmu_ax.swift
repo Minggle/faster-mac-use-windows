@@ -467,7 +467,7 @@ struct VirtualCursorState: Codable {
 struct TargetApp {
     let pid: pid_t
     let name: String
-    let windowID: CGWindowID
+    var windowID = kCGNullWindowID
 }
 
 final class EngineState {
@@ -1179,6 +1179,9 @@ func isProcessAndAXAlive(_ pid: pid_t) -> Bool {
 @_silgen_name("_AXUIElementCreateWithRemoteToken")
 func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>?
 
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 func offSpaceWindows(_ pid: pid_t) -> [AXUIElement] {
     var out: [AXUIElement] = []
     var token = Data(count: 20)
@@ -1238,7 +1241,7 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
                 let wid = (entry[kCGWindowNumber as String] as? UInt32) ?? 0
                 let layer = (entry[kCGWindowLayer as String] as? Int) ?? 0
                 if layer == 0 && wid != 0 && isProcessAndAXAlive(pid) {
-                    let found = TargetApp(pid: pid, name: ownerName, windowID: wid)
+                    let found = TargetApp(pid: pid, name: ownerName)
                     if hasReadyAXWindow(pid) || !launchIfNeeded {
                         state.appCache[lower] = found
                         return found
@@ -1254,7 +1257,7 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
     }) {
         let pid = match.processIdentifier
         if isProcessAndAXAlive(pid) && (hasReadyAXWindow(pid) || !launchIfNeeded) {
-            let found = TargetApp(pid: pid, name: match.localizedName ?? nameOrBundle, windowID: 0)
+            let found = TargetApp(pid: pid, name: match.localizedName ?? nameOrBundle)
             if hasReadyAXWindow(pid) {
                 state.appCache[lower] = found
             }
@@ -1922,9 +1925,10 @@ func captureAppWindowCGImage(app: TargetApp) -> (CGImage, CGRect)? {
         Task {
             defer { sem.signal() }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
-            let win = content.windows.first(where: { app.windowID != 0 && $0.windowID == app.windowID && $0.frame.width > 80 })
-                ?? content.windows.first(where: { $0.owningApplication?.processID == app.pid && $0.frame.width > 80 })
-            guard let targetWin = win else { return }
+            guard let targetWin = content.windows.first(where: { window in
+                if app.windowID != kCGNullWindowID { return window.windowID == app.windowID }
+                return window.owningApplication?.processID == app.pid && window.frame.width > 80
+            }) else { return }
             winFrame = targetWin.frame
             let filter = SCContentFilter(desktopIndependentWindow: targetWin)
             let scale = max(1.0, Double(filter.pointPixelScale))
@@ -4731,7 +4735,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     guard let appName = req.app, !appName.isEmpty else {
         return "Error: missing `app` parameter"
     }
-    guard let app = findApp(nameOrBundle: appName) else {
+    guard var app = findApp(nameOrBundle: appName) else {
         if !AXIsProcessTrusted() {
             return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); grant Accessibility to the host app (e.g. Devin.app / Antigravity.app) in System Settings > Privacy & Security > Accessibility"
         }
@@ -4767,6 +4771,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         root = r
         winTitle = wt
     }
+    _ = _AXUIElementGetWindow(root, &app.windowID)
 
     let rootIsMain = isWindowMain(app.pid, root)
     let skipWebArea = isDedicatedWebBrowserApp(app) && req.fullPage != true && req.includeWebArea != true

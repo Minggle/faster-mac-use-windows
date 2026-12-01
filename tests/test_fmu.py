@@ -3055,6 +3055,46 @@ global.chrome = {{
         self.assertEqual(calls, 2)
         self.assertNotIn("t1", be._tabs)
 
+    def test_mac_screenshot_uses_selected_accessibility_window(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "main.swift"
+            app = Path(tmp) / f"FMUWindowFixture{os.getpid()}"
+            source.write_text("""
+import AppKit
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let windows = [360, 600].map { width in
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 300),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.title = "FMU Window " + String(width)
+    window.orderBack(nil)
+    return window
+}
+app.finishLaunching()
+FileHandle.standardOutput.write(Data("ready\\n".utf8))
+app.run()
+""")
+            subprocess.run(["swiftc", str(source), "-o", str(app)], check=True)
+            with subprocess.Popen([str(app)], stdout=subprocess.PIPE, text=True) as fixture:
+                try:
+                    self.assertEqual(fixture.stdout.readline().strip(), "ready")
+                    widths = []
+                    for width in (360, 600):
+                        shot = Path(tmp) / f"{width}.png"
+                        result = self.rt.execute({
+                            "app": app.name, "window": f"FMU Window {width}",
+                            "steps": [{"op": "screenshot", "value": str(shot)}],
+                        })
+                        if "Screen Recording permission not granted" in result:
+                            self.skipTest("Screen Recording permission required")
+                        self.assertTrue(shot.is_file(), result)
+                        widths.append(struct.unpack(">I", shot.read_bytes()[16:20])[0])
+                    self.assertLess(widths[0], widths[1])
+                finally:
+                    fixture.terminate()
+
     def test_31_qa_screenshot_viewport_and_runtime_errors(self) -> None:
         import struct
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.10 (2026-11-30)
+
+- Fixed window selection for macOS screenshots and OCR when an app has multiple windows, including the live iPhone Mirroring window and its hidden setup window.
+
 ## 0.5.9 (2026-11-29)
 
 ### Added
