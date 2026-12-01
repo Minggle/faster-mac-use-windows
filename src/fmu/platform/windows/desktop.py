@@ -295,7 +295,12 @@ class WindowsDesktopBackend:
             return "Error: missing `app` parameter"
 
         with self._exec_lock:
-            out = self._execute_app_request(req, app_name, t0)
+            try:
+                out = self._execute_app_request(req, app_name, t0)
+            except Exception as exc:
+                from fmu.platform.windows.status import WindowsStatusNotifier
+                WindowsStatusNotifier().notify_status("error", {"target": app_name, "op": str(exc)[:200]})
+                raise
         self._emit_perf(req, out, t0)
         return out
 
@@ -897,7 +902,10 @@ class WindowsDesktopBackend:
 
         out_lines.extend(node_lines)
         if notifier.available():
-            bx, by, bw, bh = get_window_bounds(win_cand.hwnd)
+            try:
+                bx, by, bw, bh = get_window_bounds(win_cand.hwnd)
+            except OSError:
+                bx, by, bw, bh = win_cand.x, win_cand.y, win_cand.w, win_cand.h
             detail: dict[str, Any] = {"surface": "app", "target": app_name, "agent": agent_id,
                 "targetHwnd": win_cand.hwnd, "targetPid": win_cand.pid, "winW": bw, "winH": bh,
                 "frame": [bx, by, bw, bh], "previewNodes": [

@@ -1646,6 +1646,9 @@ class CuaNamespace:
     def toggleZoom(self) -> str:
         return self.runtime.desktop.execute({"toggleZoom": True})
 
+    def liveView(self, enabled: bool = True) -> str:
+        return self.runtime.desktop.execute({"liveView": bool(enabled)})
+
     def stop(self, reason: str = "User stopped fmu") -> str:
         return engage_user_stop(reason=reason, socket_path=self._desktop_socket_path())
 
@@ -4030,6 +4033,11 @@ MCP_TOOL_SCHEMA = {
             "reloadExtension": {"type": "boolean"},
             "perfReport": {"type": ["boolean", "object"]},
             "statusBar": {"type": "boolean"},
+            "liveView": {"type": "boolean"},
+            "togglePreview": {"type": "boolean"},
+            "menuOutline": {"type": "boolean"},
+            "menuAction": {"type": "string"},
+            "dumpUiSnapshots": {"type": "string"},
             "highlightWindow": {"type": "boolean"},
             "toggleZoom": {"type": "boolean"},
             "stop": {"type": "boolean"},

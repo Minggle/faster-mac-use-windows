@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import time
+import threading
 import traceback
 from PIL import Image, ImageDraw, ImageFont
 from fmu.platform.windows.status import WindowsStatusNotifier, state_dir, read_json, update_json
@@ -91,6 +92,8 @@ class LiveView:
         self.buttons = []
         self.visible = False
         self.moving = False
+        self.menu_open = False
+        self.action_result = ''
         self.highlight = None
         self.last_native = 0.0
         self.instance = self.k.GetModuleHandleW(None)
@@ -107,7 +110,7 @@ class LiveView:
         self.tray.size = c.sizeof(NOTIFYICON)
         self.tray.hwnd, self.tray.id, self.tray.flags, self.tray.callback = self.hwnd, 1, 7, 0x8001
         self.tray.icon = u.LoadIconW(None, c.c_void_p(32512))
-        self.tray.tip = 'FMU: left click preview; right click Stop / Resume'
+        self.tray.tip = 'FMU: left click preview; right click controls'
         self.tray_added = bool(self.shell.Shell_NotifyIconW(0, c.byref(self.tray)))
         u.SetTimer(self.hwnd, 1, 200, None)
         self.tick()
@@ -118,7 +121,7 @@ class LiveView:
         if data.get('quit'):
             self.u.DestroyWindow(self.hwnd)
             return
-        show = bool(prefs.get('liveView', False))
+        show = bool(prefs.get('liveView', False)) or self.menu_open
         width, height = (660, 500) if prefs.get('liveZoom') else (440, 350)
         work = w.RECT()
         self.u.SystemParametersInfoW(48, 0, c.byref(work), 0)
@@ -155,6 +158,7 @@ class LiveView:
         self.update_highlight(data)
         update_json(state_dir() / 'helper.json', {'ready': True, 'pid': os.getpid(), 'hwnd': int(self.hwnd),
                     'heartbeat': time.time(), 'visible': self.visible, 'tray': self.tray_added,
+                    'width': width, 'height': height,
                     'previewError': data.get('previewError', '')})
 
     def render(self, data, width, height):
@@ -168,7 +172,7 @@ class LiveView:
         draw.text((12,32), str(data.get('target','Waiting for an operation'))[:65], font=font, fill='#cbd5e1')
         box=(12,62,width-12,height-88)
         preview = Path(str(data.get('previewPath') or state_dir()/'missing'))
-        if preview.is_file() and not data.get('previewError'):
+        if not self.menu_open and preview.is_file() and not data.get('previewError'):
             try:
                 with Image.open(preview) as source:
                     source=source.convert('RGB')
@@ -180,13 +184,19 @@ class LiveView:
                         draw.ellipse((cx-5,cy-5,cx+5,cy+5),outline='#34d399',width=2)
             except OSError:
                 pass
-        else:
+        elif not self.menu_open:
             draw.text((16,85), str(data.get('previewError') or 'Waiting for preview')[:65], font=font, fill='#94a3b8')
-        draw.text((12,height-78), f'{data.get("agent","default")}  {data.get("op","")}', font=font, fill='#94a3b8')
+        draw.text((12,height-78), (self.action_result or f'{data.get("agent","default")}  {data.get("op","")}')[:70], font=font, fill='#94a3b8')
         self.buttons=[]
-        for index,(title,action) in enumerate([('Resume' if stopped else 'Stop','resume' if stopped else 'stop'),('Zoom','toggleZoom'),('Hide','hide'),('Quit','quitUi')]):
-            left=12+index*((width-24)//4)
-            rect=(left,height-48,left+(width-32)//4,height-14)
+        if self.menu_open:
+            for index,title in enumerate(['Live View','Highlight Target','Reset Position','Reset Agent State','Agent Sessions','Close All Agent Tabs']):
+                rect=(12,62+index*28,width-12,86+index*28)
+                draw.rounded_rectangle(rect,4,fill='#334155')
+                draw.text((24,rect[1]+2),title,font=font,fill='white')
+                self.buttons.append((rect,'menu:'+title))
+        for index,(title,action) in enumerate([('Resume' if stopped else 'Stop','resume' if stopped else 'stop'),('Zoom','toggleZoom'),('Menu','menu'),('Hide','hide'),('Quit','quitUi')]):
+            left=12+index*((width-24)//5)
+            rect=(left,height-48,left+(width-36)//5,height-14)
             draw.rounded_rectangle(rect,5,fill='#b91c1c' if title=='Stop' else '#334155')
             draw.text((left+12,height-43),title,font=font,fill='white')
             self.buttons.append((rect,action))
@@ -224,6 +234,9 @@ class LiveView:
                 update_json(prefs_path(),{'liveViewPosition':[rect.left,rect.top]})
                 self.moving=False;return 0
             if msg==0x14: return 1
+            if msg in (0x317,0x318) and self.frame:
+                self.paint_frame(wp)
+                return 0
             if msg==0x113:
                 self.tick();return 0
             if msg==0xF:
@@ -233,23 +246,32 @@ class LiveView:
                         brush=self.g.CreateSolidBrush(0x0099DD33)
                         self.u.FillRect(dc,c.byref(paint.rect),brush);self.g.DeleteObject(brush)
                     elif self.frame:
-                        width,height=self.size
-                        info=BITMAPINFO(c.sizeof(BITMAPINFO),width,-height,1,32,0,width*height*4,0,0,0,0)
-                        buf=c.create_string_buffer(self.frame)
-                        self.g.StretchDIBits(dc,0,0,width,height,0,0,width,height,buf,c.byref(info),0,0x00CC0020)
+                        self.paint_frame(dc)
                 finally:self.u.EndPaint(hwnd,c.byref(paint))
                 return 0
             if msg==0x202:
                 x,y=lp&65535,(lp>>16)&65535
                 for rect,action in self.buttons:
                     if rect[0]<=x<=rect[2] and rect[1]<=y<=rect[3]:
-                        self.notifier.status_action({'liveView':False} if action=='hide' else {action:True});self.tick();break
+                        if action=='menu':
+                            self.menu_open=not self.menu_open
+                            self.action_result=''
+                        elif action.startswith('menu:'):
+                            def perform(command=action[5:]):
+                                try:
+                                    self.action_result=str(self.notifier.status_action({'menuAction':command}))
+                                except Exception as exc:
+                                    self.action_result=f'Error: {exc}'
+                            threading.Thread(target=perform,daemon=True).start()
+                        else:
+                            if action in ('hide','quitUi'):self.menu_open=False
+                            self.notifier.status_action({'liveView':False} if action=='hide' else {action:True})
+                        self.tick();break
                 return 0
             if msg==0x8001:
                 if lp==0x202:self.notifier.status_action({'togglePreview':True})
                 elif lp==0x205:
-                    from fmu.stop_control import is_user_stopped
-                    self.notifier.status_action({'resume' if is_user_stopped() else 'stop':True})
+                    self.menu_open=not self.menu_open
                 self.tick();return 0
             if msg==0x10:
                 self.notifier.status_action({'liveView':False});self.u.ShowWindow(hwnd,0);self.visible=False;return 0
@@ -261,6 +283,12 @@ class LiveView:
         except Exception:
             (state_dir()/'error.log').write_text(traceback.format_exc(),encoding='utf8')
         return self.u.DefWindowProcW(hwnd,msg,wp,lp)
+
+    def paint_frame(self, dc):
+        width,height=self.size
+        info=BITMAPINFO(c.sizeof(BITMAPINFO),width,-height,1,32,0,width*height*4,0,0,0,0)
+        buf=c.create_string_buffer(self.frame)
+        self.g.StretchDIBits(dc,0,0,width,height,0,0,width,height,buf,c.byref(info),0,0x00CC0020)
 
     def run(self):
         msg=w.MSG()

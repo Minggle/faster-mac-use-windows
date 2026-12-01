@@ -4,6 +4,7 @@
 import ctypes
 from ctypes import wintypes
 import os
+from pathlib import Path
 import time
 import unittest
 from e2e_harness import E2EEnv, WinGuiPair, runtime_session, E2EFixtureServer
@@ -44,6 +45,11 @@ class WindowsLiveViewTests(unittest.TestCase):
                     self.assertNotIn('Error:',out)
                     until(lambda:(state_dir()/'native-preview.png').is_file())
                     self.assertGreater((state_dir()/'native-preview.png').stat().st_size,1024)
+                    until(lambda:not read_json(state_dir()/'helper.json').get('previewError'))
+                    from fmu.platform.windows.screenshot import capture_window_png
+                    destination=Path('reports/live-view-ci')
+                    destination.mkdir(parents=True,exist_ok=True)
+                    capture_window_png(hwnd,str(destination/'native-preview-panel.png'))
                     self.assertIn('Submit',rt.execute({'surface':'app','app':'FMU E2E Target App'}))
                     # Exercise actual window message hit-testing, not notifier mocks.
                     u.SendMessageW(hwnd,0x202,0,(315<<16)|40)
@@ -52,6 +58,8 @@ class WindowsLiveViewTests(unittest.TestCase):
                     until(lambda:not is_user_stopped())
                     notifier.status_action({'highlightWindow':True})
                     notifier.status_action({'toggleZoom':True})
+                    until(lambda:read_json(state_dir()/'helper.json').get('width')==660)
+                    capture_window_png(hwnd,str(destination/'native-preview-zoom.png'))
                     notifier.status_action({'liveView':False})
                     until(lambda:not read_json(state_dir()/'helper.json').get('visible'))
                 self.assertTrue(guard.stop().passed_background_invariant,guard.stop())

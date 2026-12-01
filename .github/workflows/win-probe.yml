@@ -593,3 +593,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           uv run --no-sync pytest tests/test_e2e_cross_platform.py tests/test_e2e_windows.py tests/test_windows_desktop_safety.py tests/test_bridge_background.py tests/test_windows_status.py tests/test_windows_live_view.py -v --tb=short
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve isolated Live View screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-live-view
+          path: reports/live-view-ci/
+          if-no-files-found: ignore

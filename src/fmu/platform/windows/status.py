@@ -38,7 +38,17 @@ def update_json(path: Path, changes: dict[str, Any]) -> dict[str, Any]:
         temporary = Path(name)
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(value, stream, ensure_ascii=False)
-        os.replace(temporary, path)
+        # Windows readers/virus scanners can briefly open without FILE_SHARE_DELETE.
+        # Keep the writer lock and retry the atomic rename; never truncate the live file.
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
         return value
     finally:
         if temporary is not None:
@@ -95,6 +105,9 @@ class WindowsStatusNotifier:
         data = dict(detail or {})
         data.pop('sync', None)
         data = {k: v for k, v in data.items() if v is not None and v != ''}
+        # Browser frames must never retain a previous native-window identity.
+        if data.get('surface') == 'web':
+            data.update(targetHwnd=0, targetPid=0)
         update_json(state_dir() / 'status.json', {**data, 'state': state, 'updated': time.time()})
         if load_prefs().get('liveView', False):
             self._ensure_helper()
@@ -115,9 +128,20 @@ class WindowsStatusNotifier:
     def status_action(self, action: dict[str, Any], *, socket_path: str | None = None) -> str | None:
         _ = socket_path
         if action.get('menuOutline'):
-            return 'Stop\nResume\nLive View\nZoom\nHighlight Target\nReset Position\nQuit'
+            return ('Stop\nResume\nLive View\nZoom\nHighlight Target\nReset Position\n'
+                    'Reset Agent State\nAgent Sessions\nClose All Agent Tabs\nQuit')
         if action.get('menuAction'):
             name = str(action['menuAction']).strip().lower()
+            if name in ('reset agent state', 'agent sessions', 'close all agent tabs') or name.startswith('close session '):
+                from fmu.platform import get_platform_backend
+                ipc = get_platform_backend().make_runtime_ipc()
+                if not ipc.is_daemon_running():
+                    return '# fmu-runtime idle; no active sessions'
+                request = ({'reset':True,'resume':True} if name == 'reset agent state' else
+                           {'agentSessions':True} if name == 'agent sessions' else
+                           {'closeAgentTabs':True,'owner':name[len('close session '):]} if name.startswith('close session ') else
+                           {'closeAgentTabs':True,'all':True})
+                return str(ipc.request(request,timeout=10).get('text',''))
             mapping = {'stop': {'stop': True}, 'resume': {'resume': True},
                        'live view': {'togglePreview': True}, 'zoom': {'toggleZoom': True},
                        'highlight target': {'highlightWindow': True}, 'reset position': {'resetPosition': True},
