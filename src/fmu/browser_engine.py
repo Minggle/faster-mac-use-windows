@@ -250,10 +250,12 @@ def _parse_cdp_key_spec(raw_key: str) -> dict[str, Any]:
             code = f"Digit{ch}"
             vk = ord(ch)
         elif "a" <= ch.lower() <= "z":
-            code = f"Key{ch.upper()}"
-            vk = ord(ch.upper())
             if ch.isupper():
                 modifiers |= 8
+            elif modifiers & 8:
+                ch = ch.upper()
+            code = f"Key{ch.upper()}"
+            vk = ord(ch.upper())
             if (modifiers & (4 | 2)) and not (modifiers & (1 | 8)) and ch.lower() == "a":
                 commands = ["selectAll"]
         elif ch in _CDP_CHAR_KEYS:

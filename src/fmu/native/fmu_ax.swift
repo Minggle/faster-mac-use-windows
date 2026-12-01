@@ -1665,6 +1665,175 @@ func isContinuityStreamApp(_ app: TargetApp) -> Bool {
     return NSRunningApplication(processIdentifier: app.pid)?.bundleIdentifier == "com.apple.ScreenContinuity"
 }
 
+struct ContinuityKeyEventSpec: Equatable {
+    let virtualKey: CGKeyCode
+    let isKeyDown: Bool
+    let isFlagsChanged: Bool
+    let flagsRaw: UInt64
+}
+
+func continuityModifierSequence(for flags: CGEventFlags) -> [(keyCode: CGKeyCode, flagBits: UInt64)] {
+    var seq: [(CGKeyCode, UInt64)] = []
+    if flags.contains(.maskControl) {
+        seq.append((59, CGEventFlags.maskControl.rawValue | 0x00000001))
+    }
+    if flags.contains(.maskAlternate) {
+        seq.append((58, CGEventFlags.maskAlternate.rawValue | 0x00000020))
+    }
+    if flags.contains(.maskShift) {
+        seq.append((56, CGEventFlags.maskShift.rawValue | 0x00000002))
+    }
+    if flags.contains(.maskCommand) {
+        seq.append((55, CGEventFlags.maskCommand.rawValue | 0x00000008))
+    }
+    return seq
+}
+
+func buildContinuityKeyEventPlan(code: CGKeyCode, flags: CGEventFlags) -> [ContinuityKeyEventSpec] {
+    let mods = continuityModifierSequence(for: flags)
+    var plan: [ContinuityKeyEventSpec] = []
+    var runningBits: UInt64 = 0
+    for m in mods {
+        runningBits |= m.flagBits
+        plan.append(ContinuityKeyEventSpec(
+            virtualKey: m.keyCode,
+            isKeyDown: true,
+            isFlagsChanged: true,
+            flagsRaw: runningBits
+        ))
+    }
+    plan.append(ContinuityKeyEventSpec(
+        virtualKey: code,
+        isKeyDown: true,
+        isFlagsChanged: false,
+        flagsRaw: runningBits
+    ))
+    plan.append(ContinuityKeyEventSpec(
+        virtualKey: code,
+        isKeyDown: false,
+        isFlagsChanged: false,
+        flagsRaw: runningBits
+    ))
+    for m in mods.reversed() {
+        runningBits &= ~m.flagBits
+        plan.append(ContinuityKeyEventSpec(
+            virtualKey: m.keyCode,
+            isKeyDown: false,
+            isFlagsChanged: true,
+            flagsRaw: runningBits
+        ))
+    }
+    return plan
+}
+
+private let continuityOverlayStatusSubstrings: [String] = [
+    "iphone in use",
+    "iphone is in use",
+    "iphone is currently being used",
+    "unable to connect",
+    "connection interrupted",
+    "waiting for iphone",
+    "unlock your iphone",
+    "unlock iphone",
+]
+
+private let continuityOverlayActionLabels: Set<String> = [
+    "connect",
+    "try again",
+    "try again…",
+    "reconnect",
+]
+
+func isContinuityStatusOverlayNode(_ node: NodeRecord) -> Bool {
+    let text = (node.label.isEmpty ? node.value : node.label)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    guard !text.isEmpty else { return false }
+    if continuityOverlayActionLabels.contains(text) {
+        return node.role == "button" || node.role == "statictext"
+    }
+    return continuityOverlayStatusSubstrings.contains(where: { text.contains($0) })
+}
+
+func ocrShowsContinuityStatusOverlay(_ ocrTexts: [String]) -> Bool {
+    let cleaned = ocrTexts
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    guard !cleaned.isEmpty else { return true }
+    if cleaned.contains(where: { txt in
+        continuityOverlayStatusSubstrings.contains(where: { txt.contains($0) })
+    }) {
+        return true
+    }
+    let hasActiveUI = cleaned.contains { txt in
+        txt != "iphone mirroring" && !continuityOverlayActionLabels.contains(txt)
+    }
+    return !hasActiveUI
+}
+
+func filterStaleContinuityOverlayNodes(
+    nodes: [NodeRecord],
+    elements: [AXUIElement],
+    ocrTexts: [String]
+) -> ([NodeRecord], [AXUIElement]) {
+    guard nodes.contains(where: isContinuityStatusOverlayNode) else {
+        return (nodes, elements)
+    }
+    guard !ocrShowsContinuityStatusOverlay(ocrTexts) else {
+        return (nodes, elements)
+    }
+    var keptNodes: [NodeRecord] = []
+    var keptElements: [AXUIElement] = []
+    for (idx, node) in nodes.enumerated() {
+        if isContinuityStatusOverlayNode(node) {
+            continue
+        }
+        keptNodes.append(node)
+        if idx < elements.count {
+            keptElements.append(elements[idx])
+        }
+    }
+    return (keptNodes, keptElements)
+}
+
+func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) {
+    guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+        return (false, nil)
+    }
+    if windowID != kCGNullWindowID {
+        for entry in infoList {
+            let wid = (entry[kCGWindowNumber as String] as? UInt32) ?? 0
+            if wid == windowID {
+                let onscreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+                let rect: CGRect?
+                if let bDict = entry[kCGWindowBounds as String] as? NSDictionary {
+                    rect = CGRect(dictionaryRepresentation: bDict)
+                } else {
+                    rect = nil
+                }
+                return (onscreen, rect)
+            }
+        }
+    }
+    var fallbackBounds: CGRect?
+    for entry in infoList {
+        let ownerPid = (entry[kCGWindowOwnerPID as String] as? pid_t) ?? 0
+        let layer = (entry[kCGWindowLayer as String] as? Int) ?? 0
+        guard ownerPid == pid && layer == 0,
+              let bDict = entry[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: bDict),
+              r.width > 80 && r.height > 60 else { continue }
+        let onscreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+        if onscreen {
+            return (true, r)
+        }
+        if fallbackBounds == nil {
+            fallbackBounds = r
+        }
+    }
+    return (false, fallbackBounds)
+}
+
 final class ContinuityHIDSession {
     let app: TargetApp
     let rootWin: AXUIElement
@@ -1673,7 +1842,7 @@ final class ContinuityHIDSession {
     private var activated = false
     private var prevFrontmostPid: pid_t?
     private var savedCursorTopLeft: CGPoint?
-    private let src = CGEventSource(stateID: .hidSystemState)
+    private let src = CGEventSource(stateID: .privateState)
 
     init(app: TargetApp, rootWin: AXUIElement, reportedOrigin: (x: Int, y: Int)) {
         self.app = app
@@ -1689,36 +1858,85 @@ final class ContinuityHIDSession {
         return CGPoint(x: Double(tx), y: Double(ty))
     }
 
-    func ensureReady() {
-        guard !activated else { return }
-        activated = true
-        let mouse = NSEvent.mouseLocation
-        let mainH = NSScreen.screens.first?.frame.height ?? 1440
-        savedCursorTopLeft = CGPoint(x: mouse.x, y: mainH - mouse.y)
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != app.pid {
-            prevFrontmostPid = front.processIdentifier
-        }
+    private func activateAndUnhideWindow(viaWorkspace: Bool = false) {
         let axApp = AXUIElementCreateApplication(app.pid)
+        _ = AXUIElementSetAttributeValue(rootWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+        if let running = NSRunningApplication(processIdentifier: app.pid) {
+            if running.isHidden {
+                _ = running.unhide()
+            }
+            if #available(macOS 14.0, *) {
+                _ = running.activate(options: .activateAllWindows)
+            } else {
+                _ = running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+            if viaWorkspace, let bundleURL = running.bundleURL {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                cfg.hides = false
+                NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg, completionHandler: nil)
+            }
+        }
         _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementPerformAction(rootWin, kAXRaiseAction as CFString)
-        // Wait for macOS Stage Manager / Spaces window slide animation to settle completely
+    }
+
+    func ensureReady() {
+        let initialQInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
+        if activated && initialQInfo.onscreen {
+            return
+        }
+        if !activated {
+            activated = true
+            let mouse = NSEvent.mouseLocation
+            let mainH = NSScreen.screens.first?.frame.height ?? 1440
+            savedCursorTopLeft = CGPoint(x: mouse.x, y: mainH - mouse.y)
+            if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != app.pid {
+                prevFrontmostPid = front.processIdentifier
+            }
+        }
+        let startedOffscreen = !initialQInfo.onscreen
+        activateAndUnhideWindow(viaWorkspace: startedOffscreen)
+        // Wait for unhide/unminimize/Stage Manager/Spaces animation to bring window onscreen and settle
         var prev = readBatchedAttrs(rootWin)
         var stableTicks = 0
-        for _ in 0..<18 {
+        let maxTicks = startedOffscreen ? 28 : 18
+        for tick in 0..<maxTicks {
             usleep(35_000)
+            let qInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
             let cur = readBatchedAttrs(rootWin)
-            if cur.x == prev.x && cur.y == prev.y {
+            if !qInfo.onscreen {
+                stableTicks = 0
+                prev = cur
+                if tick == 6 {
+                    activateAndUnhideWindow(viaWorkspace: true)
+                } else if tick == 14 {
+                    activateAndUnhideWindow(viaWorkspace: false)
+                }
+                continue
+            }
+            let curX = cur.w > 0 ? cur.x : Int(qInfo.bounds?.origin.x ?? CGFloat(cur.x))
+            let curY = cur.w > 0 ? cur.y : Int(qInfo.bounds?.origin.y ?? CGFloat(cur.y))
+            let prevX = prev.w > 0 ? prev.x : curX
+            let prevY = prev.w > 0 ? prev.y : curY
+            if curX == prevX && curY == prevY {
                 stableTicks += 1
                 if stableTicks >= 3 {
-                    prev = cur
-                    break
+                    settledOrigin = (x: curX, y: curY)
+                    return
                 }
             } else {
                 stableTicks = 0
-                prev = cur
             }
+            prev = cur
         }
-        settledOrigin = (x: prev.x, y: prev.y)
+        let finalQInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
+        if prev.w > 0 {
+            settledOrigin = (x: prev.x, y: prev.y)
+        } else if let b = finalQInfo.bounds {
+            settledOrigin = (x: Int(b.origin.x), y: Int(b.origin.y))
+        }
     }
 
     func click(x: Int, y: Int) {
@@ -1785,6 +2003,26 @@ final class ContinuityHIDSession {
         usleep(120_000)
     }
 
+    private func postKeyPlan(_ plan: [ContinuityKeyEventSpec], isChord: Bool = false) {
+        for spec in plan {
+            guard let ev = CGEvent(
+                keyboardEventSource: src,
+                virtualKey: spec.virtualKey,
+                keyDown: spec.isKeyDown
+            ) else { continue }
+            if spec.isFlagsChanged {
+                ev.type = .flagsChanged
+            }
+            ev.flags = CGEventFlags(rawValue: spec.flagsRaw)
+            ev.post(tap: .cghidEventTap)
+            if spec.isFlagsChanged {
+                usleep(spec.isKeyDown ? (isChord ? 22_000 : 12_000) : (isChord ? 25_000 : 18_000))
+            } else {
+                usleep(spec.isKeyDown ? (isChord ? 30_000 : 15_000) : (isChord ? 20_000 : 18_000))
+            }
+        }
+    }
+
     func keyChord(_ chord: String) {
         ensureReady()
         let parts = chord.lowercased().split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -1799,49 +2037,35 @@ final class ContinuityHIDSession {
             default: mainKey = keyMap[p]
             }
         }
-        guard let code = mainKey,
-              let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else { return }
-        down.flags = flags
-        up.flags = flags
-        down.post(tap: .cghidEventTap)
-        usleep(20_000)
-        up.post(tap: .cghidEventTap)
-        usleep(25_000)
+        guard let code = mainKey else { return }
+        postKeyPlan(buildContinuityKeyEventPlan(code: code, flags: flags), isChord: true)
     }
 
     func typeText(_ text: String) {
         ensureReady()
         let shiftChars: [Character: CGKeyCode] = [
             "?": 44, "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26, "*": 28, "(": 25, ")": 29,
-            "_": 27, "+": 24, ":": 41, "\"": 39, "<": 43, ">": 47
+            "_": 27, "+": 24, ":": 41, "\"": 39, "<": 43, ">": 47, "~": 50, "{": 33, "}": 30, "|": 42
         ]
         let plainPunct: [Character: CGKeyCode] = [
-            " ": 49, "-": 27, "=": 24, ";": 41, "'": 39, ",": 43, ".": 47, "/": 44
+            " ": 49, "-": 27, "=": 24, ";": 41, "'": 39, ",": 43, ".": 47, "/": 44,
+            "`": 50, "[": 33, "]": 30, "\\": 42, "\n": 36, "\t": 48
         ]
         for ch in text {
             let lower = String(ch).lowercased()
-            if let sc = shiftChars[ch],
-               let d = CGEvent(keyboardEventSource: src, virtualKey: sc, keyDown: true),
-               let u = CGEvent(keyboardEventSource: src, virtualKey: sc, keyDown: false) {
-                d.flags = .maskShift; u.flags = .maskShift
-                d.post(tap: .cghidEventTap); usleep(15_000)
-                u.post(tap: .cghidEventTap); usleep(20_000)
-            } else if let pc = plainPunct[ch],
-                      let d = CGEvent(keyboardEventSource: src, virtualKey: pc, keyDown: true),
-                      let u = CGEvent(keyboardEventSource: src, virtualKey: pc, keyDown: false) {
-                d.post(tap: .cghidEventTap); usleep(15_000)
-                u.post(tap: .cghidEventTap); usleep(20_000)
-            } else if let kc = keyMap[lower],
-                      let d = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: true),
-                      let u = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: false) {
-                if ch.isUppercase { d.flags = .maskShift; u.flags = .maskShift }
-                d.post(tap: .cghidEventTap); usleep(15_000)
-                u.post(tap: .cghidEventTap); usleep(20_000)
+            if let sc = shiftChars[ch] {
+                postKeyPlan(buildContinuityKeyEventPlan(code: sc, flags: .maskShift), isChord: false)
+            } else if let pc = plainPunct[ch] {
+                postKeyPlan(buildContinuityKeyEventPlan(code: pc, flags: []), isChord: false)
+            } else if let kc = keyMap[lower] {
+                let keyFlags: CGEventFlags = ch.isUppercase ? .maskShift : []
+                postKeyPlan(buildContinuityKeyEventPlan(code: kc, flags: keyFlags), isChord: false)
             } else {
                 var u16 = Array(String(ch).utf16)
                 if let d = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                    let u = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                    d.flags = []
+                    u.flags = []
                     d.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
                     u.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
                     d.post(tap: .cghidEventTap); usleep(15_000)
@@ -1977,7 +2201,11 @@ func saveAppWindowScreenshot(app: TargetApp, requestedPath: String?) -> (path: S
     }
 }
 
-func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [NodeRecord] = []) -> [String] {
+func performWindowOCRDetailed(
+    app: TargetApp,
+    winKey: String? = nil,
+    fallbackNodes: [NodeRecord] = []
+) -> (lines: [String], liveTexts: [String]) {
     var cgImage: CGImage?
     var winFrame = CGRect.zero
     if let captured = captureAppWindowCGImage(app: app) {
@@ -2034,6 +2262,7 @@ func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [Nod
             EngineState.shared.latestOCRRecords[wk] = ocrRecords
         }
     }
+    let liveTexts = ocrRecords.map { $0.label }
     if ocrLines.isEmpty && !fallbackNodes.isEmpty {
         for n in fallbackNodes.prefix(60) {
             let text = !n.label.isEmpty ? n.label : n.value
@@ -2044,7 +2273,11 @@ func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [Nod
             }
         }
     }
-    return ["[ocr: \(ocrLines.count) text blocks]"] + ocrLines
+    return (["[ocr: \(ocrLines.count) text blocks]"] + ocrLines, liveTexts)
+}
+
+func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [NodeRecord] = []) -> [String] {
+    return performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: fallbackNodes).lines
 }
 
 func invokeMenuBar(_ pid: pid_t, path: [String]) -> Bool {
@@ -4873,8 +5106,24 @@ func executeRequest(_ req: BatchRequest) -> String {
 
     var stepErrors: [String] = []
     var ocrOutput: [String] = []
+    var latestLiveOCRTexts: [String] = []
     var didMutate = false
     let continuityMode = isContinuityStreamApp(app)
+    if continuityMode && hasSteps && !hasQuery && currentNodes.contains(where: isContinuityStatusOverlayNode) {
+        var preOCRTexts = (state.latestOCRRecords[winKey] ?? []).map { $0.label }
+        if preOCRTexts.isEmpty {
+            let preOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+            preOCRTexts = preOCR.liveTexts
+        }
+        if !preOCRTexts.isEmpty {
+            (currentNodes, currentElements) = filterStaleContinuityOverlayNodes(
+                nodes: currentNodes,
+                elements: currentElements,
+                ocrTexts: preOCRTexts
+            )
+            latestLiveOCRTexts = preOCRTexts
+        }
+    }
     let initRootAttrs = readBatchedAttrs(root)
     let repOrig = state.lastReportedWinOrigin[winKey] ?? (x: initRootAttrs.x, y: initRootAttrs.y)
     let hidSession = ContinuityHIDSession(app: app, rootWin: root, reportedOrigin: repOrig)
@@ -4918,7 +5167,9 @@ func executeRequest(_ req: BatchRequest) -> String {
                     return userStoppedErrorMessage
                 }
             case "ocr":
-                ocrOutput.append(contentsOf: performWindowOCR(app: app, winKey: winKey, fallbackNodes: currentNodes))
+                let ocrStepRes = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+                ocrOutput.append(contentsOf: ocrStepRes.lines)
+                latestLiveOCRTexts = ocrStepRes.liveTexts
             case "scroll":
                 let rAttrs = readBatchedAttrs(root)
                 let sx = step.x ?? (rAttrs.x + max(100, rAttrs.w) / 2)
@@ -5063,21 +5314,23 @@ func executeRequest(_ req: BatchRequest) -> String {
                         continue
                     }
                     var clickedViaAX = false
-                    if let hIdx = hitIdx, hIdx < currentElements.count {
-                        let hitEl = currentElements[hIdx]
-                        if AXUIElementPerformAction(hitEl, kAXPressAction as CFString) == .success
-                            || AXUIElementPerformAction(hitEl, kAXConfirmAction as CFString) == .success {
-                            clickedViaAX = true
-                        }
-                    }
-                    if !clickedViaAX {
-                        let appEl = AXUIElementCreateApplication(app.pid)
-                        var hitRef: AXUIElement?
-                        if AXUIElementCopyElementAtPosition(appEl, Float(cx), Float(cy), &hitRef) == .success,
-                           let hitEl = hitRef {
+                    if !continuityMode {
+                        if let hIdx = hitIdx, hIdx < currentElements.count {
+                            let hitEl = currentElements[hIdx]
                             if AXUIElementPerformAction(hitEl, kAXPressAction as CFString) == .success
                                 || AXUIElementPerformAction(hitEl, kAXConfirmAction as CFString) == .success {
                                 clickedViaAX = true
+                            }
+                        }
+                        if !clickedViaAX {
+                            let appEl = AXUIElementCreateApplication(app.pid)
+                            var hitRef: AXUIElement?
+                            if AXUIElementCopyElementAtPosition(appEl, Float(cx), Float(cy), &hitRef) == .success,
+                               let hitEl = hitRef {
+                                if AXUIElementPerformAction(hitEl, kAXPressAction as CFString) == .success
+                                    || AXUIElementPerformAction(hitEl, kAXConfirmAction as CFString) == .success {
+                                    clickedViaAX = true
+                                }
                             }
                         }
                     }
@@ -5159,6 +5412,18 @@ func executeRequest(_ req: BatchRequest) -> String {
                         targetNode = found.1
                     } else {
                         (currentNodes, currentElements) = walkAXTree(root, winKey: winKey, query: req.query, skipWebArea: skipWebArea)
+                        if continuityMode && currentNodes.contains(where: isContinuityStatusOverlayNode) {
+                            let liveTexts = latestLiveOCRTexts.isEmpty
+                                ? (state.latestOCRRecords[winKey] ?? []).map { $0.label }
+                                : latestLiveOCRTexts
+                            if !liveTexts.isEmpty {
+                                (currentNodes, currentElements) = filterStaleContinuityOverlayNodes(
+                                    nodes: currentNodes,
+                                    elements: currentElements,
+                                    ocrTexts: liveTexts
+                                )
+                            }
+                        }
                         if let found = matchInCurrentNodes() {
                             targetEl = found.0
                             targetNode = found.1
@@ -5182,8 +5447,11 @@ func executeRequest(_ req: BatchRequest) -> String {
                         return nil
                     }
                     var ocrRec = matchOCRRecord()
-                    if ocrRec == nil && (currentNodes.isEmpty || step.effectiveUid?.hasPrefix("@o") == true) {
-                        _ = performWindowOCR(app: app, winKey: winKey, fallbackNodes: currentNodes)
+                    if ocrRec == nil && (currentNodes.isEmpty || continuityMode || step.effectiveUid?.hasPrefix("@o") == true) {
+                        let refreshedOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+                        if !refreshedOCR.liveTexts.isEmpty {
+                            latestLiveOCRTexts = refreshedOCR.liveTexts
+                        }
                         ocrRec = matchOCRRecord()
                     }
                     if let rec = ocrRec {
@@ -5419,7 +5687,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         return userStoppedErrorMessage
     }
 
-    let newCrc: String
+    var newCrc: String
     if didMutate {
         let settled = settleAndWalkAXTree(
             root: root,
@@ -5447,11 +5715,39 @@ func executeRequest(_ req: BatchRequest) -> String {
         newCrc = crc32(currentNodes.map { $0.compactLine }.joined(separator: "\n"))
     }
 
-    if req.ocr == true || (currentNodes.isEmpty && ocrOutput.isEmpty && !hasQuery) {
+    if req.ocr == true || ((currentNodes.isEmpty || continuityMode) && ocrOutput.isEmpty && !hasQuery) {
         if didMutate && continuityMode {
             _ = interruptibleSleep(ms: 220)
         }
-        ocrOutput.append(contentsOf: performWindowOCR(app: app, winKey: winKey, fallbackNodes: currentNodes))
+        let ocrRes = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+        ocrOutput.append(contentsOf: ocrRes.lines)
+        if !ocrRes.liveTexts.isEmpty {
+            latestLiveOCRTexts = ocrRes.liveTexts
+        }
+    } else if continuityMode && latestLiveOCRTexts.isEmpty {
+        latestLiveOCRTexts = (state.latestOCRRecords[winKey] ?? []).map { $0.label }
+    }
+
+    if continuityMode && !latestLiveOCRTexts.isEmpty && currentNodes.contains(where: isContinuityStatusOverlayNode) {
+        let filtered = filterStaleContinuityOverlayNodes(
+            nodes: currentNodes,
+            elements: currentElements,
+            ocrTexts: latestLiveOCRTexts
+        )
+        if filtered.0.count != currentNodes.count {
+            currentNodes = filtered.0
+            currentElements = filtered.1
+            newCrc = crc32(currentNodes.map { $0.compactLine }.joined(separator: "\n"))
+            if !hasQuery {
+                if currentNodes.isEmpty {
+                    state.latestWindowNodes.removeValue(forKey: winKey)
+                    state.latestWindowElements.removeValue(forKey: winKey)
+                } else {
+                    state.latestWindowNodes[winKey] = currentNodes
+                    state.latestWindowElements[winKey] = currentElements
+                }
+            }
+        }
     }
 
     if !hasQuery && !currentNodes.isEmpty {

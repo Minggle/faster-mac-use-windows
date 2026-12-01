@@ -73,6 +73,7 @@ def execute_via_daemon(
         is_standalone_stop_control_code,
         is_standalone_stop_control_request,
         is_user_stopped,
+        reap_process_in_background,
     )
 
     has_action_payload = bool(
@@ -163,16 +164,19 @@ def execute_via_daemon(
                         start_new_session=True,
                         close_fds=True,
                     )
-                    proc._child_created = False
-                    for _ in range(80):
-                        if can_connect_runtime_daemon(socket_path):
-                            break
-                        exit_code = proc.poll()
-                        if exit_code is not None:
-                            raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
-                        time.sleep(0.015)
-                    else:
-                        raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
+                    try:
+                        for _ in range(80):
+                            if can_connect_runtime_daemon(socket_path):
+                                break
+                            exit_code = proc.poll()
+                            if exit_code is not None:
+                                raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
+                            time.sleep(0.015)
+                        else:
+                            raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
+                    finally:
+                        if proc.returncode is None:
+                            reap_process_in_background(proc, name="fmu-daemon-reaper")
                     from fmu.telemetry import record_perf_event
 
                     record_perf_event(
@@ -264,6 +268,15 @@ def serve_mcp(bin_path: Path | None = None) -> None:
             msg = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(msg, dict):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: JSON-RPC message must be an object"},
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
         mid = msg.get("id")
         method = msg.get("method")
         if method == "initialize":
@@ -307,8 +320,40 @@ def serve_mcp(bin_path: Path | None = None) -> None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         elif method == "tools/call":
-            params = msg.get("params", {})
-            args = params.get("arguments", {})
+            params = msg.get("params")
+            if not isinstance(params, dict):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "Invalid params: tools/call params must be an object"},
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                continue
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or tool_name != "cua":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": f"Unknown tool: {tool_name!r} (expected 'cua')"},
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                continue
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "Invalid params: tool arguments must be an object"},
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                continue
             try:
                 text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
                 is_err = text.startswith("Error: [USER_STOPPED]")

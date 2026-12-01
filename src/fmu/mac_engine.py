@@ -34,6 +34,24 @@ _STANDALONE_STOP_CONTROL_RE = re.compile(
 _ACTION_PAYLOAD_KEYS = ("steps", "parallel", "app", "url")
 
 
+def reap_process_in_background(
+    proc: subprocess.Popen[Any],
+    *,
+    name: str = "fmu-child-reaper",
+) -> threading.Thread:
+    """Reap a detached child process on exit via a daemon thread so it never becomes a zombie."""
+
+    def _reaper() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reaper, name=name, daemon=True)
+    t.start()
+    return t
+
+
 def is_standalone_stop_control_code(code: str, *, allow_stop: bool = False) -> bool:
     if not isinstance(code, str) or not code.strip():
         return False
@@ -387,7 +405,7 @@ class MacNativeEngine:
                 start_new_session=True,
                 close_fds=True,
             )
-            proc._child_created = False  # Detach intentional background daemon from Popen.__del__ warning
+            reap_process_in_background(proc, name="fmu-ax-reaper")
             self._daemon_proc = proc
             owner_marker.write_text(identity, encoding="utf-8")
             for _ in range(80):

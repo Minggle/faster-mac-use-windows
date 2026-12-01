@@ -1276,7 +1276,7 @@ function parseCdpKeySpec(rawKey) {
     };
   }
   if (main.length === 1) {
-    const ch = main;
+    let ch = main;
     const chCode = ch.charCodeAt(0);
     let code = "";
     let vk = 0;
@@ -1284,9 +1284,10 @@ function parseCdpKeySpec(rawKey) {
       code = `Digit${ch}`;
       vk = chCode;
     } else if (low >= "a" && low <= "z") {
+      if (ch !== low) modifiers |= 8;
+      else if ((modifiers & 8) !== 0) ch = ch.toUpperCase();
       code = `Key${ch.toUpperCase()}`;
       vk = ch.toUpperCase().charCodeAt(0);
-      if (ch !== low) modifiers |= 8;
       if ((modifiers & 6) !== 0 && (modifiers & 9) === 0 && low === "a") {
         commands = ["selectAll"];
       }

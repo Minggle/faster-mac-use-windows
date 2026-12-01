@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -627,7 +628,6 @@ def _restart_warm_daemon(socket_path: str) -> dict[str, Any]:
             start_new_session=True,
             close_fds=True,
         )
-        proc._child_created = False  # type: ignore[attr-defined]
     except OSError as exc:
         return {
             "step": "daemon_restart",
@@ -636,22 +636,30 @@ def _restart_warm_daemon(socket_path: str) -> dict[str, Any]:
             "stderr": str(exc),
         }
 
-    for _ in range(80):
-        if _can_connect_socket(socket_path):
-            return {
-                "step": "daemon_restart",
-                "ok": True,
-                "restarted": True,
-                "socket": socket_path,
-            }
-        if proc.poll() is not None:
-            return {
-                "step": "daemon_restart",
-                "ok": False,
-                "socket": socket_path,
-                "stderr": f"daemon exited with code {proc.returncode}",
-            }
-        time.sleep(0.015)
+    try:
+        for _ in range(80):
+            if _can_connect_socket(socket_path):
+                return {
+                    "step": "daemon_restart",
+                    "ok": True,
+                    "restarted": True,
+                    "socket": socket_path,
+                }
+            if proc.poll() is not None:
+                return {
+                    "step": "daemon_restart",
+                    "ok": False,
+                    "socket": socket_path,
+                    "stderr": f"daemon exited with code {proc.returncode}",
+                }
+            time.sleep(0.015)
+    finally:
+        if proc.returncode is None:
+            threading.Thread(
+                target=proc.wait,
+                name="fmu-update-daemon-reaper",
+                daemon=True,
+            ).start()
 
     return {
         "step": "daemon_restart",

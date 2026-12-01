@@ -6740,6 +6740,257 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
             rt.shutdown()
 
 
+class TestRelease0511Fixes(unittest.TestCase):
+    def test_estimate_tokens_allows_special_token_literals(self) -> None:
+        from fmu.cua_runtime import estimate_tokens
+
+        self.assertGreater(estimate_tokens("<|endoftext|>"), 0)
+        self.assertGreater(
+            estimate_tokens("page text with <|endoftext|> and <|endofprompt|> literals"),
+            0,
+        )
+
+    def test_parse_cdp_key_spec_shift_uppercase_js_and_python(self) -> None:
+        from fmu.browser_engine import _parse_cdp_key_spec
+
+        py_shift_a = _parse_cdp_key_spec("Shift+a")
+        self.assertEqual(py_shift_a["key"], "A")
+        self.assertEqual(py_shift_a["text"], "A")
+        self.assertEqual(py_shift_a["unmodifiedText"], "a")
+        self.assertEqual(py_shift_a["code"], "KeyA")
+        self.assertEqual(py_shift_a["vk"], 65)
+        self.assertEqual(py_shift_a["modifiers"], 8)
+
+        py_cmd_shift_a = _parse_cdp_key_spec("Cmd+Shift+a")
+        self.assertEqual(py_cmd_shift_a["key"], "A")
+        self.assertIsNone(py_cmd_shift_a["text"])
+        self.assertEqual(py_cmd_shift_a["modifiers"], 12)
+        self.assertEqual(py_cmd_shift_a["commands"], [])
+
+        py_cmd_a = _parse_cdp_key_spec("Cmd+a")
+        self.assertEqual(py_cmd_a["key"], "a")
+        self.assertEqual(py_cmd_a["commands"], ["selectAll"])
+
+        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+        marker = "function parseCdpKeySpec(rawKey)"
+        start = bg_js.index("const CDP_SPECIAL_KEYS =")
+        end = bg_js.index("function makeTargetChangedError(", bg_js.index(marker))
+        snippet = bg_js[start:end]
+        node_script = (
+            snippet
+            + "\n"
+            + "const out = {\n"
+            + "  shiftA: parseCdpKeySpec('Shift+a'),\n"
+            + "  upperA: parseCdpKeySpec('A'),\n"
+            + "  cmdShiftA: parseCdpKeySpec('Cmd+Shift+a'),\n"
+            + "  cmdA: parseCdpKeySpec('Cmd+a'),\n"
+            + "  plainA: parseCdpKeySpec('a'),\n"
+            + "};\n"
+            + "process.stdout.write(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        js_res = json.loads(proc.stdout)
+        self.assertEqual(js_res["shiftA"]["key"], "A")
+        self.assertEqual(js_res["shiftA"]["text"], "A")
+        self.assertEqual(js_res["shiftA"]["unmodifiedText"], "a")
+        self.assertEqual(js_res["shiftA"]["code"], "KeyA")
+        self.assertEqual(js_res["shiftA"]["vk"], 65)
+        self.assertEqual(js_res["shiftA"]["modifiers"], 8)
+        self.assertEqual(js_res["shiftA"], js_res["upperA"])
+        self.assertEqual(js_res["cmdShiftA"]["key"], "A")
+        self.assertIsNone(js_res["cmdShiftA"]["text"])
+        self.assertEqual(js_res["cmdShiftA"]["modifiers"], 12)
+        self.assertEqual(js_res["cmdShiftA"]["commands"], [])
+        self.assertEqual(js_res["cmdA"]["commands"], ["selectAll"])
+        self.assertEqual(js_res["plainA"]["key"], "a")
+        self.assertEqual(js_res["plainA"]["text"], "a")
+
+    def test_serve_mcp_validates_json_params_and_tool_name(self) -> None:
+        import io
+        from fmu import cli
+
+        lines = [
+            "null",
+            "[1, 2, 3]",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": None}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": "bad"}),
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "other_tool", "arguments": {}}}
+            ),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"arguments": {}}}),
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "cua", "arguments": "not-dict"}}
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "cua", "arguments": {"statusBar": True}},
+                }
+            ),
+        ]
+        fake_in = io.StringIO("\n".join(lines) + "\n")
+        fake_out = io.StringIO()
+        called_args: list[dict] = []
+
+        def fake_exec(req: dict, _entry: Path) -> str:
+            called_args.append(req)
+            return "# ok"
+
+        with (
+            mock.patch.object(sys, "stdin", fake_in),
+            mock.patch.object(sys, "stdout", fake_out),
+            mock.patch.object(cli, "execute_via_daemon", side_effect=fake_exec),
+        ):
+            cli.serve_mcp()
+
+        responses = [json.loads(line) for line in fake_out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(responses), 8)
+        self.assertEqual(responses[0]["error"]["code"], -32600)
+        self.assertEqual(responses[1]["error"]["code"], -32600)
+        for idx, req_id in ((2, 1), (3, 2), (4, 3), (5, 4), (6, 5)):
+            self.assertEqual(responses[idx]["id"], req_id)
+            self.assertEqual(responses[idx]["error"]["code"], -32602)
+        self.assertIn("Unknown tool", responses[4]["error"]["message"])
+        self.assertEqual(responses[7]["id"], 6)
+        self.assertEqual(responses[7]["result"]["content"][0]["text"], "# ok")
+        self.assertFalse(responses[7]["result"]["isError"])
+        self.assertEqual(called_args, [{"statusBar": True}])
+
+    def test_reap_process_in_background_prevents_zombies_and_no_child_created_hack(self) -> None:
+        from fmu.mac_engine import reap_process_in_background
+
+        for rel in ("src/fmu/cli.py", "src/fmu/mac_engine.py", "src/fmu/update.py"):
+            self.assertNotIn("_child_created", (ROOT / rel).read_text(encoding="utf-8"), rel)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(0.05)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        t = reap_process_in_background(proc, name="test-reaper")
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(proc.returncode, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(proc.pid, os.WNOHANG)
+
+    def test_continuity_hid_key_plan_and_stale_overlay_filtering(self) -> None:
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        self.assertIn("CGEventSource(stateID: .privateState)", swift_src)
+        self.assertNotIn("CGEventSource(stateID: .hidSystemState)", swift_src)
+
+        node_struct_start = swift_src.index("struct NodeRecord")
+        node_struct_end = swift_src.index("\n}\n", node_struct_start) + 3
+        helpers_start = swift_src.index("struct ContinuityKeyEventSpec: Equatable")
+        helpers_end = swift_src.index("final class ContinuityHIDSession", helpers_start)
+
+        harness = f"""
+import Cocoa
+import ApplicationServices
+import CoreGraphics
+
+{swift_src[node_struct_start:node_struct_end]}
+
+{swift_src[helpers_start:helpers_end]}
+
+// 1. Verify 'Secret2' Shift plan: 'S' presses/releases Shift, 'e'..'2' have flagsRaw == 0
+let keyMap: [String: CGKeyCode] = [
+    "s": 1, "e": 14, "c": 8, "r": 15, "t": 17, "2": 19, "v": 9
+]
+let word = "Secret2"
+var perCharPlans: [[ContinuityKeyEventSpec]] = []
+for ch in word {{
+    let kc = keyMap[String(ch).lowercased()]!
+    let flags: CGEventFlags = ch.isUppercase ? .maskShift : []
+    perCharPlans.append(buildContinuityKeyEventPlan(code: kc, flags: flags))
+}}
+let sPlan = perCharPlans[0]
+precondition(sPlan.count == 4, "Uppercase S should emit Shift flagsChanged down, keyDown, keyUp, Shift flagsChanged up")
+precondition(sPlan[0].isFlagsChanged && sPlan[0].isKeyDown && sPlan[0].virtualKey == 56)
+precondition((sPlan[0].flagsRaw & CGEventFlags.maskShift.rawValue) != 0 && (sPlan[0].flagsRaw & 0x02) != 0)
+precondition(!sPlan[1].isFlagsChanged && sPlan[1].isKeyDown && sPlan[1].virtualKey == 1 && sPlan[1].flagsRaw == sPlan[0].flagsRaw)
+precondition(!sPlan[2].isFlagsChanged && !sPlan[2].isKeyDown && sPlan[2].virtualKey == 1 && sPlan[2].flagsRaw == sPlan[0].flagsRaw)
+precondition(sPlan[3].isFlagsChanged && !sPlan[3].isKeyDown && sPlan[3].virtualKey == 56 && sPlan[3].flagsRaw == 0)
+for idx in 1..<perCharPlans.count {{
+    let p = perCharPlans[idx]
+    precondition(p.count == 2, "Unshifted char at index \\(idx) must emit only keyDown/keyUp")
+    precondition(p[0].flagsRaw == 0 && p[1].flagsRaw == 0, "Unshifted char at index \\(idx) must have zero modifier flags")
+}}
+
+// 2. Verify Cmd+V emits explicit Left Command (55) flagsChanged press/release around 'v' (9)
+let cmdV = buildContinuityKeyEventPlan(code: 9, flags: .maskCommand)
+precondition(cmdV.count == 4)
+precondition(cmdV[0].isFlagsChanged && cmdV[0].isKeyDown && cmdV[0].virtualKey == 55)
+precondition((cmdV[0].flagsRaw & CGEventFlags.maskCommand.rawValue) != 0 && (cmdV[0].flagsRaw & 0x08) != 0)
+precondition(!cmdV[1].isFlagsChanged && cmdV[1].isKeyDown && cmdV[1].virtualKey == 9 && cmdV[1].flagsRaw == cmdV[0].flagsRaw)
+precondition(!cmdV[2].isFlagsChanged && !cmdV[2].isKeyDown && cmdV[2].virtualKey == 9 && cmdV[2].flagsRaw == cmdV[0].flagsRaw)
+precondition(cmdV[3].isFlagsChanged && !cmdV[3].isKeyDown && cmdV[3].virtualKey == 55 && cmdV[3].flagsRaw == 0)
+
+// 3. Verify stale 'iPhone in Use' / 'Connect' AX overlay filtering
+let dummyEl = AXUIElementCreateSystemWide()
+let overlayNodes = [
+    NodeRecord(uid: "@a1", structKey: "k1", role: "statictext", label: "iPhone in Use", value: "", enabled: true, x: 10, y: 10, w: 100, h: 20),
+    NodeRecord(uid: "@a2", structKey: "k2", role: "button", label: "Connect", value: "", enabled: true, x: 10, y: 40, w: 80, h: 24),
+    NodeRecord(uid: "@a3", structKey: "k3", role: "button", label: "Close", value: "", enabled: true, x: 4, y: 4, w: 14, h: 14),
+]
+let els = [dummyEl, dummyEl, dummyEl]
+
+let activeFiltered = filterStaleContinuityOverlayNodes(
+    nodes: overlayNodes,
+    elements: els,
+    ocrTexts: ["9:41", "Messages", "Settings"]
+)
+precondition(activeFiltered.0.map {{ $0.label }} == ["Close"], "Stale overlay nodes must be filtered when live OCR shows active iOS UI")
+
+let realOverlayKept = filterStaleContinuityOverlayNodes(
+    nodes: overlayNodes,
+    elements: els,
+    ocrTexts: ["iPhone in Use", "Your iPhone is currently being used", "Connect"]
+)
+precondition(realOverlayKept.0.count == 3, "Overlay nodes must be kept when live OCR shows iPhone in Use")
+
+let emptyOCRKept = filterStaleContinuityOverlayNodes(
+    nodes: overlayNodes,
+    elements: els,
+    ocrTexts: []
+)
+precondition(emptyOCRKept.0.count == 3, "Overlay nodes must be kept when OCR has no live text")
+
+// 4. Verify quartzWindowInfo detects onscreen=false -> onscreen=true transition on a real AppKit window
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let win = NSWindow(
+    contentRect: NSRect(x: 40, y: 40, width: 220, height: 180),
+    styleMask: [.titled],
+    backing: .buffered,
+    defer: false
+)
+win.title = "FMUOnscreenProbe"
+app.finishLaunching()
+let wid = CGWindowID(win.windowNumber)
+let hiddenInfo = quartzWindowInfo(pid: getpid(), windowID: wid)
+precondition(!hiddenInfo.onscreen, "Ordered-out window must report onscreen=false")
+win.orderBack(nil)
+RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+let shownInfo = quartzWindowInfo(pid: getpid(), windowID: wid)
+precondition(shownInfo.onscreen, "Ordered window must report onscreen=true")
+win.orderOut(nil)
+print("OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "test_continuity.swift"
+            bin_path = Path(tmp) / "test_continuity"
+            src_path.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(res.stdout.strip(), "OK")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

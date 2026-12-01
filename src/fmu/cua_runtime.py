@@ -43,7 +43,7 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     if _ENC is not None:
-        return len(_ENC.encode(text))
+        return len(_ENC.encode_ordinary(text))
     return max(1, int(round(len(text) / 3.85)))
 
 
