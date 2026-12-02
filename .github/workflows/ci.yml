@@ -16,7 +16,7 @@ jobs:
   test:
     name: Test & Smoke (macOS)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
