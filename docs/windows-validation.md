@@ -5,6 +5,43 @@ Updated: 2026-12-02 (Asia/Shanghai).
 Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use).
 This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
 
+## 2026-12-02 Antigravity acceptance report follow-up
+
+The user's Antigravity acceptance at `74e309c` passed real Chrome/headless
+Chinese form flows, handle persistence, diff/cleanup, Explorer UIA/screenshot/OCR,
+Live View target transitions and explicit Stop/Resume gating. Native set/click
+and Quit were correctly marked untested on the occupied desktop; the report did
+not claim measured zero focus/cursor drift.
+
+It found an intermittent first daemon start exiting with code 1, with stderr
+discarded, and preview frame notifications using `agent=default`. Code commit
+`b297810` preserves complete boot stderr in a per-start file beside the runtime
+spawn lock (`%LOCALAPPDATA%/fmu/daemon-boot/` by default). Exit/timeout errors
+include that path and a sanitized final-line summary. Failure is surfaced, not
+silently retried. Discovery publication now retries brief Windows sharing
+violations while holding the daemon lock; failed spawn-lock acquisition is
+reported. The original exit's exact cause cannot be recovered without its lost
+stderr, so elimination of that particular intermittent condition is not claimed.
+
+All browser preview frame paths carry their session's agent identity. Late
+frames from detached or unknown Chrome tabs are ignored. `visible` remains the
+helper's observed value (approximately 200ms refresh), and hiding intentionally
+retains the tray helper; both semantics are now documented.
+
+Local follow-up checks passed: **8/8 desktop/startup tests**, **7/7 status tests**,
+and **25/25 portable CLI/replay/MV3 regressions**. These include a real failed
+boot with retained traceback and successful subsequent startup, four concurrent
+cold calls sharing one daemon, injected transient discovery sharing failure,
+and inline/screencast agent identity. The installed MCP and restarted runtime
+also passed a real Chrome form with decoded Chinese receipt and owned-tab
+cleanup, measuring **0.0 px cursor movement and 0 focus changes**. Chrome bridge
+reconnected with `connected=true`.
+
+Final isolated cloud validation at `b297810` passed **135/135 Windows tests**
+in 397.93 seconds and **25/25 portable regressions** in 13.392 seconds
+(**160 total**), with both jobs successful:
+https://github.com/Minggle/faster-mac-use-windows/actions/runs/46802104965
+
 ## 2026-12-01 Live View completion follow-up
 
 Final combined isolated Windows acceptance passed at code commit

@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-> **Windows 移植预览版：** 当前贡献分支新增 Windows 原生后端、可选 Live View 和托盘控制。请按下方说明从本地仓库安装；上游快速安装中的 PyPI 命令不会安装本分支。12 月 2 日的 Windows 修复版本通过独立云端验收 156 项；已安装的 Antigravity MCP 也通过真实 Chrome 验证，鼠标移动和焦点变化均为 0。此前 macOS 验收通过 74 项。具体版本、证据与待真机验证项见[验证记录](docs/windows-validation.md)。
+> **Windows 移植预览版：** 当前贡献分支新增 Windows 原生后端、可选 Live View 和托盘控制。请按下方说明从本地仓库安装；上游快速安装中的 PyPI 命令不会安装本分支。12 月 2 日的 Windows 修复版本通过独立云端验收 160 项；已安装的 Antigravity MCP 也通过真实 Chrome 验证，鼠标移动和焦点变化均为 0。此前 macOS 验收通过 74 项。具体版本、证据与待真机验证项见[验证记录](docs/windows-validation.md)。
 
 ## Windows 安装与使用（PowerShell）
 
