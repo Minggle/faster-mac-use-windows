@@ -6990,6 +6990,108 @@ print("OK")
             res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
             self.assertEqual(res.stdout.strip(), "OK")
 
+    def test_app_handle_repl_aliases_scroll_and_ocr_value(self) -> None:
+        from fmu.cua_runtime import AppHandle, _rewrite_value_evals
+
+        captured_reqs: list[dict[str, object]] = []
+
+        class _FakeMac:
+            def execute(self, req: dict[str, object]) -> str:
+                captured_reqs.append(req)
+                return (
+                    '# app="iPhone Mirroring" pid=1 win="iPhone Mirroring" els=0 crc=00000000 obs=1 ms=10.0\n'
+                    "[ocr: 2 text blocks]\n"
+                    '@ocr text "Google One SKU 管理" (1466,354) [@o1]\n'
+                    '@ocr text "Settings" (1494,721) [@o2]'
+                )
+
+        class _FakeRuntime:
+            mac = _FakeMac()
+
+        app = AppHandle(_FakeRuntime(), "iPhone Mirroring", defer_init=True)
+        app.tap("@o2").fill("@o1", "Location Services").type(" extra").key("cmd+1").press("return")
+        app.scroll({"x": 1540, "y": 750, "dy": -400})
+        self.assertEqual(
+            app._pending_steps,
+            [
+                {"op": "click", "uid": "@o2"},
+                {"op": "set", "uid": "@o1", "value": "Location Services"},
+                {"op": "type", "value": " extra"},
+                {"op": "key", "name": "cmd+1"},
+                {"op": "key", "name": "return"},
+                {"op": "scroll", "dy": -400, "dx": 0, "x": 1540, "y": 750},
+            ],
+        )
+
+        ocr_val = app.ocrValue()
+        self.assertIn("Google One SKU 管理", ocr_val)
+        self.assertNotIn("AppHandle", ocr_val)
+        self.assertEqual(captured_reqs[-1]["steps"][-1], {"op": "ocr"})
+
+        # Value-returning REPL expressions rewrite .ocr() -> .ocrValue(), while fluent chains stay .ocr()
+        self.assertIn(".ocrValue()", _rewrite_value_evals("({ snap: app.snapshot(), ocr: app.ocr() })"))
+        self.assertIn(".ocrValue()", _rewrite_value_evals("const text = app.ocr()"))
+        self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.click(10, 20).ocr()"))
+        self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().wait(100)"))
+
+    def test_continuity_nav_menu_baseline_and_multilingual_ocr(self) -> None:
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        self.assertIn("continuityWindowIsFrontmost(pid: app.pid)", swift_src)
+        self.assertIn('hidSession.keyChord("cmd+a")', swift_src)
+        self.assertIn("req.automaticallyDetectsLanguage = true", swift_src)
+
+        nav_start = swift_src.index("func continuityNavigationMenuPath(")
+        nav_end = swift_src.index("struct ContinuityKeyEventSpec: Equatable", nav_start)
+        ocr_cfg_start = swift_src.index("func configureVisionTextRequest(")
+        ocr_cfg_end = swift_src.index("func performImageFileOCR(", ocr_cfg_start)
+
+        harness = f"""
+import Cocoa
+import Vision
+
+{swift_src[nav_start:nav_end]}
+
+{swift_src[ocr_cfg_start:ocr_cfg_end]}
+
+// 1. Navigation shortcuts map to iPhone Mirroring native View menu items
+precondition(continuityNavigationMenuPath(for: "cmd+1") == ["View", "Home Screen"])
+precondition(continuityNavigationMenuPath(for: "Command+2") == ["View", "App Switcher"])
+precondition(continuityNavigationMenuPath(for: "CMD+3") == ["View", "Spotlight"])
+precondition(continuityNavigationMenuPath(for: "home") == ["View", "Home Screen"])
+precondition(continuityNavigationMenuPath(for: "appswitcher") == ["View", "App Switcher"])
+precondition(continuityNavigationMenuPath(for: "spotlight") == ["View", "Spotlight"])
+precondition(continuityNavigationMenuPath(for: "cmd+a") == nil)
+precondition(continuityNavigationMenuPath(for: "cmd+v") == nil)
+
+// 2. Continuity empty-AX baseline updates when live OCR is present (prevents stale '- @a2' diff ghosts)
+precondition(shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: true, hasLiveOCR: true))
+precondition(!shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: false, hasLiveOCR: true))
+precondition(!shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: true, hasLiveOCR: false))
+precondition(!shouldUpdateWindowBaseline(hasQuery: true, currentNodesEmpty: false, continuityMode: true, hasLiveOCR: true))
+precondition(shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: false, continuityMode: false, hasLiveOCR: false))
+
+// 3. Vision OCR auto-detects language when accurate=true
+let accReq = VNRecognizeTextRequest()
+configureVisionTextRequest(accReq, accurate: true)
+precondition(accReq.recognitionLevel == .accurate)
+precondition(accReq.usesLanguageCorrection == true)
+if #available(macOS 13.0, *) {{
+    precondition(accReq.automaticallyDetectsLanguage == true)
+}}
+let fastReq = VNRecognizeTextRequest()
+configureVisionTextRequest(fastReq, accurate: false)
+precondition(fastReq.recognitionLevel == .fast)
+precondition(fastReq.usesLanguageCorrection == false)
+print("OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "test_continuity_improvements.swift"
+            bin_path = Path(tmp) / "test_continuity_improvements"
+            src_path.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(res.stdout.strip(), "OK")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

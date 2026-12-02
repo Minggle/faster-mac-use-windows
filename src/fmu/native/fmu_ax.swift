@@ -1665,6 +1665,53 @@ func isContinuityStreamApp(_ app: TargetApp) -> Bool {
     return NSRunningApplication(processIdentifier: app.pid)?.bundleIdentifier == "com.apple.ScreenContinuity"
 }
 
+func continuityNavigationMenuPath(for chord: String) -> [String]? {
+    let parts = chord
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        .split(separator: "+")
+        .map { String($0).trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+    if parts.count == 1 {
+        switch parts[0] {
+        case "home", "homescreen": return ["View", "Home Screen"]
+        case "appswitcher", "switcher": return ["View", "App Switcher"]
+        case "spotlight": return ["View", "Spotlight"]
+        default: return nil
+        }
+    }
+    if parts.count == 2 {
+        let mod = parts[0]
+        let key = parts[1]
+        if mod == "cmd" || mod == "command" || mod == "super" || mod == "meta" {
+            switch key {
+            case "1": return ["View", "Home Screen"]
+            case "2": return ["View", "App Switcher"]
+            case "3": return ["View", "Spotlight"]
+            default: return nil
+            }
+        }
+    }
+    return nil
+}
+
+func shouldUpdateWindowBaseline(
+    hasQuery: Bool,
+    currentNodesEmpty: Bool,
+    continuityMode: Bool,
+    hasLiveOCR: Bool
+) -> Bool {
+    guard !hasQuery else { return false }
+    return !currentNodesEmpty || (continuityMode && hasLiveOCR)
+}
+
+func continuityWindowIsFrontmost(pid: pid_t) -> Bool {
+    if NSRunningApplication(processIdentifier: pid)?.isActive == true {
+        return true
+    }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+}
+
 struct ContinuityKeyEventSpec: Equatable {
     let virtualKey: CGKeyCode
     let isKeyDown: Bool
@@ -1884,7 +1931,8 @@ final class ContinuityHIDSession {
 
     func ensureReady() {
         let initialQInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
-        if activated && initialQInfo.onscreen {
+        let initiallyFrontmost = continuityWindowIsFrontmost(pid: app.pid)
+        if activated && initialQInfo.onscreen && initiallyFrontmost {
             return
         }
         if !activated {
@@ -1897,14 +1945,18 @@ final class ContinuityHIDSession {
             }
         }
         let startedOffscreen = !initialQInfo.onscreen
-        activateAndUnhideWindow(viaWorkspace: startedOffscreen)
-        // Wait for unhide/unminimize/Stage Manager/Spaces animation to bring window onscreen and settle
+        // On macOS 14+, NSWorkspace.openApplication(activates: true) reliably activates background
+        // apps even when the window is already onscreen, preventing WindowServer from swallowing
+        // the first Continuity HID click just to focus the window.
+        activateAndUnhideWindow(viaWorkspace: startedOffscreen || !initiallyFrontmost)
         var prev = readBatchedAttrs(rootWin)
         var stableTicks = 0
+        var didChromeFocusClick = false
         let maxTicks = startedOffscreen ? 28 : 18
         for tick in 0..<maxTicks {
             usleep(35_000)
             let qInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
+            let isFront = continuityWindowIsFrontmost(pid: app.pid)
             let cur = readBatchedAttrs(rootWin)
             if !qInfo.onscreen {
                 stableTicks = 0
@@ -1918,12 +1970,37 @@ final class ContinuityHIDSession {
             }
             let curX = cur.w > 0 ? cur.x : Int(qInfo.bounds?.origin.x ?? CGFloat(cur.x))
             let curY = cur.w > 0 ? cur.y : Int(qInfo.bounds?.origin.y ?? CGFloat(cur.y))
+            let curW = cur.w > 0 ? cur.w : Int(qInfo.bounds?.width ?? 0)
             let prevX = prev.w > 0 ? prev.x : curX
             let prevY = prev.w > 0 ? prev.y : curY
+            if !isFront {
+                stableTicks = 0
+                prev = cur
+                if tick == 4 {
+                    activateAndUnhideWindow(viaWorkspace: true)
+                } else if tick == 8 && !didChromeFocusClick && curW > 40 {
+                    didChromeFocusClick = true
+                    let focusPt = CGPoint(x: Double(curX + curW / 2), y: Double(curY + 8))
+                    CGWarpMouseCursorPosition(focusPt)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                    usleep(20_000)
+                    if let d = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: focusPt, mouseButton: .left),
+                       let u = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: focusPt, mouseButton: .left) {
+                        d.post(tap: .cghidEventTap)
+                        usleep(30_000)
+                        u.post(tap: .cghidEventTap)
+                    }
+                }
+                continue
+            }
             if curX == prevX && curY == prevY {
                 stableTicks += 1
-                if stableTicks >= 3 {
+                let requiredStable = initiallyFrontmost ? 2 : 3
+                if stableTicks >= requiredStable {
                     settledOrigin = (x: curX, y: curY)
+                    if !initiallyFrontmost {
+                        usleep(60_000)
+                    }
                     return
                 }
             } else {
@@ -2089,6 +2166,14 @@ final class ContinuityHIDSession {
     }
 }
 
+func configureVisionTextRequest(_ req: VNRecognizeTextRequest, accurate: Bool) {
+    req.recognitionLevel = accurate ? .accurate : .fast
+    req.usesLanguageCorrection = accurate
+    if accurate, #available(macOS 13.0, *) {
+        req.automaticallyDetectsLanguage = true
+    }
+}
+
 func performImageFileOCR(
     imagePath: String,
     clipX: Double = 0.0,
@@ -2123,8 +2208,7 @@ func performImageFileOCR(
                 }
             }
         }
-        req.recognitionLevel = level
-        req.usesLanguageCorrection = false
+        configureVisionTextRequest(req, accurate: level == .accurate)
         let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
         try? handler.perform([req])
     }
@@ -2249,8 +2333,7 @@ func performWindowOCRDetailed(
                 }
             }
         }
-        req.recognitionLevel = useAccurate ? .accurate : .fast
-        req.usesLanguageCorrection = useAccurate
+        configureVisionTextRequest(req, accurate: useAccurate)
         let handler = VNImageRequestHandler(cgImage: img, options: [:])
         try? handler.perform([req])
     }
@@ -5253,7 +5336,12 @@ func executeRequest(_ req: BatchRequest) -> String {
                 }
                 if !handledViaAX {
                     if continuityMode {
-                        hidSession.keyChord(chord)
+                        if let navPath = continuityNavigationMenuPath(for: chord),
+                           invokeMenuBar(app.pid, path: navPath) {
+                            handledViaAX = true
+                        } else {
+                            hidSession.keyChord(chord)
+                        }
                     } else if rootIsMain {
                         postKeyChordToPid(app.pid, chord: chord)
                         Thread.sleep(forTimeInterval: 0.012)
@@ -5476,8 +5564,14 @@ func executeRequest(_ req: BatchRequest) -> String {
                         } else if op == "set", let val = step.effectiveValue {
                             if continuityMode {
                                 hidSession.click(x: vx, y: vy)
-                                usleep(150_000)
-                                hidSession.typeText(val)
+                                usleep(120_000)
+                                hidSession.keyChord("cmd+a")
+                                usleep(60_000)
+                                hidSession.keyChord("backspace")
+                                usleep(80_000)
+                                if !val.isEmpty {
+                                    hidSession.typeText(val)
+                                }
                             } else {
                                 _ = postBackgroundClickToPid(app.pid, x: vx, y: vy)
                                 postBatchedUnicodeTextToPid(app.pid, text: val)
@@ -5750,7 +5844,12 @@ func executeRequest(_ req: BatchRequest) -> String {
         }
     }
 
-    if !hasQuery && !currentNodes.isEmpty {
+    if shouldUpdateWindowBaseline(
+        hasQuery: hasQuery,
+        currentNodesEmpty: currentNodes.isEmpty,
+        continuityMode: continuityMode,
+        hasLiveOCR: !latestLiveOCRTexts.isEmpty
+    ) {
         state.windowBaselines[baselineKey] = currentNodes
         state.windowCrc[baselineKey] = newCrc
     }
@@ -5800,7 +5899,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         header += " frame=\(Int(winBounds.minX)),\(Int(winBounds.minY)),\(Int(winBounds.width)),\(Int(winBounds.height))"
     }
     if isFirstDoc || (req.showDocs == true) {
-        header += "\n# api: click(uid|name), set(uid|name,value), move(uid|name), type(value), key(chord), menu([path]), ocr(), screenshot(path?)"
+        header += "\n# api: click(uid|name|x,y), set(uid|name,value), move(uid|name|x,y), type(value), key(chord), scroll(dy?,dx?,x?,y?), swipe(x1,y1,x2,y2), menu([path]), ocr(), screenshot(path?)"
     }
     out.append(header)
     if skipWebArea && state.prunedWebAreaWindows.contains(winKey) {

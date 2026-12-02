@@ -185,6 +185,8 @@ class AppHandle:
             self._pending_steps.append({"op": "click", "name": str(target)})
         return self
 
+    tap = click
+
     def moveCursor(self, target: str | int | dict[str, Any], y: int | None = None) -> AppHandle:
         self._fresh = False
         if y is not None and isinstance(target, (int, float)):
@@ -202,17 +204,28 @@ class AppHandle:
 
     def scroll(
         self,
-        dy: int = -320,
+        dy: int | dict[str, Any] = -320,
         dx: int = 0,
         x: int | None = None,
         y: int | None = None,
     ) -> AppHandle:
         self._fresh = False
-        step: dict[str, Any] = {"op": "scroll", "dy": int(dy), "dx": int(dx)}
-        if x is not None:
-            step["x"] = int(x)
-        if y is not None:
-            step["y"] = int(y)
+        if isinstance(dy, dict):
+            step: dict[str, Any] = {
+                "op": "scroll",
+                "dy": int(dy.get("dy", -320)),
+                "dx": int(dy.get("dx", 0)),
+            }
+            if dy.get("x") is not None:
+                step["x"] = int(dy["x"])
+            if dy.get("y") is not None:
+                step["y"] = int(dy["y"])
+        else:
+            step = {"op": "scroll", "dy": int(dy), "dx": int(dx)}
+            if x is not None:
+                step["x"] = int(x)
+            if y is not None:
+                step["y"] = int(y)
         self._pending_steps.append(step)
         return self
 
@@ -233,21 +246,28 @@ class AppHandle:
 
     def set(self, target: str, value: str) -> AppHandle:
         self._fresh = False
-        if str(target).startswith(("@a", "@u", "@e")):
+        if str(target).startswith(("@a", "@u", "@e", "@o")):
             self._pending_steps.append({"op": "set", "uid": str(target), "value": str(value)})
         else:
             self._pending_steps.append({"op": "set", "name": str(target), "value": str(value)})
         return self
+
+    fill = set
 
     def typeText(self, text: str) -> AppHandle:
         self._fresh = False
         self._pending_steps.append({"op": "type", "value": str(text)})
         return self
 
+    type = typeText
+
     def pressKey(self, chord: str) -> AppHandle:
         self._fresh = False
         self._pending_steps.append({"op": "key", "name": str(chord)})
         return self
+
+    key = pressKey
+    press = pressKey
 
     def menu(self, path: list[str]) -> AppHandle:
         self._fresh = False
@@ -258,6 +278,23 @@ class AppHandle:
         self._fresh = False
         self._pending_steps.append({"op": "ocr"})
         return self
+
+    def ocrValue(self) -> str:
+        self._fresh = False
+        steps = list(self._pending_steps)
+        self._pending_steps.clear()
+        steps.append({"op": "ocr"})
+        out = self.runtime.mac.execute(
+            {
+                "app": self.app_name,
+                "window": self.window,
+                "agent": self.agent_id,
+                "steps": steps,
+                "diff": True,
+            }
+        )
+        ocr_lines = [line for line in out.splitlines() if line.startswith(("[ocr:", "@ocr"))]
+        return "\n".join(ocr_lines) if ocr_lines else out
 
     def screenshot(self, path: str | dict[str, Any] | None = None) -> AppHandle:
         self._fresh = False
@@ -826,6 +863,13 @@ class TabHandle:
         self._fresh = False
         self._force_ocr = True
         return self
+
+    def ocrValue(self) -> str:
+        self._fresh = False
+        self._force_ocr = True
+        out = self.flush(diff=True)
+        ocr_lines = [line for line in out.splitlines() if line.startswith(("[ocr:", "@ocr"))]
+        return "\n".join(ocr_lines) if ocr_lines else out
 
     def screenshot(
         self,
@@ -2171,6 +2215,7 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "goto",
         "navigate",
         "click",
+        "tap",
         "moveCursor",
         "move",
         "hover",
@@ -2178,6 +2223,11 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "set",
         "select",
         "press",
+        "pressKey",
+        "key",
+        "type",
+        "typeText",
+        "menu",
         "wait",
         "sleep",
         "waitFor",
@@ -2195,6 +2245,7 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "callTool",
         "saveMacro",
         "ocr",
+        "ocrValue",
         "scroll",
         "swipe",
         "drag",
@@ -2389,7 +2440,7 @@ def _rewrite_value_evals(stmt: str) -> str:
     """Rewrite `.eval(...)` / `.text(...)` to `.evalValue(...)` / `.textValue(...)` when used as a value rather than a chained/standalone step."""
     is_return = stmt.startswith("return ")
     is_assign = (not is_return) and _has_depth0_assign(stmt)
-    eval_re = re.compile(r"\.(eval|evaluate|text|readText|readMain|screenshot)\s*\(")
+    eval_re = re.compile(r"\.(eval|evaluate|text|readText|readMain|screenshot|ocr)\s*\(")
     pos = 0
     while True:
         m = eval_re.search(stmt, pos)
@@ -2425,6 +2476,8 @@ def _rewrite_value_evals(stmt: str) -> str:
                 repl = ".textValue("
             elif m_name == "screenshot":
                 repl = ".screenshotValue("
+            elif m_name == "ocr":
+                repl = ".ocrValue("
             else:
                 repl = ".evalValue("
             stmt = stmt[:dot_idx] + repl + stmt[open_paren + 1 :]
