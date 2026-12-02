@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.12 (2026-12-01)
+
+### Fixed
+- **MV3 bridge, CDP/iframe matching, macOS daemon, CLI/guard/sessions, & telemetry/replay hardening (#167–#171)**:
+  - Keep tab claims in `chrome.storage.session` (with CSP state in `local`), serialize parallel `ensureAgentGroup` calls, prevent `waitForTabLoad` from resolving on stale pre-navigation URLs, and fence overlapping screencast/preview operations (`extension/background.js`).
+  - Normalize CRLF and non-BMP/Unicode text in CDP key dispatch, enforce strict origin/name/index matching in iframe probing without unrelated fallbacks, and resolve relative iframe `src` URLs in the in-page runtime (`src/fmu/browser_engine.py`, `extension/background.js`).
+  - Raise when both stop-file and RPC fail in `engage_stop`/`clear_stop`, replace inodes atomically when staging binaries, anchor/escape `pkill` patterns, serialize daemon startup with `flock`, and prefix-gate TCC retries so UI text never triggers unintended replays (`src/fmu/mac_engine.py`).
+  - Account for dict-shorthand `waitFor` budgets before socket writes, sample final focus in `guard` for sub-100ms runs, and key session ownership by canonical repo path (`src/fmu/cli.py`, `src/fmu/guard.py`, `src/fmu/sessions.py`).
+  - Redact quoted JSON secret keys in `sanitize_error`, split JSONL on LF only so U+2028/U+2029 stay intact, and deduplicate replay SVG/HTML chart rects to linear size (`src/fmu/telemetry.py`, `src/fmu/replay.py`).
+- **iPhone Mirroring focus activation, ghost diff baseline, CJK OCR, & `AppHandle` parity**:
+  - Stabilized iPhone Mirroring focus settling, routed continuity navigation chords (`Cmd+1`/`Cmd+2`/`Cmd+3`) via menu bar when available, and cleared existing text (`Cmd+A` + `Backspace`) on continuity `set` (`src/fmu/native/fmu_ax.swift`).
+  - Enabled `automaticallyDetectsLanguage` on accurate macOS Vision OCR requests for CJK recognition and prevented ghost diff baselines when live OCR is present with empty AX nodes (`src/fmu/native/fmu_ax.swift`).
+  - Added `AppHandle` REPL parity aliases (`tap`, `fill`, `type`, `key`, `press`, `ocrValue`, dict-arg `scroll`, and `@o` UID support in `set`) (`src/fmu/cua_runtime.py`).
+
 ## 0.5.11 (2026-12-01)
 
 ### Added
