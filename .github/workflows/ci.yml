@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Smoke (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python environment
+        run: |
+          uv venv --python 3.12 .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python .venv/bin/python -e . pytest
+
+      - name: Install Playwright Chromium
+        run: playwright install chromium
+
+      - name: Check MV3 extension syntax and manifest
+        run: |
+          node --check extension/background.js
+          python3 -c "import json; m = json.load(open('extension/manifest.json')); assert m['manifest_version'] == 3"
+
+      - name: Compile Swift native helper
+        run: |
+          swiftc -O src/fmu/native/fmu_ax.swift -o "${RUNNER_TEMP}/fmu-ax"
+          test -x "${RUNNER_TEMP}/fmu-ax"
+
+      - name: Run offline and headless unit tests
+        run: |
+          pytest -v \
+            tests/test_update.py \
+            tests/test_audit_fixes.py \
+            tests/test_adversarial_fixtures.py
+          pytest -v tests/test_fmu.py \
+            -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
+
+      - name: Build package and run import/CLI/MCP smoke tests
+        run: |
+          set -euo pipefail
+          uv build --out-dir "${RUNNER_TEMP}/dist"
+          python3 -c "
+          import fmu
+          import fmu.browser_engine
+          import fmu.cli
+          import fmu.cua_runtime
+          import fmu.guard
+          import fmu.mac_engine
+          import fmu.prefs
+          import fmu.replay
+          import fmu.sessions
+          import fmu.setup_cmd
+          import fmu.telemetry
+          import fmu.update
+          print('imported fmu', fmu.__version__)
+          "
+          fmu --version
+          fmu --help >/dev/null
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+          | fmu mcp \
+          | python3 -c "
+          import json, sys
+          replies = [json.loads(line) for line in sys.stdin if line.strip()]
+          assert [r['id'] for r in replies] == [1, 2], replies
+          assert replies[0]['result']['serverInfo']['name'] == 'faster-mac-use'
+          assert replies[1]['result']['tools'][0]['name'] == 'cua'
+          print('mcp smoke ok:', replies[0]['result']['serverInfo']['version'])
+          "
