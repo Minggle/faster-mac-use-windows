@@ -5246,7 +5246,12 @@ class TestReplTabErgonomics(unittest.TestCase):
     def test_close_my_tabs_user_tab_guard_agent_tag_and_group_consolidation(self) -> None:
         """tab.close() keeps user tabs, closeMyTabs({keep}) and post-retire agentTag stay scoped, and parallel groups consolidate."""
         from fmu.sessions import CallerIdentity, proc_info
+        from e2e_harness import E2EEnv
 
+        # A fixed default port may be released by an earlier daemon between
+        # constructing the fixture URL and wait_connected's preferred-port
+        # recovery. Keep this synthetic extension on an isolated ephemeral port.
+        self.enterContext(E2EEnv(env_overrides={'FMU_BRIDGE_PORT': '0'}))
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
         bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
@@ -5382,7 +5387,11 @@ setInterval(() => {{}}, 1000);
         node_proc = subprocess.Popen(node_command(self, harness), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
         try:
-            self.assertTrue(bridge.wait_connected(timeout=3.0))
+            if not bridge.wait_connected(timeout=3.0):
+                node_proc.terminate()
+                stdout, stderr = node_proc.communicate(timeout=3)
+                self.fail(f'MV3 fixture did not connect: {bridge.get_status()}; '
+                          f'node={node_proc.returncode}; stdout={stdout}; stderr={stderr}')
             start = proc_info(os.getpid()).start
             unlabeled_agy = CallerIdentity("Antigravity", os.getpid(), start, None)
             codex_worker = CallerIdentity("Codex", os.getpid(), start, "cashback")
@@ -5539,6 +5548,9 @@ setInterval(() => {{}}, 1000);
     def test_tab_handle_live_url_after_client_side_redirects_mv3_and_headless(self) -> None:
         """Regression #126: TabHandle.url / TabHandle.url() reflects live tab URL after JS/interstitial redirects and queued goto."""
         import time
+        from e2e_harness import E2EEnv
+
+        self.enterContext(E2EEnv(env_overrides={'FMU_BRIDGE_PORT': '0'}))
 
         # 1. MV3 extension bridge: C1S affiliate interstitial redirecting client-side to ebay.com without an fmu batch in between
         rt = FasterMacUseRuntime()
@@ -6343,6 +6355,9 @@ runScenario().then(res => {
             rt.shutdown()
 
     def test_mv3_silent_agent_downloads_suppress_save_dialog_and_bubble(self) -> None:
+        from e2e_harness import E2EEnv
+
+        self.enterContext(E2EEnv(env_overrides={'FMU_BRIDGE_PORT': '0'}))
         manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
         self.assertIn("downloads", manifest.get("permissions", []))
 
