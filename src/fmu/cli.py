@@ -60,6 +60,20 @@ def can_connect_runtime_daemon(socket_path: str | None = None) -> bool:
     return get_platform_backend().make_runtime_ipc(socket_path).is_daemon_running()
 
 
+def _boot_diagnostic(path: Path) -> str:
+    from fmu.telemetry import sanitize_error
+
+    try:
+        with path.open('rb') as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 4096))
+            lines = stream.read().decode('utf-8', errors='replace').strip().splitlines()
+        summary = sanitize_error(lines[-1]) if lines else 'no stderr output'
+    except OSError:
+        summary = 'stderr log unavailable'
+    return f'; startup log={path}; stderr: {summary}'
+
+
 def execute_via_daemon(
     req: dict[str, Any],
     fmu_bin_path: str | Path,
@@ -155,17 +169,24 @@ def execute_via_daemon(
             return "# fmu runtime reset"
 
         spawn_lock = backend.make_file_lock(ipc.spawn_lock_path())
-        spawn_lock.acquire(timeout=-1.0)
+        if not spawn_lock.acquire(timeout=-1.0):
+            raise RuntimeError('DAEMON_START_LOCK: could not acquire daemon spawn lock')
         try:
             if not ipc.is_daemon_running():
                 t_spawn0 = time.perf_counter()
-                proc = subprocess.Popen(
-                    ipc.daemon_cmd(fmu_bin_path),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    **backend.detached_popen_kwargs(),
-                )
+                log_dir = ipc.spawn_lock_path().parent / 'daemon-boot'
+                log_dir.mkdir(parents=True, exist_ok=True)
+                boot_log = log_dir / f'boot-{time.time_ns()}-{os.getpid()}.log'
+                # A file cannot fill a pipe or block the daemon; preserve the
+                # original traceback even when readiness is never published.
+                with boot_log.open('ab') as boot_stream:
+                    proc = subprocess.Popen(
+                        ipc.daemon_cmd(fmu_bin_path),
+                        stdout=subprocess.DEVNULL,
+                        stderr=boot_stream,
+                        stdin=subprocess.DEVNULL,
+                        **backend.detached_popen_kwargs(),
+                    )
                 proc._child_created = False  # type: ignore[attr-defined]  # Detach from Popen finalizer.
                 # Windows cold imports/antivirus scanning can exceed 1.2s.
                 # Poll readiness, not a fixed count whose budget varies with
@@ -176,10 +197,12 @@ def execute_via_daemon(
                         break
                     exit_code = proc.poll()
                     if exit_code is not None:
-                        raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
+                        raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness"
+                                           + _boot_diagnostic(boot_log))
                     time.sleep(0.025)
                 else:
-                    raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
+                    raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready"
+                                       + _boot_diagnostic(boot_log))
                 from fmu.telemetry import record_perf_event
 
                 record_perf_event(

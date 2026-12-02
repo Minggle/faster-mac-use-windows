@@ -330,7 +330,18 @@ class LoopbackTcpIPC:
                 + "\n",
                 encoding="utf-8",
             )
-            os.replace(tmp_disc, self.discovery_file)
+            # Readiness pollers/antivirus may briefly deny FILE_SHARE_DELETE.
+            # Retry publication while holding the daemon lock, without exposing
+            # a partially written discovery file or restarting the runtime.
+            publish_deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    os.replace(tmp_disc, self.discovery_file)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= publish_deadline:
+                        raise
+                    time.sleep(0.01)
 
             def _handle_client(conn: socket.socket) -> None:
                 try:

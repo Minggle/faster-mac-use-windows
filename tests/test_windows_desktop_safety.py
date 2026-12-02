@@ -87,6 +87,49 @@ class WindowsDesktopSafety(unittest.TestCase):
                     time.sleep(.05)
                 self.assertFalse(ipc.is_daemon_running())
 
+    def test_failed_boot_preserves_stderr_and_next_start_recovers(self):
+        from e2e_harness import E2EEnv
+        from fmu.cli import execute_via_daemon
+
+        with E2EEnv() as env:
+            entry=env.root/'broken_start.py'
+            entry.write_text('raise RuntimeError("FMU_BOOT_TEST_MARKER 中文启动失败")\n',encoding='utf8')
+            with self.assertRaisesRegex(RuntimeError,'DAEMON_START_EXITED.*startup log=') as caught:
+                execute_via_daemon({'bridgeStatus':True},entry)
+            self.assertIn('FMU_BOOT_TEST_MARKER',str(caught.exception))
+            logs=list(env.home.glob('daemon-boot/*.log'))
+            self.assertEqual(len(logs),1)
+            self.assertIn('Traceback',logs[0].read_text(encoding='utf8',errors='replace'))
+            self.assertIn('FMU_BOOT_TEST_MARKER',logs[0].read_text(encoding='utf8',errors='replace'))
+            self.assertIn('# fmu-web bridge',execute_via_daemon({'bridgeStatus':True},ROOT/'src/fmu/cli.py'))
+
+    def test_concurrent_cold_start_uses_one_daemon(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from e2e_harness import E2EEnv
+        from fmu.cli import execute_via_daemon
+
+        with E2EEnv() as env:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results=list(pool.map(lambda _:execute_via_daemon({'bridgeStatus':True},ROOT/'src/fmu/cli.py'),range(4)))
+            self.assertTrue(all('# fmu-web bridge' in result for result in results),results)
+            self.assertEqual(len(list(env.home.glob('daemon-boot/*.log'))),1)
+
+    def test_discovery_publication_retries_transient_windows_sharing_error(self):
+        from e2e_harness import E2EEnv
+        from fmu.cli import execute_via_daemon
+
+        with E2EEnv() as env:
+            entry=env.root/'sharing_start.py'
+            entry.write_text(
+                'import os\nfrom fmu import cli\noriginal=os.replace\nfailed=False\n'
+                'def replace(source,target):\n'
+                ' global failed\n'
+                ' if not failed and str(target).endswith(".port.json"):\n'
+                '  failed=True\n  raise PermissionError("transient sharing violation")\n'
+                ' return original(source,target)\n'
+                'os.replace=replace\ncli.main()\n',encoding='utf8')
+            self.assertIn('# fmu-web bridge',execute_via_daemon({'bridgeStatus':True},entry))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

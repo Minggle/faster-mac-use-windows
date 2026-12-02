@@ -4285,6 +4285,7 @@ class BrowserTabSession:
     ) -> None:
         self._engine = engine
         self.tab_id = tab_id
+        self.preview_agent = tab_id.split(':', 1)[0] if ':' in tab_id else 'default'
         self._raw_page = page
         self._raw_cdp = cdp_session
         self.page = _ThreadProxy(engine, page)
@@ -4705,6 +4706,7 @@ class BrowserEngine:
                     surface="web",
                     target=target,
                     op=op,
+                    agent=sess.preview_agent,
                     cursor_x=cx,
                     cursor_y=cy,
                     cursor_label=cl,
@@ -4761,33 +4763,30 @@ class BrowserEngine:
             return
         if mtype != "screencastFrame":
             return
+        chrome_tid = msg.get('tabId')
+        matched_sess = next((s for s in list(self._tabs.values())
+                             if s.is_extension and getattr(s._raw_page, 'chrome_tab_id', None) == chrome_tid), None)
+        if matched_sess is None:
+            return  # Late frames from detached/unowned tabs must not replace the preview.
         b64_data = msg.get("data")
         if not isinstance(b64_data, str) or len(b64_data) < 64:
             return
         p_path = _write_web_preview_b64(b64_data)
         if not p_path:
             return
-        chrome_tid = msg.get("tabId")
-        matched_sess: BrowserTabSession | None = None
-        for s in list(self._tabs.values()):
-            if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
-                matched_sess = s
-                break
-        vw = int(msg.get("vw") or (matched_sess.last_vw if matched_sess else 1280) or 1280)
-        vh = int(msg.get("vh") or (matched_sess.last_vh if matched_sess else 800) or 800)
-        if matched_sess is not None:
-            matched_sess.last_preview_path = p_path
-            if vw > 80:
-                matched_sess.last_vw = vw
-            if vh > 60:
-                matched_sess.last_vh = vh
-            target_label = _short_menubar_target(matched_sess.last_url)
-        else:
-            target_label = "Chrome"
+        vw = int(msg.get("vw") or matched_sess.last_vw or 1280)
+        vh = int(msg.get("vh") or matched_sess.last_vh or 800)
+        matched_sess.last_preview_path = p_path
+        if vw > 80:
+            matched_sess.last_vw = vw
+        if vh > 60:
+            matched_sess.last_vh = vh
+        target_label = _short_menubar_target(matched_sess.last_url)
         notify_menubar_status(
             "frame",
             surface="web",
             target=target_label,
+            agent=matched_sess.preview_agent,
             preview_path=p_path,
             win_w=vw,
             win_h=vh,
@@ -4819,6 +4818,7 @@ class BrowserEngine:
                 "frame",
                 surface="web",
                 target=_short_menubar_target(url_hint or sess.last_url),
+                agent=sess.preview_agent,
                 preview_path=p_path,
                 win_w=vw,
                 win_h=vh,
@@ -7810,6 +7810,7 @@ class BrowserEngine:
         done_payload: dict[str, Any],
     ) -> str:
         sess.enable_background_focus_emulation()
+        sess.preview_agent = agent_id
         sess.start_playwright_screencast()
         sess.ensure_runtime()
         tab_attach_ms = (time.perf_counter() - t0) * 1000.0

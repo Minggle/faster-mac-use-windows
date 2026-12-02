@@ -127,5 +127,32 @@ class WindowsStatusTests(unittest.TestCase):
             notify_menubar_status('done',surface='web',target='new browser')
             self.assertEqual(read_json(state_dir()/'status.json')['previewPath'],'new.jpg')
 
+    def test_browser_frame_paths_keep_session_agent(self):
+        import base64
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PIL import Image
+        from fmu.browser_engine import BrowserEngine
+
+        with E2EEnv(env_overrides={'FMU_MENUBAR':'1','FMU_HUD':'0','FMU_PREVIEW':'1'}):
+            notifier=WindowsStatusNotifier()
+            notifier.status_action({'liveView':True})
+            stream=io.BytesIO()
+            Image.new('RGB',(100,80),'green').save(stream,format='JPEG')
+            encoded=base64.b64encode(stream.getvalue()).decode()
+            session=SimpleNamespace(is_extension=True,_raw_page=SimpleNamespace(chrome_tab_id=42),
+                preview_agent='antigravity3',last_url='http://localhost/test',last_vw=100,
+                last_vh=80,last_preview_path=None)
+            engine=BrowserEngine.__new__(BrowserEngine)
+            engine._tabs={'antigravity3:t1':session}
+            engine._on_extension_event({'type':'screencastFrame','tabId':42,'data':encoded})
+            self.assertEqual(read_json(state_dir()/'status.json')['agent'],'antigravity3')
+            engine._apply_inline_preview(session,{'jpeg':encoded})
+            self.assertEqual(read_json(state_dir()/'status.json')['agent'],'antigravity3')
+            with patch('fmu.browser_engine.notify_menubar_status') as publish:
+                engine._on_extension_event({'type':'screencastFrame','tabId':999,'data':encoded})
+                publish.assert_not_called()
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -66,3 +66,9 @@ requires `FMU_INTERACTIVE_TEST_DESKTOP=1` and runs only on an isolated runner.
 It exercises real native/browser frames, panel controls, visibility, shutdown,
 focus/cursor invariants and screenshots. See windows-validation.md for exact
 commit/run evidence; green older runs do not certify later edits.
+
+`liveView` is the persisted preference; `visible` is the helper's last observed
+state and may lag a toggle until its next approximately 200ms tick. Hiding keeps
+the tray helper running; Quit exits it and the runtime. Cold-start stderr is
+retained under `daemon-boot/` beside the runtime discovery/spawn-lock path, and
+startup errors include the log path plus a sanitized final-line summary.
