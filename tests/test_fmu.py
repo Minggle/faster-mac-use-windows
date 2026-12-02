@@ -6869,6 +6869,194 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
                 os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
             rt.shutdown()
 
+    def test_mv3_cdp_fetch_post_attachment_and_chunked_streaming_downloads(self) -> None:
+        rt = FasterMacUseRuntime()
+        bridge = rt.browser.ensure_bridge()
+        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
+            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
+        )
+        prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dl:
+                os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
+                harness = f"""
+const state = {{
+  tabs: [
+    {{ id: 951, windowId: 95, groupId: 9, active: false, title: "Agent Tab", url: "https://broker.example.com/export", status: "complete", discarded: false }},
+    {{ id: 952, windowId: 95, groupId: -1, active: true, title: "User Tab", url: "https://user.example.com/docs", status: "complete", discarded: false }}
+  ],
+  groups: [{{ id: 9, windowId: 95, title: "Agent", collapsed: false }}],
+  storage: {{}},
+  cdpCalls: [],
+  cancelledIds: [],
+  listeners: {{ onEvent: [], dlCreated: [], dlDet: [], dlChanged: [] }}
+}};
+const bigChunkA = new Uint8Array(2 * 1024 * 1024).fill(65);
+const bigChunkB = new Uint8Array(3 * 1024 * 1024).fill(66);
+globalThis.fetch = async (url) => {{
+  if (String(url).includes("stream-5mb.bin")) {{
+    let idx = 0;
+    const chunks = [bigChunkA, bigChunkB];
+    return {{
+      ok: true,
+      headers: {{ get: (k) => (String(k).toLowerCase() === "content-length" ? String(5 * 1024 * 1024) : null) }},
+      body: {{
+        getReader: () => ({{
+          read: async () => idx < chunks.length ? {{ done: false, value: chunks[idx++] }} : {{ done: true, value: undefined }},
+          cancel: async () => {{}}
+        }})
+      }}
+    }};
+  }}
+  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
+}};
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => state.tabs.find(t => t.id === id),
+    onCreated: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+    onRemoved: {{ addListener: () => {{}} }}
+  }},
+  tabGroups: {{ get: async (gid) => state.groups.find(g => g.id === gid), query: async () => state.groups }},
+  scripting: {{
+    executeScript: async ({{ args }}) => {{
+      const u = String((args && args[0]) || "");
+      if (u.startsWith("blob:https://broker.example.com/big-blob")) {{
+        if (args.length === 3 && typeof args[1] === "number" && typeof args[2] === "number" && args[1] < 6000000 && args[2] <= 6000000) {{
+          // Slice read: [u, start, end]
+          const len = args[2] - args[1];
+          return [{{ result: Buffer.alloc(len, 67).toString("base64") }}];
+        }}
+        // Initial probe returns tooLarge
+        return [{{ frameId: 0, result: {{ tooLarge: true, size: 5 * 1024 * 1024 }} }}];
+      }}
+      return [{{ result: null }}];
+    }}
+  }},
+  debugger: {{
+    attach: async () => ({{}}),
+    sendCommand: async (target, method, params) => {{
+      state.cdpCalls.push({{ tabId: target.tabId, method, params: params || {{}} }});
+      if (method === "Fetch.getResponseBody" && params && params.requestId === "req-post-1") {{
+        return {{ body: Buffer.from("post,captured,once\\n1,2,3\\n").toString("base64"), base64Encoded: true }};
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
+  }},
+  downloads: {{
+    setUiOptions: async () => ({{}}),
+    cancel: async (id) => {{ state.cancelledIds.push(id); }},
+    erase: async () => ({{}}),
+    search: async () => [],
+    onCreated: {{ addListener: (fn) => state.listeners.dlCreated.push(fn) }},
+    onDeterminingFilename: {{ addListener: (fn) => state.listeners.dlDet.push(fn) }},
+    onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
+  }}
+}};
+{bg_js}
+async function run() {{
+  for (let i = 0; i < 60 && (!ws || ws.readyState !== WebSocket.OPEN); i++) {{
+    await new Promise(r => setTimeout(r, 25));
+  }}
+  await claimTab(951, "o1", true, "a1");
+  await claimTab(952, "o1", false, "a1");
+  rememberAgentTabUrl(951, "https://broker.example.com/export");
+
+  // 1. Agent POST attachment intercepted via CDP Fetch.requestPaused -> saved & Fetch.failRequest(Aborted)
+  for (const fn of state.listeners.onEvent) {{
+    fn({{ tabId: 951 }}, "Fetch.requestPaused", {{
+      requestId: "req-post-1",
+      request: {{ url: "https://broker.example.com/export-post", method: "POST" }},
+      responseStatusCode: 200,
+      responseHeaders: [
+        {{ name: "Content-Type", value: "text/csv" }},
+        {{ name: "Content-Disposition", value: "attachment; filename=\\"post_via_fetch.csv\\"" }}
+      ]
+    }});
+    // 2. Normal HTML document passes straight through via Fetch.continueResponse
+    fn({{ tabId: 951 }}, "Fetch.requestPaused", {{
+      requestId: "req-html-1",
+      request: {{ url: "https://broker.example.com/page", method: "GET" }},
+      responseStatusCode: 200,
+      responseHeaders: [{{ name: "Content-Type", value: "text/html; charset=utf-8" }}]
+    }});
+    // 3. Idle user-opened tab attachment is NOT hijacked (continues via Fetch.continueResponse)
+    fn({{ tabId: 952 }}, "Fetch.requestPaused", {{
+      requestId: "req-user-1",
+      request: {{ url: "https://user.example.com/manual.csv", method: "GET" }},
+      responseStatusCode: 200,
+      responseHeaders: [
+        {{ name: "Content-Type", value: "text/csv" }},
+        {{ name: "Content-Disposition", value: "attachment; filename=\\"manual.csv\\"" }}
+      ]
+    }});
+  }}
+  await new Promise(r => setTimeout(r, 250));
+
+  // 4. Streaming 5MB HTTP download via resp.body.getReader() -> chunked transfer
+  const runDet = (item) => new Promise((resolve) => {{
+    let done = false;
+    const suggest = (arg) => {{ if (!done) {{ done = true; resolve(arg); }} }};
+    for (const fn of state.listeners.dlCreated) fn(item);
+    for (const fn of state.listeners.dlDet) fn(item, suggest);
+  }});
+  await runDet({{
+    id: 301,
+    url: "https://cdn.example.com/stream-5mb.bin",
+    referrer: "https://broker.example.com/export",
+    filename: "stream_5mb.bin"
+  }});
+
+  // 5. Large 5MB blob download sliced via blob.slice() -> chunked transfer
+  await runDet({{
+    id: 302,
+    url: "blob:https://broker.example.com/big-blob",
+    referrer: "https://broker.example.com/export",
+    filename: "big_blob_5mb.bin"
+  }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    cdpCalls: state.cdpCalls,
+    cancelledIds: state.cancelledIds
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+                node_proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20.0)
+                self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+                res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+                res = json.loads(res_line.split("RESULT:", 1)[1])
+
+                self.assertEqual((Path(tmp_dl) / "post_via_fetch.csv").read_text(encoding="utf-8"), "post,captured,once\n1,2,3\n")
+                self.assertFalse((Path(tmp_dl) / "manual.csv").exists())
+                stream_bytes = (Path(tmp_dl) / "stream_5mb.bin").read_bytes()
+                self.assertEqual(len(stream_bytes), 5 * 1024 * 1024)
+                self.assertEqual(stream_bytes[:4], b"AAAA")
+                self.assertEqual(stream_bytes[-4:], b"BBBB")
+                blob_bytes = (Path(tmp_dl) / "big_blob_5mb.bin").read_bytes()
+                self.assertEqual(len(blob_bytes), 5 * 1024 * 1024)
+                self.assertEqual(blob_bytes[:4], b"CCCC")
+                self.assertEqual(res["cancelledIds"], [301, 302])
+
+                cdp_calls = res["cdpCalls"]
+                self.assertTrue(any(c["method"] == "Fetch.failRequest" and c["params"].get("requestId") == "req-post-1" for c in cdp_calls))
+                self.assertTrue(any(c["method"] == "Fetch.continueResponse" and c["params"].get("requestId") == "req-html-1" for c in cdp_calls))
+                self.assertTrue(any(c["method"] == "Fetch.continueResponse" and c["params"].get("requestId") == "req-user-1" for c in cdp_calls))
+                self.assertEqual(len(bridge._download_transfers), 0)
+        finally:
+            if prev_dl_dir is None:
+                os.environ.pop("FMU_DOWNLOAD_DIR", None)
+            else:
+                os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            rt.shutdown()
+
     def test_perf_and_reliability_wave_lazy_fusion_csp_arrow_nav_fold_lit_fill_and_dsh_setup(self) -> None:
         import re as _re
         from fmu import __version__

@@ -3807,6 +3807,8 @@ class ExtensionWebSocketBridge:
         self._hello_info: dict[str, Any] = {}
         self.recent_downloads: list[dict[str, Any]] = []
         self._downloads_lock = threading.Lock()
+        self._download_transfers: dict[str, dict[str, Any]] = {}
+        self._next_transfer_id = 1
         self._sent_runtime_version: str = ""
         self._next_req_id = 1
         self._pending: dict[int, tuple[threading.Event, list[Any]]] = {}
@@ -4018,6 +4020,15 @@ class ExtensionWebSocketBridge:
                     if msg_type == "saveAgentDownload":
                         self._handle_save_agent_download(conn, msg)
                         continue
+                    if msg_type == "saveAgentDownloadStart":
+                        self._handle_save_agent_download_start(conn, msg)
+                        continue
+                    if msg_type == "saveAgentDownloadChunk":
+                        self._handle_save_agent_download_chunk(conn, msg)
+                        continue
+                    if msg_type == "saveAgentDownloadEnd":
+                        self._handle_save_agent_download_end(conn, msg)
+                        continue
                     if msg_type and self.on_event is not None:
                         try:
                             self.on_event(msg)
@@ -4036,6 +4047,7 @@ class ExtensionWebSocketBridge:
         except _BROWSER_OPS_ERRORS:
             pass
         finally:
+            self._cleanup_abandoned_download_transfers(conn)
             with self._client_lock:
                 if self._client_sock is conn:
                     self._client_sock = None
@@ -4133,6 +4145,162 @@ class ExtensionWebSocketBridge:
                 "bytes": len(raw),
             }
         except Exception as exc:
+            ack["error"] = str(exc)
+        try:
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("short write while saving download")
+            total += written
+
+    def _cleanup_abandoned_download_transfers(self, conn: socket.socket) -> None:
+        with self._downloads_lock:
+            stale = [tid for tid, tr in self._download_transfers.items() if tr.get("conn") is conn]
+            dropped = [self._download_transfers.pop(tid) for tid in stale]
+        for tr in dropped:
+            fd = tr.get("fd")
+            if isinstance(fd, int):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            tmp_path = tr.get("tmp_path")
+            if isinstance(tmp_path, Path):
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _handle_save_agent_download_start(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+        req_id = msg.get("reqId")
+        ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
+        try:
+            dl_dir = self._resolve_download_dir()
+            name = self._sanitize_download_filename(str(msg.get("filename") or "download"))
+            with self._downloads_lock:
+                tid = f"dl-{self._next_transfer_id}"
+                self._next_transfer_id += 1
+            tmp_path = dl_dir / f".fmu-{os.getpid()}-{tid}-{int(time.time() * 1000)}.part"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            tr = {
+                "conn": conn,
+                "fd": fd,
+                "tmp_path": tmp_path,
+                "dl_dir": dl_dir,
+                "filename": name,
+                "url": str(msg.get("url") or ""),
+                "tabId": msg.get("tabId"),
+                "bytes": 0,
+                "max_bytes": 2 * 1024 * 1024 * 1024,
+            }
+            with self._downloads_lock:
+                self._download_transfers[tid] = tr
+            ack = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": True, "transferId": tid}
+        except Exception as exc:
+            ack["error"] = str(exc)
+        try:
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+        except Exception:
+            pass
+
+    def _handle_save_agent_download_chunk(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+        req_id = msg.get("reqId")
+        ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
+        tid = str(msg.get("transferId") or "")
+        try:
+            with self._downloads_lock:
+                tr = self._download_transfers.get(tid)
+            if not tr:
+                raise ValueError(f"unknown download transferId: {tid}")
+            b64 = msg.get("dataBase64")
+            if not isinstance(b64, str):
+                raise ValueError("missing dataBase64")
+            raw = base64.b64decode(b64.encode("ascii"), validate=False) if b64 else b""
+            if tr["bytes"] + len(raw) > tr["max_bytes"]:
+                raise ValueError(f"download exceeds {tr['max_bytes']} byte limit")
+            if raw:
+                self._write_all(tr["fd"], raw)
+                tr["bytes"] += len(raw)
+            ack = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": True, "bytes": tr["bytes"]}
+        except Exception as exc:
+            ack["error"] = str(exc)
+        try:
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+        except Exception:
+            pass
+
+    def _handle_save_agent_download_end(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+        req_id = msg.get("reqId")
+        ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
+        tid = str(msg.get("transferId") or "")
+        abort = bool(msg.get("abort"))
+        with self._downloads_lock:
+            tr = self._download_transfers.pop(tid, None)
+        try:
+            if not tr:
+                raise ValueError(f"unknown download transferId: {tid}")
+            fd = tr.get("fd")
+            tmp_path: Path = tr["tmp_path"]
+            try:
+                if isinstance(fd, int):
+                    os.close(fd)
+            finally:
+                tr["fd"] = None
+            if abort:
+                tmp_path.unlink(missing_ok=True)
+                ack = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": True, "aborted": True}
+            else:
+                dl_dir: Path = tr["dl_dir"]
+                name: str = tr["filename"]
+                stem, suffix = os.path.splitext(name)
+                dest: Path | None = None
+                for idx in range(1000):
+                    cand_name = name if idx == 0 else f"{stem} ({idx}){suffix}"
+                    cand = dl_dir / cand_name
+                    try:
+                        os.link(str(tmp_path), str(cand))
+                        tmp_path.unlink(missing_ok=True)
+                        dest = cand
+                        break
+                    except FileExistsError:
+                        continue
+                if dest is None:
+                    tmp_path.unlink(missing_ok=True)
+                    raise OSError("could not allocate unique download filename")
+                rec = {
+                    "path": str(dest),
+                    "filename": dest.name,
+                    "url": tr["url"],
+                    "tabId": tr["tabId"],
+                    "bytes": tr["bytes"],
+                    "savedAt": time.time(),
+                }
+                with self._downloads_lock:
+                    self.recent_downloads.append(rec)
+                    if len(self.recent_downloads) > 20:
+                        del self.recent_downloads[:-20]
+                ack = {
+                    "type": "saveAgentDownloadAck",
+                    "reqId": req_id,
+                    "ok": True,
+                    "path": str(dest),
+                    "filename": dest.name,
+                    "bytes": tr["bytes"],
+                }
+        except Exception as exc:
+            if tr and isinstance(tr.get("tmp_path"), Path):
+                try:
+                    tr["tmp_path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
