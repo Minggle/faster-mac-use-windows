@@ -2,7 +2,7 @@
 
 [中文说明 (README_ZH.md)](README_ZH.md)
 
-> **Windows port preview:** this contribution branch adds a native Windows backend alongside macOS. Install from this checkout using the instructions below; the PyPI commands in the upstream quickstart do not install this branch. Automated acceptance passed 117 Windows CI tests, 99 local cross-platform/adversarial tests and 74 macOS regression tests; see the [validation report](docs/windows-validation.md) for evidence and manual hardware checks.
+> **Windows port preview:** this contribution branch adds a native Windows backend alongside macOS, including opt-in Live View and tray controls. Install from this checkout using the instructions below; the PyPI commands in the upstream quickstart do not install this branch. The December 2 Windows follow-up passed 156 isolated CI tests; the installed Antigravity MCP also passed real Chrome verification with zero cursor movement and focus changes. Earlier macOS acceptance passed 74 tests. See the [validation report](docs/windows-validation.md) for exact versions and remaining hardware checks.
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 

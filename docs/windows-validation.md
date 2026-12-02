@@ -1,9 +1,77 @@
 # Windows port validation and handoff
 
-Updated: 2026-11-30 (Asia/Shanghai).
+Updated: 2026-12-02 (Asia/Shanghai).
 
 Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use).
 This contribution remains under AGPL-3.0-only and the terms in `ATTRIBUTION.md`.
+
+## 2026-12-01 Live View completion follow-up
+
+Final combined isolated Windows acceptance passed at code commit
+`28e28dc23d04185761591bb4b31593791d612e63` on December 2:
+**131/131 E2E/native/status/Live View tests** in 391.78 seconds, plus
+**25/25 portable CLI/replay/MV3 regressions** in 13.899 seconds (**156 total**).
+Both `win-probe` and `win-e2e` completed successfully. Evidence:
+https://github.com/Minggle/faster-mac-use-windows/actions/runs/46797168059
+
+The follow-up completes session controls and preview validation. Native preview
+frames now persist between capture ticks, use a helper-owned file, and clear old
+errors/frames when targets change. IPC menu work completes on a worker and its
+results are applied on the window thread; obsolete menu results are discarded.
+Quit closes the UI and requests daemon shutdown without blocking the message
+loop. Native highlighting checks both the HWND and PID. Snapshot exports include
+the observed helper state and its displayed source image.
+
+Local checks on this host:
+
+- Cross-platform E2E: **91/91 passed**, 271.076 seconds.
+- Direct `tests/test_fmu.py` portable classes (`TestTraceReplay`,
+  `TestTraceBoundsLive`, `TestReplTabErgonomics`): **25/25 passed**.
+- Status/session tests: **6/6 passed**; real headless tabs, owned-session close,
+  stop/resume, concurrency, target clearing and daemon quit included.
+- Desktop safety tests: **5/5 passed**, including three real daemon shutdown
+  cycles. The IPC server now finishes its response before teardown, addressing
+  a locally observed connection reset during shutdown.
+- Background bridge transport regression: **1/1 passed**.
+- Python compileall and `git diff --check`: passed.
+- Installed Antigravity MCP command: initialization, headless form submission,
+  UTF-8 values and owned-tab cleanup passed; final guard measured **0.0 px cursor
+  movement, 0 focus changes**. An earlier deployment check observed one focus
+  change on this in-use desktop and is not counted as invariant acceptance.
+
+Antigravity plugin files were refreshed with the local Windows executable.
+On December 1, the browser bridge was disconnected because the installed FMU
+extension was in Chrome while only Edge was running. On December 2 the user
+opened Chrome and authorized future Chrome launches. The real Chrome MV3 bridge
+then reported **connected=true**. The installed Antigravity MCP completed a real
+Chrome form submission with Chinese text and closed its owned test tab, with
+**0.0 px cursor movement and 0 focus changes**. No user tab was closed.
+
+The first isolated run of this follow-up at `1ff03d4` passed 127/129 tests.
+The two failures were acceptance-fixture problems: no identifiable agent parent
+on GitHub (the session test now supplies an explicit Antigravity identity), and
+OCR could not recognize a readable but downscaled Submit label (the compact
+preview test now compares rendered pixels with the real source image). Neither
+assertion was removed. The next run at `9f819f1` passed **130/130** Windows E2E,
+status, transport and Live View tests in 387.65 seconds. Its additional portable
+suite passed 24/25; the synthetic extension fixture could lose its endpoint when
+the default port became free and `wait_connected()` recovered that preferred
+port. The synthetic fixtures now request isolated ephemeral ports. The updated
+25-case portable suite passes locally and in the final combined cloud run.
+Code commit `28e28dc` also clears target-specific fields when
+the shared notifier omits them during an app-to-browser transition. A direct
+shared-notifier regression verifies that old native capture errors and cursor
+coordinates do not survive, while partial updates for the same target retain
+their current frame.
+
+Native/Live View evidence (130/130):
+https://github.com/Minggle/faster-mac-use-windows/actions/runs/46614729393
+
+Screenshots from that run and the final `28e28dc` run were inspected: compact/large native previews contain
+the real target controls, the control menu fits within the panel, and the browser
+preview export contains the actual form. These are distinct from the earlier
+waiting-screen artifact. Multi-monitor and other DPI/GPU hardware remain outside
+the verified matrix.
 
 ## 2026-11-30 Windows desktop follow-up (Antigravity only)
 
