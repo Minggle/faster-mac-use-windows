@@ -109,6 +109,17 @@ class WindowsStatusNotifier:
         # Browser frames must never retain a previous native-window identity.
         if data.get('surface') == 'web':
             data.update(targetHwnd=0, targetPid=0)
+        previous = read_json(state_dir() / 'status.json')
+        identity = ('surface', 'target', 'targetHwnd', 'targetPid')
+        if any(data.get(key, previous.get(key)) != previous.get(key) for key in identity):
+            # The shared notifier omits absent preview/cursor values. Reset
+            # target-specific state here, while preserving partial frame updates
+            # for the same target and any explicitly supplied new values.
+            for key, value in {'previewPath': None, 'previewError': '',
+                               'cursorX': None, 'cursorY': None, 'cursorLabel': '',
+                               'winW': None, 'winH': None, 'previewNodes': [],
+                               'highlightUntil': 0}.items():
+                data.setdefault(key, value)
         update_json(state_dir() / 'status.json', {**data, 'state': state, 'updated': time.time()})
         if load_prefs().get('liveView', False):
             self._ensure_helper()

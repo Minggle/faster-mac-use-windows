@@ -110,5 +110,22 @@ class WindowsStatusTests(unittest.TestCase):
             self.assertIsNone(data['previewPath'])
             self.assertIsNone(data['cursorX'])
 
+    def test_shared_notifier_clears_native_error_before_browser_preview(self):
+        with E2EEnv(env_overrides={'FMU_MENUBAR':'1','FMU_HUD':'0'}):
+            notifier=WindowsStatusNotifier()
+            notifier.notify_status('error',{'surface':'app','target':'closed app',
+                'targetHwnd':123,'targetPid':456,'previewError':'Window minimized',
+                'previewPath':'old.png','cursorX':20,'cursorY':30,'highlightUntil':9999999999})
+            from fmu.stop_control import notify_menubar_status
+            notify_menubar_status('working',surface='web',target='new browser')
+            data=read_json(state_dir()/'status.json')
+            self.assertEqual(data['previewError'],'')
+            self.assertIsNone(data['previewPath'])
+            self.assertIsNone(data['cursorX'])
+            self.assertEqual(data['highlightUntil'],0)
+            notify_menubar_status('frame',surface='web',target='new browser',preview_path='new.jpg')
+            notify_menubar_status('done',surface='web',target='new browser')
+            self.assertEqual(read_json(state_dir()/'status.json')['previewPath'],'new.jpg')
+
 
 if __name__=='__main__':unittest.main(verbosity=2)
