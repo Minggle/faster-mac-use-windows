@@ -3,6 +3,7 @@
 """Persistent Unix-socket client for the native macOS Accessibility engine (fmu-ax)."""
 
 from __future__ import annotations
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -211,32 +213,59 @@ def highlight_target_window(socket_path: str = DEFAULT_SOCK) -> str:
         return '# fmu-menubar state="idle" title="fmu Idle" stopped=false highlight=false'
 
 
+def _atomic_copy_binary(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _pkill_daemon_pattern(socket_path: str) -> str:
+    return rf"(^|/)fmu-ax --daemon {re.escape(socket_path)}$"
+
+
 def engage_user_stop(
     reason: str = "User stopped fmu",
     socket_path: str = DEFAULT_SOCK,
 ) -> str:
     stop_file = get_stop_file()
+    file_err: OSError | None = None
     try:
         stop_file.write_text(
             json.dumps({"stopped": True, "ts": time.time(), "reason": reason}) + "\n",
             encoding="utf-8",
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        file_err = exc
     try:
         return MacNativeEngine(socket_path=socket_path).execute({"stop": True})
-    except Exception:
+    except Exception as rpc_exc:
+        if file_err is not None:
+            raise RuntimeError(
+                f"Failed to engage stop: file error ({file_err}); RPC error ({rpc_exc})"
+            ) from rpc_exc
         return '# fmu-menubar state="stopped" title="fmu Stopped · Resume" stopped=true'
 
 
 def clear_user_stop(socket_path: str = DEFAULT_SOCK) -> str:
+    file_err: OSError | None = None
     try:
         get_stop_file().unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        file_err = exc
     try:
         return MacNativeEngine(socket_path=socket_path).execute({"resume": True})
-    except Exception:
+    except Exception as rpc_exc:
+        if file_err is not None:
+            raise RuntimeError(
+                f"Failed to clear stop: file error ({file_err}); RPC error ({rpc_exc})"
+            ) from rpc_exc
         return '# fmu-menubar state="idle" title="fmu Idle" stopped=false'
 
 
@@ -280,7 +309,7 @@ def _resolve_ax_binary(
             if root_dir is None and user_cache_bin.is_file():
                 try:
                     if user_cache_bin.stat().st_mtime < repo_bin.stat().st_mtime:
-                        shutil.copy2(repo_bin, user_cache_bin)
+                        _atomic_copy_binary(repo_bin, user_cache_bin)
                 except OSError:
                     pass
             return repo_bin
@@ -302,20 +331,32 @@ def _resolve_ax_binary(
         except OSError:
             target_bin = user_cache_bin
             target_bin.parent.mkdir(parents=True, exist_ok=True)
+        tmp_compile_path: Path | None = None
         try:
+            fd, tmp_compile_name = tempfile.mkstemp(
+                prefix=f".{target_bin.name}.",
+                suffix=".tmp",
+                dir=str(target_bin.parent),
+            )
+            os.close(fd)
+            tmp_compile_path = Path(tmp_compile_name)
             subprocess.run(
-                ["swiftc", "-O", str(swift_src), "-o", str(target_bin)],
+                ["swiftc", "-O", str(swift_src), "-o", str(tmp_compile_path)],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            os.replace(tmp_compile_path, target_bin)
+            tmp_compile_path = None
             if root_dir is None and target_bin == repo_bin and user_cache_bin.parent.is_dir():
                 try:
-                    shutil.copy2(repo_bin, user_cache_bin)
+                    _atomic_copy_binary(repo_bin, user_cache_bin)
                 except OSError:
                     pass
         except FileNotFoundError as exc:
+            if tmp_compile_path is not None:
+                tmp_compile_path.unlink(missing_ok=True)
             if target_bin.is_file():
                 return target_bin
             if repo_bin.is_file():
@@ -325,6 +366,8 @@ def _resolve_ax_binary(
                 "Install Xcode Command Line Tools with: xcode-select --install"
             ) from exc
         except subprocess.CalledProcessError as exc:
+            if tmp_compile_path is not None:
+                tmp_compile_path.unlink(missing_ok=True)
             if target_bin.is_file():
                 return target_bin
             if repo_bin.is_file():
@@ -333,6 +376,10 @@ def _resolve_ax_binary(
             raise RuntimeError(
                 f"Failed to compile {swift_src} with swiftc: {err_detail}"
             ) from exc
+        except BaseException:
+            if tmp_compile_path is not None:
+                tmp_compile_path.unlink(missing_ok=True)
+            raise
         if target_bin.is_file():
             return target_bin
     return repo_bin if repo_bin.is_file() else target_bin
@@ -350,10 +397,11 @@ class MacNativeEngine:
         self._cached_ax_bin: Path | None = None
         self._last_bin_check_mono: float = 0.0
 
-    def ensure_daemon(self) -> bool:
+    def ensure_daemon(self, *, force_restart: bool = False) -> bool:
         now_mono = time.monotonic()
         if (
-            self._cached_ax_bin is not None
+            not force_restart
+            and self._cached_ax_bin is not None
             and (now_mono - self._last_bin_check_mono) < 2.0
             and self._can_connect()
         ):
@@ -366,53 +414,63 @@ class MacNativeEngine:
             if not ax_bin.is_file():
                 raise FileNotFoundError(f"Native binary not found at {ax_bin}")
             sock_path = Path(self.socket_path)
-            owner_marker = Path(f"{self.socket_path}.bin")
-            identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
-            if self._can_connect():
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+            boot_lock_path = Path(f"{self.socket_path}.boot.lock")
+            with open(boot_lock_path, "a+", encoding="utf-8") as lock_fp:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
                 try:
-                    if owner_marker.read_text(encoding="utf-8") == identity:
-                        return False
-                except OSError:
-                    pass
-            if self._daemon_proc and self._daemon_proc.poll() is None:
-                self._daemon_proc.terminate()
-            subprocess.run(
-                ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            sock_path.unlink(missing_ok=True)
-            launchctl_bin = Path("/bin/launchctl")
-            spawn_cmd = (
-                [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
-                if launchctl_bin.is_file()
-                else [str(ax_bin), "--daemon", self.socket_path]
-            )
-            spawn_env = None
-            if self.socket_path == DEFAULT_SOCK:
-                spawn_env = {
-                    k: v
-                    for k, v in os.environ.items()
-                    if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
-                }
-            proc = subprocess.Popen(
-                spawn_cmd,
-                env=spawn_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-            reap_process_in_background(proc, name="fmu-ax-reaper")
-            self._daemon_proc = proc
-            owner_marker.write_text(identity, encoding="utf-8")
-            for _ in range(80):
-                if self._can_connect():
+                    owner_marker = Path(f"{self.socket_path}.bin")
+                    identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
+                    if not force_restart and self._can_connect():
+                        try:
+                            if owner_marker.read_text(encoding="utf-8") == identity:
+                                return False
+                        except OSError:
+                            pass
+                    if self._daemon_proc and self._daemon_proc.poll() is None:
+                        self._daemon_proc.terminate()
+                    subprocess.run(
+                        ["pkill", "-f", _pkill_daemon_pattern(self.socket_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    sock_path.unlink(missing_ok=True)
+                    launchctl_bin = Path("/bin/launchctl")
+                    spawn_cmd = (
+                        [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
+                        if launchctl_bin.is_file()
+                        else [str(ax_bin), "--daemon", self.socket_path]
+                    )
+                    spawn_env = None
+                    if self.socket_path == DEFAULT_SOCK:
+                        spawn_env = {
+                            k: v
+                            for k, v in os.environ.items()
+                            if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
+                        }
+                    proc = subprocess.Popen(
+                        spawn_cmd,
+                        env=spawn_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                    reap_process_in_background(proc, name="fmu-ax-reaper")
+                    self._daemon_proc = proc
+                    owner_marker.write_text(identity, encoding="utf-8")
+                    for _ in range(80):
+                        if self._can_connect():
+                            return True
+                        time.sleep(0.02)
                     return True
-                time.sleep(0.02)
-            return True
+                finally:
+                    try:
+                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
 
     def _can_connect(self) -> bool:
         if not Path(self.socket_path).exists():
@@ -506,15 +564,14 @@ class MacNativeEngine:
         finally:
             s.close()
 
-        if "AXIsProcessTrusted=false" in out and not was_cold and not _retried_tcc:
-            subprocess.run(
-                ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            Path(self.socket_path).unlink(missing_ok=True)
+        if (
+            out.startswith("Error:")
+            and "AXIsProcessTrusted=false" in out.split("\n", 1)[0]
+            and not was_cold
+            and not _retried_tcc
+        ):
             self._last_bin_check_mono = 0.0
+            self.ensure_daemon(force_restart=True)
             return self.execute(req, _retried_tcc=True)
 
         if not is_control:
@@ -528,14 +585,16 @@ class MacNativeEngine:
             steps_list = req.get("steps") or []
             if "= unchanged" in out:
                 mode_out = "unchanged"
-            elif req.get("diff") is True or any(l.startswith(("+ ", "~ ", "- ")) for l in out.splitlines()[1:6]):
+            elif req.get("diff") is True or any(
+                line.startswith(("+ ", "~ ", "- ")) for line in out.splitlines()[1:6]
+            ):
                 mode_out = "diff"
             else:
                 mode_out = "snapshot"
             errs = [
-                sanitize_error(l[len("! errors: "):] if l.startswith("! errors: ") else l)
-                for l in out.splitlines()
-                if l.startswith(("! errors:", "Error:"))
+                sanitize_error(line[len("! errors: "):] if line.startswith("! errors: ") else line)
+                for line in out.splitlines()
+                if line.startswith(("! errors:", "Error:"))
             ]
             record_perf_event(
                 {

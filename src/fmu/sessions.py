@@ -71,14 +71,24 @@ def peer_pid(conn: object) -> int:
     return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
 
 
-def project_name(cwd: str) -> str | None:
-    if not cwd or cwd in ("/", str(Path.home())):
+def project_root(cwd: str) -> Path | None:
+    if not cwd:
         return None
-    p = Path(cwd)
+    try:
+        p = Path(cwd).resolve()
+    except OSError:
+        p = Path(cwd)
+    if p in (Path("/"), Path.home().resolve()):
+        return None
     for cand in (p, *p.parents):
         if (cand / ".git").exists():
-            return cand.name
-    return p.name
+            return cand
+    return p
+
+
+def project_name(cwd: str) -> str | None:
+    root = project_root(cwd)
+    return root.name if root is not None else None
 
 
 @dataclass(frozen=True)
@@ -87,10 +97,12 @@ class CallerIdentity:
     host_pid: int
     host_start: int
     project: str | None
+    project_path: str | None = None
 
     @property
     def owner(self) -> str:
-        return f"{self.harness.lower()}:{self.host_pid}:{self.host_start}:{self.project or ''}"
+        scope = self.project_path if self.project_path is not None else (self.project or "")
+        return f"{self.harness.lower()}:{self.host_pid}:{self.host_start}:{scope}"
 
 
 def resolve_caller(pid: int, label: str | None = None) -> CallerIdentity | None:
@@ -108,10 +120,17 @@ def resolve_caller(pid: int, label: str | None = None) -> CallerIdentity | None:
         if harness:
             if label:
                 project: str | None = label
+                project_path: str | None = None
             else:
                 peer_cwd = proc_cwd(pid)
-                project = project_name(peer_cwd) if peer_cwd != proc_cwd(cur.pid) else None
-            return CallerIdentity(harness, cur.pid, cur.start, project)
+                if peer_cwd and peer_cwd != proc_cwd(cur.pid):
+                    root = project_root(peer_cwd)
+                    project = root.name if root is not None else None
+                    project_path = str(root) if root is not None else None
+                else:
+                    project = None
+                    project_path = None
+            return CallerIdentity(harness, cur.pid, cur.start, project, project_path)
         if cur.ppid <= 1:
             return None
         cur = proc_info(cur.ppid)

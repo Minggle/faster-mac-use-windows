@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,13 +25,38 @@ _CODE_WAIT_MS_RE = re.compile(
 )
 
 
+def _parse_wait_ms(val: Any) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        ms = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return ms if math.isfinite(ms) and ms > 0.0 else 0.0
+
+
+def _step_wait_ms(st_item: dict[str, Any]) -> float:
+    for key in ("timeoutMs", "timeout", "ms", "wait", "waitFor", "wait_for"):
+        val = st_item.get(key)
+        if isinstance(val, dict):
+            for sub_key in ("timeoutMs", "timeout", "ms"):
+                ms = _parse_wait_ms(val.get(sub_key))
+                if ms > 0.0:
+                    return ms
+        else:
+            ms = _parse_wait_ms(val)
+            if ms > 0.0:
+                return ms
+    return 0.0
+
+
 def _estimate_request_wait_s(req: dict[str, Any]) -> float:
     extra_s = 0.0
-    for st_item in req.get("steps") or []:
-        if isinstance(st_item, dict):
-            extra_s += float(
-                st_item.get("timeoutMs") or st_item.get("timeout") or st_item.get("ms") or st_item.get("wait") or 0
-            ) / 1000.0
+    steps = req.get("steps")
+    if isinstance(steps, list):
+        for st_item in steps:
+            if isinstance(st_item, dict):
+                extra_s += _step_wait_ms(st_item) / 1000.0
     code_str = str(req.get("code") or "")
     if code_str:
         for m in _CODE_WAIT_MS_RE.finditer(code_str):
@@ -196,6 +222,8 @@ def execute_via_daemon(
                     pass
 
     payload = (json.dumps(req) + "\n").encode("utf-8")
+    extra_wait_s = _estimate_request_wait_s(req)
+    timeout_budget_s = min(180.0, max(45.0, 25.0 + extra_wait_s))
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connected_to_daemon = False
     try:
@@ -206,8 +234,6 @@ def execute_via_daemon(
         s.shutdown(socket.SHUT_WR)
         chunks: list[bytes] = []
         s.settimeout(0.05)
-        extra_wait_s = _estimate_request_wait_s(req)
-        timeout_budget_s = min(180.0, max(45.0, 25.0 + extra_wait_s))
         deadline = time.perf_counter() + timeout_budget_s
         while True:
             if not is_control and is_user_stopped():

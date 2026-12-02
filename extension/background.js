@@ -6,6 +6,7 @@ let ws = null;
 let isConnecting = false;
 let reconnectTimer = null;
 const sessionGroups = new Map();
+const ensureAgentGroupChains = new Map();
 const sessionTabs = new Map();
 const attachedDebuggers = new Set();
 const debuggerLastUsedAt = new Map();
@@ -25,6 +26,8 @@ let screencastTransitionChain = Promise.resolve();
 let screencastIdleTimer = null;
 let lastScreencastPushAt = 0;
 let pendingPreviewTimer = null;
+let pendingPreviewTabId = null;
+let previewGeneration = 0;
 let navGenSeq = 0;
 const tabNavGenerations = new Map();
 const removedTabIds = new Set();
@@ -436,6 +439,10 @@ if (chrome.downloads) {
 }
 
 function claimStorage() {
+  return (chrome.storage && chrome.storage.session) || null;
+}
+
+function persistentStorage() {
   return (chrome.storage && (chrome.storage.local || chrome.storage.session)) || null;
 }
 
@@ -506,7 +513,7 @@ async function releaseTabClaims(tabIds) {
 
 function loadStrictCspHosts() {
   if (!strictCspHostsLoaded) {
-    const store = claimStorage();
+    const store = persistentStorage();
     strictCspHostsLoaded = store
       ? store.get(STRICT_CSP_HOSTS_KEY).then(saved => {
           const list = (saved && saved[STRICT_CSP_HOSTS_KEY]) || [];
@@ -530,7 +537,7 @@ async function rememberStrictCspHost(host) {
     const oldest = strictCspHosts.values().next().value;
     if (oldest) strictCspHosts.delete(oldest);
   }
-  const store = claimStorage();
+  const store = persistentStorage();
   if (store) await store.set({ [STRICT_CSP_HOSTS_KEY]: Array.from(strictCspHosts) });
 }
 
@@ -556,6 +563,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
   if (activeScreencastTabId === tabId || desiredScreencastTabId === tabId) {
     void stopLiveScreencast(tabId);
   }
+  clearPendingPreview(tabId);
   return releaseTabClaims([tabId]);
 });
 
@@ -694,7 +702,7 @@ async function findGroupWindowId(sessionName = "Agent", targetWindowId = undefin
   return { groupId: undefined, windowId: undefined };
 }
 
-async function ensureAgentGroup(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
+async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
   const { groupId: existingGid } = await findGroupWindowId(sessionName, targetWindowId);
   let groupId = existingGid;
   if (groupId !== undefined) {
@@ -728,12 +736,28 @@ async function ensureAgentGroup(tabId, sessionName = "Agent", color = "blue", ta
   return groupId;
 }
 
+async function ensureAgentGroup(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
+  const lockKey = String(sessionName || "Agent");
+  const prev = ensureAgentGroupChains.get(lockKey) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => ensureAgentGroupImpl(tabId, sessionName, color, targetWindowId));
+  const settled = run.then(() => {}, () => {});
+  ensureAgentGroupChains.set(lockKey, settled);
+  try {
+    return await run;
+  } finally {
+    if (ensureAgentGroupChains.get(lockKey) === settled) {
+      ensureAgentGroupChains.delete(lockKey);
+    }
+  }
+}
+
 async function waitForTabLoad(tabId, timeoutMs = 10000, expectedUrl = "", prevUrl = "") {
   if (!chrome.tabs || typeof chrome.tabs.get !== "function") return;
   const start = Date.now();
   const deadline = start + Math.max(500, timeoutMs);
   const wantRealUrl = Boolean(expectedUrl && expectedUrl !== "about:blank");
   let lastDomProbeAt = 0;
+  let sawLoading = false;
   while (Date.now() < deadline) {
     try {
       const t = await chrome.tabs.get(tabId);
@@ -741,8 +765,13 @@ async function waitForTabLoad(tabId, timeoutMs = 10000, expectedUrl = "", prevUr
       const curUrl = String(t.url || "");
       const pendingUrl = String(t.pendingUrl || "");
       const elapsed = Date.now() - start;
+      if (t.status === "loading" || Boolean(pendingUrl)) {
+        sawLoading = true;
+      }
+      const stillOnBlank = wantRealUrl && (!curUrl || curUrl === "about:blank");
+      const stillOnPrevUrl = Boolean(prevUrl && curUrl === prevUrl && !sawLoading);
       if (t.status === "complete" && !pendingUrl) {
-        if (!wantRealUrl || (curUrl && curUrl !== "about:blank") || elapsed > 450) {
+        if ((!stillOnBlank && !stillOnPrevUrl) || elapsed > 450) {
           return;
         }
       }
@@ -751,7 +780,7 @@ async function waitForTabLoad(tabId, timeoutMs = 10000, expectedUrl = "", prevUr
           && curUrl
           && curUrl !== "about:blank"
           && !curUrl.startsWith("chrome://")
-          && (!prevUrl || curUrl !== prevUrl || elapsed >= 400)
+          && (!prevUrl || curUrl !== prevUrl || sawLoading || elapsed >= 400)
           && elapsed >= 350
           && Date.now() - lastDomProbeAt >= 150
           && chrome.debugger
@@ -979,13 +1008,14 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
 }
 
 function stopLiveScreencast(tabId = undefined) {
-  const stopsCurrent = (
+  clearPendingPreview(tabId);
+  const cancelsDesired = (
     tabId === undefined
-    || tabId === activeScreencastTabId
     || tabId === desiredScreencastTabId
+    || (tabId === activeScreencastTabId && desiredScreencastTabId === null)
   );
   let stopGen = screencastGeneration;
-  if (stopsCurrent) {
+  if (cancelsDesired) {
     stopGen = ++screencastGeneration;
     desiredScreencastTabId = null;
     if (screencastIdleTimer) {
@@ -998,7 +1028,7 @@ function stopLiveScreencast(tabId = undefined) {
     .catch(() => {})
     .then(async () => {
       const idToStop = tabId !== undefined ? tabId : (targetId || activeScreencastTabId);
-      if (stopsCurrent && screencastGeneration !== stopGen) {
+      if (cancelsDesired && screencastGeneration !== stopGen) {
         if (idToStop && idToStop !== activeScreencastTabId && attachedDebuggers.has(idToStop)) {
           await chrome.debugger.sendCommand({ tabId: idToStop }, "Page.stopScreencast", {}).catch(() => {});
         }
@@ -1007,7 +1037,11 @@ function stopLiveScreencast(tabId = undefined) {
       if (idToStop && attachedDebuggers.has(idToStop)) {
         await chrome.debugger.sendCommand({ tabId: idToStop }, "Page.stopScreencast", {}).catch(() => {});
       }
-      if (stopsCurrent && screencastGeneration === stopGen && (tabId === undefined || activeScreencastTabId === tabId)) {
+      if (tabId === undefined) {
+        if (cancelsDesired && screencastGeneration === stopGen) {
+          activeScreencastTabId = null;
+        }
+      } else if (activeScreencastTabId === tabId && (!cancelsDesired || screencastGeneration === stopGen)) {
         activeScreencastTabId = null;
       }
     });
@@ -1016,6 +1050,7 @@ function stopLiveScreencast(tabId = undefined) {
 
 async function startLiveScreencast(tabId) {
   if (!tabId) return;
+  clearPendingPreview();
   const myGen = ++screencastGeneration;
   desiredScreencastTabId = tabId;
   if (screencastIdleTimer) {
@@ -1023,7 +1058,9 @@ async function startLiveScreencast(tabId) {
   }
   screencastIdleTimer = setTimeout(() => {
     screencastIdleTimer = null;
-    void stopLiveScreencast();
+    if (myGen === screencastGeneration) {
+      void stopLiveScreencast();
+    }
   }, 12000);
   if (screencastIdleTimer && typeof screencastIdleTimer.unref === "function") {
     screencastIdleTimer.unref();
@@ -1033,6 +1070,27 @@ async function startLiveScreencast(tabId) {
   } catch (_) {
     if (myGen === screencastGeneration && desiredScreencastTabId === tabId) {
       desiredScreencastTabId = null;
+      if (screencastIdleTimer) {
+        clearTimeout(screencastIdleTimer);
+        screencastIdleTimer = null;
+      }
+      if (activeScreencastTabId) {
+        const orphanTabId = activeScreencastTabId;
+        const cleanup = screencastTransitionChain
+          .catch(() => {})
+          .then(async () => {
+            if (myGen !== screencastGeneration) return;
+            const prevId = activeScreencastTabId || orphanTabId;
+            if (prevId && attachedDebuggers.has(prevId)) {
+              await chrome.debugger.sendCommand({ tabId: prevId }, "Page.stopScreencast", {}).catch(() => {});
+            }
+            if (myGen === screencastGeneration) {
+              activeScreencastTabId = null;
+            }
+          });
+        screencastTransitionChain = cleanup;
+        await cleanup;
+      }
     }
     return;
   }
@@ -1076,10 +1134,18 @@ async function startLiveScreencast(tabId) {
   await transition;
 }
 
-async function captureViewportPreview(tabId, maxWidth = 1440) {
-  if (!tabId) return null;
+async function captureViewportPreview(tabId, maxWidth = 1440, expectedPreviewGen = null) {
+  if (!tabId || removedTabIds.has(tabId)) return null;
+  const isStale = () => (
+    removedTabIds.has(tabId)
+    || (expectedPreviewGen !== null && expectedPreviewGen !== previewGeneration)
+  );
+  if (isStale()) return null;
+  let timedOut = false;
+  let timeoutTimer = null;
   const work = (async () => {
     await ensureDebuggerAndFocusEmulation(tabId);
+    if (isStale() || timedOut) return null;
     let pageX = 0;
     let pageY = 0;
     let vw = 1280;
@@ -1094,6 +1160,7 @@ async function captureViewportPreview(tabId, maxWidth = 1440) {
         vh = Math.round(Number(vp.clientHeight));
       }
     } catch (_) {}
+    if (isStale() || timedOut) return null;
     const scale = Math.min(1, Math.max(0.25, maxWidth / Math.max(320, vw)));
     const shot = await sendDebuggerCommand(tabId, "Page.captureScreenshot", {
       format: "jpeg",
@@ -1107,24 +1174,33 @@ async function captureViewportPreview(tabId, maxWidth = 1440) {
         scale
       }
     });
+    if (isStale() || timedOut) return null;
     if (shot && typeof shot.data === "string" && shot.data.length > 64) {
       lastScreencastPushAt = Date.now();
       return { jpeg: shot.data, vw, vh };
     }
     return null;
-  })();
+  })().catch(() => null);
   const timeout = new Promise((resolve) => {
-    const t = setTimeout(() => resolve(null), 650);
-    if (t && typeof t.unref === "function") t.unref();
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, 650);
+    if (timeoutTimer && typeof timeoutTimer.unref === "function") timeoutTimer.unref();
   });
   try {
     return await Promise.race([work, timeout]);
-  } catch (_) {
-    return null;
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
   }
 }
 
-function clearPendingPreview() {
+function clearPendingPreview(tabId = undefined) {
+  if (tabId !== undefined && pendingPreviewTabId !== null && pendingPreviewTabId !== tabId) {
+    return;
+  }
+  previewGeneration += 1;
+  pendingPreviewTabId = null;
   if (pendingPreviewTimer) {
     clearTimeout(pendingPreviewTimer);
     pendingPreviewTimer = null;
@@ -1132,11 +1208,16 @@ function clearPendingPreview() {
 }
 
 function scheduleAsyncPreviewPush(tabId, delayMs = 30) {
-  if (!tabId) return;
+  if (!tabId || removedTabIds.has(tabId)) return;
   clearPendingPreview();
+  const myPreviewGen = ++previewGeneration;
+  pendingPreviewTabId = tabId;
   pendingPreviewTimer = setTimeout(async () => {
     pendingPreviewTimer = null;
-    const prev = await captureViewportPreview(tabId);
+    if (myPreviewGen !== previewGeneration || removedTabIds.has(tabId)) return;
+    const prev = await captureViewportPreview(tabId, 1440, myPreviewGen);
+    if (myPreviewGen !== previewGeneration || removedTabIds.has(tabId)) return;
+    if (pendingPreviewTabId === tabId) pendingPreviewTabId = null;
     if (prev && prev.jpeg && ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify({
@@ -1355,14 +1436,16 @@ async function dispatchCdpKey(tabId, rawKey, expectedNavGen = null) {
 }
 
 async function dispatchCdpTextKeys(tabId, text, expectedNavGen = null) {
-  const s = String(text || "");
+  const normalized = String(text || "").replace(/\r\n/g, "\n");
+  const chars = Array.from(normalized);
+  const totalChars = chars.length;
   const boundGen = expectedNavGen !== null ? expectedNavGen : currentTabNavGeneration(tabId);
-  for (let i = 0; i < s.length; i++) {
+  for (let i = 0; i < totalChars; i++) {
     if (tabNavGenerations.get(tabId) !== boundGen) {
-      throw makeTargetChangedError(i, s.length);
+      throw makeTargetChangedError(i, totalChars);
     }
-    const ch = s[i];
-    const cp = ch.charCodeAt(0);
+    const ch = chars[i];
+    const cp = ch.codePointAt(0);
     if (ch === "\n" || ch === "\r") {
       await dispatchCdpKey(tabId, "Enter", boundGen);
     } else if (cp >= 32 && cp <= 126) {
@@ -1378,7 +1461,7 @@ async function dispatchCdpTextKeys(tabId, text, expectedNavGen = null) {
         unmodifiedText: (ch >= "A" && ch <= "Z") ? ch.toLowerCase() : ch
       }, boundGen);
       if (tabNavGenerations.get(tabId) !== boundGen) {
-        if (i + 1 < s.length) throw makeTargetChangedError(i + 1, s.length);
+        if (i + 1 < totalChars) throw makeTargetChangedError(i + 1, totalChars);
         return;
       }
       await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
@@ -1392,10 +1475,10 @@ async function dispatchCdpTextKeys(tabId, text, expectedNavGen = null) {
     } else {
       await sendDebuggerCommand(tabId, "Input.insertText", { text: ch }, boundGen);
     }
-    if (i + 1 < s.length) {
+    if (i + 1 < totalChars) {
       await new Promise(r => setTimeout(r, 5));
       if (tabNavGenerations.get(tabId) !== boundGen) {
-        throw makeTargetChangedError(i + 1, s.length);
+        throw makeTargetChangedError(i + 1, totalChars);
       }
     }
   }
@@ -1417,10 +1500,33 @@ async function probeAndPrepIframeInTab(tabId, opts) {
     ? opts.frameIndex
     : null;
   const requestedAction = String((opts && opts.action) || "verify");
+  const hasExplicitTarget = Boolean(
+    explicitDocumentId || (explicitFrameId !== null && !Number.isNaN(explicitFrameId))
+  );
+  let resolvedFrameSrc = String((opts && opts.frameSrc) || "").trim();
+  if (resolvedFrameSrc && !hasUrlScheme(resolvedFrameSrc)) {
+    let tabUrl = "";
+    if (chrome.tabs && typeof chrome.tabs.get === "function") {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (t) tabUrl = String(t.url || t.pendingUrl || "").trim();
+      } catch (_) {}
+    }
+    if (!tabUrl) {
+      const remembered = agentTabUrls.get(Number(tabId));
+      if (remembered && remembered.url) tabUrl = remembered.url;
+    }
+    if (tabUrl && hasUrlScheme(tabUrl)) {
+      try {
+        resolvedFrameSrc = new URL(resolvedFrameSrc, tabUrl).href;
+      } catch (_) {}
+    }
+  }
   const baseArg = {
-    frameSrc: String((opts && opts.frameSrc) || "").trim(),
+    frameSrc: resolvedFrameSrc,
     frameName: String((opts && opts.frameName) || "").trim(),
     frameIndex: wantFrameIndex,
+    explicitTarget: hasExplicitTarget,
     expectedHash: fnv1a32(value),
     expectedLen: value.length,
     expectedNormHash: fnv1a32(expNorm),
@@ -1428,7 +1534,19 @@ async function probeAndPrepIframeInTab(tabId, opts) {
   };
   const frameFunc = (arg) => {
     if (window === window.top) return null;
+    let frameIndex = -1;
+    try {
+      if (window.parent === window.top) {
+        for (let k = 0; k < window.top.length; k++) {
+          if (window.top[k] === window) { frameIndex = k; break; }
+        }
+      }
+    } catch (_) {}
+    if (arg.frameName && window.name !== arg.frameName) {
+      return null;
+    }
     const curHref = String(location.href || "");
+    const hasValidIndex = typeof arg.frameIndex === "number" && arg.frameIndex >= 0;
     let score = 0;
     if (arg.frameSrc) {
       if (curHref === arg.frameSrc) {
@@ -1436,7 +1554,10 @@ async function probeAndPrepIframeInTab(tabId, opts) {
       } else {
         try {
           const u1 = new URL(curHref);
-          const u2 = new URL(arg.frameSrc, curHref);
+          const u2 = new URL(arg.frameSrc);
+          if (u1.origin === "null" || u2.origin === "null") {
+            return null;
+          }
           const p1 = u1.pathname.replace(/\/+$/, "") || "/";
           const p2 = u2.pathname.replace(/\/+$/, "") || "/";
           if (u1.origin === u2.origin && p1 === p2) {
@@ -1448,20 +1569,18 @@ async function probeAndPrepIframeInTab(tabId, opts) {
           return null;
         }
       }
-      if (arg.frameName && window.name && window.name !== arg.frameName) {
-        score -= 20;
+    } else if (arg.frameName) {
+      score = 60;
+    } else if (hasValidIndex) {
+      if (frameIndex !== arg.frameIndex) {
+        return null;
       }
+      score = 40;
+    } else if (arg.explicitTarget) {
+      score = 10;
     } else {
-      score = (arg.frameName && window.name === arg.frameName) ? 60 : 10;
+      return null;
     }
-    let frameIndex = -1;
-    try {
-      if (window.parent === window.top) {
-        for (let k = 0; k < window.top.length; k++) {
-          if (window.top[k] === window) { frameIndex = k; break; }
-        }
-      }
-    } catch (_) {}
     const isEditable = (el) => {
       if (!el || el.disabled || el.readOnly) return false;
       const tag = (el.tagName || "").toLowerCase();
@@ -1670,9 +1789,6 @@ async function probeAndPrepIframeInTab(tabId, opts) {
     return best || { supported: true, matched: false };
   };
 
-  const hasExplicitTarget = Boolean(
-    explicitDocumentId || (explicitFrameId !== null && !Number.isNaN(explicitFrameId))
-  );
   if (hasExplicitTarget) {
     const directTarget = explicitDocumentId
       ? { tabId, documentIds: [explicitDocumentId] }
@@ -2568,7 +2684,7 @@ async function handleRpc(msg) {
                 const targetNavUrl = normalizeNavUrl(urlStr);
                 initializedRuntimeTabs.delete(match.id);
                 await chrome.tabs.update(match.id, { url: targetNavUrl, active: false });
-                await waitForTabLoad(match.id, timeoutMs, targetNavUrl);
+                await waitForTabLoad(match.id, timeoutMs, targetNavUrl, curMatchUrl);
                 finalReusedUrl = targetNavUrl;
                 if (chrome.tabs && typeof chrome.tabs.get === "function") {
                   try {
@@ -2753,12 +2869,19 @@ async function handleRpc(msg) {
       const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
       if (trackDownloadAction) beginAgentDownloadAction(tabId, navUrl);
       try {
+        let prevUrl = "";
+        if (chrome.tabs && typeof chrome.tabs.get === "function") {
+          try {
+            const prevTab = await chrome.tabs.get(tabId);
+            if (prevTab) prevUrl = String(prevTab.url || "");
+          } catch (_) {}
+        }
         if (!skipPreview) {
           startLiveScreencast(tabId);
         }
         await chrome.tabs.update(tabId, { url: navUrl, active: false });
         if (navUrl && navUrl !== "about:blank") {
-          await waitForTabLoad(tabId, timeoutMs, navUrl);
+          await waitForTabLoad(tabId, timeoutMs, navUrl, prevUrl);
         }
         await ensureDebuggerAndFocusEmulation(tabId);
         let finalUrl = navUrl;
@@ -3795,6 +3918,8 @@ function connectRelay() {
     ws.onclose = () => {
       isConnecting = false;
       ws = null;
+      clearPendingPreview();
+      void stopLiveScreencast();
       rejectAllPendingBridgeAcks("closed");
       void reconcileActiveAgentDownloads();
       scheduleReconnect(500);
@@ -3802,6 +3927,8 @@ function connectRelay() {
     ws.onerror = () => {
       isConnecting = false;
       ws = null;
+      clearPendingPreview();
+      void stopLiveScreencast();
       rejectAllPendingBridgeAcks("error");
       void reconcileActiveAgentDownloads();
       scheduleReconnect(500);

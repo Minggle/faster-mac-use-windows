@@ -16,7 +16,7 @@ import struct
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from typing import Any, Callable
 
 from fmu.prefs import load_prefs
@@ -3683,6 +3683,16 @@ IN_PAGE_RUNTIME_JS = r"""
     return -1;
   }
 
+  function resolveIframeSrc(el) {
+    const raw = String((el && el.getAttribute && el.getAttribute("src")) || "").trim();
+    if (!raw) return "";
+    try {
+      return new URL(raw, document.baseURI || location.href).href;
+    } catch (_) {
+      return String((el && el.src) || raw);
+    }
+  }
+
   function measureIframeCdpTarget(el) {
     scrollElIntoViewport(el);
     const eff = getEffectiveRect(el);
@@ -3703,7 +3713,7 @@ IN_PAGE_RUNTIME_JS = r"""
       x: pt ? Math.round(pt.x * 100) / 100 : null,
       y: pt ? Math.round(pt.y * 100) / 100 : null,
       frameIndex: getIframeWindowIndex(el),
-      frameSrc: String(el.getAttribute("src") || el.src || ""),
+      frameSrc: resolveIframeSrc(el),
       frameName: String(el.getAttribute("name") || ""),
       frameTitle: String(el.getAttribute("title") || el.getAttribute("aria-label") || ""),
       uid: getUid(el),
@@ -3726,7 +3736,7 @@ IN_PAGE_RUNTIME_JS = r"""
         const fName = String(spec.frameName || "").trim();
         const fTitle = String(spec.frameTitle || "").trim();
         el = frames.find(f => (fName && f.getAttribute("name") === fName) || (fTitle && (f.getAttribute("title") === fTitle || f.getAttribute("aria-label") === fTitle)))
-          || (fSrc ? frames.find(f => String(f.getAttribute("src") || f.src || "").trim() === fSrc) : null)
+          || (fSrc ? frames.find(f => resolveIframeSrc(f) === fSrc || String(f.getAttribute("src") || "").trim() === fSrc) : null)
           || null;
       }
     }
@@ -6752,7 +6762,7 @@ class BrowserEngine:
         sess._raw_cdp.send("Input.dispatchKeyEvent", up_params)
 
     def _dispatch_cdp_text_keys(self, sess: BrowserTabSession, text: str) -> None:
-        for ch in text:
+        for ch in text.replace("\r\n", "\n"):
             if ch in ("\n", "\r"):
                 self._dispatch_cdp_key(sess, "Enter")
             elif 32 <= ord(ch) <= 126:
@@ -6818,8 +6828,16 @@ class BrowserEngine:
         target_frame: Any = None,
     ) -> tuple[dict[str, Any], Any]:
         frame_src = str(spec.get("frameSrc") or "").strip()
+        if frame_src and not _HAS_SCHEME_RE.match(frame_src):
+            try:
+                page_url = str(sess._raw_page.url or "").strip()
+                if page_url and _HAS_SCHEME_RE.match(page_url):
+                    frame_src = urljoin(page_url, frame_src)
+            except _BROWSER_OPS_ERRORS:
+                pass
         frame_name = str(spec.get("frameName") or "").strip()
         want_frame_idx = spec.get("frameIndex")
+        has_valid_idx = isinstance(want_frame_idx, int) and not isinstance(want_frame_idx, bool) and want_frame_idx >= 0
         exp_norm = _normalize_field_value(value)
         arg = {
             "action": action,
@@ -6836,6 +6854,8 @@ class BrowserEngine:
             except _BROWSER_OPS_ERRORS:
                 pass
             return {"matched": False}, target_frame
+        if not frame_src and not frame_name and not has_valid_idx:
+            return {"matched": False}, None
         try:
             frames = [f for f in sess._raw_page.frames if f != sess._raw_page.main_frame]
         except _BROWSER_OPS_ERRORS:
@@ -6847,6 +6867,8 @@ class BrowserEngine:
                 f_name = str(f.name or "")
             except _BROWSER_OPS_ERRORS:
                 continue
+            if frame_name and f_name != frame_name:
+                continue
             score = 0
             if frame_src:
                 if f_url == frame_src:
@@ -6855,10 +6877,10 @@ class BrowserEngine:
                     score = 80 + (10 if (frame_name and f_name == frame_name) else 0)
                 else:
                     continue
-                if frame_name and f_name and f_name != frame_name:
-                    score -= 20
+            elif frame_name:
+                score = 60
             else:
-                score = 60 if (frame_name and f_name == frame_name) else 10
+                score = 40
             ranked.append((score, f))
         ranked.sort(key=lambda item: item[0], reverse=True)
         best_res: dict[str, Any] = {"matched": False}
@@ -6870,6 +6892,8 @@ class BrowserEngine:
             except _BROWSER_OPS_ERRORS:
                 continue
             if not isinstance(out, dict) or not out.get("matched"):
+                continue
+            if not frame_src and not frame_name and has_valid_idx and out.get("frameIndex") != want_frame_idx:
                 continue
             exact_idx = (
                 1

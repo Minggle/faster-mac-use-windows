@@ -56,8 +56,8 @@ def with_trace_bounds(req: dict[str, Any]) -> dict[str, Any]:
 
 def load_trace(path: str | Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for raw in Path(path).expanduser().read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
+    for raw in Path(path).expanduser().read_text(encoding="utf-8", errors="replace").split("\n"):
+        raw = raw.strip(" \t\r")
         if not raw:
             continue
         try:
@@ -219,7 +219,45 @@ def _esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _frame_svg_body(frame: dict[str, Any], frames: list[dict[str, Any]], frame_idx: int) -> str:
+def _chart_bar_metrics(frames: list[dict[str, Any]]) -> tuple[float, float, int]:
+    max_ms = max((f["ms"] for f in frames), default=1.0) or 1.0
+    bar_w = (FRAME_W - 32) / max(len(frames), 1)
+    return max_ms, bar_w, HUD_H + STAGE_H
+
+
+def _chart_bar_rect(
+    frame: dict[str, Any],
+    idx: int,
+    max_ms: float,
+    bar_w: float,
+    chart_y: int,
+    *,
+    active: bool = False,
+) -> str:
+    bh = max(2.0, (CHART_H - 22) * math.sqrt(max(frame["ms"], 0.0) / max_ms))
+    fill = "#7cc4fa" if active else ("#f0714a" if frame["errors"] else "#38556b")
+    return (
+        f'<rect x="{16 + idx * bar_w:.1f}" y="{chart_y + CHART_H - 8 - bh:.1f}" width="{max(bar_w - 2, 1):.1f}" '
+        f'height="{bh:.1f}" fill="{fill}" rx="1"/>'
+    )
+
+
+def _shared_chart_svg(frames: list[dict[str, Any]]) -> str:
+    max_ms, bar_w, chart_y = _chart_bar_metrics(frames)
+    parts = [f'<rect y="{chart_y}" width="{FRAME_W}" height="{CHART_H}" fill="#101c26"/>']
+    for i, f in enumerate(frames):
+        parts.append(_chart_bar_rect(f, i, max_ms, bar_w, chart_y, active=False))
+    return "".join(parts)
+
+
+def _frame_svg_body(
+    frame: dict[str, Any],
+    frames: list[dict[str, Any]],
+    frame_idx: int,
+    *,
+    shared_chart: bool = False,
+    chart_ref: str | None = None,
+) -> str:
     parts: list[str] = []
     c = frame["counts"]
     engine = f' · engine {frame["engine_ms"]:.0f} ms' if frame["engine_ms"] is not None else ""
@@ -278,17 +316,12 @@ def _frame_svg_body(frame: dict[str, Any], frames: list[dict[str, Any]], frame_i
         parts.append(
             f'<text x="16" y="{HUD_H + STAGE_H - 14 - i * 18}" class="err">! {_esc(err[:130])}</text>'
         )
-    chart_y = HUD_H + STAGE_H
-    parts.append(f'<rect y="{chart_y}" width="{FRAME_W}" height="{CHART_H}" fill="#101c26"/>')
-    max_ms = max((f["ms"] for f in frames), default=1.0) or 1.0
-    bar_w = (FRAME_W - 32) / max(len(frames), 1)
-    for i, f in enumerate(frames):
-        bh = max(2.0, (CHART_H - 22) * math.sqrt(max(f["ms"], 0.0) / max_ms))
-        fill = "#7cc4fa" if i == frame_idx else ("#f0714a" if f["errors"] else "#38556b")
-        parts.append(
-            f'<rect x="{16 + i * bar_w:.1f}" y="{chart_y + CHART_H - 8 - bh:.1f}" width="{max(bar_w - 2, 1):.1f}" '
-            f'height="{bh:.1f}" fill="{fill}" rx="1"/>'
-        )
+    max_ms, bar_w, chart_y = _chart_bar_metrics(frames)
+    if chart_ref:
+        parts.append(f'<use href="{chart_ref}"/>')
+    elif not shared_chart:
+        parts.append(_shared_chart_svg(frames))
+    parts.append(_chart_bar_rect(frame, frame_idx, max_ms, bar_w, chart_y, active=True))
     parts.append(
         f'<text x="{FRAME_W - 16}" y="{chart_y + 14}" text-anchor="end" class="chart">√ms scale · max {max_ms:.0f} ms · '
         f'{frame_idx + 1}/{len(frames)}</text>'
@@ -315,6 +348,7 @@ _SVG_STYLE = (
 def render_svg(frames: list[dict[str, Any]]) -> str:
     """Animated SVG (SMIL) that loops through frames; renders inline in GitHub READMEs."""
     total = SVG_FRAME_S * max(len(frames), 1)
+    shared_chart = _shared_chart_svg(frames)
     groups = []
     for i, frame in enumerate(frames):
         key_times = f"0;{i / len(frames):.4f};{(i + 1) / len(frames):.4f};1"
@@ -322,18 +356,22 @@ def render_svg(frames: list[dict[str, Any]]) -> str:
             f'<g visibility="{"visible" if i == 0 else "hidden"}">'
             f'<animate attributeName="visibility" values="hidden;visible;hidden;hidden" keyTimes="{key_times}" '
             f'calcMode="discrete" dur="{total:.2f}s" repeatCount="indefinite"/>'
-            f"{_frame_svg_body(frame, frames, i)}</g>"
+            f"{_frame_svg_body(frame, frames, i, shared_chart=True)}</g>"
         )
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {FRAME_W} {FRAME_H}" width="{FRAME_W}" height="{FRAME_H}">'
-        f'{_SVG_STYLE}<rect width="{FRAME_W}" height="{FRAME_H}" fill="#101c26"/>{"".join(groups)}</svg>\n'
+        f'{_SVG_STYLE}<rect width="{FRAME_W}" height="{FRAME_H}" fill="#101c26"/>{shared_chart}{"".join(groups)}</svg>\n'
     )
 
 
 def render_html(frames: list[dict[str, Any]], title: str = "fmu replay") -> str:
+    shared_defs = (
+        '<svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">'
+        f'<defs><g id="fmu-chart-bars">{_shared_chart_svg(frames)}</g></defs></svg>'
+    )
     svgs = "".join(
         f'<svg class="frame" data-i="{i}" viewBox="0 0 {FRAME_W} {FRAME_H}"{" hidden" if i else ""}>'
-        f"{_SVG_STYLE}{_frame_svg_body(f, frames, i)}</svg>"
+        f'{_SVG_STYLE}{_frame_svg_body(f, frames, i, chart_ref="#fmu-chart-bars")}</svg>'
         for i, f in enumerate(frames)
     )
     total_ms = sum(f["ms"] for f in frames)
@@ -352,7 +390,7 @@ button:hover{{background:#2b4559}}input[type=range]{{flex:1}}
 </style></head><body><main>
 <h1>{_esc(title)}</h1>
 <p>{len(frames)} frames · {total_ms:.0f} ms total · <span class="legend"><span style="color:#3ecf8e">■ added</span><span style="color:#f7c873">■ changed</span><span style="color:#f0714a">■ removed</span><span style="color:#7c93a6">■ unchanged</span></span></p>
-<div class="stage">{svgs}</div>
+{shared_defs}<div class="stage">{svgs}</div>
 <div class="bar"><button id="prev">◀</button><button id="play">Play</button><button id="next">▶</button>
 <input id="seek" type="range" min="0" max="{max(len(frames) - 1, 0)}" value="0"><span id="pos">1/{len(frames)}</span></div>
 <p>Keys: ←/→ step, space play/pause. Hover a box for its @uid line.</p>

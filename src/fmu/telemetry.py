@@ -18,7 +18,6 @@ from pathlib import Path
 import queue
 import re
 import threading
-import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -38,7 +37,9 @@ _NON_NETWORK_SCHEMES = {
 _SCHEME_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
 _PATH_TOKEN_RE = re.compile(r"/(?:Users|private|var|tmp)/[^\s\"';)]+")
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(cvv|cvc|password|passcode|pin|secret|token|otp)\b(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+    r"(?i)(?<![A-Za-z0-9])(cvv|cvc|password|passcode|pin|secret|token|otp)(?![A-Za-z0-9])"
+    r"((?:\\\"|\"|')?\s*[:=]\s*)"
+    r"(?:\\\"(?:\\.|[^\"])*\\\"|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;}\]]+)"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 _SECRET_TOKEN_RE = re.compile(
@@ -340,8 +341,8 @@ def load_perf_events(days: int = 7, log_dir: Path | None = None) -> list[dict[st
             except ValueError:
                 pass
         try:
-            for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                raw_line = raw_line.strip()
+            for raw_line in p.read_text(encoding="utf-8", errors="replace").split("\n"):
+                raw_line = raw_line.strip(" \t\r")
                 if not raw_line:
                     continue
                 try:
