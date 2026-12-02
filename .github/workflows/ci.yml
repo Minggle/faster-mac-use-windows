@@ -52,7 +52,8 @@ jobs:
           pytest -v \
             tests/test_update.py \
             tests/test_audit_fixes.py \
-            tests/test_adversarial_fixtures.py
+            tests/test_adversarial_fixtures.py \
+            tests/test_autofill_bundle.py
           pytest -v tests/test_fmu.py \
             -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
 
@@ -62,6 +63,7 @@ jobs:
           uv build --out-dir "${RUNNER_TEMP}/dist"
           python3 -c "
           import fmu
+          import fmu.autofill_bridge
           import fmu.browser_engine
           import fmu.cli
           import fmu.cua_runtime

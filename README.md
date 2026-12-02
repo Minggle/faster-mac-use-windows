@@ -18,15 +18,18 @@ Installs the complete Antigravity plugin to `~/.gemini/config/plugins/faster-mac
 
 ```bash
 uvx --from faster-mac-use fmu setup --antigravity
+
+# Or install the full 'Agent Hands + Vault' bundle (faster-mac-use + Agent Autofill):
+uvx --from faster-mac-use fmu setup --antigravity --with-autofill
 ```
 
 ### 2. Claude Code, Codex, or Cursor
 
-Install the bundled `browser-routing` skill and register the MCP server:
+Install the bundled `browser-routing` skill (add `--with-autofill` to wire [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) + `agent-autofill-form-memory`) and register the MCP server:
 
 ```bash
-# Install skill into ~/.agents/skills + detected harnesses (--claude, --codex, --cursor, --all)
-uvx --from faster-mac-use fmu setup --all
+# Install skill into ~/.agents/skills + detected harnesses (--claude, --codex, --cursor, --all, --with-autofill)
+uvx --from faster-mac-use fmu setup --all --with-autofill
 
 # Register MCP server
 claude mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
@@ -101,6 +104,29 @@ Pairing **`faster-mac-use`** (the engine) with **[`browser-routing`](.agents/ski
 | **Public / localhost dev QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49 ms` p50** (field) |
 | **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`145 ms` p50** (field) |
 | **Native macOS apps & `<canvas>`** | `fmu` Swift `AXObserver` daemon + Apple Silicon `Vision.framework` OCR | **`103 ms` p50**, `0` vision tokens |
+| **Forms, logins, checkout & 2FA** | `fmu` `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) (`--with-autofill`) | **1-turn** `@uid` match + zero-FDA SMS/email OTP |
+
+### Agent Hands + Vault: 1-Turn Autofill & Zero-FDA 2FA (`--with-autofill`)
+
+Pair `faster-mac-use` (background hands) with **[`agent-autofill`](https://github.com/lifan-builds/agent-autofill)** (OS Keychain-encrypted vault, Chrome profile intake, and zero-Full-Disk-Access Mac Messages / email 2FA) in one command:
+
+```bash
+uvx --from faster-mac-use fmu setup --antigravity --with-autofill
+```
+
+Instead of spending 5–7 turns scraping `<input>` attributes and mapping DOM selectors, `tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) extracts value-free form descriptors (`uid`, `field_id`, `label`, `name`, `autocomplete`, `type`, `placeholder`), OTP/credential/financial handoffs, and submit-button gates in a single call:
+
+```javascript
+// Turn 1 (cua): Open or attach to tab and extract value-free @uid descriptors + OTP/submit gates
+const tab = await cua.createBrowserTab("chrome", "https://shop.example.com/checkout", { sessionLabel: "Checkout" });
+return await tab.prepareAutofill("checkout");
+
+// Vault preflight: pass plan.match_form_fields_args -> match_form_fields (@uid preserved on every row)
+//                  -> request_profile_fields (or request_messages_auth_code for plan.otp_handoff)
+
+// Turn 2 (cua): Batch-fill matched @uid controls; refuses to click submit controls before user confirmation
+return await tab.applyAutofill(matchedRows, approvedValues).diff();
+```
 
 ### 7-Day Real-World Production Telemetry (`fmu --perf 7`)
 

@@ -406,7 +406,8 @@ def serve_mcp(bin_path: Path | None = None) -> None:
 USAGE_TEXT = """Usage:
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
-  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all)
+  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
+  fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
   fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
   fmu --status [--json]   Show macOS menu bar, daemon & update status
   fmu --highlight         Flash neon highlight border around active target window on screen
@@ -441,6 +442,8 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--status",
         "status",
         "--menubar",
+        "autofill-plan",
+        "--autofill-plan",
     ):
         return False
     return True
@@ -577,6 +580,98 @@ def _run_status_cli(argv: list[str]) -> None:
         mark_update_notified(upd.latest_version)
 
 
+def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
+    import argparse
+
+    from fmu.autofill_bridge import prepare_autofill_plan
+
+    parser = argparse.ArgumentParser(
+        prog="fmu autofill-plan",
+        description="Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff, and confirmation gate.",
+    )
+    src_group = parser.add_mutually_exclusive_group()
+    src_group.add_argument("--url", help="Open or reuse a live browser tab at URL and extract form metadata")
+    src_group.add_argument("--tab", help="Attach to an existing live tab handle, Chrome tab ID, or URL/title needle")
+    src_group.add_argument("--snapshot", help="Path to an @uid snapshot text file (or '-' for stdin)")
+    src_group.add_argument("--html", help="Path to an HTML form file (or '-' for stdin)")
+    parser.add_argument("--mode", choices=("chrome", "extension", "headless"), default="chrome", help="Browser mode when --url is used")
+    parser.add_argument("--purpose", default=None, help="Task purpose for Agent Autofill (e.g. checkout, signup, login)")
+    parser.add_argument("--target-origin", default=None, help="Explicit target origin override (e.g. https://shop.example.com)")
+    parser.add_argument("--selector", default="", help="Optional CSS selector scoping live DOM extraction")
+    parser.add_argument("--session-label", default=None, help="Optional Chrome Agent tab group label")
+    parser.add_argument("--fields-only", action="store_true", help="Output only the match_form_fields descriptor array")
+    args = parser.parse_args(argv)
+
+    def _read_text_arg(val: str) -> str:
+        if val == "-":
+            return sys.stdin.read()
+        p = Path(val).expanduser()
+        return p.read_text(encoding="utf-8")
+
+    if args.snapshot or args.html:
+        try:
+            raw_text = _read_text_arg(args.snapshot or args.html)
+        except OSError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if args.html and not raw_text.lstrip().startswith("<"):
+            raw_text = f"<form>{raw_text}</form>"
+        plan = prepare_autofill_plan(
+            raw_text,
+            target_origin=args.target_origin,
+            purpose=args.purpose,
+            selector=args.selector,
+        )
+        out_obj: Any = plan["fields"] if args.fields_only else plan
+        sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if not args.url and not args.tab:
+        if not sys.stdin.isatty():
+            stdin_text = sys.stdin.read()
+            if stdin_text.strip():
+                plan = prepare_autofill_plan(
+                    stdin_text,
+                    target_origin=args.target_origin,
+                    purpose=args.purpose,
+                    selector=args.selector,
+                )
+                out_obj = plan["fields"] if args.fields_only else plan
+                sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+                return 0
+        parser.error("Provide one of --url, --tab, --snapshot, or --html (or pipe a snapshot/HTML on stdin)")
+
+    spec: dict[str, Any] = {"mode": args.mode}
+    if args.url:
+        spec["url"] = args.url
+    if args.tab:
+        spec["tab"] = int(args.tab) if args.tab.strip().isdigit() else args.tab
+    if args.purpose:
+        spec["purpose"] = args.purpose
+    if args.target_origin:
+        spec["targetOrigin"] = args.target_origin
+    if args.selector:
+        spec["selector"] = args.selector
+    req_payload: dict[str, Any] = {"autofillPlan": spec}
+    if args.session_label:
+        req_payload["sessionLabel"] = args.session_label
+
+    entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+    out_str = execute_traced(req_payload, lambda r: execute_via_daemon(r, entry))
+    if out_str.startswith("Error:"):
+        sys.stderr.write(out_str + "\n")
+        return 1
+    if args.fields_only:
+        try:
+            parsed_plan = json.loads(out_str)
+            sys.stdout.write(json.dumps(parsed_plan.get("fields", []), ensure_ascii=False, indent=2) + "\n")
+            return 0
+        except ValueError:
+            pass
+    sys.stdout.write(out_str + "\n")
+    return 0
+
+
 def _dispatch_cli(bin_path: Path | None = None) -> int:
     if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE_TEXT)
@@ -670,6 +765,8 @@ def _dispatch_cli(bin_path: Path | None = None) -> int:
         from fmu.setup_cmd import run_setup
 
         return run_setup(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] in ("autofill-plan", "--autofill-plan"):
+        return _run_autofill_plan_cli(sys.argv[2:], bin_path=bin_path)
     if len(sys.argv) >= 2 and sys.argv[1] in ("mcp", "--mcp"):
         serve_mcp(bin_path)
         return 0

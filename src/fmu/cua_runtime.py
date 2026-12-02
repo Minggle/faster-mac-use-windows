@@ -1025,6 +1025,103 @@ class TabHandle:
 
     clear_errors = clearErrors
 
+    def prepareAutofill(
+        self,
+        options: dict[str, Any] | str | None = None,
+        *,
+        purpose: str | None = None,
+        selector: str = "",
+        targetOrigin: str | None = None,
+        target_origin: str | None = None,
+    ) -> Any:
+        from .autofill_bridge import prepare_autofill_plan
+
+        eff_purpose = purpose
+        eff_sel = selector
+        eff_origin = targetOrigin or target_origin
+        if isinstance(options, str):
+            if not eff_purpose:
+                eff_purpose = options
+        elif isinstance(options, dict):
+            eff_purpose = eff_purpose or (str(options["purpose"]) if options.get("purpose") else None)
+            eff_sel = eff_sel or str(options.get("selector") or "")
+            eff_origin = eff_origin or (
+                str(options.get("targetOrigin") or options.get("target_origin"))
+                if (options.get("targetOrigin") or options.get("target_origin"))
+                else None
+            )
+        return prepare_autofill_plan(
+            self,
+            target_origin=eff_origin,
+            purpose=eff_purpose,
+            selector=eff_sel,
+        )
+
+    prepare_autofill = prepareAutofill
+    autofillPlan = prepareAutofill
+    autofill_plan = prepareAutofill
+
+    def extractFormMetadata(
+        self,
+        options: dict[str, Any] | str | None = None,
+        *,
+        purpose: str | None = None,
+        selector: str = "",
+        targetOrigin: str | None = None,
+        target_origin: str | None = None,
+    ) -> Any:
+        from .autofill_bridge import JsonList
+
+        plan = self.prepareAutofill(
+            options,
+            purpose=purpose,
+            selector=selector,
+            targetOrigin=targetOrigin,
+            target_origin=target_origin,
+        )
+        return JsonList(plan["fields"])
+
+    extract_form_metadata = extractFormMetadata
+
+    def applyAutofill(
+        self,
+        rows_or_plan: Any,
+        values: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
+        *,
+        otpCode: str | None = None,
+        otp_code: str | None = None,
+        otpUid: str | None = None,
+        otp_uid: str | None = None,
+    ) -> TabHandle:
+        from .autofill_bridge import build_autofill_steps
+
+        eff_otp = otpCode if otpCode is not None else otp_code
+        eff_otp_uid = otpUid if otpUid is not None else otp_uid
+        eff_submit_uids: list[str] | None = None
+        if isinstance(options, dict):
+            if eff_otp is None and (options.get("otpCode") is not None or options.get("otp_code") is not None):
+                eff_otp = options.get("otpCode") if options.get("otpCode") is not None else options.get("otp_code")
+            if eff_otp_uid is None and (options.get("otpUid") is not None or options.get("otp_uid") is not None):
+                eff_otp_uid = str(options.get("otpUid") if options.get("otpUid") is not None else options.get("otp_uid"))
+            if options.get("submitUids") or options.get("submit_uids"):
+                eff_submit_uids = list(options.get("submitUids") or options.get("submit_uids") or [])
+        steps = build_autofill_steps(
+            rows_or_plan,
+            values,
+            otp_code=eff_otp,
+            otp_uid=eff_otp_uid,
+            submit_uids=eff_submit_uids,
+        )
+        if steps:
+            self._fresh = False
+            self._pending_steps.extend(steps)
+        return self
+
+    apply_autofill = applyAutofill
+    fillMatchedFields = applyAutofill
+    fill_matched_fields = applyAutofill
+
     def upload(self, target: str, files: str | list[str]) -> TabHandle:
         self._fresh = False
         self._pending_steps.append({"op": "click", "uid": str(target), "files": files})
@@ -1970,6 +2067,134 @@ class CuaNamespace:
     closeAgentTabs = closeMyTabs
     close_agent_tabs = closeMyTabs
 
+    def _resolve_autofill_source(self, source: Any) -> Any:
+        if source is None:
+            for h in reversed(list(self.handles.values())):
+                if isinstance(h, TabHandle):
+                    return h
+            raise ValueError(
+                "No active tab handle found; pass a TabHandle, tab id, URL, or snapshot string to cua.prepareAutofill(...)"
+            )
+        if isinstance(source, TabHandle):
+            return source
+        if isinstance(source, int) and not isinstance(source, bool):
+            return self.getTab(source)
+        if isinstance(source, dict):
+            if "fields" in source:
+                return source
+            if any(k in source for k in ("chromeTabId", "chrome_tab_id", "tabId", "tab_id", "session", "window")):
+                return self.getTab(source)
+            if source.get("url") and "snapshot" not in source and "html" not in source:
+                return self.createBrowserTab(source)
+            if source.get("html"):
+                return str(source["html"])
+            if source.get("snapshot"):
+                return str(source["snapshot"])
+            return source
+        if isinstance(source, str):
+            stripped = source.strip()
+            if "\n" not in stripped and not stripped.startswith(("@u", "@a", "@e", "@ocr", "<", "#", "+", "~")):
+                if stripped.isdigit() or self._lookup_handle_by_id(stripped) is not None:
+                    return self.getTab(stripped)
+        return source
+
+    def prepareAutofill(
+        self,
+        source: Any = None,
+        options: dict[str, Any] | str | None = None,
+        *,
+        purpose: str | None = None,
+        selector: str = "",
+        targetOrigin: str | None = None,
+        target_origin: str | None = None,
+    ) -> Any:
+        from .autofill_bridge import prepare_autofill_plan
+
+        eff_purpose = purpose
+        eff_sel = selector
+        eff_origin = targetOrigin or target_origin
+        if isinstance(options, str):
+            if not eff_purpose:
+                eff_purpose = options
+        elif isinstance(options, dict):
+            eff_purpose = eff_purpose or (str(options["purpose"]) if options.get("purpose") else None)
+            eff_sel = eff_sel or str(options.get("selector") or "")
+            eff_origin = eff_origin or (
+                str(options.get("targetOrigin") or options.get("target_origin"))
+                if (options.get("targetOrigin") or options.get("target_origin"))
+                else None
+            )
+        if isinstance(source, dict) and "fields" not in source:
+            eff_purpose = eff_purpose or (str(source["purpose"]) if source.get("purpose") else None)
+            eff_sel = eff_sel or str(source.get("selector") or "")
+            eff_origin = eff_origin or (
+                str(source.get("targetOrigin") or source.get("target_origin"))
+                if (source.get("targetOrigin") or source.get("target_origin"))
+                else None
+            )
+        resolved = self._resolve_autofill_source(source)
+        if isinstance(resolved, TabHandle):
+            return resolved.prepareAutofill(
+                purpose=eff_purpose,
+                selector=eff_sel,
+                targetOrigin=eff_origin,
+            )
+        return prepare_autofill_plan(
+            resolved,
+            target_origin=eff_origin,
+            purpose=eff_purpose,
+            selector=eff_sel,
+        )
+
+    prepare_autofill = prepareAutofill
+    autofillPlan = prepareAutofill
+    autofill_plan = prepareAutofill
+
+    def extractFormMetadata(
+        self,
+        source: Any = None,
+        options: dict[str, Any] | str | None = None,
+        *,
+        purpose: str | None = None,
+        selector: str = "",
+        targetOrigin: str | None = None,
+        target_origin: str | None = None,
+    ) -> Any:
+        from .autofill_bridge import JsonList
+
+        plan = self.prepareAutofill(
+            source,
+            options,
+            purpose=purpose,
+            selector=selector,
+            targetOrigin=targetOrigin,
+            target_origin=target_origin,
+        )
+        return JsonList(plan["fields"])
+
+    extract_form_metadata = extractFormMetadata
+
+    def buildAutofillSteps(
+        self,
+        rows_or_plan: Any,
+        values: dict[str, Any] | None = None,
+        *,
+        otpCode: str | None = None,
+        otp_code: str | None = None,
+        submitUids: list[str] | None = None,
+        submit_uids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        from .autofill_bridge import build_autofill_steps
+
+        return build_autofill_steps(
+            rows_or_plan,
+            values,
+            otp_code=otpCode if otpCode is not None else otp_code,
+            submit_uids=submitUids or submit_uids,
+        )
+
+    build_autofill_steps = buildAutofillSteps
+
     def getState(self) -> str:
         items = [f"{k}:{type(v).__name__}" for k, v in self.handles.items()]
         return f"# cua agent={self.agent_id} handles=[{', '.join(items)}]"
@@ -2261,6 +2486,16 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "errors",
         "clearErrors",
         "clear_errors",
+        "prepareAutofill",
+        "prepare_autofill",
+        "autofillPlan",
+        "autofill_plan",
+        "extractFormMetadata",
+        "extract_form_metadata",
+        "applyAutofill",
+        "apply_autofill",
+        "fillMatchedFields",
+        "fill_matched_fields",
         "upload",
         "close",
         "diff",
@@ -3687,7 +3922,7 @@ class FasterMacUseRuntime:
                 if isinstance(h, (AppHandle, TabHandle))
             }
             _consumes_pending_re = re.compile(
-                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue)\s*\("
+                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata)\s*\("
             )
 
             def _emit_expr_val(val: Any) -> None:
@@ -4101,6 +4336,38 @@ class FasterMacUseRuntime:
 
         if "setExtensionEnabled" in req and req["setExtensionEnabled"] is not None:
             return self.browser.execute_batch({"setExtensionEnabled": req["setExtensionEnabled"]})
+
+        if req.get("autofillPlan") is not None or req.get("prepareAutofill") is not None:
+            raw_spec = req["autofillPlan"] if req.get("autofillPlan") is not None else req["prepareAutofill"]
+            explicit_agent_af = req.get("agent") or req.get("cursor")
+            af_agent_id = str(explicit_agent_af or "default").strip() or "default"
+            af_sess = self._get_agent_session(af_agent_id)
+            with af_sess.lock:
+                if raw_spec is True:
+                    af_plan = af_sess.cua.prepareAutofill(
+                        purpose=str(req["purpose"]) if req.get("purpose") else None,
+                        selector=str(req.get("selector") or ""),
+                        targetOrigin=str(req["targetOrigin"]) if req.get("targetOrigin") else None,
+                    )
+                elif isinstance(raw_spec, dict):
+                    merged_spec = dict(raw_spec)
+                    for top_k in ("purpose", "selector", "targetOrigin", "target_origin", "mode", "url", "window", "windowId", "chromeTabId", "sessionLabel"):
+                        if top_k in req and top_k not in merged_spec:
+                            merged_spec[top_k] = req[top_k]
+                    if merged_spec.get("tab") is not None and "tabId" not in merged_spec and "chromeTabId" not in merged_spec:
+                        tab_ref = merged_spec["tab"]
+                        if isinstance(tab_ref, int) or (isinstance(tab_ref, str) and tab_ref.strip().isdigit()):
+                            merged_spec["chromeTabId"] = int(tab_ref)
+                        else:
+                            merged_spec["tabId"] = str(tab_ref)
+                    af_plan = af_sess.cua.prepareAutofill(merged_spec)
+                else:
+                    af_plan = af_sess.cua.prepareAutofill(
+                        raw_spec,
+                        purpose=str(req["purpose"]) if req.get("purpose") else None,
+                        selector=str(req.get("selector") or ""),
+                    )
+                return json.dumps(af_plan, ensure_ascii=False, indent=2)
 
         if "parallel" in req and isinstance(req["parallel"], list):
             return self.execute_parallel(req["parallel"])
