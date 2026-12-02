@@ -11,7 +11,8 @@
     "alarms",
     "storage",
     "management",
-    "downloads"
+    "downloads",
+    "downloads.ui"
   ],
   "host_permissions": [
     "<all_urls>"

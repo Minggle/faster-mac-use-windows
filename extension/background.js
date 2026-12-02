@@ -56,34 +56,72 @@ const AGENT_GROUP_TITLE_RE = /^(?:(?:🤖\s*)?Agent(?:$|\s)|(?:Devin|Codex|Claud
 const agentTabClaims = new Map();
 let agentTabClaimsLoaded = null;
 
-const AGENT_DOWNLOAD_HOLD_MS = 8000;
+const AGENT_DOWNLOAD_HOLD_MS = 12000;
 const AGENT_DOWNLOAD_POST_COMPLETE_MS = 1500;
-const AGENT_DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024;
+const AGENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
+const AGENT_NETWORK_URL_TTL_MS = 60000;
+const RECENT_CLOSED_AGENT_URL_TTL_MS = 30000;
 const agentTabUrls = new Map();
+const recentClosedAgentUrls = new Map();
+const recentAgentNetworkUrls = new Map();
 const recentTabPostUrls = new Map();
 const activeAgentDownloadIds = new Set();
+const closingTabIds = new Set();
+const navigatingTabIds = new Set();
 const pendingBridgeAcks = new Map();
 let bridgeAckSeq = 0;
 let inFlightAgentDownloadActions = 0;
 let downloadUiSuppressed = false;
 let downloadUiHoldUntil = 0;
 let downloadUiRestoreTimer = null;
+let agentTabUrlsHydrated = false;
+
+const BLOB_REVOKE_DEFER_SCRIPT = `(() => {
+  try {
+    if (window.__fmuBlobRevokeHooked) return;
+    window.__fmuBlobRevokeHooked = true;
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      const orig = URL.revokeObjectURL.bind(URL);
+      URL.revokeObjectURL = function(u) {
+        if (typeof u === "string" && u.startsWith("blob:")) {
+          setTimeout(() => { try { orig(u); } catch (_) {} }, 15000);
+          return;
+        }
+        return orig(u);
+      };
+    }
+  } catch (_) {}
+})();`;
+
+function registrableSiteKey(host) {
+  const h = String(host || "").trim().toLowerCase().replace(/\.+$/, "");
+  if (!h || h === "localhost" || /^\d+(?:\.\d+){3}$/.test(h) || h.includes(":")) return h;
+  const parts = h.split(".").filter(Boolean);
+  if (parts.length <= 2) return h;
+  const lastTwo = parts.slice(-2).join(".");
+  if (/^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
 
 function extractUrlOriginInfo(rawUrl) {
   const s = String(rawUrl || "").trim();
-  if (!s) return { url: "", origin: "", host: "" };
+  if (!s) return { url: "", origin: "", host: "", site: "" };
   const unwrapped = s.startsWith("blob:") ? s.slice(5) : s;
   try {
     const u = new URL(unwrapped);
     if (u.protocol === "http:" || u.protocol === "https:") {
+      const host = (u.hostname || "").toLowerCase();
       return {
         url: s,
         origin: u.origin.toLowerCase(),
-        host: (u.hostname || "").toLowerCase()
+        host,
+        site: registrableSiteKey(host)
       };
     }
   } catch (_) {}
-  return { url: s, origin: "", host: "" };
+  return { url: s, origin: "", host: "", site: "" };
 }
 
 function rememberAgentTabUrl(tabId, rawUrl) {
@@ -91,6 +129,56 @@ function rememberAgentTabUrl(tabId, rawUrl) {
   const info = extractUrlOriginInfo(rawUrl);
   if (!info.url || info.url === "about:blank") return;
   agentTabUrls.set(Number(tabId), { ...info, updatedAt: Date.now() });
+}
+
+function rememberClosedAgentTabUrl(tabId, info) {
+  if (!info || !info.url) return;
+  const now = Date.now();
+  recentClosedAgentUrls.set(`${tabId}:${info.url}`, { ...info, tabId: Number(tabId), closedAt: now });
+  if (recentClosedAgentUrls.size > 64) {
+    for (const [k, rec] of recentClosedAgentUrls) {
+      if (!rec || now - rec.closedAt > RECENT_CLOSED_AGENT_URL_TTL_MS) {
+        recentClosedAgentUrls.delete(k);
+      }
+    }
+  }
+}
+
+function rememberAgentNetworkUrl(tabId, rawUrl) {
+  const u = String(rawUrl || "").trim();
+  if (!u || tabId === undefined || tabId === null) return;
+  if (!/^https?:\/\//i.test(u) && !u.startsWith("blob:") && !u.startsWith("data:")) return;
+  const now = Date.now();
+  recentAgentNetworkUrls.set(u, { tabId: Number(tabId), ts: now });
+  if (recentAgentNetworkUrls.size > 256) {
+    for (const [k, rec] of recentAgentNetworkUrls) {
+      if (!rec || now - rec.ts > AGENT_NETWORK_URL_TTL_MS) {
+        recentAgentNetworkUrls.delete(k);
+      }
+    }
+    while (recentAgentNetworkUrls.size > 256) {
+      const oldest = recentAgentNetworkUrls.keys().next().value;
+      if (oldest === undefined) break;
+      recentAgentNetworkUrls.delete(oldest);
+    }
+  }
+}
+
+async function hydrateAgentTabUrlsFromClaims() {
+  agentTabUrlsHydrated = true;
+  try {
+    await loadAgentTabClaims();
+    if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
+    const allTabs = (await chrome.tabs.query({})) || [];
+    for (const t of allTabs) {
+      if (!t || t.id === undefined) continue;
+      const u = String(t.url || t.pendingUrl || "");
+      if (!u || u === "about:blank") continue;
+      if (agentTabClaims.has(t.id) || (await isAgentGroupId(t.groupId))) {
+        rememberAgentTabUrl(t.id, u);
+      }
+    }
+  } catch (_) {}
 }
 
 function rememberRecentPostUrl(rawUrl) {
@@ -118,9 +206,15 @@ function setDownloadUiEnabled(enabled) {
   if (!chrome.downloads) return;
   try {
     if (typeof chrome.downloads.setUiOptions === "function") {
-      const res = chrome.downloads.setUiOptions({ enabled: Boolean(enabled) });
-      if (res && typeof res.catch === "function") res.catch(() => {});
       downloadUiSuppressed = wantSuppressed;
+      const res = chrome.downloads.setUiOptions({ enabled: Boolean(enabled) });
+      if (res && typeof res.catch === "function") {
+        res.catch(() => {
+          if (downloadUiSuppressed === wantSuppressed) {
+            downloadUiSuppressed = !wantSuppressed;
+          }
+        });
+      }
       return;
     }
     if (typeof chrome.downloads.setShelfEnabled === "function") {
@@ -176,24 +270,66 @@ function endAgentDownloadAction(holdMs = AGENT_DOWNLOAD_HOLD_MS) {
   scheduleDownloadUiRestore();
 }
 
+function findMatchingAgentNetworkTabId(item) {
+  if (!item || typeof item !== "object") return null;
+  const now = Date.now();
+  for (const raw of [item.finalUrl, item.url]) {
+    const u = String(raw || "").trim();
+    if (!u) continue;
+    const rec = recentAgentNetworkUrls.get(u);
+    if (rec && (now - rec.ts) < AGENT_NETWORK_URL_TTL_MS) {
+      return rec.tabId;
+    }
+  }
+  return null;
+}
+
 function findMatchingAgentTabId(item) {
   if (!item || typeof item !== "object") return null;
-  const candidates = [
-    extractUrlOriginInfo(item.referrer),
-    extractUrlOriginInfo(item.finalUrl),
-    extractUrlOriginInfo(item.url)
-  ];
+  const netTabId = findMatchingAgentNetworkTabId(item);
+  if (netTabId !== null) return netTabId;
+  const refCand = extractUrlOriginInfo(item.referrer);
+  const finalCand = extractUrlOriginInfo(item.finalUrl);
+  const urlCand = extractUrlOriginInfo(item.url);
+  const candidates = [refCand, finalCand, urlCand];
+  const siteCandidates = [refCand];
+  if (String(item.url || "").trim().toLowerCase().startsWith("blob:")) {
+    siteCandidates.push(urlCand);
+  }
   let hostFallback = null;
-  for (const [tid, tabInfo] of agentTabUrls) {
-    if (!tabInfo) continue;
+  let siteFallback = null;
+  const scanEntry = (tid, tabInfo) => {
+    if (!tabInfo) return null;
     for (const cand of candidates) {
       if (tabInfo.origin && cand.origin && tabInfo.origin === cand.origin) return tid;
       if (tabInfo.host && cand.host && tabInfo.host === cand.host && hostFallback === null) {
         hostFallback = tid;
       }
     }
+    if (siteFallback === null && tabInfo.site) {
+      for (const cand of siteCandidates) {
+        if (cand.site && tabInfo.site === cand.site) {
+          siteFallback = tid;
+          break;
+        }
+      }
+    }
+    return null;
+  };
+  for (const [tid, tabInfo] of agentTabUrls) {
+    const exact = scanEntry(tid, tabInfo);
+    if (exact !== null) return exact;
   }
-  return hostFallback;
+  const now = Date.now();
+  for (const [k, rec] of recentClosedAgentUrls) {
+    if (!rec || now - rec.closedAt > RECENT_CLOSED_AGENT_URL_TTL_MS) {
+      recentClosedAgentUrls.delete(k);
+      continue;
+    }
+    const exact = scanEntry(rec.tabId, rec);
+    if (exact !== null) return exact;
+  }
+  return hostFallback !== null ? hostFallback : siteFallback;
 }
 
 function isAgentDownloadItem(item) {
@@ -248,19 +384,22 @@ function decodeDataUrlToBase64(dataUrl) {
   }
 }
 
-async function readBlobUrlAsBase64FromTab(tabId, blobUrl) {
-  if (!tabId || !blobUrl || !chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+async function readUrlAsBase64FromTab(tabId, targetUrl, { allFrames = false } = {}) {
+  if (!tabId || !targetUrl || !chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
     return null;
   }
   try {
+    const target = allFrames ? { tabId, allFrames: true } : { tabId };
     const results = await chrome.scripting.executeScript({
-      target: { tabId },
+      target,
       world: "MAIN",
-      args: [blobUrl, AGENT_DOWNLOAD_MAX_BYTES],
+      args: [targetUrl, AGENT_DOWNLOAD_MAX_BYTES],
       func: async (u, maxBytes) => {
         try {
-          const resp = await fetch(u);
+          const resp = await fetch(u, { credentials: "include" });
           if (!resp.ok) return null;
+          const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
+          if (lenHdr > maxBytes) return null;
           const blob = await resp.blob();
           if (blob.size > maxBytes) return null;
           const dataUrl = await new Promise((resolve) => {
@@ -276,8 +415,45 @@ async function readBlobUrlAsBase64FromTab(tabId, blobUrl) {
         }
       }
     });
-    const first = Array.isArray(results) && results[0] ? results[0].result : null;
-    return typeof first === "string" ? first : null;
+    if (Array.isArray(results)) {
+      for (const entry of results) {
+        if (entry && typeof entry.result === "string") return entry.result;
+      }
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readBlobUrlAsBase64FromTab(tabId, blobUrl) {
+  if (!blobUrl) return null;
+  const tried = new Set();
+  if (tabId) {
+    tried.add(Number(tabId));
+    const direct = await readUrlAsBase64FromTab(Number(tabId), blobUrl, { allFrames: true });
+    if (direct !== null) return direct;
+  }
+  // Fallback: blob created in a cross-origin iframe inside another live agent tab
+  for (const candId of agentTabUrls.keys()) {
+    if (tried.has(Number(candId))) continue;
+    tried.add(Number(candId));
+    const res = await readUrlAsBase64FromTab(Number(candId), blobUrl, { allFrames: true });
+    if (res !== null) return res;
+  }
+  return null;
+}
+
+async function fetchUrlAsBase64InWorker(rawUrl) {
+  if (typeof fetch !== "function") return null;
+  try {
+    const resp = await fetch(rawUrl, { credentials: "include" });
+    if (!resp.ok) return null;
+    const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
+    if (lenHdr > AGENT_DOWNLOAD_MAX_BYTES) return null;
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > AGENT_DOWNLOAD_MAX_BYTES) return null;
+    return arrayBufferToBase64(buf);
   } catch (_) {
     return null;
   }
@@ -293,21 +469,22 @@ async function fetchAgentDownloadBase64(item, tabId) {
     return await readBlobUrlAsBase64FromTab(tabId, rawUrl);
   }
   if (!/^https?:\/\//i.test(rawUrl)) return null;
-  if (typeof fetch !== "function") return null;
-  try {
-    const resp = await fetch(rawUrl, { credentials: "include" });
-    if (!resp.ok) return null;
-    const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
-    if (lenHdr > AGENT_DOWNLOAD_MAX_BYTES) return null;
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > AGENT_DOWNLOAD_MAX_BYTES) return null;
-    return arrayBufferToBase64(buf);
-  } catch (_) {
-    return null;
+  const tabInfo = tabId ? agentTabUrls.get(Number(tabId)) : null;
+  const urlInfo = extractUrlOriginInfo(rawUrl);
+  const sameOriginWithTab = Boolean(tabId && tabInfo && tabInfo.origin && urlInfo.origin && tabInfo.origin === urlInfo.origin);
+  if (sameOriginWithTab) {
+    const pageData = await readUrlAsBase64FromTab(Number(tabId), rawUrl, { allFrames: false });
+    if (pageData !== null) return pageData;
   }
+  const workerData = await fetchUrlAsBase64InWorker(rawUrl);
+  if (workerData !== null) return workerData;
+  if (tabId && !sameOriginWithTab) {
+    return await readUrlAsBase64FromTab(Number(tabId), rawUrl, { allFrames: false });
+  }
+  return null;
 }
 
-function sendSaveAgentDownloadToBridge(payload, timeoutMs = 8000) {
+function sendSaveAgentDownloadToBridge(payload, timeoutMs = 25000) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     return Promise.resolve({ ok: false, error: "bridge not connected" });
   }
@@ -386,6 +563,31 @@ async function reconcileActiveAgentDownloads() {
   restoreDownloadUiIfIdle();
 }
 
+function handleAgentDownloadDeterminingFilename(item, suggest) {
+  if (item.id !== undefined) activeAgentDownloadIds.add(item.id);
+  clearDownloadUiRestoreTimer();
+  setDownloadUiEnabled(false);
+  const filename = safeSuggestedFilename(item.filename);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    void (async () => {
+      let savedByBridge = false;
+      try {
+        savedByBridge = await saveAgentDownloadViaBridge(item, filename);
+      } catch (_) {}
+      try {
+        if (savedByBridge) {
+          suggest();
+        } else {
+          suggest({ filename, conflictAction: "uniquify" });
+        }
+      } catch (_) {}
+    })();
+    return true;
+  }
+  suggest({ filename, conflictAction: "uniquify" });
+  return false;
+}
+
 if (chrome.downloads) {
   if (chrome.downloads.onCreated && typeof chrome.downloads.onCreated.addListener === "function") {
     chrome.downloads.onCreated.addListener(item => {
@@ -398,31 +600,21 @@ if (chrome.downloads) {
   if (chrome.downloads.onDeterminingFilename && typeof chrome.downloads.onDeterminingFilename.addListener === "function") {
     chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       if (typeof suggest !== "function") return;
-      if (!isAgentDownloadItem(item)) {
-        suggest();
-        return;
+      if (isAgentDownloadItem(item)) {
+        return handleAgentDownloadDeterminingFilename(item, suggest);
       }
-      if (item.id !== undefined) activeAgentDownloadIds.add(item.id);
-      clearDownloadUiRestoreTimer();
-      setDownloadUiEnabled(false);
-      const filename = safeSuggestedFilename(item.filename);
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (!agentTabUrlsHydrated || (agentTabUrls.size === 0 && ws && ws.readyState === WebSocket.OPEN)) {
         void (async () => {
-          let savedByBridge = false;
-          try {
-            savedByBridge = await saveAgentDownloadViaBridge(item, filename);
-          } catch (_) {}
-          try {
-            if (savedByBridge) {
-              suggest();
-            } else {
-              suggest({ filename, conflictAction: "uniquify" });
-            }
-          } catch (_) {}
+          await hydrateAgentTabUrlsFromClaims();
+          if (isAgentDownloadItem(item)) {
+            handleAgentDownloadDeterminingFilename(item, suggest);
+          } else {
+            try { suggest(); } catch (_) {}
+          }
         })();
         return true;
       }
-      suggest({ filename, conflictAction: "uniquify" });
+      suggest();
     });
   }
   if (chrome.downloads.onChanged && typeof chrome.downloads.onChanged.addListener === "function") {
@@ -547,6 +739,8 @@ chrome.tabs.onRemoved.addListener(tabId => {
     const oldest = removedTabIds.values().next().value;
     if (oldest !== undefined) removedTabIds.delete(oldest);
   }
+  const prevUrlInfo = agentTabUrls.get(Number(tabId));
+  if (prevUrlInfo) rememberClosedAgentTabUrl(tabId, prevUrlInfo);
   debuggerLastUsedAt.delete(tabId);
   verifiedRendererTabs.delete(tabId);
   attachedDebuggers.delete(tabId);
@@ -571,10 +765,17 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
   chrome.tabs.onCreated.addListener(tab => {
     if (!tab || tab.id === undefined) return;
     removedTabIds.delete(tab.id);
+    const createdUrl = String(tab.pendingUrl || tab.url || "");
     void (async () => {
       await loadAgentTabClaims();
-      if (removedTabIds.has(tab.id) || agentTabClaims.has(tab.id)) return;
       const openerClaim = tab.openerTabId !== undefined ? agentTabClaims.get(tab.openerTabId) : null;
+      if (openerClaim && createdUrl) {
+        const info = extractUrlOriginInfo(createdUrl);
+        if (info.url && info.url !== "about:blank") {
+          rememberClosedAgentTabUrl(tab.id, info);
+        }
+      }
+      if (removedTabIds.has(tab.id) || agentTabClaims.has(tab.id)) return;
       let inheritedOwner = "";
       let inheritedAgent = "";
       let shouldClaim = false;
@@ -595,6 +796,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
         } catch (_) {}
       }
       if (shouldClaim && !removedTabIds.has(tab.id)) {
+        if (createdUrl) rememberAgentTabUrl(tab.id, createdUrl);
         await claimTab(tab.id, inheritedOwner, true, inheritedAgent);
       }
     })();
@@ -805,6 +1007,97 @@ async function waitForTabLoad(tabId, timeoutMs = 10000, expectedUrl = "", prevUr
   }
 }
 
+function isDebuggableTabUrl(rawUrl) {
+  const u = String(rawUrl || "").trim().toLowerCase();
+  if (!u || u === "about:blank") return false;
+  return !u.startsWith("chrome://") && !u.startsWith("devtools://") && !u.startsWith("chrome-extension://");
+}
+
+async function waitForTabRemoved(tabId, timeoutMs = 400) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (removedTabIds.has(tabId)) return true;
+    if (chrome.tabs && typeof chrome.tabs.get === "function") {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (!t) return true;
+      } catch (_) {
+        return true;
+      }
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return removedTabIds.has(tabId);
+}
+
+async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
+  if (tabId === undefined || tabId === null) return false;
+  closingTabIds.add(tabId);
+  stopLiveScreencast(tabId);
+  try {
+    let info = tabObj;
+    if (!info && chrome.tabs && typeof chrome.tabs.get === "function") {
+      try {
+        info = await chrome.tabs.get(tabId);
+      } catch (_) {
+        return false;
+      }
+      if (!info) return false;
+    }
+    const rawUrl = info ? String(info.url || info.pendingUrl || "") : "";
+    const canUseCdp = Boolean(
+      chrome.debugger
+      && typeof chrome.debugger.sendCommand === "function"
+      && (!info || (!isDiscardedTab(info) && isDebuggableTabUrl(rawUrl)))
+    );
+    if (canUseCdp) {
+      try {
+        await withTimeout(ensureDebuggerAndFocusEmulation(tabId), 1500, "debugger attach timed out");
+        try {
+          await withTimeout(
+            chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }),
+            350,
+            "dialog dismiss timed out"
+          );
+        } catch (_) {}
+        await withTimeout(
+          chrome.debugger.sendCommand({ tabId }, "Page.close", {}),
+          1500,
+          "Page.close timed out"
+        );
+        if (await waitForTabRemoved(tabId, 400)) {
+          return true;
+        }
+      } catch (_) {}
+    }
+    if (chrome.tabs && typeof chrome.tabs.remove === "function") {
+      try {
+        await withTimeout(chrome.tabs.remove(tabId), 2000, "chrome.tabs.remove timed out");
+        return true;
+      } catch (_) {
+        if (canUseCdp) {
+          try {
+            await chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true });
+            if (await waitForTabRemoved(tabId, 400)) return true;
+          } catch (_) {}
+        }
+        if (removedTabIds.has(tabId)) return true;
+        if (chrome.tabs && typeof chrome.tabs.get === "function") {
+          try {
+            const stillThere = await chrome.tabs.get(tabId);
+            return !stillThere;
+          } catch (_) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  } finally {
+    closingTabIds.delete(tabId);
+  }
+}
+
 async function ensureDebuggerAndFocusEmulation(tabId) {
   debuggerLastUsedAt.set(tabId, Date.now());
   if (attachedDebuggers.has(tabId)) return;
@@ -825,7 +1118,21 @@ async function ensureDebuggerAndFocusEmulation(tabId) {
     await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" });
   } catch (_) {}
   try {
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable", {});
+  } catch (_) {}
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Page.addScriptToEvaluateOnNewDocument", {
+      source: BLOB_REVOKE_DEFER_SCRIPT
+    });
+  } catch (_) {}
+  try {
     await chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {});
+  } catch (_) {}
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: BLOB_REVOKE_DEFER_SCRIPT,
+      returnByValue: true
+    });
   } catch (_) {}
   try {
     await chrome.debugger.sendCommand({ tabId }, "Log.enable", {});
@@ -908,6 +1215,13 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (!source || !source.tabId || !params) return;
     const tabId = source.tabId;
+    if (method === "Page.javascriptDialogOpening") {
+      const dlgType = String(params.type || "").toLowerCase();
+      if (dlgType === "beforeunload" && (closingTabIds.has(tabId) || navigatingTabIds.has(tabId))) {
+        chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+      }
+      return;
+    }
     if (method === "Page.frameNavigated") {
       if (!params.frame || !params.frame.parentId) {
         initializedRuntimeTabs.delete(tabId);
@@ -961,6 +1275,12 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
     if (method === "Network.requestWillBeSent" && params.requestId && params.request) {
       const rMethod = String(params.request.method || "GET").toUpperCase();
       const rUrl = String(params.request.url || "");
+      if (rUrl) {
+        rememberAgentNetworkUrl(tabId, rUrl);
+      }
+      if (params.redirectResponse && params.redirectResponse.url) {
+        rememberAgentNetworkUrl(tabId, params.redirectResponse.url);
+      }
       if (rMethod !== "GET" && rMethod !== "HEAD" && rUrl) {
         rememberRecentPostUrl(rUrl);
       }
@@ -985,6 +1305,9 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       const rType = String(params.type || (tracked && tracked.type) || "");
       const status = Number(params.response.status || 0);
       const u = String(params.response.url || (tracked && tracked.url) || "");
+      if (u) {
+        rememberAgentNetworkUrl(tabId, u);
+      }
       if (status >= 400 && (rType === "Document" || rType === "Fetch" || rType === "XHR") && !u.endsWith("/favicon.ico")) {
         const verb = (tracked && tracked.method) || "GET";
         emitTabDiagnostic(tabId, { kind: "http", status, url: u, message: `${status} ${verb} ${u}`.slice(0, 500) });
@@ -2868,12 +3191,32 @@ async function handleRpc(msg) {
       bumpTabNavGeneration(tabId);
       const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
       if (trackDownloadAction) beginAgentDownloadAction(tabId, navUrl);
+      navigatingTabIds.add(tabId);
       try {
         let prevUrl = "";
+        let prevTab = null;
         if (chrome.tabs && typeof chrome.tabs.get === "function") {
           try {
-            const prevTab = await chrome.tabs.get(tabId);
+            prevTab = await chrome.tabs.get(tabId);
             if (prevTab) prevUrl = String(prevTab.url || "");
+          } catch (_) {}
+        }
+        if (
+          prevTab
+          && !isDiscardedTab(prevTab)
+          && isDebuggableTabUrl(prevUrl)
+          && chrome.debugger
+          && typeof chrome.debugger.sendCommand === "function"
+        ) {
+          try {
+            await withTimeout(ensureDebuggerAndFocusEmulation(tabId), 1500, "debugger attach timed out");
+            try {
+              await withTimeout(
+                chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }),
+                300,
+                "dialog dismiss timed out"
+              );
+            } catch (_) {}
           } catch (_) {}
         }
         if (!skipPreview) {
@@ -2902,6 +3245,7 @@ async function handleRpc(msg) {
         }
         return { id, result: { tabId, url: finalUrl, title: tabTitle } };
       } finally {
+        navigatingTabIds.delete(tabId);
         if (trackDownloadAction) endAgentDownloadAction();
       }
     }
@@ -3029,6 +3373,7 @@ async function handleRpc(msg) {
         throw new Error(`No matching Chrome tab found for '${urlPattern || queryFilter || windowFilter || sessionName || sessionId}'`);
       }
       await bindSessionTab(sessionId, match.id, owner, match.groupId, agent);
+      rememberAgentTabUrl(match.id, match.url || match.pendingUrl || "");
       if (params.assignGroup === true && sessionName) {
         try { await ensureAgentGroup(match.id, sessionName, params.color || "blue", match.windowId); } catch (_) {}
       }
@@ -3623,17 +3968,19 @@ async function handleRpc(msg) {
         }
         return { id, result: { closed: false, keptUserTab: true, ungrouped } };
       }
-      try { await chrome.tabs.remove(targetId); } catch (_) {}
-      attachedDebuggers.delete(targetId);
-      debuggerLastUsedAt.delete(targetId);
-      verifiedRendererTabs.delete(targetId);
-      initializedRuntimeTabs.delete(targetId);
-      await releaseTabClaims([targetId]);
-      if (sessionId) sessionTabs.delete(sessionId);
-      for (const [sid, tid] of sessionTabs) {
-        if (tid === targetId) sessionTabs.delete(sid);
+      const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj);
+      if (closed) {
+        attachedDebuggers.delete(targetId);
+        debuggerLastUsedAt.delete(targetId);
+        verifiedRendererTabs.delete(targetId);
+        initializedRuntimeTabs.delete(targetId);
+        await releaseTabClaims([targetId]);
+        if (sessionId) sessionTabs.delete(sessionId);
+        for (const [sid, tid] of sessionTabs) {
+          if (tid === targetId) sessionTabs.delete(sid);
+        }
       }
-      return { id, result: { closed: true } };
+      return { id, result: { closed } };
     }
     if (method === "closeAgentTabs") {
       clearPendingPreview();
@@ -3717,14 +4064,19 @@ async function handleRpc(msg) {
       }
       const filteredUngroupIds = ungroupIds.filter(tid => !keepSet.has(tid) && (explicitSet === null || explicitSet.has(tid)));
       const tabIds = [...targetIds];
-      for (const tid of tabIds) {
-        stopLiveScreencast(tid);
-        attachedDebuggers.delete(tid);
-        debuggerLastUsedAt.delete(tid);
-        verifiedRendererTabs.delete(tid);
-        initializedRuntimeTabs.delete(tid);
+      const removals = await Promise.allSettled(tabIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
+      const closedIds = [];
+      for (let i = 0; i < tabIds.length; i++) {
+        const tid = tabIds[i];
+        const ok = removals[i] && removals[i].status === "fulfilled" && Boolean(removals[i].value);
+        if (ok) {
+          closedIds.push(tid);
+          attachedDebuggers.delete(tid);
+          debuggerLastUsedAt.delete(tid);
+          verifiedRendererTabs.delete(tid);
+          initializedRuntimeTabs.delete(tid);
+        }
       }
-      const removals = await Promise.allSettled(tabIds.map(tid => chrome.tabs.remove(tid)));
       let ungroupedCount = 0;
       if (filteredUngroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
         try {
@@ -3732,7 +4084,8 @@ async function handleRpc(msg) {
           ungroupedCount = filteredUngroupIds.length;
         } catch (_) {}
       }
-      const pruneIds = [...tabIds];
+      const closedIdSet = new Set(closedIds);
+      const pruneIds = [...closedIds];
       if (liveTabIds) {
         for (const tid of agentTabClaims.keys()) {
           if (!liveTabIds.has(tid)) pruneIds.push(tid);
@@ -3740,14 +4093,14 @@ async function handleRpc(msg) {
       }
       await releaseTabClaims(pruneIds);
       for (const [sid, tid] of sessionTabs) {
-        if (targetIds.has(tid)) sessionTabs.delete(sid);
+        if (closedIdSet.has(tid)) sessionTabs.delete(sid);
       }
       if (!owner && !agent && keepSet.size === 0 && explicitSet === null) sessionGroups.clear();
       return {
         id,
         result: {
-          tabIds,
-          closedCount: removals.filter(r => r.status === "fulfilled").length,
+          tabIds: closedIds,
+          closedCount: closedIds.length,
           keptCount,
           ungroupedCount
         }
@@ -3773,7 +4126,7 @@ async function handleRpc(msg) {
           deadIds.push(tid);
         }
       }
-      await Promise.allSettled(blankIds.map(tid => chrome.tabs.remove(tid)));
+      await Promise.allSettled(blankIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
       if (ungroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
         try {
           await chrome.tabs.ungroup(ungroupIds);
@@ -3810,8 +4163,8 @@ async function handleRpc(msg) {
         const tabs = await chrome.tabs.query({ groupId: g.id });
         const ids = tabs.map(t => t.id).filter(Boolean);
         if (ids.length) {
-          await chrome.tabs.remove(ids);
-          closedCount += ids.length;
+          const results = await Promise.allSettled(ids.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
+          closedCount += results.filter(r => r.status === "fulfilled" && Boolean(r.value)).length;
         }
       }
       sessionGroups.delete(sessionName);

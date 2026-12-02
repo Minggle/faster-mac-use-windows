@@ -1039,6 +1039,20 @@ IN_PAGE_RUNTIME_JS = r"""
     store.navListenerAttached = true;
   }
 
+  if (!window.__fmuBlobRevokeHooked && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      window.__fmuBlobRevokeHooked = true;
+      const origRevoke = URL.revokeObjectURL.bind(URL);
+      URL.revokeObjectURL = function(u) {
+        if (typeof u === "string" && u.startsWith("blob:")) {
+          setTimeout(() => { try { origRevoke(u); } catch (_) {} }, 15000);
+          return;
+        }
+        return origRevoke(u);
+      };
+    } catch (_) {}
+  }
+
   function crc32(str) {
     let crc = 0xFFFFFFFF;
     for (let i = 0; i < str.length; i++) {
@@ -4070,7 +4084,7 @@ class ExtensionWebSocketBridge:
 
     def _handle_save_agent_download(self, conn: socket.socket, msg: dict[str, Any]) -> None:
         req_id = msg.get("reqId")
-        max_bytes = 25 * 1024 * 1024
+        max_bytes = 50 * 1024 * 1024
         ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
         try:
             b64 = msg.get("dataBase64")
@@ -4428,7 +4442,7 @@ class _ExtensionPageAdapter:
                 params: dict[str, Any] = {"tabId": self.chrome_tab_id}
                 if force:
                     params["force"] = True
-                res = self._bridge.call_rpc("closeTab", params, timeout=2.0)
+                res = self._bridge.call_rpc("closeTab", params, timeout=4.0)
                 return res if isinstance(res, dict) else {"closed": True}
             except _BROWSER_OPS_ERRORS:
                 pass

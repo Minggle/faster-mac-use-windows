@@ -6370,6 +6370,7 @@ runScenario().then(res => {
     def test_mv3_silent_agent_downloads_suppress_save_dialog_and_bubble(self) -> None:
         manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
         self.assertIn("downloads", manifest.get("permissions", []))
+        self.assertIn("downloads.ui", manifest.get("permissions", []))
 
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
@@ -6554,6 +6555,313 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
                 # Download UI suppressed before downloads and restored when idle
                 self.assertEqual(res["uiOptionsCalls"][0], False)
                 self.assertEqual(res["uiOptionsCalls"][-1], True)
+        finally:
+            if prev_dl_dir is None:
+                os.environ.pop("FMU_DOWNLOAD_DIR", None)
+            else:
+                os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            rt.shutdown()
+
+    def test_mv3_close_tab_and_navigate_bypass_beforeunload_confirmation(self) -> None:
+        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+        harness = f"""
+const state = {{
+  tabs: [
+    {{ id: 801, windowId: 80, groupId: 8, active: false, title: "Dirty Form", url: "https://app.example.com/form", status: "complete", discarded: false }},
+    {{ id: 802, windowId: 80, groupId: 8, active: false, title: "Dirty Form 2", url: "https://app.example.com/form2", status: "complete", discarded: false }},
+    {{ id: 803, windowId: 80, groupId: 8, active: false, title: "Blank", url: "about:blank", status: "complete", discarded: false }},
+    {{ id: 804, windowId: 80, groupId: 8, active: false, title: "Nav Tab", url: "https://app.example.com/edit", status: "complete", discarded: false }}
+  ],
+  groups: [{{ id: 8, windowId: 80, title: "Agent", collapsed: false }}],
+  storage: {{}},
+  cdpCalls: [],
+  removedViaTabsApi: [],
+  listeners: {{ onCreated: [], onUpdated: [], onRemoved: [], onEvent: [] }}
+}};
+globalThis.WebSocket = class {{
+  constructor() {{ this.readyState = 3; }}
+  send() {{}}
+  close() {{}}
+}};
+globalThis.WebSocket.OPEN = 1;
+globalThis.WebSocket.CONNECTING = 0;
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => {{
+      const found = state.tabs.find(t => t.id === id);
+      if (!found) throw new Error("No tab with id: " + id);
+      return found;
+    }},
+    update: async (id, opts) => {{
+      const t = state.tabs.find(x => x.id === id);
+      if (!t) throw new Error("No tab with id: " + id);
+      if (id === 804 && opts && opts.url) {{
+        for (const fn of state.listeners.onEvent) {{
+          fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "beforeunload", message: "Leave site?" }});
+        }}
+      }}
+      Object.assign(t, opts, {{ status: "complete" }});
+      return t;
+    }},
+    remove: async (id) => {{
+      state.removedViaTabsApi.push(id);
+      state.tabs = state.tabs.filter(t => t.id !== id);
+      for (const fn of state.listeners.onRemoved) fn(id);
+    }},
+    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
+    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
+    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
+  }},
+  tabGroups: {{
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups,
+    update: async (gid, opts) => Object.assign(state.groups[0], opts)
+  }},
+  windows: {{ getAll: async () => [{{ id: 80, focused: false }}] }},
+  debugger: {{
+    attach: async () => ({{}}),
+    detach: async () => ({{}}),
+    sendCommand: async (target, method, params) => {{
+      state.cdpCalls.push({{ tabId: target.tabId, method, params: params || {{}} }});
+      if (method === "Page.close") {{
+        state.tabs = state.tabs.filter(t => t.id !== target.tabId);
+        for (const fn of state.listeners.onRemoved) fn(target.tabId);
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
+  }}
+}};
+{bg_js}
+async function run() {{
+  await claimTab(801, "owner1", true, "a1");
+  await claimTab(802, "owner1", true, "a1");
+  await claimTab(803, "owner1", true, "a1");
+  await claimTab(804, "owner1", true, "a1");
+
+  // 1. Idle beforeunload/confirm event must NOT be auto-dismissed
+  for (const fn of state.listeners.onEvent) {{
+    fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "beforeunload", message: "Manual close?" }});
+    fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "confirm", message: "Delete item?" }});
+  }}
+  const idleDialogDismisses = state.cdpCalls.filter(c => c.method === "Page.handleJavaScriptDialog").length;
+
+  // 2. navigate() on dirty tab 804 arms Page.enable and auto-accepts beforeunload dialog
+  const navRes = await handleRpc({{ id: 1, method: "navigate", params: {{ tabId: 804, url: "https://app.example.com/done", skipPreview: true }} }});
+  const navBeforeUnloadAccepted = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.handleJavaScriptDialog" && c.params.accept === true);
+  const hasPageEnable = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.enable");
+  const hasBlobDeferScript = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.addScriptToEvaluateOnNewDocument" && String(c.params.source || "").includes("revokeObjectURL"));
+
+  // 3. closeTab() on dirty web tab 801 uses CDP Page.close (never chrome.tabs.remove)
+  const closeOne = await handleRpc({{ id: 2, method: "closeTab", params: {{ tabId: 801 }} }});
+
+  // 4. closeAgentTabs() closes dirty web tab 802 via Page.close and about:blank tab 803 via chrome.tabs.remove
+  const closeMany = await handleRpc({{ id: 3, method: "closeAgentTabs", params: {{ owner: "owner1", keepTabIds: [804] }} }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    idleDialogDismisses,
+    navRes: navRes.result,
+    navBeforeUnloadAccepted,
+    hasPageEnable,
+    hasBlobDeferScript,
+    closeOne: closeOne.result,
+    closeMany: closeMany.result,
+    pageClosedTabs: state.cdpCalls.filter(c => c.method === "Page.close").map(c => c.tabId),
+    removedViaTabsApi: state.removedViaTabsApi,
+    remainingTabIds: state.tabs.map(t => t.id)
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+        node_proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+        self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+        res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+        res = json.loads(res_line.split("RESULT:", 1)[1])
+
+        self.assertEqual(res["idleDialogDismisses"], 0)
+        self.assertTrue(res["navBeforeUnloadAccepted"])
+        self.assertTrue(res["hasPageEnable"])
+        self.assertTrue(res["hasBlobDeferScript"])
+        self.assertEqual(res["closeOne"], {"closed": True})
+        self.assertEqual(res["closeMany"]["closedCount"], 2)
+        self.assertEqual(sorted(res["pageClosedTabs"]), [801, 802])
+        self.assertEqual(res["removedViaTabsApi"], [803])
+        self.assertEqual(res["remainingTabIds"], [804])
+
+    def test_mv3_hardened_downloads_cold_wake_cdn_popup_and_iframe_blob(self) -> None:
+        rt = FasterMacUseRuntime()
+        bridge = rt.browser.ensure_bridge()
+        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
+            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
+        )
+        prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dl:
+                os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
+                harness = f"""
+const state = {{
+  tabs: [
+    {{ id: 901, windowId: 90, groupId: 9, active: false, title: "Flow", url: "https://flow.google.com/project/1", status: "complete", discarded: false }}
+  ],
+  groups: [{{ id: 9, windowId: 90, title: "poe2-closed-book", collapsed: false }}],
+  storage: {{
+    fmuAgentTabClaims: {{ "901": {{ owner: "o1", opened: true, agent: "antigravity" }} }}
+  }},
+  executeScriptCalls: [],
+  cancelledIds: [],
+  listeners: {{ onCreated: [], onUpdated: [], onRemoved: [], dlCreated: [], dlDet: [], dlChanged: [], onEvent: [] }}
+}};
+globalThis.fetch = async (url) => {{
+  const s = String(url);
+  if (s.includes("storage.googleapis.com/signed-video.mp4")) {{
+    const bytes = new TextEncoder().encode("CDN-VIDEO");
+    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
+  }}
+  if (s.includes("cdn.popup.example/report.csv")) {{
+    const bytes = new TextEncoder().encode("POPUP-CSV");
+    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
+  }}
+  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
+}};
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => state.tabs.find(t => t.id === id),
+    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
+    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
+    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
+  }},
+  tabGroups: {{
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups
+  }},
+  scripting: {{
+    executeScript: async ({{ target, args }}) => {{
+      state.executeScriptCalls.push({{ target, url: args && args[0] }});
+      const u = String((args && args[0]) || "");
+      if (u.startsWith("https://flow.google.com/api/same-origin.csv")) {{
+        return [{{ result: Buffer.from("SAME-ORIGIN-PAGE").toString("base64") }}];
+      }}
+      if (u.startsWith("blob:https://iframe.flow.google.com/")) {{
+        return [
+          {{ result: null }},
+          {{ result: Buffer.from("IFRAME-BLOB").toString("base64") }}
+        ];
+      }}
+      return [{{ result: null }}];
+    }}
+  }},
+  debugger: {{
+    attach: async () => ({{}}),
+    sendCommand: async () => ({{}}),
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
+  }},
+  downloads: {{
+    setUiOptions: async () => ({{}}),
+    cancel: async (id) => {{ state.cancelledIds.push(id); }},
+    erase: async () => ({{}}),
+    search: async () => [],
+    onCreated: {{ addListener: (fn) => state.listeners.dlCreated.push(fn) }},
+    onDeterminingFilename: {{ addListener: (fn) => state.listeners.dlDet.push(fn) }},
+    onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
+  }}
+}};
+{bg_js}
+async function run() {{
+  for (let i = 0; i < 60 && (!ws || ws.readyState !== WebSocket.OPEN); i++) {{
+    await new Promise(r => setTimeout(r, 25));
+  }}
+  const runDet = (item) => new Promise((resolve) => {{
+    let done = false;
+    const suggest = (arg) => {{ if (!done) {{ done = true; resolve(arg); }} }};
+    for (const fn of state.listeners.dlCreated) fn(item);
+    for (const fn of state.listeners.dlDet) fn(item, suggest);
+  }});
+
+  // 1. Cold SW wake-up: agentTabUrls is empty, custom group name "poe2-closed-book" is hydrated from session claims
+  //    AND same-origin HTTP fetch runs in MAIN world of tab 901 (not SW fetch which returns 404 here)
+  const s1 = await runDet({{
+    id: 201,
+    url: "https://flow.google.com/api/same-origin.csv",
+    referrer: "https://flow.google.com/project/1",
+    filename: "same_origin.csv"
+  }});
+
+  // 2. Cross-origin CDN redirect tracked via CDP Network.requestWillBeSent (even with different referrer)
+  for (const fn of state.listeners.onEvent) {{
+    fn({{ tabId: 901 }}, "Network.requestWillBeSent", {{
+      requestId: "net1",
+      type: "Document",
+      request: {{ method: "GET", url: "https://storage.googleapis.com/signed-video.mp4" }}
+    }});
+  }}
+  const s2 = await runDet({{
+    id: 202,
+    url: "https://storage.googleapis.com/signed-video.mp4",
+    referrer: "https://accounts.other-cdn.example/",
+    filename: "signed_video.mp4"
+  }});
+
+  // 3. Popup tab (target="_blank") auto-closed on Content-Disposition: attachment still matches via recentClosedAgentUrls
+  for (const fn of state.listeners.onCreated) {{
+    fn({{ id: 902, openerTabId: 901, pendingUrl: "https://cdn.popup.example/report.csv" }});
+  }}
+  await new Promise(r => setTimeout(r, 30));
+  for (const fn of state.listeners.onRemoved) fn(902);
+  const s3 = await runDet({{
+    id: 203,
+    url: "https://cdn.popup.example/report.csv",
+    referrer: "",
+    filename: "popup_report.csv"
+  }});
+
+  // 4. Cross-origin iframe blob download uses allFrames: true
+  const s4 = await runDet({{
+    id: 204,
+    url: "blob:https://iframe.flow.google.com/uuid-iframe",
+    referrer: "https://flow.google.com/project/1",
+    filename: "iframe_blob.txt"
+  }});
+
+  // 5. Concurrent user download on unrelated domain still passes through untouched
+  const s5 = await runDet({{
+    id: 205,
+    url: "https://unrelated-user-site.org/statement.pdf",
+    referrer: "https://unrelated-user-site.org/account",
+    filename: "statement.pdf"
+  }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    s1, s2, s3, s4, s5,
+    cancelledIds: state.cancelledIds,
+    blobAllFrames: state.executeScriptCalls.some(c => String(c.url || "").startsWith("blob:") && c.target && c.target.allFrames === true)
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+                node_proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+                self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+                res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+                res = json.loads(res_line.split("RESULT:", 1)[1])
+
+                self.assertEqual((Path(tmp_dl) / "same_origin.csv").read_text(encoding="utf-8"), "SAME-ORIGIN-PAGE")
+                self.assertEqual((Path(tmp_dl) / "signed_video.mp4").read_text(encoding="utf-8"), "CDN-VIDEO")
+                self.assertEqual((Path(tmp_dl) / "popup_report.csv").read_text(encoding="utf-8"), "POPUP-CSV")
+                self.assertEqual((Path(tmp_dl) / "iframe_blob.txt").read_text(encoding="utf-8"), "IFRAME-BLOB")
+                self.assertEqual(res["cancelledIds"], [201, 202, 203, 204])
+                self.assertTrue(res["blobAllFrames"])
+                self.assertIsNone(res.get("s5"))
         finally:
             if prev_dl_dir is None:
                 os.environ.pop("FMU_DOWNLOAD_DIR", None)
