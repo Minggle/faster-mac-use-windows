@@ -191,7 +191,7 @@ def execute_via_daemon(
                         close_fds=True,
                     )
                     try:
-                        for _ in range(80):
+                        for _ in range(334):
                             if can_connect_runtime_daemon(socket_path):
                                 break
                             exit_code = proc.poll()

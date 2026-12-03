@@ -3980,7 +3980,7 @@ setInterval(() => {{}}, 1000);
             spawn.return_value.poll.return_value = None
             with self.assertRaisesRegex(TimeoutError, "DAEMON_START_TIMEOUT"):
                 cli.execute_via_daemon({"listTabs": True}, ROOT / "bin/fmu", socket_path)
-            self.assertEqual(sleep.call_count, 80)
+            self.assertEqual(sleep.call_count, 334)
 
     def test_35_cross_origin_iframe_cdp_fill_key_and_sensitive_redaction(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
