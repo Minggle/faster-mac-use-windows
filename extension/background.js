@@ -2960,13 +2960,29 @@ async function evalStepCodeOnTab(tabId, rawCode) {
   return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
 }
 
+function buildUploadCandidateSelectors(selector) {
+  const rawSel = String(selector || "").trim();
+  if (!rawSel) {
+    throw new Error('upload failed: missing <input type="file"> selector; refusing to fall back to an unrelated input[type="file"]');
+  }
+  const candidateSelectors = [];
+  if (rawSel.startsWith("[")) {
+    candidateSelectors.push(`input[type='file']${rawSel}`);
+  }
+  candidateSelectors.push(rawSel);
+  return { rawSel, candidateSelectors };
+}
+
 async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles) {
   const expr = `((sels, items) => {
     let el = null;
     for (const sel of sels) {
       try {
-        el = document.querySelector(sel);
-        if (el) break;
+        const cand = document.querySelector(sel);
+        if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
+          el = cand;
+          break;
+        }
       } catch (_) {}
     }
     if (!el) return { found: false, fileCount: 0 };
@@ -2993,15 +3009,7 @@ async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles) {
 
 async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, inlineSkipped = "") {
   const fileList = Array.isArray(files) ? files.map(String) : [String(files)];
-  const rawSel = selector || "input[type='file']";
-  const candidateSelectors = [];
-  if (rawSel.startsWith("[")) {
-    candidateSelectors.push(`input[type='file']${rawSel}`);
-  }
-  candidateSelectors.push(rawSel);
-  if (rawSel !== "input[type='file']") {
-    candidateSelectors.push("input[type='file']");
-  }
+  const { rawSel, candidateSelectors } = buildUploadCandidateSelectors(selector);
   const hasInline = Array.isArray(inlineFiles) && inlineFiles.length === fileList.length && inlineFiles.length > 0;
 
   if (
@@ -3020,7 +3028,7 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
           return { ok: true, files: fileList, via: "inlineDataTransfer" };
         }
         if (inlineRes && !inlineRes.found) {
-          throw new Error(`No <input type="file"> found matching ${rawSel}`);
+          throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
         }
       }
       throw uploadFileUrlError(inlineSkipped);
@@ -3029,7 +3037,7 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
   const doc = await sendDebuggerCommand(tabId, "DOM.getDocument", { depth: 0 });
   const rootId = doc && doc.root ? doc.root.nodeId : 1;
   let nodeId = 0;
-  let matchedSel = "input[type='file']";
+  let matchedSel = "";
   for (const cand of candidateSelectors) {
     try {
       const q = await sendDebuggerCommand(tabId, "DOM.querySelector", {
@@ -3044,15 +3052,15 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
     } catch (_) {}
   }
   if (!nodeId) {
-    throw new Error(`No <input type="file"> found matching ${rawSel}`);
+    throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
   await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
     nodeId,
     files: fileList
   });
   const dispatchExpr = `(() => {
-    const el = document.querySelector(${JSON.stringify(matchedSel)}) || document.querySelector("input[type='file']");
-    if (el) {
+    const el = document.querySelector(${JSON.stringify(matchedSel)});
+    if (el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
       const count = el.files ? el.files.length : 0;
       if (count > 0 || ${fileList.length === 0 ? "true" : "false"}) {
         el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -3068,6 +3076,9 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
     && checkRes !== true
     && (!checkRes || typeof checkRes !== "object" || Number(checkRes.fileCount || 0) === 0)
   ) {
+    if (checkRes && typeof checkRes === "object" && checkRes.found === false) {
+      throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
+    }
     if (hasInline) {
       const inlineRes = await injectInlineFilesOnTab(tabId, [matchedSel, ...candidateSelectors], inlineFiles);
       if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
@@ -3076,7 +3087,72 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
     }
     throw uploadFileUrlError(inlineSkipped);
   }
-  return { ok: true, files: fileList };
+  return { ok: true, files: fileList, via: "cdpSetFileInputFiles" };
+}
+
+async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
+  const { rawSel, candidateSelectors } = buildUploadCandidateSelectors(selector);
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+    return { ok: false, unsupported: true, reason: "chrome.scripting unavailable" };
+  }
+  let execResults;
+  try {
+    execResults = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "ISOLATED",
+      args: [candidateSelectors, Array.isArray(fileSpecs) ? fileSpecs : []],
+      func: async (sels, specs) => {
+        let el = null;
+        for (const sel of sels) {
+          try {
+            const cand = document.querySelector(sel);
+            if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
+              el = cand;
+              break;
+            }
+          } catch (_) {}
+        }
+        if (!el) return { found: false, fileCount: 0 };
+        const dt = new DataTransfer();
+        let totalBytes = 0;
+        for (const spec of specs) {
+          const resp = await fetch(String(spec.url || ""), { cache: "no-store", mode: "cors" });
+          if (!resp.ok) {
+            return { found: true, fileCount: 0, fetchError: `HTTP ${resp.status} streaming ${spec.name || "upload.bin"}` };
+          }
+          const blob = await resp.blob();
+          totalBytes += blob.size;
+          dt.items.add(new File([blob], String(spec.name || "upload.bin"), {
+            type: String(spec.type || "application/octet-stream"),
+            lastModified: Date.now()
+          }));
+        }
+        el.files = dt.files;
+        const count = el.files ? el.files.length : 0;
+        if (count > 0) {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        return { found: true, fileCount: count, totalBytes };
+      }
+    });
+  } catch (err) {
+    return { ok: false, unsupported: true, error: String((err && err.message) || err) };
+  }
+  const first = Array.isArray(execResults) && execResults[0] ? execResults[0].result : null;
+  if (!first || typeof first !== "object") {
+    return { ok: false, unsupported: true, error: "empty executeScript result" };
+  }
+  if (first.found === false) {
+    throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
+  }
+  if (first.fetchError) {
+    return { ok: false, unsupported: true, error: String(first.fetchError) };
+  }
+  if (Number(first.fileCount || 0) === 0) {
+    throw new Error(`Streaming upload failed to bind <input type="file"> matching ${rawSel}`);
+  }
+  return { ok: true, fileCount: Number(first.fileCount), totalBytes: Number(first.totalBytes || 0), via: "httpStreamBlob" };
 }
 
 async function handleRpc(msg) {
@@ -3088,6 +3164,11 @@ async function handleRpc(msg) {
         try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
       }
       return { id, result: { pong: true, attachedTabs: Array.from(attachedDebuggers), allowFileSchemeAccess } };
+    }
+    if (method === "uploadFilesStream") {
+      const { tabId, selector = "", files = [] } = params;
+      const res = await streamFilesViaHttpOnTab(tabId, selector, files);
+      return { id, result: res };
     }
     if (method === "uploadFileChunk") {
       const { tabId, uploadId, stage, name = "upload.bin", type = "application/octet-stream", dataB64 = "", selector = "" } = params;
@@ -3103,7 +3184,7 @@ async function handleRpc(msg) {
       if (stage === "fileStart") {
         await evalInTab(
           tabId,
-          `(() => { const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; if (!st) return false; st.files.push({ name: ${JSON.stringify(String(name))}, type: ${JSON.stringify(String(type))}, chunks: [] }); return true; })()`,
+          `(() => { const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; if (!st) return false; st.files.push({ name: ${JSON.stringify(String(name))}, type: ${JSON.stringify(String(type))}, blobs: [] }); return true; })()`,
           false
         );
         return { id, result: { ok: true } };
@@ -3117,7 +3198,11 @@ async function handleRpc(msg) {
             const bin = atob(${JSON.stringify(String(dataB64))});
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            st.files[st.files.length - 1].chunks.push(bytes);
+            const cur = st.files[st.files.length - 1];
+            cur.blobs.push(new Blob([bytes]));
+            if (cur.blobs.length >= 16) {
+              cur.blobs = [new Blob(cur.blobs)];
+            }
             return true;
           })()`,
           false
@@ -3135,11 +3220,7 @@ async function handleRpc(msg) {
         return { id, result: { ok: true } };
       }
       if (stage === "commit") {
-        const rawSel = selector || "input[type='file']";
-        const candidateSelectors = [];
-        if (rawSel.startsWith("[")) candidateSelectors.push(`input[type='file']${rawSel}`);
-        candidateSelectors.push(rawSel);
-        if (rawSel !== "input[type='file']") candidateSelectors.push("input[type='file']");
+        const { rawSel, candidateSelectors } = buildUploadCandidateSelectors(selector);
         const commitRes = await evalInTab(
           tabId,
           `((sels, uid) => {
@@ -3148,12 +3229,18 @@ async function handleRpc(msg) {
             if (!st) return { found: false, fileCount: 0 };
             let el = null;
             for (const sel of sels) {
-              try { el = document.querySelector(sel); if (el) break; } catch (_) {}
+              try {
+                const cand = document.querySelector(sel);
+                if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
+                  el = cand;
+                  break;
+                }
+              } catch (_) {}
             }
             if (!el) return { found: false, fileCount: 0 };
             const dt = new DataTransfer();
             for (const f of st.files) {
-              dt.items.add(new File(f.chunks, f.name, { type: f.type, lastModified: Date.now() }));
+              dt.items.add(new File(f.blobs, f.name, { type: f.type, lastModified: Date.now() }));
             }
             el.files = dt.files;
             const count = el.files ? el.files.length : 0;
@@ -3166,7 +3253,7 @@ async function handleRpc(msg) {
           false
         );
         if (!commitRes || !commitRes.found || Number(commitRes.fileCount || 0) === 0) {
-          throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}`);
+          throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
         }
         return { id, result: { ok: true, fileCount: commitRes.fileCount, via: "chunkedDataTransfer" } };
       }
@@ -4217,13 +4304,19 @@ async function handleRpc(msg) {
             const stepObj = steps[(esc.step || 1) - 1] || {};
             const files = stepObj.files || stepObj.value;
             if (files) {
-              const sel = esc.uid ? `[data-fmu-upload-uid="${esc.uid}"]` : "input[type='file']";
               esc.handled = true;
               didMutate = true;
-              try {
-                await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
-              } catch (upErr) {
-                batchRes.errors.push(String((upErr && upErr.message) || upErr));
+              if (!esc.uid) {
+                batchRes.errors.push(
+                  `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
+                );
+              } else {
+                const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
+                try {
+                  await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
+                } catch (upErr) {
+                  batchRes.errors.push(String((upErr && upErr.message) || upErr));
+                }
               }
             }
           }

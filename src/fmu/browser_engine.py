@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import socket
 import struct
 import sys
@@ -588,8 +589,9 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
     return step
 
 
-MAX_CHUNKED_UPLOAD_BYTES = 150 * 1024 * 1024
+MAX_CHUNKED_UPLOAD_BYTES: int | None = None
 UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024
+UPLOAD_STREAM_CHUNK_BYTES = 256 * 1024
 
 
 def _build_inline_files_payload(
@@ -3341,11 +3343,20 @@ IN_PAGE_RUNTIME_JS = r"""
         } else if (op === "click" || op === "upload") {
           let fileEl = (tagOf(el) === "input" && String(el.type || "").toLowerCase() === "file") ? el : null;
           if (!fileEl && (s.files || op === "upload")) {
-            fileEl = el.querySelector && el.querySelector("input[type='file']");
+            const dialogScope = el.closest && el.closest("[role='dialog'], [aria-modal='true'], dialog");
+            const findScopedFileInput = (root) => {
+              if (!root || !root.querySelectorAll) return null;
+              const matches = Array.from(root.querySelectorAll("input[type='file']")).filter((inp) => {
+                const inpDialog = inp.closest && inp.closest("[role='dialog'], [aria-modal='true'], dialog");
+                return inpDialog === dialogScope;
+              });
+              return matches.length === 1 ? matches[0] : null;
+            };
+            fileEl = findScopedFileInput(el);
             if (!fileEl) {
               const lbl = tagOf(el) === "label" ? el : (el.closest && el.closest("label"));
               if (lbl) {
-                fileEl = lbl.querySelector && lbl.querySelector("input[type='file']");
+                fileEl = findScopedFileInput(lbl);
                 if (!fileEl && lbl.htmlFor) {
                   const forEl = document.getElementById(lbl.htmlFor);
                   if (forEl && tagOf(forEl) === "input" && String(forEl.type || "").toLowerCase() === "file") {
@@ -3356,34 +3367,47 @@ IN_PAGE_RUNTIME_JS = r"""
             }
             if (!fileEl) {
               let anc = el.parentElement;
-              for (let d = 0; d < 4 && anc && anc !== document.body; d++, anc = anc.parentElement) {
-                const candidate = anc.querySelector && anc.querySelector("input[type='file']");
+              for (let d = 0; d < 4 && anc && anc !== document.body && anc !== document.documentElement; d++, anc = anc.parentElement) {
+                if (dialogScope && !dialogScope.contains(anc)) break;
+                const ancTag = tagOf(anc);
+                const ancId = String(anc.id || "").toLowerCase();
+                if (ancTag === "main" || ancId === "app" || ancId === "root" || ancId === "__next") break;
+                const candidate = findScopedFileInput(anc);
                 if (candidate) {
-                  fileEl = candidate;
-                  break;
+                  const isBroadPageForm = ancTag === "form" && d > 0 && anc.querySelectorAll("button, input, textarea, select").length > 6;
+                  if (!isBroadPageForm) {
+                    fileEl = candidate;
+                    break;
+                  }
                 }
+                if (ancTag === "form" || anc === dialogScope) break;
+                try {
+                  if (window.getComputedStyle(anc).position === "fixed") break;
+                } catch (_) {}
               }
             }
-            if (!fileEl) {
-              const scope = el.closest && el.closest("[role='dialog'], [aria-modal='true'], form");
-              if (scope) {
-                fileEl = scope.querySelector && scope.querySelector("input[type='file']");
-              }
-            }
-            if (!fileEl) {
-              fileEl = document.querySelector("input[type='file']");
+            if (!fileEl && dialogScope) {
+              fileEl = findScopedFileInput(dialogScope);
             }
           }
           if (fileEl || s.files || op === "upload") {
-            const targetFileEl = fileEl || el;
-            const fUid = getUid(targetFileEl);
-            if (fileEl) {
-              for (const old of document.querySelectorAll("[data-fmu-upload-uid]")) {
-                old.removeAttribute("data-fmu-upload-uid");
-              }
-              fileEl.setAttribute("data-fmu-upload-uid", fUid);
+            if (!fileEl) {
+              const elLabel = (el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("title"))) || (el.textContent || "").trim().slice(0, 60) || targetRef || tagOf(el);
+              errors.push(
+                `step ${stepNum} (upload): no <input type="file"> associated with target "${elLabel}" (<${tagOf(el)}> ${getUid(el)}); ` +
+                `target likely uses a detached JS file input (e.g. document.createElement('input')) or custom chooser. ` +
+                `Refusing to fall back to an unrelated page input[type="file"]. ` +
+                `Intercept the detached input via tab.eval() (e.g. hook HTMLInputElement.prototype.click / document.createElement) or invoke the page upload API directly.`
+              );
+              escalations.push({ step: stepNum, reason: "file_input_missing", uid: getUid(el), handled: true });
+              continue;
             }
-            escalations.push({ step: stepNum, reason: "file_input", uid: fileEl ? fUid : "" });
+            const fUid = getUid(fileEl);
+            for (const old of document.querySelectorAll("[data-fmu-upload-uid]")) {
+              old.removeAttribute("data-fmu-upload-uid");
+            }
+            fileEl.setAttribute("data-fmu-upload-uid", fUid);
+            escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
           if (req.cdpClick) {
@@ -3808,6 +3832,8 @@ class ExtensionWebSocketBridge:
         self.recent_downloads: list[dict[str, Any]] = []
         self._downloads_lock = threading.Lock()
         self._download_transfers: dict[str, dict[str, Any]] = {}
+        self._upload_tokens_lock = threading.Lock()
+        self._upload_tokens: dict[str, dict[str, Any]] = {}
         self._next_transfer_id = 1
         self._sent_runtime_version: str = ""
         self._next_req_id = 1
@@ -3960,6 +3986,96 @@ class ExtensionWebSocketBridge:
         with self._send_lock:
             sock.sendall(bytes(header) + payload)
 
+    @property
+    def allow_file_scheme_access(self) -> bool | None:
+        val = self._hello_info.get("allowFileSchemeAccess")
+        return val if isinstance(val, bool) else None
+
+    def register_upload_stream(self, path: Path, mime: str, ttl_s: float = 300.0) -> tuple[str, str]:
+        now = time.monotonic()
+        token = secrets.token_urlsafe(24)
+        size = path.stat().st_size
+        with self._upload_tokens_lock:
+            expired = [k for k, v in self._upload_tokens.items() if float(v.get("expires", 0.0)) < now]
+            for k in expired:
+                self._upload_tokens.pop(k, None)
+            self._upload_tokens[token] = {
+                "path": path,
+                "mime": mime or "application/octet-stream",
+                "size": size,
+                "expires": now + ttl_s,
+            }
+        return token, f"http://127.0.0.1:{self.port}/fmu-upload/{token}"
+
+    def unregister_upload_stream(self, token: str) -> None:
+        with self._upload_tokens_lock:
+            self._upload_tokens.pop(token, None)
+
+    def _handle_upload_stream_http(self, conn: socket.socket, method: str, path_only: str) -> None:
+        try:
+            token = path_only[len("/fmu-upload/") :]
+            if not token or "/" in token or ".." in token:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            now = time.monotonic()
+            if method == "OPTIONS":
+                with self._upload_tokens_lock:
+                    entry = self._upload_tokens.get(token)
+                    valid = entry is not None and float(entry.get("expires", 0.0)) >= now
+                if not valid:
+                    conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+                conn.sendall(
+                    (
+                        "HTTP/1.1 204 No Content\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                        "Access-Control-Allow-Headers: *\r\n"
+                        "Access-Control-Allow-Private-Network: true\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                )
+                return
+            if method != "GET":
+                conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            with self._upload_tokens_lock:
+                entry = self._upload_tokens.pop(token, None)
+            if entry is None or float(entry.get("expires", 0.0)) < now:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            file_path = Path(entry["path"])
+            if not file_path.is_file():
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            size = file_path.stat().st_size
+            mime = str(entry.get("mime") or "application/octet-stream").replace("\r", "").replace("\n", "")
+            conn.settimeout(60.0)
+            hdr = (
+                "HTTP/1.1 200 OK\r\n"
+                f"Content-Type: {mime}\r\n"
+                f"Content-Length: {size}\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Private-Network: true\r\n"
+                "Cache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            conn.sendall(hdr)
+            with file_path.open("rb") as fp:
+                while True:
+                    chunk = fp.read(UPLOAD_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    conn.sendall(chunk)
+        except _BROWSER_OPS_ERRORS:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def _handle_client(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(10.0)
@@ -3971,6 +4087,14 @@ class ExtensionWebSocketBridge:
                     return
                 req_bytes += chunk
             header_text = req_bytes.decode("utf-8", errors="replace")
+            first_line = header_text.split("\r\n", 1)[0]
+            req_parts = first_line.split(" ", 2)
+            if len(req_parts) >= 2:
+                req_method = req_parts[0].upper()
+                req_path = req_parts[1].split("?", 1)[0]
+                if req_path.startswith("/fmu-upload/"):
+                    self._handle_upload_stream_http(conn, req_method, req_path)
+                    return
             key_match = re.search(r"(?i)^Sec-WebSocket-Key:\s*(.+?)\s*$", header_text, re.M)
             if not key_match:
                 conn.close()
@@ -4048,16 +4172,19 @@ class ExtensionWebSocketBridge:
             pass
         finally:
             self._cleanup_abandoned_download_transfers(conn)
+            was_active_ws = False
             with self._client_lock:
                 if self._client_sock is conn:
+                    was_active_ws = True
                     self._client_sock = None
                     self._sent_runtime_version = ""
                     self._ready_event.clear()
-            with self._pending_lock:
-                for _, (ev, box) in list(self._pending.items()):
-                    if not box:
-                        box.extend([None, "Extension WebSocket disconnected"])
-                    ev.set()
+            if was_active_ws:
+                with self._pending_lock:
+                    for _, (ev, box) in list(self._pending.items()):
+                        if not box:
+                            box.extend([None, "Extension WebSocket disconnected"])
+                        ev.set()
                 self._pending.clear()
             try:
                 conn.close()
@@ -4430,6 +4557,46 @@ class _ExtensionPageAdapter:
                 pass
         return res or {"url": self.url}
 
+    def _upload_files_http_stream(
+        self,
+        selector: str,
+        file_list: list[str],
+    ) -> dict[str, Any] | None:
+        """Stream local files via one-time loopback HTTP directly into Chromium BlobStorage (zero base64)."""
+        paths = [Path(str(f)).expanduser() for f in file_list]
+        missing = next((p for p in paths if not p.is_file()), None)
+        if missing is not None:
+            raise RuntimeError(f"upload failed: file not found: {missing}")
+        tokens: list[str] = []
+        specs: list[dict[str, Any]] = []
+        total_bytes = 0
+        try:
+            for p in paths:
+                size = p.stat().st_size
+                total_bytes += size
+                mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                tok, url = self._bridge.register_upload_stream(p, mime)
+                tokens.append(tok)
+                specs.append({"url": url, "name": p.name, "type": mime, "size": size})
+            stream_timeout = max(30.0, (total_bytes / (20 * 1024 * 1024)) + 30.0)
+            res = self._bridge.call_rpc(
+                "uploadFilesStream",
+                {
+                    "tabId": self.chrome_tab_id,
+                    "selector": selector,
+                    "files": specs,
+                },
+                timeout=stream_timeout,
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                return res
+            if isinstance(res, dict) and res.get("unsupported"):
+                return None
+            raise RuntimeError(f"Streaming upload failed for {selector}: {(res or {}).get('error') or res}")
+        finally:
+            for tok in tokens:
+                self._bridge.unregister_upload_stream(tok)
+
     def _upload_files_chunked(
         self,
         selector: str,
@@ -4442,7 +4609,16 @@ class _ExtensionPageAdapter:
             raise RuntimeError(f"upload failed: file not found: {missing}")
         total_bytes = sum(p.stat().st_size for p in paths)
         max_chunked = MAX_CHUNKED_UPLOAD_BYTES if max_total_bytes is None else max_total_bytes
-        if total_bytes > max_chunked:
+        if max_chunked is None:
+            env_cap = os.environ.get("FMU_MAX_CHUNKED_UPLOAD_BYTES", "").strip()
+            if env_cap:
+                try:
+                    parsed_cap = int(env_cap)
+                    if parsed_cap > 0:
+                        max_chunked = parsed_cap
+                except ValueError:
+                    pass
+        if max_chunked is not None and total_bytes > max_chunked:
             raise RuntimeError(
                 f"upload failed: {total_bytes / 1048576:.1f} MB across {len(paths)} file(s) exceeds the "
                 f"{max_chunked / 1048576:.0f} MB chunked cap; upload in smaller batches or "
@@ -4492,7 +4668,7 @@ class _ExtensionPageAdapter:
                     "stage": "commit",
                     "selector": selector,
                 },
-                timeout=20.0,
+                timeout=max(20.0, (total_bytes / (30 * 1024 * 1024)) + 20.0),
             )
             return res if isinstance(res, dict) else {"ok": True}
         except Exception:
@@ -4508,8 +4684,15 @@ class _ExtensionPageAdapter:
             raise
 
     def set_input_files(self, selector: str, files: str | list[str]) -> dict[str, Any]:
-        file_list = [str(files)] if isinstance(files, (str, Path)) else [str(f) for f in files]
-        inline_files, inline_skipped = _build_inline_files_payload(file_list)
+        file_list = [
+            os.path.abspath(os.path.expanduser(str(f)))
+            for f in ([files] if isinstance(files, (str, Path)) else list(files))
+        ]
+        bridge_file_access = self._bridge.allow_file_scheme_access
+        inline_files: list[dict[str, str]] = []
+        inline_skipped = ""
+        if bridge_file_access is not True:
+            inline_files, inline_skipped = _build_inline_files_payload(file_list)
         rpc_params: dict[str, Any] = {
             "tabId": self.chrome_tab_id,
             "selector": selector,
@@ -4523,12 +4706,25 @@ class _ExtensionPageAdapter:
             res = self._bridge.call_rpc(
                 "setInputFiles",
                 rpc_params,
-                timeout=15.0,
+                timeout=30.0,
             )
             return res if isinstance(res, dict) else {"ok": True}
         except Exception as exc:
-            if not inline_files and "Allow access to file URLs" in str(exc) and "exceeds the" in inline_skipped:
-                return self._upload_files_chunked(selector, file_list)
+            err_msg = str(exc)
+            if "Allow access to file URLs" in err_msg:
+                paths = [Path(f) for f in file_list]
+                missing = next((p for p in paths if not p.is_file()), None)
+                if missing is not None:
+                    if "file not found:" not in err_msg:
+                        raise RuntimeError(
+                            f"{err_msg}, or fix the inline fallback: file not found: {missing}"
+                        ) from exc
+                    raise
+                if not inline_files:
+                    stream_res = self._upload_files_http_stream(selector, file_list)
+                    if stream_res is not None:
+                        return stream_res
+                    return self._upload_files_chunked(selector, file_list)
             raise
 
     def evaluate(self, expression: str, arg: Any = None) -> Any:
@@ -4556,8 +4752,16 @@ class _ExtensionPageAdapter:
                     elif sop in ("wait", "sleep", "delay", "settle"):
                         step_wait_s += max(0.0, float(st_norm.get("ms") or 30) / 1000.0)
                     raw_files = st_norm.get("files") or (st_norm.get("value") if sop == "upload" else None)
-                    if raw_files and "inlineFiles" not in st_norm and not batch_arg.get("skipSnapshot"):
-                        flist = [str(raw_files)] if isinstance(raw_files, (str, Path)) else [str(f) for f in raw_files]
+                    if (
+                        raw_files
+                        and "inlineFiles" not in st_norm
+                        and not batch_arg.get("skipSnapshot")
+                        and self._bridge.allow_file_scheme_access is not True
+                    ):
+                        flist = [
+                            os.path.abspath(os.path.expanduser(str(f)))
+                            for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
+                        ]
                         inline_f, inline_skipped = _build_inline_files_payload(flist)
                         if inline_f:
                             st_norm = {**st_norm, "inlineFiles": inline_f}
@@ -5009,23 +5213,27 @@ class BrowserTabSession:
             return
         if self._runtime_ensured and not force:
             return
-        try:
-            self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
-            self._runtime_ensured = True
-        except Exception as exc:
-            if not _is_navigation_error(exc):
-                raise
-            if not self.is_extension:
-                try:
-                    self._raw_page.wait_for_load_state("domcontentloaded", timeout=10000)
-                except _BROWSER_OPS_ERRORS:
-                    pass
-                self._focus_emulated = False
-                self.enable_background_focus_emulation()
-            else:
-                time.sleep(0.1)
-            self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
-            self._runtime_ensured = True
+        max_attempts = 6
+        for attempt in range(max_attempts):
+            try:
+                self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
+                self._runtime_ensured = True
+                return
+            except Exception as exc:
+                if not _is_navigation_error(exc) or attempt + 1 >= max_attempts:
+                    raise
+                if not self.is_extension:
+                    if hasattr(self._raw_page, "is_closed") and self._raw_page.is_closed():
+                        raise
+                    try:
+                        self._raw_page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except _BROWSER_OPS_ERRORS:
+                        pass
+                    time.sleep(min(0.03 * (attempt + 1), 0.15))
+                    self._focus_emulated = False
+                    self.enable_background_focus_emulation()
+                else:
+                    time.sleep(0.1)
 
 
 class BrowserEngine:
@@ -7279,7 +7487,7 @@ class BrowserEngine:
         acc_escalations: list[Any] = []
         acc_exec_ms = 0.0
         last_cursor: Any = None
-        max_slices = len(orig_steps) + 3
+        max_slices = max(6, len(orig_steps) + 4)
         res: dict[str, Any] = {}
 
         for _ in range(max_slices):
@@ -8656,26 +8864,54 @@ class BrowserEngine:
                     combined_evals.extend(res.get("evalOutputs") or [])
                     files = b_step.get("files") or b_step.get("value")
                     if files:
-                        file_list = [files] if isinstance(files, str) else list(files)
+                        file_list = [
+                            os.path.abspath(os.path.expanduser(str(f)))
+                            for f in ([files] if isinstance(files, (str, Path)) else list(files))
+                        ]
                         file_escs = [
                             e
                             for e in (res.get("escalations") or [])
                             if isinstance(e, dict) and e.get("reason") == "file_input"
                         ]
-                        last_esc = file_escs[-1] if file_escs else {}
-                        esc_uid = last_esc.get("uid") if isinstance(last_esc, dict) else None
-                        already_handled = bool(last_esc.get("handled")) if isinstance(last_esc, dict) else False
-                        if not already_handled:
-                            sel = f'[data-fmu-upload-uid="{esc_uid}"]' if esc_uid else "input[type='file']"
-                            try:
-                                if sess.is_extension:
-                                    sess._raw_page.set_input_files(sel, file_list)
+                        missing_escs = [
+                            e
+                            for e in (res.get("escalations") or [])
+                            if isinstance(e, dict) and e.get("reason") == "file_input_missing"
+                        ]
+                        if missing_escs or res.get("errors"):
+                            pass
+                        elif not file_escs:
+                            target_hint = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
+                            combined_errors.append(
+                                f'step {b_idx + 1} (upload): no <input type="file"> resolved for target '
+                                f'{target_hint!r}; refusing to fall back to an unrelated input[type="file"]'
+                            )
+                        else:
+                            last_esc = file_escs[-1]
+                            esc_uid = str(last_esc.get("uid") or "").strip()
+                            already_handled = bool(last_esc.get("handled"))
+                            if not already_handled:
+                                if not esc_uid:
+                                    target_hint = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
+                                    combined_errors.append(
+                                        f'step {b_idx + 1} (upload): target {target_hint!r} has no associated '
+                                        '<input type="file"> (likely a detached JS file input); refusing to fall back '
+                                        'to an unrelated input[type="file"]'
+                                    )
                                 else:
-                                    if esc_uid and sess._raw_page.locator(sel).count() == 0:
-                                        sel = "input[type='file']"
-                                    sess._raw_page.set_input_files(sel, file_list)
-                            except Exception as upload_exc:
-                                combined_errors.append(str(upload_exc))
+                                    sel = f'[data-fmu-upload-uid="{esc_uid}"]'
+                                    try:
+                                        if sess.is_extension:
+                                            sess._raw_page.set_input_files(sel, file_list)
+                                        else:
+                                            if sess._raw_page.locator(sel).count() == 0:
+                                                raise RuntimeError(
+                                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
+                                                    'refusing to fall back to an unrelated input[type="file"]'
+                                                )
+                                            sess._raw_page.set_input_files(sel, file_list)
+                                    except Exception as upload_exc:
+                                        combined_errors.append(str(upload_exc))
                     escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                     had_pre_on_current_page = True
                 last_idx = b_idx + 1

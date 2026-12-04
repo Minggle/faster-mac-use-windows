@@ -3595,6 +3595,7 @@ globalThis.chrome = {{
             await new Promise(r => setTimeout(r, 380));
           }}
           const isCsp = expr.includes("CSP_HOST_TEST");
+          const isUpload = expr.includes('"upload"');
           if (isCsp) state.evalCount++;
           return {{
             result: {{
@@ -3608,7 +3609,9 @@ globalThis.chrome = {{
                 timings: {{ execMs: 5, settleMs: 0, snapMs: 2, totalInPageMs: 7 }},
                 errors: [],
                 evalOutputs: [],
-                escalations: isCsp ? [{{ step: 1, reason: "eval_csp", code: "return 'CSP_OK_' + (1 + 1);" }}] : [],
+                escalations: isCsp
+                  ? [{{ step: 1, reason: "eval_csp", code: "return 'CSP_OK_' + (1 + 1);" }}]
+                  : (isUpload ? [{{ step: 1, reason: "file_input", uid: "@u1" }}] : []),
                 lines: ['@u1 file "Attach receipt"'],
               }}
             }}
