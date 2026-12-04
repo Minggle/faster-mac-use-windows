@@ -171,9 +171,20 @@ class AppHandle:
     def has_pending(self) -> bool:
         return bool(self._pending_steps)
 
-    def click(self, target: str | int | dict[str, Any], y: int | None = None) -> AppHandle:
+    def click(
+        self,
+        target: str | int | float | dict[str, Any] | None = None,
+        y: int | float | None = None,
+        *,
+        rx: float | None = None,
+        ry: float | None = None,
+    ) -> AppHandle:
         self._fresh = False
-        if y is not None and isinstance(target, (int, float)):
+        if rx is not None and ry is not None:
+            self._pending_steps.append({"op": "click", "rx": float(rx), "ry": float(ry)})
+        elif isinstance(target, dict) and "rx" in target and "ry" in target:
+            self._pending_steps.append({"op": "click", "rx": float(target["rx"]), "ry": float(target["ry"])})
+        elif y is not None and isinstance(target, (int, float)):
             self._pending_steps.append({"op": "click", "x": int(target), "y": int(y)})
         elif isinstance(target, dict) and "x" in target and "y" in target:
             self._pending_steps.append({"op": "click", "x": int(target["x"]), "y": int(target["y"])})
@@ -187,9 +198,74 @@ class AppHandle:
 
     tap = click
 
-    def moveCursor(self, target: str | int | dict[str, Any], y: int | None = None) -> AppHandle:
+    def clickRel(self, rx: float, ry: float) -> AppHandle:
+        return self.click(rx=rx, ry=ry)
+
+    click_rel = clickRel
+
+    def longPress(
+        self,
+        target: str | int | float | dict[str, Any] | None = None,
+        y: int | float | None = None,
+        ms: int = 650,
+        *,
+        rx: float | None = None,
+        ry: float | None = None,
+        duration_ms: int | None = None,
+    ) -> AppHandle:
         self._fresh = False
-        if y is not None and isinstance(target, (int, float)):
+        dur = int(duration_ms if duration_ms is not None else ms)
+        step: dict[str, Any] = {"op": "longPress", "durationMs": dur}
+        if rx is not None and ry is not None:
+            step["rx"] = float(rx)
+            step["ry"] = float(ry)
+        elif isinstance(target, dict):
+            if "rx" in target and "ry" in target:
+                step["rx"] = float(target["rx"])
+                step["ry"] = float(target["ry"])
+            elif "x" in target and "y" in target:
+                step["x"] = int(target["x"])
+                step["y"] = int(target["y"])
+            elif target.get("uid"):
+                step["uid"] = str(target["uid"])
+            elif target.get("name") or target.get("target"):
+                step["name"] = str(target.get("name") or target.get("target"))
+            if target.get("ms") is not None or target.get("durationMs") is not None:
+                step["durationMs"] = int(target.get("durationMs") or target.get("ms"))
+        elif y is not None and isinstance(target, (int, float)):
+            step["x"] = int(target)
+            step["y"] = int(y)
+        elif isinstance(target, int):
+            step["index"] = target
+        elif target is not None and str(target).startswith(("@a", "@u", "@e", "@o")):
+            step["uid"] = str(target)
+        elif target is not None:
+            step["name"] = str(target)
+        self._pending_steps.append(step)
+        return self
+
+    long_press = longPress
+    hold = longPress
+
+    def longPressRel(self, rx: float, ry: float, ms: int = 650) -> AppHandle:
+        return self.longPress(rx=rx, ry=ry, ms=ms)
+
+    long_press_rel = longPressRel
+
+    def moveCursor(
+        self,
+        target: str | int | float | dict[str, Any] | None = None,
+        y: int | float | None = None,
+        *,
+        rx: float | None = None,
+        ry: float | None = None,
+    ) -> AppHandle:
+        self._fresh = False
+        if rx is not None and ry is not None:
+            self._pending_steps.append({"op": "move", "rx": float(rx), "ry": float(ry)})
+        elif isinstance(target, dict) and "rx" in target and "ry" in target:
+            self._pending_steps.append({"op": "move", "rx": float(target["rx"]), "ry": float(target["ry"])})
+        elif y is not None and isinstance(target, (int, float)):
             self._pending_steps.append({"op": "move", "x": int(target), "y": int(y)})
         elif isinstance(target, dict) and "x" in target and "y" in target:
             self._pending_steps.append({"op": "move", "x": int(target["x"]), "y": int(target["y"])})
@@ -204,42 +280,110 @@ class AppHandle:
 
     def scroll(
         self,
-        dy: int | dict[str, Any] = -320,
+        dy: int | str | dict[str, Any] = -320,
         dx: int = 0,
         x: int | None = None,
         y: int | None = None,
+        *,
+        count: int | None = None,
+        amount: int | None = None,
+        rx: float | None = None,
+        ry: float | None = None,
     ) -> AppHandle:
         self._fresh = False
         if isinstance(dy, dict):
-            step: dict[str, Any] = {
-                "op": "scroll",
-                "dy": int(dy.get("dy", -320)),
-                "dx": int(dy.get("dx", 0)),
-            }
+            step: dict[str, Any] = {"op": "scroll"}
+            if dy.get("direction"):
+                step["direction"] = str(dy["direction"])
+            if dy.get("dy") is not None:
+                step["dy"] = int(dy["dy"])
+            elif not dy.get("direction"):
+                step["dy"] = -320
+            if dy.get("dx") is not None:
+                step["dx"] = int(dy["dx"])
+            elif not dy.get("direction"):
+                step["dx"] = 0
             if dy.get("x") is not None:
                 step["x"] = int(dy["x"])
             if dy.get("y") is not None:
                 step["y"] = int(dy["y"])
+            if dy.get("rx") is not None and dy.get("ry") is not None:
+                step["rx"] = float(dy["rx"])
+                step["ry"] = float(dy["ry"])
+            if dy.get("count") is not None:
+                step["count"] = int(dy["count"])
+        elif isinstance(dy, str):
+            step = {"op": "scroll", "direction": dy}
+            if amount is not None:
+                step["dy"] = int(amount)
+            if x is not None:
+                step["x"] = int(x)
+            if y is not None:
+                step["y"] = int(y)
+            if rx is not None and ry is not None:
+                step["rx"] = float(rx)
+                step["ry"] = float(ry)
+            if count is not None:
+                step["count"] = int(count)
         else:
             step = {"op": "scroll", "dy": int(dy), "dx": int(dx)}
             if x is not None:
                 step["x"] = int(x)
             if y is not None:
                 step["y"] = int(y)
+            if rx is not None and ry is not None:
+                step["rx"] = float(rx)
+                step["ry"] = float(ry)
+            if count is not None:
+                step["count"] = int(count)
         self._pending_steps.append(step)
         return self
 
     def swipe(
         self,
-        from_x: int,
-        from_y: int,
-        to_x: int,
-        to_y: int,
+        from_x: int | float | str | dict[str, Any],
+        from_y: int | float | None = None,
+        to_x: int | float | None = None,
+        to_y: int | float | None = None,
+        *,
+        distance: float | None = None,
+        count: int | None = None,
+        duration_ms: int | None = None,
+        rx: float | None = None,
+        ry: float | None = None,
+        to_rx: float | None = None,
+        to_ry: float | None = None,
     ) -> AppHandle:
         self._fresh = False
-        self._pending_steps.append(
-            {"op": "drag", "x": int(from_x), "y": int(from_y), "toX": int(to_x), "toY": int(to_y)}
-        )
+        if isinstance(from_x, str):
+            step: dict[str, Any] = {"op": "drag", "direction": from_x}
+            if distance is not None:
+                step["distance"] = float(distance)
+            if count is not None:
+                step["count"] = int(count)
+            if duration_ms is not None:
+                step["durationMs"] = int(duration_ms)
+        elif isinstance(from_x, dict):
+            step = {"op": "drag", **from_x}
+        elif rx is not None and ry is not None and to_rx is not None and to_ry is not None:
+            step = {"op": "drag", "rx": float(rx), "ry": float(ry), "toRx": float(to_rx), "toRy": float(to_ry)}
+            if duration_ms is not None:
+                step["durationMs"] = int(duration_ms)
+            if count is not None:
+                step["count"] = int(count)
+        else:
+            step = {
+                "op": "drag",
+                "x": int(from_x),
+                "y": int(from_y or 0),
+                "toX": int(to_x if to_x is not None else from_x),
+                "toY": int(to_y if to_y is not None else (from_y or 0)),
+            }
+            if duration_ms is not None:
+                step["durationMs"] = int(duration_ms)
+            if count is not None:
+                step["count"] = int(count)
+        self._pending_steps.append(step)
         return self
 
     drag = swipe
@@ -293,7 +437,11 @@ class AppHandle:
                 "diff": True,
             }
         )
-        ocr_lines = [line for line in out.splitlines() if line.startswith(("[ocr:", "@ocr"))]
+        ocr_lines = [
+            line
+            for line in out.splitlines()
+            if line.startswith(("[ocr:", "@ocr", "# continuity_status=", "! errors:"))
+        ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
     def screenshot(self, path: str | dict[str, Any] | None = None) -> AppHandle:
@@ -868,7 +1016,11 @@ class TabHandle:
         self._fresh = False
         self._force_ocr = True
         out = self.flush(diff=True)
-        ocr_lines = [line for line in out.splitlines() if line.startswith(("[ocr:", "@ocr"))]
+        ocr_lines = [
+            line
+            for line in out.splitlines()
+            if line.startswith(("[ocr:", "@ocr", "# continuity_status=", "! errors:"))
+        ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
     def screenshot(
@@ -2441,6 +2593,13 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "navigate",
         "click",
         "tap",
+        "clickRel",
+        "click_rel",
+        "longPress",
+        "long_press",
+        "hold",
+        "longPressRel",
+        "long_press_rel",
         "moveCursor",
         "move",
         "hover",

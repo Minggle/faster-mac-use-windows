@@ -547,7 +547,21 @@ class MacNativeEngine:
                 pass
             chunks: list[bytes] = []
             s.settimeout(0.05)
-            deadline = time.perf_counter() + 15.0
+            extra_s = 0.0
+            for st in req.get("steps") or []:
+                if not isinstance(st, dict):
+                    continue
+                sop = str(st.get("op") or st.get("action") or "").lower()
+                rep = max(1, min(8, int(st.get("count") or 1)))
+                if sop in ("wait", "sleep", "delay"):
+                    extra_s += max(0.0, float(st.get("ms") or 0) / 1000.0)
+                elif sop in ("longpress", "long_press", "hold"):
+                    extra_s += max(0.65, float(st.get("durationMs") or st.get("duration_ms") or st.get("ms") or 650) / 1000.0) + 0.5
+                elif sop in ("drag", "swipe", "scroll"):
+                    extra_s += rep * 0.6
+                else:
+                    extra_s += 0.35
+            deadline = time.perf_counter() + min(90.0, max(15.0, 15.0 + extra_s))
             while True:
                 if not is_control and is_user_stopped():
                     return USER_STOPPED_ERROR

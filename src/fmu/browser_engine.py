@@ -489,6 +489,9 @@ MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
 _SHORTHAND_STEP_VERBS: tuple[tuple[str, str], ...] = (
     ("click", "target"),
     ("tap", "target"),
+    ("longPress", "target"),
+    ("long_press", "target"),
+    ("hold", "target"),
     ("fill", "value"),
     ("set", "value"),
     ("type", "text"),
@@ -512,6 +515,7 @@ _SHORTHAND_STEP_VERBS: tuple[tuple[str, str], ...] = (
     ("ocr", ""),
     ("scroll", "dy"),
     ("drag", ""),
+    ("swipe", "direction"),
     ("errors", ""),
     ("clearErrors", ""),
     ("goto", "url"),
@@ -559,8 +563,8 @@ def _normalize_step_aliases(step: dict[str, Any]) -> dict[str, Any]:
                 out = dict(out)
                 out["code"] = str(out.pop(alias))
                 break
-    elif sop in ("click", "move", "hover", "cursor", "point", "select", "upload"):
-        if not any(out.get(k) is not None for k in ("uid", "ref", "target", "selector", "css", "locator", "label", "id", "name", "x", "y")):
+    elif sop in ("click", "longpress", "long_press", "hold", "move", "hover", "cursor", "point", "select", "upload"):
+        if not any(out.get(k) is not None for k in ("uid", "ref", "target", "selector", "css", "locator", "label", "id", "name", "x", "y", "rx", "ry")):
             if out.get("text") is not None:
                 out = dict(out)
                 out["target"] = str(out.pop("text"))

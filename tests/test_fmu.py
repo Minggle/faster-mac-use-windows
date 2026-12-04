@@ -7532,6 +7532,91 @@ print("OK")
         self.assertIn(".ocrValue()", _rewrite_value_evals("const text = app.ocr()"))
         self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.click(10, 20).ocr()"))
         self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().wait(100)"))
+        self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().longPress('@o2')"))
+
+    def test_continuity_primitives_relative_coords_swipe_longpress_and_disconnect(self) -> None:
+        from fmu.browser_engine import normalize_step_dict
+        from fmu.cua_runtime import AppHandle
+
+        class _FakeMac:
+            def execute(self, req: dict[str, object]) -> str:
+                return (
+                    '# app="iPhone Mirroring" pid=1 win="iPhone Mirroring" els=0 crc=00000000 obs=1 ms=10.0 frame=-1590,217,418,920\n'
+                    '# continuity_status=disconnected reason="Lock your iPhone to connect."\n'
+                    "[ocr: 2 text blocks win=(-1590,217,418,920)]\n"
+                    '@ocr text "iPhone in Use" (-1450,500) [@o1]\n'
+                    '@ocr text "Lock your iPhone to connect." (-1450,540) [@o2]'
+                )
+
+        class _FakeRuntime:
+            mac = _FakeMac()
+
+        app = AppHandle(_FakeRuntime(), "iPhone Mirroring", defer_init=True)
+        app.clickRel(0.8, 0.9).longPress("@o2", ms=700).longPressRel(0.5, 0.5, ms=800)
+        app.swipe("left", distance=0.7, count=2, duration_ms=260).scroll("down", count=3, amount=720)
+        self.assertEqual(
+            app._pending_steps,
+            [
+                {"op": "click", "rx": 0.8, "ry": 0.9},
+                {"op": "longPress", "durationMs": 700, "uid": "@o2"},
+                {"op": "longPress", "durationMs": 800, "rx": 0.5, "ry": 0.5},
+                {"op": "drag", "direction": "left", "distance": 0.7, "count": 2, "durationMs": 260},
+                {"op": "scroll", "direction": "down", "dy": 720, "count": 3},
+            ],
+        )
+
+        self.assertEqual(normalize_step_dict({"longPress": "@o5", "ms": 750}), {"op": "longPress", "target": "@o5", "ms": 750})
+        self.assertEqual(normalize_step_dict({"swipe": "up", "count": 2}), {"op": "swipe", "direction": "up", "count": 2})
+
+        ocr_val = app.ocrValue()
+        self.assertIn('# continuity_status=disconnected reason="Lock your iPhone to connect."', ocr_val)
+        self.assertIn("win=(-1590,217,418,920)", ocr_val)
+
+        # Verify Swift helpers for disconnect reasons, relative point math, swipe geometry, and OCR diff summary
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        node_struct_start = swift_src.index("struct NodeRecord")
+        node_struct_end = swift_src.index("\n}\n", node_struct_start) + 3
+        helpers_start = swift_src.index("struct ContinuityKeyEventSpec: Equatable")
+        helpers_end = swift_src.index("final class ContinuityHIDSession", helpers_start)
+        harness = f"""
+import Cocoa
+import ApplicationServices
+import CoreGraphics
+
+{swift_src[node_struct_start:node_struct_end]}
+
+{swift_src[helpers_start:helpers_end]}
+
+precondition(continuityOverlayStatusReason(from: ["iPhone Mirroring ended due to iPhone use.", "Lock your iPhone to connect."]) != nil)
+precondition(continuityOverlayStatusReason(from: ["Lock your iPhone to connect."]) == "Lock your iPhone to connect.")
+precondition(continuityOverlayStatusReason(from: ["7:45", "Settings", "Shortcuts"]) == nil)
+precondition(ocrShowsContinuityStatusOverlay(["Lock your iPhone to connect."]))
+
+let negFrame = CGRect(x: -1600, y: 200, width: 400, height: 900)
+let relPt = resolveRelativePoint(frame: negFrame, rx: 0.8, ry: 0.9)
+precondition(relPt.x == -1280 && relPt.y == 1010, "Relative point must work on negative multi-monitor origins")
+let clampedPt = resolveRelativePoint(frame: negFrame, rx: 1.5, ry: -0.2)
+precondition(clampedPt.x == -1200 && clampedPt.y == 200)
+
+let upSwipe = computeSwipeEndpoints(frame: negFrame, direction: "up", distance: 0.5)!
+precondition(upSwipe.fromX == -1400 && upSwipe.toX == -1400 && upSwipe.fromY > upSwipe.toY)
+let leftSwipe = computeSwipeEndpoints(frame: negFrame, direction: "left", distance: 0.6)!
+precondition(leftSwipe.fromY == 650 && leftSwipe.toY == 650 && leftSwipe.fromX > leftSwipe.toX)
+precondition(computeSwipeEndpoints(frame: negFrame, direction: "diagonal") == nil)
+
+let sameDiff = formatOCRDiffSummary(oldTexts: ["A", "B"], newTexts: ["A", "B"])
+precondition(sameDiff.unchanged && sameDiff.added == 0 && sameDiff.removed == 0)
+let deltaDiff = formatOCRDiffSummary(oldTexts: ["A", "B"], newTexts: ["A", "C", "D"])
+precondition(!deltaDiff.unchanged && deltaDiff.added == 2 && deltaDiff.removed == 1)
+print("OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "test_continuity_new.swift"
+            bin_path = Path(tmp) / "test_continuity_new"
+            src_path.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(res.stdout.strip(), "OK")
 
     def test_continuity_nav_menu_baseline_and_multilingual_ocr(self) -> None:
         swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")

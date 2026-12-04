@@ -106,17 +106,25 @@ struct StepSpec: Codable {
     let path: [String]?
     let files: [String]?
     let ms: Int?
+    let durationMs: Int?
     let x: Int?
     let y: Int?
+    let rx: Double?
+    let ry: Double?
     let dx: Int?
     let dy: Int?
     let toX: Int?
     let toY: Int?
+    let toRx: Double?
+    let toRy: Double?
+    let direction: String?
+    let distance: Double?
+    let count: Int?
     let optional: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case op, action, uid, ref, target, selector, index, role, name, label, text, key, value, path, menu, files, ms, x, y, dx, dy, toX, toY, optional
-        case click, tap, fill, set, type, move, hover, press, wait, sleep, settle, ocr, screenshot, scroll, drag
+        case op, action, uid, ref, target, selector, index, role, name, label, text, key, value, path, menu, files, ms, durationMs, duration_ms, x, y, rx, ry, dx, dy, toX, toY, toRx, toRy, direction, distance, count, optional
+        case click, tap, longPress, long_press, hold, fill, set, type, move, hover, press, wait, sleep, settle, ocr, screenshot, scroll, drag, swipe
     }
 
     init(from decoder: Decoder) throws {
@@ -142,6 +150,14 @@ struct StepSpec: Codable {
             }
             return nil
         }
+        func decodeDouble(_ k: CodingKeys) -> Double? {
+            if let d = try? c.decodeIfPresent(Double.self, forKey: k) { return d }
+            if let i = try? c.decodeIfPresent(Int.self, forKey: k) { return Double(i) }
+            if let s = try? c.decodeIfPresent(String.self, forKey: k) {
+                return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return nil
+        }
         var parsedOp = decodeStr(.op)
         let parsedAction = decodeStr(.action)
         var parsedTarget = decodeStr(.target)
@@ -149,20 +165,23 @@ struct StepSpec: Codable {
         var parsedKey = decodeStr(.key)
         var parsedValue = decodeStr(.value)
         var parsedMs = decodeInt(.ms)
+        let parsedDurationMs = decodeInt(.durationMs) ?? decodeInt(.duration_ms)
         var parsedDy = decodeInt(.dy)
+        var parsedDirection = decodeStr(.direction)
 
         if (parsedOp ?? parsedAction ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let shorthandOrder: [(CodingKeys, String)] = [
-                (.click, "click"), (.tap, "click"), (.fill, "set"), (.set, "set"),
+                (.click, "click"), (.tap, "click"), (.longPress, "longPress"), (.long_press, "longPress"), (.hold, "longPress"),
+                (.fill, "set"), (.set, "set"),
                 (.type, "type"), (.move, "move"), (.hover, "move"), (.press, "press"),
                 (.key, "key"), (.menu, "menu"), (.wait, "wait"), (.sleep, "wait"),
                 (.settle, "settle"), (.ocr, "ocr"), (.screenshot, "screenshot"),
-                (.scroll, "scroll"), (.drag, "drag")
+                (.scroll, "scroll"), (.drag, "drag"), (.swipe, "drag")
             ]
             for (k, opName) in shorthandOrder where c.contains(k) {
                 parsedOp = opName
                 switch opName {
-                case "click", "move":
+                case "click", "move", "longPress":
                     if parsedTarget == nil { parsedTarget = decodeNonBoolStr(k) }
                 case "set":
                     if parsedValue == nil { parsedValue = decodeNonBoolStr(k) }
@@ -175,7 +194,15 @@ struct StepSpec: Codable {
                 case "screenshot":
                     if parsedValue == nil { parsedValue = decodeNonBoolStr(k) }
                 case "scroll":
-                    if parsedDy == nil { parsedDy = decodeInt(k) }
+                    if parsedDy == nil {
+                        if let i = decodeInt(k) {
+                            parsedDy = i
+                        } else if parsedDirection == nil {
+                            parsedDirection = decodeNonBoolStr(k)
+                        }
+                    }
+                case "drag":
+                    if parsedDirection == nil { parsedDirection = decodeNonBoolStr(k) }
                 default:
                     break
                 }
@@ -212,12 +239,20 @@ struct StepSpec: Codable {
             self.files = nil
         }
         self.ms = parsedMs
+        self.durationMs = parsedDurationMs
         self.x = decodeInt(.x)
         self.y = decodeInt(.y)
+        self.rx = decodeDouble(.rx)
+        self.ry = decodeDouble(.ry)
         self.dx = decodeInt(.dx)
         self.dy = parsedDy
         self.toX = decodeInt(.toX)
         self.toY = decodeInt(.toY)
+        self.toRx = decodeDouble(.toRx)
+        self.toRy = decodeDouble(.toRy)
+        self.direction = parsedDirection
+        self.distance = decodeDouble(.distance)
+        self.count = decodeInt(.count)
         self.optional = try? c.decodeIfPresent(Bool.self, forKey: .optional)
     }
 
@@ -239,12 +274,20 @@ struct StepSpec: Codable {
         try c.encodeIfPresent(path, forKey: .path)
         try c.encodeIfPresent(files, forKey: .files)
         try c.encodeIfPresent(ms, forKey: .ms)
+        try c.encodeIfPresent(durationMs, forKey: .durationMs)
         try c.encodeIfPresent(x, forKey: .x)
         try c.encodeIfPresent(y, forKey: .y)
+        try c.encodeIfPresent(rx, forKey: .rx)
+        try c.encodeIfPresent(ry, forKey: .ry)
         try c.encodeIfPresent(dx, forKey: .dx)
         try c.encodeIfPresent(dy, forKey: .dy)
         try c.encodeIfPresent(toX, forKey: .toX)
         try c.encodeIfPresent(toY, forKey: .toY)
+        try c.encodeIfPresent(toRx, forKey: .toRx)
+        try c.encodeIfPresent(toRy, forKey: .toRy)
+        try c.encodeIfPresent(direction, forKey: .direction)
+        try c.encodeIfPresent(distance, forKey: .distance)
+        try c.encodeIfPresent(count, forKey: .count)
         try c.encodeIfPresent(optional, forKey: .optional)
     }
 
@@ -277,6 +320,8 @@ struct StepSpec: Codable {
             return "type"
         case "tap":
             return "click"
+        case "longpress", "long_press", "hold":
+            return "longPress"
         case "fill", "input":
             return "set"
         case "hover", "cursor", "point":
@@ -292,6 +337,10 @@ struct StepSpec: Codable {
         default:
             return raw
         }
+    }
+
+    var effectiveDurationMs: Int? {
+        return durationMs ?? ms
     }
 
     var effectiveUid: String? {
@@ -488,6 +537,8 @@ final class EngineState {
     var latestWindowElements: [String: [AXUIElement]] = [:]
     var latestOCRRecords: [String: [NodeRecord]] = [:]
     var lastReportedWinOrigin: [String: (x: Int, y: Int)] = [:]
+    var lastReportedWinFrame: [String: CGRect] = [:]
+    var lastOCRSummaryTexts: [String: [String]] = [:]
     var windowSyncedSeq: [String: UInt64] = [:]
     var cachedAppWindows: [String: (AXUIElement, String)] = [:]
     var appCache: [String: TargetApp] = [:]
@@ -537,6 +588,7 @@ final class EngineState {
             let prefix = "\(ag)|"
             windowBaselines = windowBaselines.filter { !$0.key.hasPrefix(prefix) }
             windowCrc = windowCrc.filter { !$0.key.hasPrefix(prefix) }
+            lastOCRSummaryTexts = lastOCRSummaryTexts.filter { !$0.key.hasPrefix(prefix) }
             documentedApps = Set(documentedApps.filter { !$0.hasPrefix(prefix) })
             agentCursors.removeValue(forKey: ag)
             return
@@ -551,6 +603,11 @@ final class EngineState {
         windowCrc.removeAll()
         latestWindowNodes.removeAll()
         latestWindowElements.removeAll()
+        latestOCRRecords.removeAll()
+        lastReportedWinOrigin.removeAll()
+        lastReportedWinFrame.removeAll()
+        lastOCRSummaryTexts.removeAll()
+        prunedWebAreaWindows.removeAll()
         windowSyncedSeq.removeAll()
         cachedAppWindows.removeAll()
         appCache.removeAll()
@@ -1777,11 +1834,17 @@ private let continuityOverlayStatusSubstrings: [String] = [
     "iphone in use",
     "iphone is in use",
     "iphone is currently being used",
+    "ended due to iphone use",
+    "iphone mirroring ended",
+    "iphone mirroring paused",
+    "lock your iphone to connect",
     "unable to connect",
     "connection interrupted",
     "waiting for iphone",
     "unlock your iphone",
     "unlock iphone",
+    "connect to iphone",
+    "authentication required",
 ]
 
 private let continuityOverlayActionLabels: Set<String> = [
@@ -1802,20 +1865,84 @@ func isContinuityStatusOverlayNode(_ node: NodeRecord) -> Bool {
     return continuityOverlayStatusSubstrings.contains(where: { text.contains($0) })
 }
 
+func continuityOverlayStatusReason(from texts: [String]) -> String? {
+    let rawClean = texts
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    guard !rawClean.isEmpty else { return nil }
+    for line in rawClean {
+        let low = line.lowercased()
+        if continuityOverlayStatusSubstrings.contains(where: { low.contains($0) }) {
+            return line
+        }
+    }
+    let hasActiveUI = rawClean.contains { line in
+        let low = line.lowercased()
+        return low != "iphone mirroring" && !continuityOverlayActionLabels.contains(low)
+    }
+    if !hasActiveUI {
+        return rawClean.joined(separator: " / ")
+    }
+    return nil
+}
+
 func ocrShowsContinuityStatusOverlay(_ ocrTexts: [String]) -> Bool {
     let cleaned = ocrTexts
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         .filter { !$0.isEmpty }
     guard !cleaned.isEmpty else { return true }
-    if cleaned.contains(where: { txt in
-        continuityOverlayStatusSubstrings.contains(where: { txt.contains($0) })
-    }) {
-        return true
+    return continuityOverlayStatusReason(from: ocrTexts) != nil
+}
+
+func resolveRelativePoint(frame: CGRect, rx: Double, ry: Double) -> (x: Int, y: Int) {
+    let cx = min(max(rx, 0.0), 1.0)
+    let cy = min(max(ry, 0.0), 1.0)
+    let px = Int((Double(frame.origin.x) + cx * Double(frame.width)).rounded())
+    let py = Int((Double(frame.origin.y) + cy * Double(frame.height)).rounded())
+    return (px, py)
+}
+
+func computeSwipeEndpoints(frame: CGRect, direction: String, distance: Double? = nil) -> (fromX: Int, fromY: Int, toX: Int, toY: Int)? {
+    let dir = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let cx = Double(frame.origin.x) + Double(frame.width) * 0.5
+    let cy = Double(frame.origin.y) + Double(frame.height) * 0.5
+    switch dir {
+    case "up":
+        let span = min(max(distance ?? 0.56, 0.15), 0.85) * Double(frame.height)
+        return (Int(cx.rounded()), Int((cy + span * 0.5).rounded()), Int(cx.rounded()), Int((cy - span * 0.5).rounded()))
+    case "down":
+        let span = min(max(distance ?? 0.56, 0.15), 0.85) * Double(frame.height)
+        return (Int(cx.rounded()), Int((cy - span * 0.5).rounded()), Int(cx.rounded()), Int((cy + span * 0.5).rounded()))
+    case "left":
+        let span = min(max(distance ?? 0.66, 0.15), 0.85) * Double(frame.width)
+        return (Int((cx + span * 0.5).rounded()), Int(cy.rounded()), Int((cx - span * 0.5).rounded()), Int(cy.rounded()))
+    case "right":
+        let span = min(max(distance ?? 0.66, 0.15), 0.85) * Double(frame.width)
+        return (Int((cx - span * 0.5).rounded()), Int(cy.rounded()), Int((cx + span * 0.5).rounded()), Int(cy.rounded()))
+    default:
+        return nil
     }
-    let hasActiveUI = cleaned.contains { txt in
-        txt != "iphone mirroring" && !continuityOverlayActionLabels.contains(txt)
+}
+
+func formatOCRDiffSummary(oldTexts: [String], newTexts: [String]) -> (unchanged: Bool, added: Int, removed: Int) {
+    if oldTexts == newTexts {
+        return (true, 0, 0)
     }
-    return !hasActiveUI
+    var oldCounts: [String: Int] = [:]
+    for t in oldTexts { oldCounts[t, default: 0] += 1 }
+    var newCounts: [String: Int] = [:]
+    for t in newTexts { newCounts[t, default: 0] += 1 }
+    var added = 0
+    var removed = 0
+    for (k, nv) in newCounts {
+        let ov = oldCounts[k, default: 0]
+        if nv > ov { added += nv - ov }
+    }
+    for (k, ov) in oldCounts {
+        let nv = newCounts[k, default: 0]
+        if ov > nv { removed += ov - nv }
+    }
+    return (false, added, removed)
 }
 
 func filterStaleContinuityOverlayNodes(
@@ -1899,6 +2026,10 @@ final class ContinuityHIDSession {
         self.src?.localEventsSuppressionInterval = 0.0
     }
 
+    var currentSettledOrigin: (x: Int, y: Int) {
+        return settledOrigin
+    }
+
     func translate(_ x: Int, _ y: Int) -> CGPoint {
         let tx = settledOrigin.x + (x - reportedOrigin.x)
         let ty = settledOrigin.y + (y - reportedOrigin.y)
@@ -1933,6 +2064,9 @@ final class ContinuityHIDSession {
         let initialQInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
         let initiallyFrontmost = continuityWindowIsFrontmost(pid: app.pid)
         if activated && initialQInfo.onscreen && initiallyFrontmost {
+            if let b = initialQInfo.bounds, b.width > 40 {
+                settledOrigin = (x: Int(b.origin.x), y: Int(b.origin.y))
+            }
             return
         }
         if !activated {
@@ -1945,6 +2079,10 @@ final class ContinuityHIDSession {
             }
         }
         let startedOffscreen = !initialQInfo.onscreen
+        if initiallyFrontmost && initialQInfo.onscreen, let b = initialQInfo.bounds, b.width > 40 {
+            settledOrigin = (x: Int(b.origin.x), y: Int(b.origin.y))
+            return
+        }
         // On macOS 14+, NSWorkspace.openApplication(activates: true) reliably activates background
         // apps even when the window is already onscreen, preventing WindowServer from swallowing
         // the first Continuity HID click just to focus the window.
@@ -1999,7 +2137,7 @@ final class ContinuityHIDSession {
                 if stableTicks >= requiredStable {
                     settledOrigin = (x: curX, y: curY)
                     if !initiallyFrontmost {
-                        usleep(60_000)
+                        usleep(80_000)
                     }
                     return
                 }
@@ -2035,6 +2173,26 @@ final class ContinuityHIDSession {
         }
     }
 
+    func longPress(x: Int, y: Int, durationMs: Int = 650) {
+        ensureReady()
+        let holdMs = min(max(durationMs, 150), 5000)
+        let pt = translate(x, y)
+        CGWarpMouseCursorPosition(pt)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        usleep(35_000)
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(25_000)
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            down.post(tap: .cghidEventTap)
+            usleep(UInt32(holdMs) * 1000)
+            up.post(tap: .cghidEventTap)
+            usleep(140_000)
+        }
+    }
+
     func scroll(x: Int, y: Int, dx: Int, dy: Int) {
         ensureReady()
         let pt = translate(x, y)
@@ -2043,21 +2201,23 @@ final class ContinuityHIDSession {
         usleep(30_000)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
         usleep(20_000)
-        let steps = 5
-        let stepDy = Int32(dy / steps)
-        let stepDx = Int32(dx / steps)
+        let mag = max(abs(dx), abs(dy))
+        let steps = max(5, min(16, mag / 65))
+        let stepDy = dy == 0 ? Int32(0) : Int32(dy / steps != 0 ? dy / steps : (dy > 0 ? 1 : -1))
+        let stepDx = dx == 0 ? Int32(0) : Int32(dx / steps != 0 ? dx / steps : (dx > 0 ? 1 : -1))
         for _ in 0..<steps {
             if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepDy, wheel2: stepDx, wheel3: 0) {
                 ev.location = pt
                 ev.post(tap: .cghidEventTap)
             }
-            usleep(20_000)
+            usleep(18_000)
         }
         usleep(120_000)
     }
 
-    func drag(fromX: Int, fromY: Int, toX: Int, toY: Int) {
+    func drag(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Int = 220) {
         ensureReady()
+        let clampedMs = min(max(durationMs, 80), 2500)
         let start = translate(fromX, fromY)
         let end = translate(toX, toY)
         CGWarpMouseCursorPosition(start)
@@ -2067,13 +2227,14 @@ final class ContinuityHIDSession {
         usleep(25_000)
         CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left)?.post(tap: .cghidEventTap)
         usleep(50_000)
-        let segments = 10
+        let segments = max(8, min(24, clampedMs / 20))
+        let segSleepUs = UInt32(max(10, clampedMs / segments) * 1000)
         for s in 1...segments {
             let t = Double(s) / Double(segments)
             let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
             CGWarpMouseCursorPosition(p)
             CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-            usleep(20_000)
+            usleep(segSleepUs)
         }
         CGWarpMouseCursorPosition(end)
         CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -2093,9 +2254,11 @@ final class ContinuityHIDSession {
             ev.flags = CGEventFlags(rawValue: spec.flagsRaw)
             ev.post(tap: .cghidEventTap)
             if spec.isFlagsChanged {
-                usleep(spec.isKeyDown ? (isChord ? 22_000 : 12_000) : (isChord ? 25_000 : 18_000))
+                // Continuity HID bridges modifier state asynchronously; chords (e.g. Cmd+A)
+                // need a wider settle margin so Command latches before the key event arrives.
+                usleep(spec.isKeyDown ? (isChord ? 55_000 : 20_000) : (isChord ? 30_000 : 20_000))
             } else {
-                usleep(spec.isKeyDown ? (isChord ? 30_000 : 15_000) : (isChord ? 20_000 : 18_000))
+                usleep(spec.isKeyDown ? (isChord ? 35_000 : 14_000) : (isChord ? 40_000 : 16_000))
             }
         }
     }
@@ -2226,31 +2389,43 @@ func performImageFileOCR(
 
 func captureAppWindowCGImage(app: TargetApp) -> (CGImage, CGRect)? {
     _ = CGMainDisplayID()
-    var cgImage: CGImage?
-    var winFrame = CGRect.zero
     if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() {
-        let sem = DispatchSemaphore(value: 0)
-        Task {
-            defer { sem.signal() }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
-            guard let targetWin = content.windows.first(where: { window in
-                if app.windowID != kCGNullWindowID { return window.windowID == app.windowID }
-                return window.owningApplication?.processID == app.pid && window.frame.width > 80
-            }) else { return }
-            winFrame = targetWin.frame
-            let filter = SCContentFilter(desktopIndependentWindow: targetWin)
-            let scale = max(1.0, Double(filter.pointPixelScale))
-            let cfg = SCStreamConfiguration()
-            cfg.width = max(Int((Double(targetWin.frame.width) * scale).rounded()), 300)
-            cfg.height = max(Int((Double(targetWin.frame.height) * scale).rounded()), 200)
-            cfg.ignoreShadowsSingleWindow = true
-            cfg.showsCursor = false
-            cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        for attempt in 0..<3 {
+            var cgImage: CGImage?
+            var winFrame = CGRect.zero
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                defer { sem.signal() }
+                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+                let pidWins = content.windows.filter {
+                    $0.owningApplication?.processID == app.pid && $0.frame.width > 80 && $0.frame.height > 80
+                }
+                let exactWin = (app.windowID != kCGNullWindowID && attempt == 0)
+                    ? content.windows.first(where: { $0.windowID == app.windowID })
+                    : nil
+                let fallbackWin = pidWins.sorted { lhs, rhs in
+                    if lhs.isOnScreen != rhs.isOnScreen { return lhs.isOnScreen && !rhs.isOnScreen }
+                    return (lhs.frame.width * lhs.frame.height) > (rhs.frame.width * rhs.frame.height)
+                }.first
+                guard let targetWin = exactWin ?? fallbackWin else { return }
+                winFrame = targetWin.frame
+                let filter = SCContentFilter(desktopIndependentWindow: targetWin)
+                let scale = max(1.0, Double(filter.pointPixelScale))
+                let cfg = SCStreamConfiguration()
+                cfg.width = max(Int((Double(targetWin.frame.width) * scale).rounded()), 300)
+                cfg.height = max(Int((Double(targetWin.frame.height) * scale).rounded()), 200)
+                cfg.ignoreShadowsSingleWindow = true
+                cfg.showsCursor = false
+                cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            }
+            _ = sem.wait(timeout: .now() + 1.5)
+            if let img = cgImage {
+                return (img, winFrame)
+            }
+            if attempt < 2 {
+                usleep(120_000)
+            }
         }
-        _ = sem.wait(timeout: .now() + 1.5)
-    }
-    if let img = cgImage {
-        return (img, winFrame)
     }
     return nil
 }
@@ -2288,8 +2463,10 @@ func saveAppWindowScreenshot(app: TargetApp, requestedPath: String?) -> (path: S
 func performWindowOCRDetailed(
     app: TargetApp,
     winKey: String? = nil,
-    fallbackNodes: [NodeRecord] = []
-) -> (lines: [String], liveTexts: [String]) {
+    fallbackNodes: [NodeRecord] = [],
+    baselineKey: String? = nil,
+    emitDiffSummary: Bool = false
+) -> (lines: [String], liveTexts: [String], winFrame: CGRect, disconnectReason: String?) {
     var cgImage: CGImage?
     var winFrame = CGRect.zero
     if let captured = captureAppWindowCGImage(app: app) {
@@ -2340,12 +2517,14 @@ func performWindowOCRDetailed(
     if let wk = winKey {
         if winFrame.width > 0 {
             EngineState.shared.lastReportedWinOrigin[wk] = (x: Int(winFrame.origin.x), y: Int(winFrame.origin.y))
+            EngineState.shared.lastReportedWinFrame[wk] = winFrame
         }
         if !ocrRecords.isEmpty {
             EngineState.shared.latestOCRRecords[wk] = ocrRecords
         }
     }
     let liveTexts = ocrRecords.map { $0.label }
+    let disconnectReason = useAccurate ? continuityOverlayStatusReason(from: liveTexts) : nil
     if ocrLines.isEmpty && !fallbackNodes.isEmpty {
         for n in fallbackNodes.prefix(60) {
             let text = !n.label.isEmpty ? n.label : n.value
@@ -2356,7 +2535,34 @@ func performWindowOCRDetailed(
             }
         }
     }
-    return (["[ocr: \(ocrLines.count) text blocks]"] + ocrLines, liveTexts)
+    let winTag = winFrame.width > 0
+        ? " win=(\(Int(winFrame.origin.x)),\(Int(winFrame.origin.y)),\(Int(winFrame.width)),\(Int(winFrame.height)))"
+        : ""
+    var prefixLines: [String] = []
+    if let reason = disconnectReason {
+        prefixLines.append("# continuity_status=disconnected reason=\"\(reason)\"")
+    }
+    var bodyLines: [String]
+    if emitDiffSummary, let bKey = baselineKey, !liveTexts.isEmpty {
+        let prevTexts = EngineState.shared.lastOCRSummaryTexts[bKey] ?? []
+        EngineState.shared.lastOCRSummaryTexts[bKey] = liveTexts
+        if !prevTexts.isEmpty {
+            let diff = formatOCRDiffSummary(oldTexts: prevTexts, newTexts: liveTexts)
+            if diff.unchanged {
+                bodyLines = ["[ocr: unchanged (\(ocrLines.count) text blocks)\(winTag)]"]
+            } else {
+                bodyLines = ["[ocr: \(ocrLines.count) text blocks (+\(diff.added)/-\(diff.removed))\(winTag)]"] + ocrLines
+            }
+        } else {
+            bodyLines = ["[ocr: \(ocrLines.count) text blocks\(winTag)]"] + ocrLines
+        }
+    } else {
+        if let bKey = baselineKey, !liveTexts.isEmpty {
+            EngineState.shared.lastOCRSummaryTexts[bKey] = liveTexts
+        }
+        bodyLines = ["[ocr: \(ocrLines.count) text blocks\(winTag)]"] + ocrLines
+    }
+    return (prefixLines + bodyLines, liveTexts, winFrame, disconnectReason)
 }
 
 func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [NodeRecord] = []) -> [String] {
@@ -5192,42 +5398,79 @@ func executeRequest(_ req: BatchRequest) -> String {
     var latestLiveOCRTexts: [String] = []
     var didMutate = false
     let continuityMode = isContinuityStreamApp(app)
-    if continuityMode && hasSteps && !hasQuery && currentNodes.contains(where: isContinuityStatusOverlayNode) {
-        var preOCRTexts = (state.latestOCRRecords[winKey] ?? []).map { $0.label }
-        if preOCRTexts.isEmpty {
-            let preOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
-            preOCRTexts = preOCR.liveTexts
+    var continuityDisconnectedReason: String? = nil
+    func currentWindowFrame() -> CGRect {
+        if let f = state.lastReportedWinFrame[winKey], f.width > 40, f.height > 40 {
+            return f
         }
-        if !preOCRTexts.isEmpty {
-            (currentNodes, currentElements) = filterStaleContinuityOverlayNodes(
-                nodes: currentNodes,
-                elements: currentElements,
-                ocrTexts: preOCRTexts
-            )
-            latestLiveOCRTexts = preOCRTexts
+        if let qb = quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds, qb.width > 40, qb.height > 40 {
+            return qb
+        }
+        let attrs = readBatchedAttrs(root)
+        return CGRect(x: attrs.x, y: attrs.y, width: max(100, attrs.w), height: max(100, attrs.h))
+    }
+    if continuityMode && hasSteps && !hasQuery {
+        let hasMutatingStep = (req.steps ?? []).contains { s in
+            let sop = s.effectiveOp
+            return sop != "ocr" && sop != "screenshot" && sop != "wait" && sop != "settle" && sop != "snapshot" && sop != "diff"
+        }
+        if currentNodes.contains(where: isContinuityStatusOverlayNode) {
+            let preOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
+            let preOCRTexts = preOCR.liveTexts
+            if let reason = preOCR.disconnectReason, hasMutatingStep {
+                continuityDisconnectedReason = reason
+                ocrOutput.append(contentsOf: preOCR.lines)
+            } else if !preOCRTexts.isEmpty {
+                (currentNodes, currentElements) = filterStaleContinuityOverlayNodes(
+                    nodes: currentNodes,
+                    elements: currentElements,
+                    ocrTexts: preOCRTexts
+                )
+                latestLiveOCRTexts = preOCRTexts
+            }
+        } else if hasMutatingStep,
+                  let prevTexts = state.latestOCRRecords[winKey]?.map({ $0.label }),
+                  continuityOverlayStatusReason(from: prevTexts) != nil {
+            let preOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
+            if let reason = preOCR.disconnectReason {
+                continuityDisconnectedReason = reason
+                ocrOutput.append(contentsOf: preOCR.lines)
+            } else if !preOCR.liveTexts.isEmpty {
+                latestLiveOCRTexts = preOCR.liveTexts
+            }
         }
     }
     let initRootAttrs = readBatchedAttrs(root)
-    let repOrig = state.lastReportedWinOrigin[winKey] ?? (x: initRootAttrs.x, y: initRootAttrs.y)
+    let liveQBounds = quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds
+    let repOrig: (x: Int, y: Int)
+    if let cached = state.lastReportedWinOrigin[winKey] {
+        repOrig = cached
+    } else if let lb = liveQBounds, lb.width > 40 {
+        repOrig = (x: Int(lb.origin.x), y: Int(lb.origin.y))
+    } else {
+        repOrig = (x: initRootAttrs.x, y: initRootAttrs.y)
+    }
     let hidSession = ContinuityHIDSession(app: app, rootWin: root, reportedOrigin: repOrig)
     defer {
         hidSession.restore()
     }
 
-    if let steps = req.steps, !steps.isEmpty {
+    if let reason = continuityDisconnectedReason {
+        stepErrors.append("Continuity disconnected: \"\(reason)\" — lock the iPhone to reconnect")
+    } else if let steps = req.steps, !steps.isEmpty {
         for (i, step) in steps.enumerated() {
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
             }
             let op = step.effectiveOp
             if op.isEmpty {
-                stepErrors.append("step \(i+1): missing 'op' (or 'action') field in step; supported ops: click, set, move, type, key, menu, wait, settle, ocr, screenshot")
+                stepErrors.append("step \(i+1): missing 'op' (or 'action') field in step; supported ops: click, longPress, set, move, type, key, scroll, drag, swipe, menu, wait, settle, ocr, screenshot")
                 continue
             }
             lastExecutedOp = op
             MenuBarController.shared.updateWorkOp(op)
             defer {
-                if op == "click" || op == "set" || op == "move" || op == "type" || op == "key" || op == "menu" {
+                if op == "click" || op == "longPress" || op == "set" || op == "move" || op == "type" || op == "key" || op == "menu" {
                     MenuBarController.shared.updateAppCursorOnly(cursor: state.agentCursors[agentId], op: op)
                 }
             }
@@ -5250,28 +5493,79 @@ func executeRequest(_ req: BatchRequest) -> String {
                     return userStoppedErrorMessage
                 }
             case "ocr":
-                let ocrStepRes = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+                let ocrStepRes = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
                 ocrOutput.append(contentsOf: ocrStepRes.lines)
                 latestLiveOCRTexts = ocrStepRes.liveTexts
+                if let reason = ocrStepRes.disconnectReason {
+                    continuityDisconnectedReason = reason
+                }
             case "scroll":
-                let rAttrs = readBatchedAttrs(root)
-                let sx = step.x ?? (rAttrs.x + max(100, rAttrs.w) / 2)
-                let sy = step.y ?? (rAttrs.y + max(100, rAttrs.h) / 2)
-                let dx = step.dx ?? 0
-                let dy = step.dy ?? -320
-                if continuityMode {
-                    hidSession.scroll(x: sx, y: sy, dx: dx, dy: dy)
-                } else if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
-                    ev.location = CGPoint(x: Double(sx), y: Double(sy))
-                    ev.postToPid(app.pid)
+                let frame = currentWindowFrame()
+                let resolvedPt: (x: Int, y: Int)
+                if let rx = step.rx, let ry = step.ry {
+                    resolvedPt = resolveRelativePoint(frame: frame, rx: rx, ry: ry)
+                } else {
+                    resolvedPt = (
+                        step.x ?? Int((frame.origin.x + frame.width * 0.5).rounded()),
+                        step.y ?? Int((frame.origin.y + frame.height * 0.5).rounded())
+                    )
+                }
+                let dir = (step.direction ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                var dx = step.dx ?? 0
+                var dy = step.dy ?? (dir.isEmpty ? -320 : 0)
+                switch dir {
+                case "down":
+                    dy = -abs(step.dy ?? 640)
+                case "up":
+                    dy = abs(step.dy ?? 640)
+                case "left":
+                    dx = abs(step.dx ?? 420)
+                case "right":
+                    dx = -abs(step.dx ?? 420)
+                default:
+                    break
+                }
+                let repeatCount = max(1, min(8, step.count ?? 1))
+                for rep in 0..<repeatCount {
+                    if continuityMode {
+                        hidSession.scroll(x: resolvedPt.x, y: resolvedPt.y, dx: dx, dy: dy)
+                    } else if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
+                        ev.location = CGPoint(x: Double(resolvedPt.x), y: Double(resolvedPt.y))
+                        ev.postToPid(app.pid)
+                    }
+                    if rep + 1 < repeatCount {
+                        _ = interruptibleSleep(ms: 120)
+                    }
                 }
             case "drag":
-                let rAttrs = readBatchedAttrs(root)
-                let fx = step.x ?? (rAttrs.x + max(100, rAttrs.w) / 2)
-                let fy = step.y ?? (rAttrs.y + Int(Double(max(100, rAttrs.h)) * 0.72))
-                let tx = step.toX ?? fx
-                let ty = step.toY ?? (rAttrs.y + Int(Double(max(100, rAttrs.h)) * 0.28))
-                hidSession.drag(fromX: fx, fromY: fy, toX: tx, toY: ty)
+                let frame = currentWindowFrame()
+                let fx: Int
+                let fy: Int
+                let tx: Int
+                let ty: Int
+                if let dir = step.direction, let pts = computeSwipeEndpoints(frame: frame, direction: dir, distance: step.distance) {
+                    fx = pts.fromX
+                    fy = pts.fromY
+                    tx = pts.toX
+                    ty = pts.toY
+                } else if let rx = step.rx, let ry = step.ry, let trx = step.toRx, let try_ = step.toRy {
+                    let sPt = resolveRelativePoint(frame: frame, rx: rx, ry: ry)
+                    let ePt = resolveRelativePoint(frame: frame, rx: trx, ry: try_)
+                    fx = sPt.x; fy = sPt.y; tx = ePt.x; ty = ePt.y
+                } else {
+                    fx = step.x ?? Int((frame.origin.x + frame.width * 0.5).rounded())
+                    fy = step.y ?? Int((frame.origin.y + frame.height * 0.72).rounded())
+                    tx = step.toX ?? fx
+                    ty = step.toY ?? Int((frame.origin.y + frame.height * 0.28).rounded())
+                }
+                let dur = step.effectiveDurationMs ?? 220
+                let repeatCount = max(1, min(8, step.count ?? 1))
+                for rep in 0..<repeatCount {
+                    hidSession.drag(fromX: fx, fromY: fy, toX: tx, toY: ty, durationMs: dur)
+                    if rep + 1 < repeatCount {
+                        _ = interruptibleSleep(ms: 180)
+                    }
+                }
             case "screenshot":
                 if didMutate {
                     _ = interruptibleSleep(ms: 25)
@@ -5382,8 +5676,18 @@ func executeRequest(_ req: BatchRequest) -> String {
                 if !invokeMenuBar(app.pid, path: p) && !(step.optional ?? false) {
                     stepErrors.append("step \(i+1): menu not found")
                 }
-            case "click", "set", "move":
-                if let cx = step.x, let cy = step.y, (op == "click" || op == "move") {
+            case "click", "longPress", "set", "move":
+                let coordPoint: (x: Int, y: Int)?
+                if let rx = step.rx, let ry = step.ry {
+                    coordPoint = resolveRelativePoint(frame: currentWindowFrame(), rx: rx, ry: ry)
+                } else if let cx = step.x, let cy = step.y {
+                    coordPoint = (cx, cy)
+                } else {
+                    coordPoint = nil
+                }
+                if let pt = coordPoint, (op == "click" || op == "longPress" || op == "move") {
+                    let cx = pt.x
+                    let cy = pt.y
                     let hitIdx = currentNodes.firstIndex(where: { n in
                         n.w > 0 && n.h > 0 && cx >= n.x && cx <= (n.x + n.w) && cy >= n.y && cy <= (n.y + n.h)
                     })
@@ -5399,6 +5703,10 @@ func executeRequest(_ req: BatchRequest) -> String {
                         lastOp: op
                     )
                     if op == "move" {
+                        continue
+                    }
+                    if op == "longPress" {
+                        hidSession.longPress(x: cx, y: cy, durationMs: step.effectiveDurationMs ?? 650)
                         continue
                     }
                     var clickedViaAX = false
@@ -5519,7 +5827,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                     }
                 }
 
-                if targetEl == nil && (op == "click" || op == "move" || op == "set") {
+                if targetEl == nil && (op == "click" || op == "longPress" || op == "move" || op == "set") {
                     func matchOCRRecord() -> NodeRecord? {
                         let recs = state.latestOCRRecords[winKey] ?? []
                         if let uid = step.effectiveUid, uid.hasPrefix("@o") {
@@ -5536,9 +5844,15 @@ func executeRequest(_ req: BatchRequest) -> String {
                     }
                     var ocrRec = matchOCRRecord()
                     if ocrRec == nil && (currentNodes.isEmpty || continuityMode || step.effectiveUid?.hasPrefix("@o") == true) {
-                        let refreshedOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+                        let refreshedOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
                         if !refreshedOCR.liveTexts.isEmpty {
                             latestLiveOCRTexts = refreshedOCR.liveTexts
+                        }
+                        if let reason = refreshedOCR.disconnectReason {
+                            continuityDisconnectedReason = reason
+                            stepErrors.append("step \(i+1) (\(op)): Continuity disconnected: \"\(reason)\" — lock the iPhone to reconnect")
+                            ocrOutput.append(contentsOf: refreshedOCR.lines)
+                            break
                         }
                         ocrRec = matchOCRRecord()
                     }
@@ -5561,14 +5875,16 @@ func executeRequest(_ req: BatchRequest) -> String {
                             } else {
                                 _ = postBackgroundClickToPid(app.pid, x: vx, y: vy)
                             }
+                        } else if op == "longPress" {
+                            hidSession.longPress(x: vx, y: vy, durationMs: step.effectiveDurationMs ?? 650)
                         } else if op == "set", let val = step.effectiveValue {
                             if continuityMode {
                                 hidSession.click(x: vx, y: vy)
-                                usleep(120_000)
+                                usleep(200_000)
                                 hidSession.keyChord("cmd+a")
-                                usleep(60_000)
-                                hidSession.keyChord("backspace")
                                 usleep(80_000)
+                                hidSession.keyChord("backspace")
+                                usleep(100_000)
                                 if !val.isEmpty {
                                     hidSession.typeText(val)
                                 }
@@ -5591,6 +5907,17 @@ func executeRequest(_ req: BatchRequest) -> String {
                         } else {
                             stepErrors.append("step \(i+1): target not found (\(requestedTarget))")
                         }
+                    }
+                    continue
+                }
+                if op == "longPress" {
+                    let attrs = readBatchedAttrs(el)
+                    let vx = attrs.w > 0 ? attrs.x + attrs.w / 2 : (targetNode.map { $0.x + $0.w / 2 } ?? 0)
+                    let vy = attrs.h > 0 ? attrs.y + attrs.h / 2 : (targetNode.map { $0.y + $0.h / 2 } ?? 0)
+                    if vx > 0 || vy > 0 {
+                        hidSession.longPress(x: vx, y: vy, durationMs: step.effectiveDurationMs ?? 650)
+                    } else if !(step.optional ?? false) {
+                        stepErrors.append("step \(i+1) (longPress): target has no screen bounds")
                     }
                     continue
                 }
@@ -5771,7 +6098,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                 }
             default:
                 if !(step.optional ?? false) {
-                    stepErrors.append("step \(i+1): unsupported op '\(op)'; supported ops: click, set, move, type, key, menu, wait, settle, ocr, screenshot")
+                    stepErrors.append("step \(i+1): unsupported op '\(op)'; supported ops: click, longPress, set, move, type, key, scroll, drag, swipe, menu, wait, settle, ocr, screenshot")
                 }
             }
         }
@@ -5780,6 +6107,12 @@ func executeRequest(_ req: BatchRequest) -> String {
     if MenuBarController.shared.checkStopped() {
         return userStoppedErrorMessage
     }
+
+    let hasMoveStep = (req.steps ?? []).contains { $0.effectiveOp == "move" }
+    let hasSnapshotStep = (req.steps ?? []).contains { $0.effectiveOp == "snapshot" }
+    let hasDiffStep = (req.steps ?? []).contains { $0.effectiveOp == "diff" }
+    let explicitDiff: Bool? = req.diff ?? (hasDiffStep ? true : (hasSnapshotStep && !didMutate ? false : nil))
+    let useDiff = !hasQuery && (explicitDiff ?? ((didMutate || hasMoveStep) && hadBaseline))
 
     var newCrc: String
     if didMutate {
@@ -5813,10 +6146,19 @@ func executeRequest(_ req: BatchRequest) -> String {
         if didMutate && continuityMode {
             _ = interruptibleSleep(ms: 220)
         }
-        let ocrRes = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes)
+        let ocrRes = performWindowOCRDetailed(
+            app: app,
+            winKey: winKey,
+            fallbackNodes: currentNodes,
+            baselineKey: baselineKey,
+            emitDiffSummary: (req.ocr != true && useDiff)
+        )
         ocrOutput.append(contentsOf: ocrRes.lines)
         if !ocrRes.liveTexts.isEmpty {
             latestLiveOCRTexts = ocrRes.liveTexts
+        }
+        if let reason = ocrRes.disconnectReason {
+            continuityDisconnectedReason = reason
         }
     } else if continuityMode && latestLiveOCRTexts.isEmpty {
         latestLiveOCRTexts = (state.latestOCRRecords[winKey] ?? []).map { $0.label }
@@ -5873,11 +6215,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     )
 
     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-    let hasMoveStep = (req.steps ?? []).contains { $0.effectiveOp == "move" }
-    let hasSnapshotStep = (req.steps ?? []).contains { $0.effectiveOp == "snapshot" }
-    let hasDiffStep = (req.steps ?? []).contains { $0.effectiveOp == "diff" }
-    let explicitDiff: Bool? = req.diff ?? (hasDiffStep ? true : (hasSnapshotStep && !didMutate ? false : nil))
-    let useDiff = !hasQuery && (explicitDiff ?? ((didMutate || hasMoveStep) && hadBaseline))
+    let headerFrame = (state.lastReportedWinFrame[winKey]?.width ?? 0) > 40 ? state.lastReportedWinFrame[winKey]! : winBounds
 
     var out: [String] = []
     let docKey = "\(agentId)|\(app.name)"
@@ -5895,11 +6233,11 @@ func executeRequest(_ req: BatchRequest) -> String {
         header += " cursor=\(cur.uid)@(\(cur.x),\(cur.y))"
     }
     header += " els=\(currentNodes.count) crc=\(newCrc) obs=\(state.currentPidSeq(app.pid)) ms=\(String(format: "%.1f", elapsedMs))"
-    if req.bounds == true {
-        header += " frame=\(Int(winBounds.minX)),\(Int(winBounds.minY)),\(Int(winBounds.width)),\(Int(winBounds.height))"
+    if req.bounds == true || continuityMode {
+        header += " frame=\(Int(headerFrame.minX)),\(Int(headerFrame.minY)),\(Int(headerFrame.width)),\(Int(headerFrame.height))"
     }
     if isFirstDoc || (req.showDocs == true) {
-        header += "\n# api: click(uid|name|x,y), set(uid|name,value), move(uid|name|x,y), type(value), key(chord), scroll(dy?,dx?,x?,y?), swipe(x1,y1,x2,y2), menu([path]), ocr(), screenshot(path?)"
+        header += "\n# api: click(uid|name|x,y|rx=,ry=), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,dx?,count?), swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(), screenshot(path?)"
     }
     out.append(header)
     if skipWebArea && state.prunedWebAreaWindows.contains(winKey) {
