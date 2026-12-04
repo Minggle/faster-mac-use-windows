@@ -5410,9 +5410,28 @@ func executeRequest(_ req: BatchRequest) -> String {
         return CGRect(x: attrs.x, y: attrs.y, width: max(100, attrs.w), height: max(100, attrs.h))
     }
     if continuityMode && hasSteps && !hasQuery {
+        func isContinuityReconnectStep(_ s: StepSpec) -> Bool {
+            guard s.effectiveOp == "click" else { return false }
+            if let nm = s.effectiveName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               continuityOverlayActionLabels.contains(nm) {
+                return true
+            }
+            if let uid = s.effectiveUid {
+                if let n = currentNodes.first(where: { $0.uid == uid }),
+                   continuityOverlayActionLabels.contains(n.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                    return true
+                }
+                if let o = (state.latestOCRRecords[winKey] ?? []).first(where: { $0.uid == uid }),
+                   continuityOverlayActionLabels.contains(o.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                    return true
+                }
+            }
+            return false
+        }
         let hasMutatingStep = (req.steps ?? []).contains { s in
             let sop = s.effectiveOp
             return sop != "ocr" && sop != "screenshot" && sop != "wait" && sop != "settle" && sop != "snapshot" && sop != "diff"
+                && !isContinuityReconnectStep(s)
         }
         if currentNodes.contains(where: isContinuityStatusOverlayNode) {
             let preOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
