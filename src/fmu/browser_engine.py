@@ -1049,9 +1049,37 @@ IN_PAGE_RUNTIME_JS = r"""
     try {
       window.__fmuBlobRevokeHooked = true;
       const origRevoke = URL.revokeObjectURL.bind(URL);
+      const pendingRevokes = (window.__fmuPendingBlobRevokes = window.__fmuPendingBlobRevokes || new Map());
+      const scheduleDeferredRevoke = (u) => {
+        const prev = pendingRevokes.get(u);
+        if (prev && prev.timer) clearTimeout(prev.timer);
+        const timer = setTimeout(() => {
+          const cache = window.__fmuBlobCache;
+          const active = window.__fmuActiveBlobReads;
+          if ((cache && cache.has(u)) || (active && (active.get(u) || 0) > 0)) {
+            scheduleDeferredRevoke(u);
+            return;
+          }
+          pendingRevokes.delete(u);
+          try { origRevoke(u); } catch (_) {}
+        }, 15000);
+        pendingRevokes.set(u, { orig: origRevoke, timer });
+      };
+      window.__fmuReleaseBlob = function(u) {
+        try {
+          if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u);
+          if (window.__fmuActiveBlobReads) window.__fmuActiveBlobReads.delete(u);
+          const pending = pendingRevokes.get(u);
+          if (pending) {
+            if (pending.timer) clearTimeout(pending.timer);
+            pendingRevokes.delete(u);
+            try { pending.orig(u); } catch (_) {}
+          }
+        } catch (_) {}
+      };
       URL.revokeObjectURL = function(u) {
         if (typeof u === "string" && u.startsWith("blob:")) {
-          setTimeout(() => { try { origRevoke(u); } catch (_) {} }, 15000);
+          scheduleDeferredRevoke(u);
           return;
         }
         return origRevoke(u);
@@ -3934,6 +3962,33 @@ class ExtensionWebSocketBridge:
             buf.extend(chunk)
         return bytes(buf)
 
+    MAX_WS_FRAME_BYTES: int = 128 * 1024 * 1024
+
+    @staticmethod
+    def _unmask_ws_payload(raw_payload: bytes | bytearray, mask_key: bytes) -> bytes:
+        n = len(raw_payload)
+        if n == 0 or not mask_key:
+            return bytes(raw_payload)
+        buf = bytearray(raw_payload)
+        mv = memoryview(buf)
+        step = 65536
+        if n >= step:
+            mask_block_int = int.from_bytes(mask_key * (step // 4), "little")
+            full_end = n - (n % step)
+            for off in range(0, full_end, step):
+                mv[off : off + step] = (
+                    int.from_bytes(mv[off : off + step], "little") ^ mask_block_int
+                ).to_bytes(step, "little")
+        else:
+            full_end = 0
+        rem = n - full_end
+        if rem > 0:
+            rem_mask = (mask_key * ((rem + 3) // 4))[:rem]
+            mv[full_end:n] = (
+                int.from_bytes(mv[full_end:n], "little") ^ int.from_bytes(rem_mask, "little")
+            ).to_bytes(rem, "little")
+        return bytes(buf)
+
     def _read_ws_frame_raw(self, sock: socket.socket) -> tuple[bool, int, bytes]:
         hdr = self._recv_exact(sock, 2)
         fin = (hdr[0] & 0x80) != 0
@@ -3944,18 +3999,20 @@ class ExtensionWebSocketBridge:
             length = struct.unpack("!H", self._recv_exact(sock, 2))[0]
         elif length == 127:
             length = struct.unpack("!Q", self._recv_exact(sock, 8))[0]
+        if length > self.MAX_WS_FRAME_BYTES:
+            raise ValueError(
+                f"WebSocket frame too large: {length} bytes (max {self.MAX_WS_FRAME_BYTES})"
+            )
         mask_key = self._recv_exact(sock, 4) if masked else b""
         raw_payload = self._recv_exact(sock, length) if length > 0 else b""
         if masked and mask_key and length > 0:
-            mask_rep = (mask_key * ((length + 3) // 4))[:length]
-            raw_payload = (
-                int.from_bytes(raw_payload, "big") ^ int.from_bytes(mask_rep, "big")
-            ).to_bytes(length, "big")
+            raw_payload = self._unmask_ws_payload(raw_payload, mask_key)
         return fin, opcode, raw_payload
 
     def _read_ws_message(self, sock: socket.socket) -> tuple[int, bytes]:
         msg_opcode: int | None = None
         fragments: list[bytes] = []
+        total_len = 0
         while True:
             fin, opcode, payload = self._read_ws_frame_raw(sock)
             if opcode >= 0x8:
@@ -3969,9 +4026,19 @@ class ExtensionWebSocketBridge:
                     return opcode, payload
                 msg_opcode = opcode
                 fragments = [payload]
+                total_len = len(payload)
+                if total_len > self.MAX_WS_FRAME_BYTES:
+                    raise ValueError(
+                        f"WebSocket message too large: {total_len} bytes (max {self.MAX_WS_FRAME_BYTES})"
+                    )
                 if fin:
                     return msg_opcode, b"".join(fragments)
             elif opcode == 0x0:
+                total_len += len(payload)
+                if total_len > self.MAX_WS_FRAME_BYTES:
+                    raise ValueError(
+                        f"WebSocket message too large: {total_len} bytes (max {self.MAX_WS_FRAME_BYTES})"
+                    )
                 fragments.append(payload)
                 if fin:
                     return (msg_opcode if msg_opcode is not None else 0x1), b"".join(fragments)
@@ -4246,7 +4313,7 @@ class ExtensionWebSocketBridge:
                 try:
                     fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
                     try:
-                        os.write(fd, raw)
+                        self._write_all(fd, raw)
                     finally:
                         os.close(fd)
                     dest = cand
@@ -4796,6 +4863,66 @@ class _ExtensionPageAdapter:
                 else:
                     raise
             if isinstance(res, dict):
+                if not batch_arg.get("skipSnapshot"):
+                    escs = res.get("escalations")
+                    if isinstance(escs, list) and escs:
+                        steps_for_esc = batch_arg.get("steps") or []
+                        did_host_upload = False
+                        for esc in escs:
+                            if (
+                                not isinstance(esc, dict)
+                                or esc.get("reason") != "file_input"
+                                or esc.get("handled")
+                                or not esc.get("needsHostUpload")
+                            ):
+                                continue
+                            esc_uid = str(esc.get("uid") or "").strip()
+                            step_idx = int(esc.get("step") or 1) - 1
+                            step_obj = (
+                                steps_for_esc[step_idx]
+                                if 0 <= step_idx < len(steps_for_esc) and isinstance(steps_for_esc[step_idx], dict)
+                                else {}
+                            )
+                            raw_files = step_obj.get("files") or step_obj.get("value")
+                            if esc_uid and raw_files:
+                                flist = [
+                                    os.path.abspath(os.path.expanduser(str(f)))
+                                    for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
+                                ]
+                                sel = f'[data-fmu-upload-uid="{esc_uid}"]'
+                                try:
+                                    self.set_input_files(sel, flist)
+                                    esc["handled"] = True
+                                    did_host_upload = True
+                                except Exception as up_exc:
+                                    esc["handled"] = True
+                                    errs_list = list(res.get("errors") or [])
+                                    errs_list.append(str(up_exc))
+                                    res["errors"] = errs_list
+                        if did_host_upload:
+                            try:
+                                refresh_opts = {
+                                    "agent": batch_arg.get("agent") or "default",
+                                    "query": batch_arg.get("query") or "",
+                                    "fullTable": bool(batch_arg.get("fullTable")),
+                                    "fullPage": bool(batch_arg.get("fullPage")),
+                                    "useDiff": bool(res.get("useDiff")),
+                                }
+                                refreshed = self._bridge.call_rpc(
+                                    "evaluate",
+                                    {
+                                        "tabId": self.chrome_tab_id,
+                                        "expression": "opts => window.__fmu && window.__fmu.refreshAfterOcr ? window.__fmu.refreshAfterOcr(opts) : null",
+                                        "arg": refresh_opts,
+                                    },
+                                    timeout=10.0,
+                                )
+                                if isinstance(refreshed, dict):
+                                    for k in ("crc", "seq", "count", "lines"):
+                                        if k in refreshed and refreshed[k] is not None:
+                                            res[k] = refreshed[k]
+                            except _BROWSER_OPS_ERRORS:
+                                pass
                 if res.get("url"):
                     self.url = str(res["url"])
                 if "title" in res:
@@ -5005,7 +5132,7 @@ class BrowserTabSession:
             if status == 200 and str(req.method or "").upper() == "GET" and rtype in ("fetch", "xhr") and "json" in ct.lower():
                 auto_h = getattr(self._engine, "auto_headlessifier", None)
                 if auto_h is not None:
-                    auto_h.on_json_endpoint_hint(u, method="GET", status=200, mime_type=ct)
+                    auto_h.on_json_endpoint_hint(u, method="GET", status=200, mime_type=ct, page_url=self.last_url)
             if self._net_capture_active and 200 <= status < 300:
                 body_txt = None
                 if any(k in ct.lower() for k in ("json", "graphql", "text/plain", "xml")):
@@ -5266,7 +5393,7 @@ class BrowserTabSession:
             return
         if self._runtime_ensured and not force:
             return
-        max_attempts = 6
+        max_attempts = 12 if self.is_extension else 6
         for attempt in range(max_attempts):
             try:
                 self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
@@ -5286,7 +5413,28 @@ class BrowserTabSession:
                     self._focus_emulated = False
                     self.enable_background_focus_emulation()
                 else:
-                    time.sleep(0.1)
+                    if hasattr(self._raw_page, "is_closed") and self._raw_page.is_closed():
+                        raise
+                    bridge = getattr(self._raw_page, "_bridge", None)
+                    chrome_tid = getattr(self._raw_page, "chrome_tab_id", None)
+                    if bridge is not None and chrome_tid is not None and hasattr(bridge, "call_rpc"):
+                        settle_deadline = time.monotonic() + min(0.5 * (attempt + 1), 1.5)
+                        while time.monotonic() < settle_deadline:
+                            try:
+                                info = bridge.call_rpc("getTabInfo", {"tabId": chrome_tid}, timeout=1.5)
+                                if isinstance(info, dict):
+                                    if info.get("found") is False:
+                                        raise RuntimeError(
+                                            f"Tab {chrome_tid} was closed during navigation"
+                                        ) from exc
+                                    if info.get("url"):
+                                        self._raw_page.url = str(info["url"])
+                                    if info.get("status") == "complete" and not info.get("pendingUrl"):
+                                        break
+                            except _BROWSER_OPS_ERRORS:
+                                break
+                            time.sleep(0.08)
+                    time.sleep(min(0.15 * (attempt + 1), 0.5))
 
 
 class BrowserEngine:
@@ -5405,11 +5553,19 @@ class BrowserEngine:
         if mtype == "jsonEndpointHint":
             u = str(msg.get("url") or "")
             if u:
+                page_u = str(msg.get("pageUrl") or "")
+                chrome_tid = msg.get("tabId")
+                if not page_u and chrome_tid is not None:
+                    for s in list(self._tabs.values()):
+                        if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
+                            page_u = str(s.last_url or "")
+                            break
                 self.auto_headlessifier.on_json_endpoint_hint(
                     u,
                     method=str(msg.get("method") or "GET"),
                     status=int(msg.get("status") or 200),
                     mime_type=str(msg.get("mimeType") or "application/json"),
+                    page_url=page_u,
                 )
             return
         if mtype == "networkCapture":

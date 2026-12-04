@@ -90,9 +90,37 @@ const BLOB_REVOKE_DEFER_SCRIPT = `(() => {
     window.__fmuBlobRevokeHooked = true;
     if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
       const orig = URL.revokeObjectURL.bind(URL);
+      const pendingRevokes = (window.__fmuPendingBlobRevokes = window.__fmuPendingBlobRevokes || new Map());
+      const scheduleDeferredRevoke = (u) => {
+        const prev = pendingRevokes.get(u);
+        if (prev && prev.timer) clearTimeout(prev.timer);
+        const timer = setTimeout(() => {
+          const cache = window.__fmuBlobCache;
+          const active = window.__fmuActiveBlobReads;
+          if ((cache && cache.has(u)) || (active && (active.get(u) || 0) > 0)) {
+            scheduleDeferredRevoke(u);
+            return;
+          }
+          pendingRevokes.delete(u);
+          try { orig(u); } catch (_) {}
+        }, 15000);
+        pendingRevokes.set(u, { orig, timer });
+      };
+      window.__fmuReleaseBlob = function(u) {
+        try {
+          if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u);
+          if (window.__fmuActiveBlobReads) window.__fmuActiveBlobReads.delete(u);
+          const pending = pendingRevokes.get(u);
+          if (pending) {
+            if (pending.timer) clearTimeout(pending.timer);
+            pendingRevokes.delete(u);
+            try { pending.orig(u); } catch (_) {}
+          }
+        } catch (_) {}
+      };
       URL.revokeObjectURL = function(u) {
         if (typeof u === "string" && u.startsWith("blob:")) {
-          setTimeout(() => { try { orig(u); } catch (_) {} }, 15000);
+          scheduleDeferredRevoke(u);
           return;
         }
         return orig(u);
@@ -380,12 +408,18 @@ function decodeDataUrlToBase64(dataUrl) {
   const meta = dataUrl.slice(5, commaIdx);
   const body = dataUrl.slice(commaIdx + 1);
   if (/;base64$/i.test(meta)) {
-    return body;
+    let normalized = body;
+    if (normalized.includes("%")) {
+      try {
+        normalized = decodeURIComponent(normalized);
+      } catch (_) {}
+    }
+    return normalized.replace(/\s+/g, "");
   }
   try {
     const decoded = decodeURIComponent(body);
     const bytes = new TextEncoder().encode(decoded);
-    if (bytes.byteLength > AGENT_DOWNLOAD_MAX_BYTES) return null;
+    if (bytes.byteLength > AGENT_DOWNLOAD_STREAM_MAX_BYTES) return null;
     return arrayBufferToBase64(bytes.buffer);
   } catch (_) {
     return null;
@@ -408,10 +442,18 @@ async function readUrlAsBase64FromTab(tabId, targetUrl, { allFrames = false, max
           if (!resp.ok) return null;
           const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
           if (lenHdr > streamLimit) return null;
-          if (lenHdr > inlineLimit) return { tooLarge: true, size: lenHdr };
+          if (lenHdr > inlineLimit && !String(u || "").startsWith("blob:")) {
+            return { tooLarge: true, size: lenHdr };
+          }
           const blob = await resp.blob();
           if (blob.size > streamLimit) return null;
-          if (blob.size > inlineLimit) return { tooLarge: true, size: blob.size };
+          if (blob.size > inlineLimit) {
+            if (String(u || "").startsWith("blob:")) {
+              window.__fmuBlobCache = window.__fmuBlobCache || new Map();
+              window.__fmuBlobCache.set(u, blob);
+            }
+            return { tooLarge: true, size: blob.size, cached: String(u || "").startsWith("blob:") };
+          }
           const dataUrl = await new Promise((resolve) => {
             const reader = new FileReader();
             reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : "");
@@ -454,9 +496,14 @@ async function readBlobSliceAsBase64FromTab(tabId, blobUrl, start, end, frameId 
       args: [blobUrl, start, end],
       func: async (u, s, e) => {
         try {
-          const resp = await fetch(u);
-          if (!resp.ok) return null;
-          const blob = await resp.blob();
+          let blob = window.__fmuBlobCache && window.__fmuBlobCache.get(u);
+          if (!blob) {
+            const resp = await fetch(u);
+            if (!resp.ok) return null;
+            blob = await resp.blob();
+            window.__fmuBlobCache = window.__fmuBlobCache || new Map();
+            window.__fmuBlobCache.set(u, blob);
+          }
           const slice = blob.slice(s, e);
           const dataUrl = await new Promise((resolve) => {
             const reader = new FileReader();
@@ -480,6 +527,29 @@ async function readBlobSliceAsBase64FromTab(tabId, blobUrl, start, end, frameId 
   } catch (_) {
     return null;
   }
+}
+
+async function releaseBlobFromTab(tabId, blobUrl, frameId = undefined) {
+  if (!tabId || !blobUrl || !chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+    return;
+  }
+  try {
+    const target = frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId, allFrames: true };
+    await chrome.scripting.executeScript({
+      target,
+      world: "MAIN",
+      args: [blobUrl],
+      func: (u) => {
+        try {
+          if (typeof window.__fmuReleaseBlob === "function") {
+            window.__fmuReleaseBlob(u);
+          } else if (window.__fmuBlobCache) {
+            window.__fmuBlobCache.delete(u);
+          }
+        } catch (_) {}
+      }
+    });
+  } catch (_) {}
 }
 
 function sendBridgeDownloadMessage(type, payload, timeoutMs = 25000) {
@@ -515,9 +585,10 @@ function sendSaveAgentDownloadToBridge(payload, timeoutMs = 25000) {
 
 async function streamBase64ToBridge({ filename, url, tabId, dataBase64 }) {
   if (typeof dataBase64 !== "string") return false;
+  const cleanB64 = /\s/.test(dataBase64) ? dataBase64.replace(/\s+/g, "") : dataBase64;
   const inlineCharLimit = Math.ceil((AGENT_DOWNLOAD_INLINE_MAX_BYTES * 4) / 3);
-  if (dataBase64.length <= inlineCharLimit) {
-    const ack = await sendSaveAgentDownloadToBridge({ filename, dataBase64, url, tabId });
+  if (cleanB64.length <= inlineCharLimit) {
+    const ack = await sendSaveAgentDownloadToBridge({ filename, dataBase64: cleanB64, url, tabId });
     return Boolean(ack && ack.ok);
   }
   const startAck = await sendBridgeDownloadMessage("saveAgentDownloadStart", { filename, url, tabId });
@@ -526,8 +597,8 @@ async function streamBase64ToBridge({ filename, url, tabId, dataBase64 }) {
   // Base64 chunk size must be a multiple of 4 characters
   const b64ChunkChars = 4 * 1024 * 1024;
   try {
-    for (let off = 0; off < dataBase64.length; off += b64ChunkChars) {
-      const chunk = dataBase64.slice(off, off + b64ChunkChars);
+    for (let off = 0; off < cleanB64.length; off += b64ChunkChars) {
+      const chunk = cleanB64.slice(off, off + b64ChunkChars);
       const cAck = await sendBridgeDownloadMessage("saveAgentDownloadChunk", { transferId, dataBase64: chunk });
       if (!cAck || !cAck.ok) {
         await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
@@ -556,7 +627,10 @@ async function streamBlobUrlFromTabToBridge(tabId, blobUrl, filename) {
     }
     if (res && typeof res === "object" && res.tooLarge && res.size > 0) {
       const startAck = await sendBridgeDownloadMessage("saveAgentDownloadStart", { filename, url: blobUrl, tabId: tid });
-      if (!startAck || !startAck.ok || !startAck.transferId) return false;
+      if (!startAck || !startAck.ok || !startAck.transferId) {
+        await releaseBlobFromTab(tid, blobUrl, res.frameId);
+        return false;
+      }
       const transferId = startAck.transferId;
       try {
         for (let off = 0; off < res.size; off += AGENT_DOWNLOAD_CHUNK_BYTES) {
@@ -577,6 +651,8 @@ async function streamBlobUrlFromTabToBridge(tabId, blobUrl, filename) {
       } catch (_) {
         await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
         return false;
+      } finally {
+        await releaseBlobFromTab(tid, blobUrl, res.frameId);
       }
     }
   }
@@ -802,13 +878,17 @@ function isDownloadDocumentResponse(tabId, params) {
     || ct.startsWith("application/vnd.openxmlformats-officedocument.")
   );
   if (!isAttachment && !isDownloadMime) return null;
-  // Do not hijack manual user downloads on idle user-opened tabs
+  // Do not hijack manual user downloads on unclaimed/unhydrated or idle user-opened tabs
   const claim = agentTabClaims.get(tabId);
   const hasActionWindow = inFlightAgentDownloadActions > 0 || Date.now() < downloadUiHoldUntil;
-  if (claim && !claim.opened && !hasActionWindow) return null;
+  if ((!claim || !claim.opened) && !hasActionWindow) return null;
   const reqUrl = String((params.request && params.request.url) || "");
+  const method = String((params.request && params.request.method) || "GET").toUpperCase();
+  const clRaw = getHeaderValueCI(headers, "content-length");
+  const clNum = clRaw ? Number(clRaw) : 0;
+  const contentLength = Number.isFinite(clNum) && clNum > 0 ? clNum : 0;
   const filename = parseContentDispositionFilename(cd) || inferFilenameFromUrlAndMime(reqUrl, ct);
-  return { filename, url: reqUrl };
+  return { filename, url: reqUrl, contentLength, method };
 }
 
 function continuePausedFetchRequest(tabId, requestId) {
@@ -823,6 +903,12 @@ function handleFetchRequestPaused(tabId, params) {
   if (!requestId) return;
   const match = isDownloadDocumentResponse(tabId, params);
   if (!match) {
+    continuePausedFetchRequest(tabId, requestId);
+    return;
+  }
+  // Avoid OOMing Chrome + Service Worker RAM by buffering >50MB responses as a single base64 string;
+  // fall through so GET downloads stream via chrome.downloads -> streamWorkerFetchToBridge (ReadableStream).
+  if (match.contentLength > AGENT_DOWNLOAD_MAX_BYTES) {
     continuePausedFetchRequest(tabId, requestId);
     return;
   }
@@ -862,6 +948,7 @@ function handleFetchRequestPaused(tabId, params) {
         continuePausedFetchRequest(tabId, requestId);
       }
     } else {
+      scheduleDownloadUiRestore();
       continuePausedFetchRequest(tabId, requestId);
     }
   })();
@@ -1565,7 +1652,7 @@ function emitTabDiagnostic(tabId, entry) {
   } catch (_) {}
 }
 
-function emitJsonEndpointHint(tabId, url, method, status, mimeType) {
+function emitJsonEndpointHint(tabId, url, method, status, mimeType, pageUrl = "") {
   if (!ws || ws.readyState !== WebSocket.OPEN || !url) return;
   const now = Date.now();
   const last = recentJsonHintUrls.get(url) || 0;
@@ -1581,7 +1668,7 @@ function emitJsonEndpointHint(tabId, url, method, status, mimeType) {
   }
   recentJsonHintUrls.set(url, now);
   try {
-    ws.send(JSON.stringify({ type: "jsonEndpointHint", tabId, url, method, status, mimeType }));
+    ws.send(JSON.stringify({ type: "jsonEndpointHint", tabId, url, method, status, mimeType, pageUrl }));
   } catch (_) {}
 }
 
@@ -1879,7 +1966,8 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
         rememberAgentNetworkUrl(tabId, u);
       }
       if (status === 200 && verb === "GET" && (rType === "Fetch" || rType === "XHR") && mimeType.toLowerCase().includes("json") && u.startsWith("http")) {
-        emitJsonEndpointHint(tabId, u, verb, status, mimeType);
+        const pageUrl = String(agentTabUrls.get(Number(tabId)) || (params.response && params.response.headers && (params.response.headers.Referer || params.response.headers.referer)) || "");
+        emitJsonEndpointHint(tabId, u, verb, status, mimeType, pageUrl);
       }
       if (capturingNetworkTabs.has(tabId)) {
         const capRec = capturePendingRequests.get(reqKey);
@@ -4326,7 +4414,7 @@ async function handleRpc(msg) {
         const accEscalations = [];
         let accExecMs = 0;
         let lastCursor = null;
-        const maxSlices = origSteps.length + 3;
+        const maxSlices = Math.max(6, origSteps.length + 4);
 
         for (let sliceIdx = 0; sliceIdx < maxSlices; sliceIdx++) {
           const sliceReq = {
@@ -4542,9 +4630,9 @@ async function handleRpc(msg) {
             const stepObj = steps[(esc.step || 1) - 1] || {};
             const files = stepObj.files || stepObj.value;
             if (files) {
-              esc.handled = true;
-              didMutate = true;
               if (!esc.uid) {
+                esc.handled = true;
+                didMutate = true;
                 batchRes.errors.push(
                   `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
                 );
@@ -4552,8 +4640,19 @@ async function handleRpc(msg) {
                 const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
                 try {
                   await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
+                  esc.handled = true;
+                  didMutate = true;
                 } catch (upErr) {
-                  batchRes.errors.push(String((upErr && upErr.message) || upErr));
+                  const upMsg = String((upErr && upErr.message) || upErr);
+                  const hasInlineFiles = Array.isArray(stepObj.inlineFiles) && stepObj.inlineFiles.length > 0;
+                  if (upMsg.includes("Allow access to file URLs") && !hasInlineFiles) {
+                    esc.needsHostUpload = true;
+                    esc.uploadError = upMsg;
+                  } else {
+                    esc.handled = true;
+                    didMutate = true;
+                    batchRes.errors.push(upMsg);
+                  }
                 }
               }
             }

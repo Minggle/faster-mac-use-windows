@@ -57,8 +57,52 @@ _STATIC_EXTS = frozenset(
         ".js", ".mjs", ".cjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp",
         ".svg", ".ico", ".bmp", ".avif", ".woff", ".woff2", ".ttf", ".eot", ".otf",
         ".mp4", ".webm", ".m4s", ".m3u8", ".mp3", ".ogg", ".wav", ".pdf", ".zip", ".wasm",
+        ".cnf", ".conf", ".ini", ".proto",
     }
 )
+
+_STATIC_CDN_HOSTS = (
+    "hdslb.com",
+    "alicdn.com",
+    "xhscdn.com",
+    "cloudfront.net",
+    "akamaized.net",
+    "twimg.com",
+    "fbcdn.net",
+    "redd.it",
+    "gstatic.com",
+    "ytimg.com",
+)
+
+_NOISE_PATH_SUBSTRS = (
+    "/polaris_web_conf/",
+    "/kv-frontend/",
+    "/tooltip/query",
+    "/web/index/v2/gray",
+    "/pixel_config",
+    "/pixel-config",
+    "/pixels/",
+    "/report/",
+    "/beacon",
+    "/telemetry",
+    "/metrics/collect",
+    "/log/report",
+)
+
+_SOFT_AUTH_MSG_SUBSTRS = (
+    "未登录",
+    "not logged in",
+    "login required",
+    "please log in",
+    "please sign in",
+    "unauthorized",
+    "authentication required",
+    "invalid token",
+    "csrf",
+    "access denied",
+)
+
+_SOFT_ERROR_CODES = frozenset({-101, -111, -352, -400, -401, -403, -404, -412, 401, 403})
 
 _ANALYTICS_HOST_SUBSTRS = (
     "google-analytics.com",
@@ -179,9 +223,10 @@ _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _LOCAL_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
 _PREFERRED_SUMMARY_FIELDS = (
-    "id", "slug", "title", "name", "username", "author", "handle", "status", "state",
-    "url", "permalink", "path", "price", "score", "views", "likes", "replies",
-    "posts_count", "comments", "created_at", "updated_at", "bumped_at", "date", "summary",
+    "id", "slug", "title", "link_title", "name", "username", "author", "handle", "subreddit",
+    "status", "state", "url", "permalink", "path", "price", "score", "ups", "views", "likes",
+    "replies", "posts_count", "comments", "num_comments", "created_at", "updated_at", "bumped_at",
+    "created_utc", "date", "summary", "body",
 )
 
 TIER0_HINTS: dict[str, dict[str, str]] = {
@@ -297,6 +342,26 @@ def is_analytics_host(host: str | None) -> bool:
     return any(dom == bad or dom.endswith("." + bad) for bad in _ANALYTICS_HOST_SUBSTRS)
 
 
+def registrable_site(host_or_url: str | None) -> str:
+    dom = normalize_domain(host_or_url)
+    if not dom:
+        return ""
+    parts = dom.split(".")
+    if len(parts) <= 2:
+        return dom
+    if parts[-1] in ("uk", "au", "jp", "cn", "kr", "nz", "sg", "hk", "tw") and parts[-2] in ("co", "com", "org", "net", "edu", "gov"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def is_same_site(url: str, page_url: str | None) -> bool:
+    if not page_url or not str(page_url).startswith(("http://", "https://")):
+        return True
+    s1 = registrable_site(url)
+    s2 = registrable_site(page_url)
+    return bool(s1 and s2 and s1 == s2)
+
+
 def is_noise_request(url: str, method: str = "GET", mime_type: str = "", resource_type: str = "") -> bool:
     m = str(method or "GET").upper()
     if m == "OPTIONS":
@@ -304,9 +369,14 @@ def is_noise_request(url: str, method: str = "GET", mime_type: str = "", resourc
     if not url or not url.startswith(("http://", "https://")):
         return True
     parsed = urlparse(url)
-    if is_analytics_host(parsed.hostname):
+    host = normalize_domain(parsed.hostname)
+    if is_analytics_host(host):
+        return True
+    if any(host == cdn or host.endswith("." + cdn) for cdn in _STATIC_CDN_HOSTS):
         return True
     low_path = (parsed.path or "").lower()
+    if any(np in low_path for np in _NOISE_PATH_SUBSTRS):
+        return True
     for ext in _STATIC_EXTS:
         if low_path.endswith(ext):
             return True
@@ -598,12 +668,23 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
 
     contract["shape_hash"] = compute_shape_hash(payload)
 
-    def _pick_fields(sample: dict[str, Any]) -> list[str]:
-        picked = [f for f in _PREFERRED_SUMMARY_FIELDS if f in sample and not isinstance(sample[f], (dict, list))]
+    def _pick_fields(sample: dict[str, Any], prefix: str = "") -> list[str]:
+        scalar_keys = [k for k, v in sample.items() if not isinstance(v, (dict, list))]
+        # Unwrap standard 1-level row envelopes (Reddit children[].data, GraphQL edges[].node, JSON:API [].attributes)
+        if len(scalar_keys) <= 2 and not prefix:
+            for wrap_k in ("data", "node", "attributes", "item", "record"):
+                if isinstance(sample.get(wrap_k), dict) and sample[wrap_k]:
+                    return _pick_fields(sample[wrap_k], prefix=f"{wrap_k}.")
+        picked = [
+            f"{prefix}{f}"
+            for f in _PREFERRED_SUMMARY_FIELDS
+            if f in sample and not isinstance(sample[f], (dict, list))
+        ]
         if len(picked) < 5:
             for k, v in sample.items():
-                if k not in picked and not isinstance(v, (dict, list)):
-                    picked.append(str(k))
+                fk = f"{prefix}{k}"
+                if fk not in picked and not isinstance(v, (dict, list)):
+                    picked.append(fk)
                 if len(picked) >= 8:
                     break
         return picked[:8]
@@ -623,7 +704,7 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
         best_path: str | None = None
         best_list: list[Any] = []
         best_score: float = -1.0
-        _aux_names = {"users", "avatars", "groups", "badges", "flairs", "facets", "filters", "meta"}
+        _aux_names = {"users", "avatars", "groups", "badges", "flairs", "facets", "filters", "meta", "class", "typelist", "categories"}
         _content_keys = {"title", "subject", "headline", "name", "body", "text", "summary", "url", "permalink", "slug", "price", "score", "views", "posts_count"}
 
         def _find_list(obj: Any, prefix: str, depth: int = 0) -> None:
@@ -651,6 +732,10 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
             extract["items"] = best_path
             if best_list and isinstance(best_list[0], dict):
                 extract["fields"] = _pick_fields(best_list[0])
+        elif isinstance(payload.get("data"), dict) and payload["data"]:
+            contract["required_keys"] = ["data"]
+            extract["items"] = "data"
+            extract["fields"] = _pick_fields(payload["data"])
         else:
             extract["fields"] = _pick_fields(payload)
     return extract, contract
@@ -832,14 +917,57 @@ def extract_projection(payload: Any, extract_spec: dict[str, Any] | None, args: 
     return target
 
 
+def detect_soft_api_error(payload: Any) -> str | None:
+    """Detect HTTP-200 JSON auth/error envelopes (e.g. Bilibili code=-101 or tRPC null-result) so probing escalates tiers."""
+    if isinstance(payload, list) and payload and all(isinstance(x, dict) and "result" in x for x in payload):
+        if all(
+            isinstance(x.get("result"), dict)
+            and isinstance(x["result"].get("data"), dict)
+            and x["result"]["data"].get("json") is None
+            for x in payload
+        ):
+            return "soft auth error (tRPC null result)"
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for code_key in ("code", "errno", "errcode"):
+        cval = payload.get(code_key)
+        if isinstance(cval, int) and not isinstance(cval, bool) and cval in _SOFT_ERROR_CODES:
+            msg = str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()[:80]
+            return f"soft API error ({code_key}={cval}{': ' + msg if msg else ''})"
+    if payload.get("ok") is False or payload.get("success") is False:
+        msg = str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()[:80]
+        return f"soft API error (ok/success=false{': ' + msg if msg else ''})"
+    if str(payload.get("status") or "").lower() in ("error", "fail", "failed", "unauthorized"):
+        msg = str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()[:80]
+        return f"soft API error (status={payload.get('status')}{': ' + msg if msg else ''})"
+    if isinstance(payload.get("errors"), list) and payload["errors"] and not payload.get("data") and len(payload) <= 3:
+        return f"soft API error (errors={str(payload['errors'][0])[:80]})"
+    has_data = bool(payload.get("data"))
+    if not has_data and len(payload) <= 5:
+        combined = " ".join(
+            str(payload.get(k) or "") for k in ("message", "msg", "error", "detail", "reason")
+        ).lower()
+        for needle in _SOFT_AUTH_MSG_SUBSTRS:
+            if needle in combined:
+                return f"soft auth error ({needle})"
+    return None
+
+
 def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) -> tuple[bool, str]:
     if not contract:
-        return (200 <= status < 300), ("" if 200 <= status < 300 else f"HTTP {status}")
+        if not (200 <= status < 300):
+            return False, f"HTTP {status}"
+        soft_err = detect_soft_api_error(payload)
+        return (soft_err is None), (soft_err or "")
     expected_status = int(contract.get("status") or 200)
     if status != expected_status:
         return False, f"expected HTTP {expected_status}, got {status}"
     if contract.get("content_type") == "json" and payload is None:
         return False, "expected JSON payload, got non-JSON"
+    soft_err = detect_soft_api_error(payload)
+    if soft_err:
+        return False, soft_err
     for req_key in contract.get("required_keys") or []:
         val = _resolve_dotted(payload, str(req_key))
         if val is None:
@@ -1234,6 +1362,8 @@ def probe_and_verify_action(
             }
             if tier == "http":
                 updated["request"] = {**req_spec, "auth": {"kind": "public"}}
+            elif tier == "mv3_fetch":
+                updated["request"] = {**req_spec, "auth": {"kind": "chrome_session"}}
             return {
                 "ok": True,
                 "tier": tier,
@@ -1845,6 +1975,7 @@ class AutoHeadlessifier:
         method: str = "GET",
         status: int = 200,
         mime_type: str = "application/json",
+        page_url: str | None = None,
     ) -> bool:
         """O(1) non-blocking intake called from MV3/Playwright passive network listeners."""
         if not self.enabled:
@@ -1852,6 +1983,8 @@ class AutoHeadlessifier:
         if str(method).upper() != "GET" or int(status) != 200:
             return False
         if "json" not in str(mime_type or "").lower():
+            return False
+        if page_url and not is_same_site(url, page_url):
             return False
         if is_noise_request(url, method="GET", mime_type=mime_type, resource_type="fetch"):
             return False

@@ -85,6 +85,17 @@ class _MockApiHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path.startswith("/api/soft-auth"):
+            if "session=good" not in str(self.headers.get("Cookie") or ""):
+                body = json.dumps({"code": -101, "message": "账号未登录", "ttl": 1}).encode("utf-8")
+            else:
+                body = json.dumps({"code": 0, "message": "0", "data": {"uname": "lifan", "mid": 12345, "unread": 3}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(404)
         self.end_headers()
 
@@ -218,6 +229,35 @@ class TestHeadlessifyCore(unittest.TestCase):
         self.assertTrue(is_sensitive_host("127.0.0.1"))
         self.assertFalse(is_sensitive_host("linux.do", "/latest.json"))
 
+    def test_soft_auth_http200_escalates_to_mv3_and_cdn_noise_filtered(self) -> None:
+        from fmu.headlessify import detect_soft_api_error, is_noise_request
+
+        self.assertTrue(is_noise_request("https://i0.hdslb.com/bfs/polaris_web_conf/polaris/webcnf/event.cnf"))
+        self.assertTrue(is_noise_request("https://api.bilibili.com/x/kv-frontend/namespace/data"))
+        self.assertTrue(is_noise_request("https://member.bilibili.com/x/web/index/v2/gray"))
+        self.assertFalse(is_noise_request("https://member.bilibili.com/x/web/archives?pn=1"))
+        self.assertIsNotNone(detect_soft_api_error({"code": -101, "message": "账号未登录", "ttl": 1}))
+        self.assertIsNotNone(detect_soft_api_error([{"result": {"data": {"json": None}}}]))
+        self.assertIsNone(detect_soft_api_error([{"result": {"data": {"json": {"days": 91}}}}]))
+        self.assertIsNone(detect_soft_api_error({"code": 0, "data": {"uname": "lifan"}}))
+
+        soft_url = f"http://127.0.0.1:{self.port}/api/soft-auth"
+        synth = synthesize_actions_from_trace(
+            [{"url": soft_url, "method": "GET", "status": 200, "mime_type": "application/json", "resource_type": "fetch"}],
+            allow_sensitive=True,
+        )
+        act = next(iter(synth["127.0.0.1"]["actions"].values()))
+
+        def _logged_in_bg(u: str, _opts: dict[str, object]) -> dict[str, object]:
+            return {"ok": True, "status": 200, "url": u, "json": {"code": 0, "data": {"uname": "lifan", "mid": 12345, "unread": 3}}, "ms": 18.0}
+
+        res = probe_and_verify_action("127.0.0.1", act, bg_fetch_fn=_logged_in_bg)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tier"], "mv3_fetch")
+        self.assertEqual(res["action"]["request"]["auth"]["kind"], "chrome_session")
+        self.assertEqual(res["action"]["extract"]["items"], "data")
+        self.assertEqual(res["sample"]["uname"], "lifan")
+
     def test_tier_probe_run_write_gate_drift_and_shareable_export(self) -> None:
         # 1. Tier 1 read probe succeeds against live local mock HTTP server
         url = f"http://127.0.0.1:{self.port}/api/topics?limit=1"
@@ -324,6 +364,20 @@ class TestHeadlessifyCore(unittest.TestCase):
         auto = AutoHeadlessifier(bg_fetch_fn=_mock_bg, sites_dir=self.sites_dir, enabled=True)
         # Sensitive host rejected at intake
         self.assertFalse(auto.on_json_endpoint_hint("https://onlinebanking.usbank.com/api/accounts"))
+        # Third-party adtech/WAF JSON on another site rejected via same-site guard
+        self.assertFalse(
+            auto.on_json_endpoint_hint(
+                "https://gum.criteo.com/sid/json",
+                page_url="https://www.1point3acres.com/next/daily-checkin",
+            )
+        )
+        # Same-site subdomain API (trpc.1point3acres.com on www.1point3acres.com) is allowed
+        self.assertTrue(
+            auto.on_json_endpoint_hint(
+                "https://trpc.1point3acres.com/trpc/reward.getCheckInfo",
+                page_url="https://www.1point3acres.com/next/daily-checkin",
+            )
+        )
         # Non-GET rejected at intake
         self.assertFalse(auto.on_json_endpoint_hint("https://forum.example.org/api/posts", method="POST"))
         # Public/non-sensitive GET JSON auto-learns into ~/.fmu/sites/ via process_hint_sync
