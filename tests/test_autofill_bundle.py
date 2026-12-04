@@ -48,7 +48,7 @@ def test_setup_with_autofill_antigravity_uvx_fallback_and_no_hard_fail(
     assert (fmu_plugin / "mcp_config.json").is_file()
     assert (af_plugin / "plugin.json").is_file()
     assert (af_plugin / "rules" / "AGENTS.md").is_file()
-    assert (af_plugin / "skills" / "agent-autofill-form-memory" / "SKILL.md").is_file()
+    assert (af_plugin / "skills" / "agent-autofill" / "SKILL.md").is_file()
 
     af_mcp = json.loads((af_plugin / "mcp_config.json").read_text(encoding="utf-8"))
     assert af_mcp["mcpServers"]["agent-autofill"] == {
@@ -150,7 +150,7 @@ def test_setup_with_autofill_preserves_existing_configs_and_skills(
         ),
         encoding="utf-8",
     )
-    existing_skill = home2 / ".cursor" / "skills" / "agent-autofill-form-memory" / "SKILL.md"
+    existing_skill = home2 / ".cursor" / "skills" / "agent-autofill" / "SKILL.md"
     existing_skill.parent.mkdir(parents=True, exist_ok=True)
     existing_skill.write_text("# Custom user form-memory skill\n", encoding="utf-8")
 

@@ -23,6 +23,51 @@ DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )
+_CODE_UPLOAD_HINT_RE = re.compile(r"\b(?:upload|setInputFiles|set_input_files)\b")
+_QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[A-Za-z0-9._/@+\- ]+)["']""")
+
+
+def _collect_upload_file_bytes(raw_files: Any) -> int:
+    if not raw_files:
+        return 0
+    items = [raw_files] if isinstance(raw_files, (str, Path)) else (list(raw_files) if isinstance(raw_files, (list, tuple)) else [])
+    total = 0
+    for item in items:
+        if not isinstance(item, (str, Path)):
+            continue
+        raw_s = str(item).strip()
+        if not raw_s:
+            continue
+        try:
+            p = Path(raw_s).expanduser()
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _estimate_upload_bytes(req: dict[str, Any]) -> int:
+    total_bytes = _collect_upload_file_bytes(req.get("files"))
+    steps = req.get("steps")
+    if isinstance(steps, list):
+        for st_item in steps:
+            if not isinstance(st_item, dict):
+                continue
+            sop = str(st_item.get("op") or st_item.get("action") or "").strip().lower()
+            raw_files = st_item.get("files") or (st_item.get("value") if sop == "upload" else None)
+            if raw_files:
+                total_bytes += _collect_upload_file_bytes(raw_files)
+    code_str = str(req.get("code") or "")
+    if code_str and _CODE_UPLOAD_HINT_RE.search(code_str):
+        seen_paths: set[str] = set()
+        for m in _QUOTED_PATH_RE.finditer(code_str):
+            cand = m.group(1)
+            if cand in seen_paths:
+                continue
+            seen_paths.add(cand)
+            total_bytes += _collect_upload_file_bytes(cand)
+    return total_bytes
 
 
 def _parse_wait_ms(val: Any) -> float:
@@ -63,6 +108,9 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
             raw_ms = m.group(1) or m.group(2)
             if raw_ms:
                 extra_s += min(30.0, float(raw_ms) / 1000.0)
+    upload_bytes = _estimate_upload_bytes(req)
+    if upload_bytes > 0:
+        extra_s += max(30.0, (upload_bytes / (20 * 1024 * 1024)) + 30.0)
     par = req.get("parallel")
     if isinstance(par, list) and par:
         sub_waits = [_estimate_request_wait_s(sub) for sub in par if isinstance(sub, dict)]
@@ -224,7 +272,8 @@ def execute_via_daemon(
 
     payload = (json.dumps(req) + "\n").encode("utf-8")
     extra_wait_s = _estimate_request_wait_s(req)
-    timeout_budget_s = min(180.0, max(45.0, 25.0 + extra_wait_s))
+    max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 else 180.0
+    timeout_budget_s = min(max_budget_s, max(45.0, 25.0 + extra_wait_s))
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connected_to_daemon = False
     try:

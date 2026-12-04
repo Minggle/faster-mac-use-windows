@@ -796,5 +796,739 @@ class TestAuditFixes171TelemetryAndReplay(unittest.TestCase):
         self.assertIn('<use href="#fmu-chart-bars"/>', html_doc)
 
 
+class TestVerifiedAudit14Bugs(unittest.TestCase):
+    def test_01_download_oom_skips_get_response_body_for_over_50mb(self) -> None:
+        preamble = r"""
+const cmds = [];
+const uiCalls = [];
+global.WebSocket = class {
+  static OPEN = 1;
+  constructor() { this.readyState = 1; }
+  send() {}
+  close() {}
+};
+global.chrome = {
+  storage: { session: { async get() { return {}; }, async set() {} } },
+  tabs: { onRemoved: { addListener() {} }, onCreated: { addListener() {} }, onUpdated: { addListener() {} } },
+  debugger: {
+    onDetach: { addListener() {} },
+    onEvent: { addListener() {} },
+    async sendCommand(_t, method, params) {
+      cmds.push({ method, params });
+      return {};
+    }
+  },
+  downloads: {
+    setUiOptions(opts) { uiCalls.push(opts); },
+    onCreated: { addListener() {} },
+    onDeterminingFilename: { addListener() {} },
+    onChanged: { addListener() {} }
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } }
+};
+"""
+        body = r"""
+ws = { readyState: WebSocket.OPEN, send() {} };
+agentTabClaims.set(42, { owner: "agent:1", opened: true, agent: "a1" });
+handleFetchRequestPaused(42, {
+  requestId: "req-huge",
+  responseStatusCode: 200,
+  request: { url: "https://cdn.example.com/archive.zip", method: "GET" },
+  responseHeaders: [
+    { name: "Content-Disposition", value: 'attachment; filename="archive.zip"' },
+    { name: "Content-Length", value: String(60 * 1024 * 1024) }
+  ]
+});
+await new Promise(r => setTimeout(r, 30));
+return {
+  methods: cmds.map(c => c.method),
+  downloadUiSuppressed,
+  uiCalls
+};
+"""
+        res = _run_bg_node_script(preamble, body)
+        self.assertNotIn("Fetch.getResponseBody", res["methods"])
+        self.assertIn("Fetch.continueResponse", res["methods"])
+        self.assertFalse(res["downloadUiSuppressed"])
+
+    def test_02_download_ui_restored_when_fetch_body_or_bridge_fails(self) -> None:
+        preamble = r"""
+const cmds = [];
+const uiCalls = [];
+let failBody = true;
+global.WebSocket = class {
+  static OPEN = 1;
+  constructor() { this.readyState = 1; }
+  send() {}
+  close() {}
+};
+global.chrome = {
+  storage: { session: { async get() { return {}; }, async set() {} } },
+  tabs: { onRemoved: { addListener() {} }, onCreated: { addListener() {} }, onUpdated: { addListener() {} } },
+  debugger: {
+    onDetach: { addListener() {} },
+    onEvent: { addListener() {} },
+    async sendCommand(_t, method, params) {
+      cmds.push({ method, params });
+      if (method === "Fetch.getResponseBody") {
+        if (failBody) throw new Error("body read failed");
+        return { body: "SGVsbG8=", base64Encoded: true };
+      }
+      return {};
+    }
+  },
+  downloads: {
+    setUiOptions(opts) { uiCalls.push(opts); },
+    onCreated: { addListener() {} },
+    onDeterminingFilename: { addListener() {} },
+    onChanged: { addListener() {} }
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } }
+};
+"""
+        body = r"""
+ws = {
+  readyState: WebSocket.OPEN,
+  send(raw) {
+    const msg = JSON.parse(raw);
+    const waiter = pendingBridgeAcks.get(msg.reqId);
+    if (waiter) waiter({ ok: false, error: "disk full" });
+  }
+};
+agentTabClaims.set(42, { owner: "agent:1", opened: true, agent: "a1" });
+downloadUiHoldUntil = 0;
+handleFetchRequestPaused(42, {
+  requestId: "req-err1",
+  responseStatusCode: 200,
+  request: { url: "https://cdn.example.com/a.csv", method: "GET" },
+  responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="a.csv"' }]
+});
+await new Promise(r => setTimeout(r, 40));
+const suppressedAfterBodyErr = downloadUiSuppressed;
+
+failBody = false;
+handleFetchRequestPaused(42, {
+  requestId: "req-err2",
+  responseStatusCode: 200,
+  request: { url: "https://cdn.example.com/b.csv", method: "GET" },
+  responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="b.csv"' }]
+});
+await new Promise(r => setTimeout(r, 40));
+const suppressedAfterBridgeErr = downloadUiSuppressed;
+return {
+  suppressedAfterBodyErr,
+  suppressedAfterBridgeErr,
+  continueCount: cmds.filter(c => c.method === "Fetch.continueResponse").length,
+  enabledCalls: uiCalls.filter(c => c.enabled === true).length
+};
+"""
+        res = _run_bg_node_script(preamble, body)
+        self.assertFalse(res["suppressedAfterBodyErr"])
+        self.assertFalse(res["suppressedAfterBridgeErr"])
+        self.assertEqual(res["continueCount"], 2)
+        self.assertGreaterEqual(res["enabledCalls"], 2)
+
+    def test_03_unclaimed_tab_does_not_hijack_manual_download(self) -> None:
+        preamble = r"""
+global.WebSocket = class { static OPEN = 1; constructor() { this.readyState = 1; } close() {} };
+global.chrome = {
+  storage: { session: { async get() { return {}; }, async set() {} } },
+  tabs: { onRemoved: { addListener() {} }, onCreated: { addListener() {} }, onUpdated: { addListener() {} } },
+  debugger: { onDetach: { addListener() {} }, onEvent: { addListener() {} } },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } }
+};
+"""
+        body = r"""
+ws = { readyState: WebSocket.OPEN, send() {} };
+downloadUiHoldUntil = 0;
+inFlightAgentDownloadActions = 0;
+const params = {
+  requestId: "req-manual",
+  responseStatusCode: 200,
+  request: { url: "https://example.com/report.pdf", method: "GET" },
+  responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="report.pdf"' }]
+};
+const unclaimedIdle = isDownloadDocumentResponse(999, params);
+agentTabClaims.set(998, { owner: "agent:1", opened: false, agent: "a1" });
+const attachedIdle = isDownloadDocumentResponse(998, params);
+agentTabClaims.set(997, { owner: "agent:1", opened: true, agent: "a1" });
+const openedIdle = isDownloadDocumentResponse(997, params);
+downloadUiHoldUntil = Date.now() + 5000;
+const unclaimedActiveWindow = isDownloadDocumentResponse(999, params);
+return { unclaimedIdle, attachedIdle, openedIdle, unclaimedActiveWindow };
+"""
+        res = _run_bg_node_script(preamble, body)
+        self.assertIsNone(res["unclaimedIdle"])
+        self.assertIsNone(res["attachedIdle"])
+        self.assertIsNotNone(res["openedIdle"])
+        self.assertIsNotNone(res["unclaimedActiveWindow"])
+
+    def test_04_blob_revoke_deferred_and_cached_across_slices(self) -> None:
+        from fmu import browser_engine as be
+
+        self.assertIn("__fmuBlobCache", be.IN_PAGE_RUNTIME_JS)
+        self.assertIn("__fmuReleaseBlob", be.IN_PAGE_RUNTIME_JS)
+
+        preamble = r"""
+const sent = [];
+let fetchCount = 0;
+const fakeWindow = {
+  __fmuBlobRevokeHooked: false
+};
+const revoked = [];
+const timers = [];
+const fakeURL = {
+  revokeObjectURL(u) { revoked.push(u); }
+};
+global.WebSocket = class { static OPEN = 1; constructor() { this.readyState = 1; } close() {} };
+global.chrome = {
+  storage: { session: { async get() { return {}; }, async set() {} } },
+  tabs: { onRemoved: { addListener() {} }, onCreated: { addListener() {} }, onUpdated: { addListener() {} } },
+  debugger: { onDetach: { addListener() {} }, onEvent: { addListener() {} } },
+  scripting: {
+    async executeScript({ func, args }) {
+      const prevWin = global.window;
+      const prevFetch = global.fetch;
+      const prevFR = global.FileReader;
+      global.window = fakeWindow;
+      global.fetch = async (u) => {
+        fetchCount += 1;
+        if (fetchCount > 1) throw new Error("blob url already revoked on second fetch!");
+        const raw = Buffer.alloc(5 * 1024 * 1024, 0x41);
+        return {
+          ok: true,
+          headers: { get() { return String(raw.length); } },
+          async blob() {
+            return {
+              size: raw.length,
+              slice(s, e) { return { _buf: raw.subarray(s, e) }; }
+            };
+          }
+        };
+      };
+      global.FileReader = class {
+        readAsDataURL(b) {
+          this.result = "data:application/octet-stream;base64," + b._buf.toString("base64");
+          if (this.onloadend) this.onloadend();
+        }
+      };
+      try {
+        const r = await func(...(args || []));
+        return [{ frameId: 0, result: r }];
+      } finally {
+        global.window = prevWin;
+        global.fetch = prevFetch;
+        global.FileReader = prevFR;
+      }
+    }
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } }
+};
+"""
+        body = r"""
+// 1. Test BLOB_REVOKE_DEFER_SCRIPT extends deferral while __fmuBlobCache holds the blob
+const hookFn = new Function("window", "URL", "setTimeout", "clearTimeout", BLOB_REVOKE_DEFER_SCRIPT);
+hookFn(
+  fakeWindow,
+  fakeURL,
+  (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+  (id) => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; }
+);
+fakeWindow.__fmuBlobCache = new Map([["blob:https://app.test/1", { size: 100 }]]);
+fakeURL.revokeObjectURL("blob:https://app.test/1");
+// Fire first 15s timer while blob is still cached -> must NOT revoke, must reschedule!
+timers[0].fn();
+const revokedWhileCached = revoked.slice();
+const rescheduledCount = timers.length;
+// Now release blob -> must clear cache and execute deferred revoke
+fakeWindow.__fmuReleaseBlob("blob:https://app.test/1");
+const revokedAfterRelease = revoked.slice();
+
+// 2. Test streamBlobUrlFromTabToBridge caches blob on first read & fetches only ONCE across slices
+ws = {
+  readyState: WebSocket.OPEN,
+  send(raw) {
+    const msg = JSON.parse(raw);
+    sent.push(msg.type);
+    const waiter = pendingBridgeAcks.get(msg.reqId);
+    if (!waiter) return;
+    if (msg.type === "saveAgentDownloadStart") waiter({ ok: true, transferId: "tr-1" });
+    else waiter({ ok: true });
+  }
+};
+const ok = await streamBlobUrlFromTabToBridge(77, "blob:https://app.test/big", "big.bin");
+const cacheHasBigAfterDone = Boolean(fakeWindow.__fmuBlobCache && fakeWindow.__fmuBlobCache.has("blob:https://app.test/big"));
+return {
+  revokedWhileCached,
+  rescheduledCount,
+  revokedAfterRelease,
+  ok,
+  fetchCount,
+  chunkCount: sent.filter(t => t === "saveAgentDownloadChunk").length,
+  cacheHasBigAfterDone
+};
+"""
+        res = _run_bg_node_script(preamble, body)
+        self.assertEqual(res["revokedWhileCached"], [])
+        self.assertEqual(res["rescheduledCount"], 2)
+        self.assertEqual(res["revokedAfterRelease"], ["blob:https://app.test/1"])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["fetchCount"], 1)
+        self.assertEqual(res["chunkCount"], 2)
+        self.assertFalse(res["cacheHasBigAfterDone"])
+
+    def test_05_data_url_base64_urldecode_whitespace_and_non_b64_cap(self) -> None:
+        preamble = r"""
+const chunks = [];
+global.WebSocket = class { static OPEN = 1; constructor() { this.readyState = 1; } close() {} };
+global.chrome = {
+  storage: { session: { async get() { return {}; }, async set() {} } },
+  tabs: { onRemoved: { addListener() {} }, onCreated: { addListener() {} }, onUpdated: { addListener() {} } },
+  debugger: { onDetach: { addListener() {} }, onEvent: { addListener() {} } },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } }
+};
+"""
+        body = r"""
+// Base64 with URL-encoded %2B (+), %2F (/), %3D (=), and embedded %0A newlines + spaces
+const origBytes = Buffer.from([0xfb, 0xef, 0xbe, 0x01, 0x02, 0x03, 0xff]);
+const origB64 = origBytes.toString("base64"); // ++-- etc containing + / =
+const encodedBody = encodeURIComponent(origB64.slice(0, 4) + "\r\n " + origB64.slice(4));
+const decodedB64 = decodeDataUrlToBase64("data:application/octet-stream;base64," + encodedBody);
+
+// streamBase64ToBridge strips whitespace before slicing on 4-char boundaries
+ws = {
+  readyState: WebSocket.OPEN,
+  send(raw) {
+    const msg = JSON.parse(raw);
+    if (msg.type === "saveAgentDownloadChunk") chunks.push(msg.dataBase64);
+    const waiter = pendingBridgeAcks.get(msg.reqId);
+    if (!waiter) return;
+    if (msg.type === "saveAgentDownloadStart") waiter({ ok: true, transferId: "tr-b64" });
+    else waiter({ ok: true });
+  }
+};
+const bigRaw = Buffer.alloc(4 * 1024 * 1024 + 9, 0x61);
+const bigB64 = bigRaw.toString("base64");
+const messyB64 = " \n" + bigB64.slice(0, 100) + "\r\n" + bigB64.slice(100);
+const streamed = await streamBase64ToBridge({ filename: "x.bin", url: "data:x", tabId: 1, dataBase64: messyB64 });
+const reassembled = Buffer.concat(chunks.map(c => Buffer.from(c, "base64")));
+const capSrc = decodeDataUrlToBase64.toString();
+return {
+  decodedMatches: decodedB64 === origB64,
+  streamed,
+  chunkMods: chunks.slice(0, -1).map(c => c.length % 4),
+  reassembledMatch: reassembled.equals(bigRaw),
+  usesStreamMaxBytes: capSrc.includes("AGENT_DOWNLOAD_STREAM_MAX_BYTES")
+};
+"""
+        res = _run_bg_node_script(preamble, body)
+        self.assertTrue(res["decodedMatches"])
+        self.assertTrue(res["streamed"])
+        self.assertEqual(res["chunkMods"], [0])
+        self.assertTrue(res["reassembledMatch"])
+        self.assertTrue(res["usesStreamMaxBytes"])
+
+    def test_06_ws_unmask_frame_cap_and_inline_write_all(self) -> None:
+        import base64
+        import struct
+        from fmu import browser_engine as be
+
+        mask = b"\x37\xfa\x21\x3d"
+        for size in (0, 1, 3, 4, 7, 13, 65535, 65536, 65537, 131075):
+            plain = bytes((i * 31) & 0xFF for i in range(size))
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(plain))
+            unmasked = be.ExtensionWebSocketBridge._unmask_ws_payload(masked, mask)
+            self.assertEqual(unmasked, plain, f"mismatch for length={size}")
+
+        bridge = be.ExtensionWebSocketBridge(preferred_port=0)
+        try:
+            # Oversized frame header (> MAX_WS_FRAME_BYTES) must raise ValueError immediately
+            huge_len = bridge.MAX_WS_FRAME_BYTES + 1
+            bad_hdr = bytes([0x82, 0x7F]) + struct.pack("!Q", huge_len)
+            s_srv, s_cli = socket.socketpair()
+            try:
+                s_cli.sendall(bad_hdr)
+                with self.assertRaises(ValueError):
+                    bridge._read_ws_frame_raw(s_srv)
+            finally:
+                s_srv.close()
+                s_cli.close()
+
+            # Inline saveAgentDownload uses _write_all (survives partial os.write)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                payload = b"0123456789abcdef" * 100
+                orig_write = os.write
+                write_calls: list[int] = []
+
+                def partial_write(fd: int, data: bytes | memoryview) -> int:
+                    chunk = bytes(data)[:17]
+                    write_calls.append(len(chunk))
+                    return orig_write(fd, chunk)
+
+                fake_conn = mock.Mock()
+                with (
+                    mock.patch.object(bridge, "_resolve_download_dir", return_value=Path(tmpdir)),
+                    mock.patch.object(bridge, "_send_ws_frame") as mock_send,
+                    mock.patch("os.write", side_effect=partial_write),
+                ):
+                    bridge._handle_save_agent_download(
+                        fake_conn,
+                        {
+                            "reqId": 1,
+                            "filename": "partial.bin",
+                            "dataBase64": base64.b64encode(payload).decode("ascii"),
+                        },
+                    )
+                self.assertGreater(len(write_calls), 5)
+                saved_path = Path(tmpdir) / "partial.bin"
+                self.assertTrue(saved_path.is_file())
+                self.assertEqual(saved_path.read_bytes(), payload)
+                ack = json.loads(mock_send.call_args.args[1].decode("utf-8"))
+                self.assertTrue(ack["ok"])
+        finally:
+            bridge.shutdown()
+
+    def test_07_cli_estimate_request_wait_s_includes_upload_byte_budget(self) -> None:
+        from fmu import cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            big_path = Path(tmpdir) / "clip_320mb.mp4"
+            size_320mb = 320 * 1024 * 1024
+            with big_path.open("wb") as fp:
+                fp.seek(size_320mb - 1)
+                fp.write(b"\0")
+
+            est_steps = cli._estimate_request_wait_s(
+                {"steps": [{"op": "upload", "target": "@u1", "files": [str(big_path)]}]}
+            )
+            self.assertGreaterEqual(est_steps, 46.0)
+            self.assertGreater(25.0 + est_steps, 70.0)
+
+            est_code = cli._estimate_request_wait_s(
+                {"code": f'await tab.upload("@u1", "{big_path}");'}
+            )
+            self.assertGreaterEqual(est_code, 46.0)
+
+    def test_08_redirect_upload_parity_max_slices_host_fallback_and_ensure_runtime(self) -> None:
+        from fmu import browser_engine as be
+
+        # 8a + 8b: background.js maxSlices >= Math.max(6, origSteps.length + 4) AND
+        # non-skipSnapshot upload escalation >25MB without allowFileSchemeAccess leaves esc.handled=false
+        # with needsHostUpload=true so Python _ExtensionPageAdapter falls back cleanly.
+        preamble = r"""
+let batchCalls = 0;
+global.WebSocket = class { static OPEN = 1; constructor() { this.readyState = 1; } close() {} };
+global.chrome = {
+  storage: {
+    session: { async get() { return {}; }, async set() {} },
+    local: { async get() { return {}; }, async set() {} }
+  },
+  extension: { async isAllowedFileSchemeAccess() { return false; } },
+  tabs: {
+    async get(id) { return { id, windowId: 1, groupId: -1, status: "complete", url: "https://upload.example.com/" }; },
+    onRemoved: { addListener() {} },
+    onCreated: { addListener() {} },
+    onUpdated: { addListener() {} }
+  },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_t, method, params) => {
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression || "");
+        if (expr.includes("executeBatch")) {
+          batchCalls += 1;
+          if (batchCalls <= 5) {
+            return { result: { value: { url: "https://upload.example.com/hop" + batchCalls, navigated: true, nextStepIndex: 0, errors: [], evalOutputs: [], escalations: [] } } };
+          }
+          return {
+            result: {
+              value: {
+                url: "https://upload.example.com/final",
+                title: "Upload",
+                errors: [],
+                evalOutputs: [],
+                escalations: [{ step: 1, reason: "file_input", uid: "@u5" }],
+                lines: ["@u5 input:file"],
+                timings: { execMs: 1 }
+              }
+            }
+          };
+        }
+      }
+      return { result: { value: true } };
+    },
+    onDetach: { addListener() {} },
+    onEvent: { addListener() {} }
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } }
+};
+"""
+        body = r"""
+attachedDebuggers.add(55);
+initializedRuntimeTabs.set(55, "v1");
+const reply = await handleRpc({
+  id: 1,
+  method: "executeBatch",
+  params: {
+    tabId: 55,
+    runtimeVersion: "v1",
+    skipSnapshot: false,
+    skipPreview: true,
+    steps: [{ op: "upload", target: "@u5", files: ["/tmp/huge_300mb.mp4"], inlineSkipped: "exceeds 25 MB" }]
+  }
+});
+return {
+  batchCalls,
+  errors: reply.result.errors,
+  escalations: reply.result.escalations
+};
+"""
+        res = _run_bg_node_script(preamble, body)
+        self.assertEqual(res["batchCalls"], 6)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(len(res["escalations"]), 1)
+        self.assertFalse(bool(res["escalations"][0].get("handled")))
+        self.assertTrue(bool(res["escalations"][0].get("needsHostUpload")))
+
+        # Verify Python _ExtensionPageAdapter.evaluate completes the host upload fallback
+        with tempfile.TemporaryDirectory() as tmpdir:
+            big_file = Path(tmpdir) / "big_30mb.bin"
+            with big_file.open("wb") as fp:
+                fp.seek(30 * 1024 * 1024 - 1)
+                fp.write(b"\0")
+            fake_bridge = mock.Mock()
+            fake_bridge.allow_file_scheme_access = False
+            fake_bridge._sent_runtime_version = be._FMU_RUNTIME_VERSION
+            fake_bridge.call_rpc.side_effect = [
+                {
+                    "url": "https://upload.example.com/final",
+                    "title": "Upload",
+                    "errors": [],
+                    "escalations": [{"step": 1, "reason": "file_input", "uid": "@u5", "needsHostUpload": True}],
+                    "lines": ["@u5 input:file"],
+                },
+                {"crc": "1234abcd", "seq": 2, "count": 1, "lines": ["@u5 input:file val=big_30mb.bin"]},
+            ]
+            adapter = be._ExtensionPageAdapter(fake_bridge, 55, initial_url="https://upload.example.com/final")
+            with mock.patch.object(adapter, "set_input_files", return_value={"ok": True}) as mock_set_files:
+                out = adapter.evaluate(
+                    "arg => window.__fmu.executeBatch(arg)",
+                    {"steps": [{"op": "upload", "target": "@u5", "files": [str(big_file)]}], "skipSnapshot": False},
+                )
+            mock_set_files.assert_called_once_with(
+                '[data-fmu-upload-uid="@u5"]', [os.path.abspath(str(big_file))]
+            )
+            self.assertEqual(out["errors"], [])
+            self.assertTrue(out["escalations"][0]["handled"])
+            self.assertEqual(out["crc"], "1234abcd")
+
+        # 8c: extension ensure_runtime retries >6 times (up to 12) with >0.5s total backoff
+        fake_page = mock.Mock()
+        fake_page.is_closed.return_value = False
+        fake_page.chrome_tab_id = 55
+        fake_page._bridge = mock.Mock()
+        fake_page._bridge.call_rpc.return_value = {"found": True, "status": "complete", "url": "https://sso.example.com/final"}
+        eval_calls = {"n": 0}
+
+        def flaky_ext_eval(_expr: str) -> Any:
+            eval_calls["n"] += 1
+            if eval_calls["n"] <= 8:
+                raise RuntimeError("Execution context was destroyed")
+            return True
+
+        fake_page.evaluate.side_effect = flaky_ext_eval
+        sleeps: list[float] = []
+        sess = be.BrowserTabSession(
+            engine=mock.Mock(),
+            tab_id="t_sso",
+            page=fake_page,
+            cdp_session=mock.Mock(),
+            is_extension=True,
+        )
+        with mock.patch("time.sleep", side_effect=lambda s: sleeps.append(s)):
+            sess.ensure_runtime(force=True)
+        self.assertTrue(sess._runtime_ensured)
+        self.assertEqual(eval_calls["n"], 9)
+        self.assertGreater(sum(sleeps), 0.5)
+
+    def test_09_cross_repo_skill_uses_canonical_agent_autofill(self) -> None:
+        from fmu import setup_cmd
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            written = setup_cmd.install_autofill_skill_if_missing(Path(tmpdir))
+            self.assertIsNotNone(written)
+            expected = Path(tmpdir) / "agent-autofill" / "SKILL.md"
+            self.assertEqual(Path(str(written)), expected)
+            self.assertTrue(expected.is_file())
+            self.assertIn("name: agent-autofill\n", expected.read_text(encoding="utf-8"))
+            self.assertFalse((Path(tmpdir) / "agent-autofill-form-memory").exists())
+        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("agent-autofill-form-memory", readme_text)
+
+    def test_10_autofill_bridge_split_otp_adyen_shadow_submit_and_checkbox(self) -> None:
+        from urllib.parse import quote
+        from fmu import autofill_bridge
+        from fmu.cua_runtime import FasterMacUseRuntime
+
+        # 10a: split-digit OTP filling when rows_or_plan is a list
+        split_rows = [
+            {"uid": f"@u{i}", "status": "transient", "locator_hints": {"maxlength": 1, "type": "text"}}
+            for i in range(1, 7)
+        ]
+        otp_steps = autofill_bridge.build_autofill_steps(split_rows, {}, otp_code="482910")
+        self.assertEqual(
+            otp_steps,
+            [{"op": "fill", "uid": f"@u{i}", "value": ch} for i, ch in enumerate("482910", start=1)],
+        )
+
+        # 10b: 'adyen' host without leading space
+        self.assertIn("adyen", autofill_bridge._PAYMENT_IFRAME_HOSTS)
+        self.assertNotIn(" adyen", autofill_bridge._PAYMENT_IFRAME_HOSTS)
+        self.assertTrue(autofill_bridge._is_payment_iframe({"origin": "https://pay.adyen.internal/frame"}))
+
+        # 10d: untargeted button/submit row skipped; targeted button/submit raises
+        rows_with_btn = [
+            {"uid": "@u1", "field_id": "email", "locator_hints": {"type": "email"}},
+            {"uid": "@u9", "field_id": "submit_btn", "role": "button", "type": "submit"},
+        ]
+        steps_no_btn = autofill_bridge.build_autofill_steps(rows_with_btn, {"email": "ada@example.com"})
+        self.assertEqual(steps_no_btn, [{"op": "fill", "uid": "@u1", "value": "ada@example.com"}])
+        with self.assertRaises(ValueError):
+            autofill_bridge.build_autofill_steps(rows_with_btn, {"@u9": "click"})
+
+        # 10e: non-consent checkboxes/radios emit click or skip (never fill)
+        rows_checks = [
+            {"uid": "@u2", "field_id": "remember_me", "type": "checkbox"},
+            {"uid": "@u3", "field_id": "gift_wrap", "type": "checkbox"},
+            {"uid": "@u4", "field_id": "shipping_fast", "type": "radio"},
+        ]
+        steps_checks = autofill_bridge.build_autofill_steps(
+            rows_checks,
+            {"remember_me": "true", "gift_wrap": "false", "shipping_fast": "express"},
+        )
+        self.assertEqual(
+            steps_checks,
+            [{"op": "click", "uid": "@u2"}, {"op": "click", "uid": "@u4"}],
+        )
+
+        # 10c: Shadow DOM <label for> and aria-labelledby resolution inside el.getRootNode()
+        shadow_html = """<!doctype html><html><body>
+          <div id="host"></div>
+          <script>
+            const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+            sr.innerHTML = `
+              <label for="s_email">Shadow Email</label>
+              <input id="s_email" type="email" name="s_email">
+              <span id="s_lbl">Shadow Phone</span>
+              <input aria-labelledby="s_lbl" type="tel" name="s_phone">
+            `;
+          </script>
+        </body></html>"""
+        rt = FasterMacUseRuntime()
+        rt._is_mcp_stdio = False
+        try:
+            data_url = "data:text/html;charset=utf-8," + quote(shadow_html)
+            raw = rt.execute(
+                {
+                    "code": (
+                        f'const tab = await cua.createBrowserTab("headless", {json.dumps(data_url)});\n'
+                        'return JSON.stringify(await tab.prepareAutofill("profile"));'
+                    )
+                }
+            )
+            plan = json.loads(raw)
+            labels_by_name = {f["name"]: f["label"] for f in plan["fields"]}
+            self.assertEqual(labels_by_name.get("s_email"), "Shadow Email")
+            self.assertEqual(labels_by_name.get("s_phone"), "Shadow Phone")
+        finally:
+            rt.shutdown()
+
+    def test_11_self_update_git_guard_safe_float_and_resolved_daemon_restart(self) -> None:
+        from fmu import update
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # Mirrored agent/scripts/fmu/update.py under a non-fmu .git repo must NOT be detected as git
+            agent_repo = tmp / "agent"
+            (agent_repo / ".git").mkdir(parents=True)
+            mirrored = agent_repo / "scripts" / "fmu" / "update.py"
+            mirrored.parent.mkdir(parents=True)
+            mirrored.write_text("", encoding="utf-8")
+            self.assertIsNone(update.find_git_repo_root(mirrored))
+            self.assertEqual(
+                update.detect_install_kind(package_file=mirrored, executable="/usr/bin/python3", sys_prefix="/usr"),
+                "pip",
+            )
+            # Even with another repo's pyproject.toml, must NOT be detected as faster-mac-use git repo
+            (agent_repo / "pyproject.toml").write_text('[project]\nname = "agent"\n', encoding="utf-8")
+            self.assertIsNone(update.find_git_repo_root(mirrored))
+            self.assertEqual(
+                update.detect_install_kind(package_file=mirrored, executable="/usr/bin/python3", sys_prefix="/usr"),
+                "pip",
+            )
+
+            # Corrupted cache timestamps must be guarded cleanly by _safe_float
+            cache_file = tmp / "update-check.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "latest_version": "9.9.9",
+                        "checked_ts": "corrupt-ts",
+                        "failed_ts": "NaN",
+                        "last_notified_ts": {"bad": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = update.get_update_status(
+                cached_only=True,
+                allow_in_tests=True,
+                cache_path=cache_file,
+                install_kind="pip",
+            )
+            self.assertTrue(st.update_available)
+            self.assertEqual(st.latest_version, "9.9.9")
+
+            # _restart_warm_daemon uses resolved `fmu` executable or `-m fmu.cli`, never stale Cellar Path(__file__)
+            sock_path = str(tmp / "fmu.sock")
+            fake_sock = mock.MagicMock()
+            fake_sock.recv.return_value = b"# fmu daemon stopped\n"
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            states_bin = iter([True, False, True])
+            with (
+                mock.patch.object(update, "find_git_repo_root", return_value=None),
+                mock.patch.object(update.shutil, "which", return_value="/opt/homebrew/bin/fmu"),
+                mock.patch.object(update, "_can_connect_socket", side_effect=lambda _s: next(states_bin)),
+                mock.patch.object(update.socket, "socket", return_value=fake_sock),
+                mock.patch.object(update.subprocess, "Popen", return_value=fake_proc) as mock_popen,
+            ):
+                step = update._restart_warm_daemon(sock_path)
+            self.assertTrue(step["ok"])
+            self.assertEqual(mock_popen.call_args.args[0], ["/opt/homebrew/bin/fmu", "--daemon", sock_path])
+
+            states_mod = iter([True, False, True])
+            fake_py = str(tmp / "no-fmu-bin" / "python3")
+            with (
+                mock.patch.object(update, "find_git_repo_root", return_value=None),
+                mock.patch.object(update.shutil, "which", return_value=None),
+                mock.patch.object(update.sys, "executable", fake_py),
+                mock.patch.object(update, "_can_connect_socket", side_effect=lambda _s: next(states_mod)),
+                mock.patch.object(update.socket, "socket", return_value=fake_sock),
+                mock.patch.object(update.subprocess, "Popen", return_value=fake_proc) as mock_popen2,
+            ):
+                step2 = update._restart_warm_daemon(sock_path)
+            self.assertTrue(step2["ok"])
+            cmd2 = mock_popen2.call_args.args[0]
+            self.assertEqual(cmd2, [fake_py, "-m", "fmu.cli", "--daemon", sock_path])
+            self.assertFalse(any(str(part).endswith("cli.py") for part in cmd2))
+
+
 if __name__ == "__main__":
     unittest.main()

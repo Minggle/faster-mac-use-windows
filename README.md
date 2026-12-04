@@ -25,7 +25,7 @@ uvx --from faster-mac-use fmu setup --antigravity --with-autofill
 
 ### 2. Claude Code, Codex, or Cursor
 
-Install the bundled `browser-routing` skill (add `--with-autofill` to wire [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) + `agent-autofill-form-memory`) and register the MCP server:
+Install the bundled `browser-routing` skill (add `--with-autofill` to wire [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) MCP + `agent-autofill` skill) and register the MCP server:
 
 ```bash
 # Install skill into ~/.agents/skills + detected harnesses (--claude, --codex, --cursor, --all, --with-autofill)

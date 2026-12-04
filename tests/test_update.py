@@ -320,6 +320,7 @@ def test_install_kind_detection_and_upgrade_commands(
     # 1. git checkout
     git_repo = tmp_path / "repo"
     (git_repo / ".git").mkdir(parents=True)
+    (git_repo / "pyproject.toml").write_text('[project]\nname = "faster-mac-use"\n', encoding="utf-8")
     pkg = git_repo / "src" / "fmu" / "update.py"
     pkg.parent.mkdir(parents=True)
     pkg.write_text("", encoding="utf-8")

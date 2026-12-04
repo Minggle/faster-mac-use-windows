@@ -42,7 +42,7 @@ Use the local `agent-autofill` MCP broker alongside `faster-mac-use` whenever a 
 """
 
 AUTOFILL_FORM_MEMORY_SKILL = """---
-name: agent-autofill-form-memory
+name: agent-autofill
 description: "Suggest and retrieve reusable Agent Autofill records while preparing or reviewing a form, then let the acting agent complete and submit it through its browser after the required confirmation gate. Do not use for unrelated email search, account administration, or generic profile writing."
 triggers: [user]
 ---
@@ -188,7 +188,7 @@ def install_antigravity_plugin(
 def install_autofill_skill_if_missing(dest_root: Path, dry_run: bool = False) -> str | None:
     return _write_text_if_missing(
         AUTOFILL_FORM_MEMORY_SKILL,
-        dest_root / "agent-autofill-form-memory" / "SKILL.md",
+        dest_root / "agent-autofill" / "SKILL.md",
         dry_run,
     )
 

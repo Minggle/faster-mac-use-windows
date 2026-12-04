@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -121,11 +122,54 @@ def _norm_posix(path_like: str | Path) -> str:
     return str(path_like).replace("\\", "/").lower()
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+_PYPROJECT_PROJECT_NAME_RE = re.compile(r'^\s*name\s*=\s*["\']([^"\']+)["\']')
+
+
+def _is_fmu_git_repo(root: Path) -> bool:
+    if not (root / ".git").exists():
+        return False
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        raw_text = pyproject.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(raw_text)
+            proj = parsed.get("project") if isinstance(parsed, dict) else None
+            return isinstance(proj, dict) and str(proj.get("name") or "").strip() == "faster-mac-use"
+        except Exception:
+            return False
+    in_project = False
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_project = stripped == "[project]"
+            continue
+        if in_project:
+            m = _PYPROJECT_PROJECT_NAME_RE.match(line)
+            if m:
+                return m.group(1).strip() == "faster-mac-use"
+    return False
+
+
 def find_git_repo_root(package_file: Path | None = None) -> Path | None:
-    """Return the owning git checkout root when running from source/editable checkout."""
+    """Return the owning faster-mac-use git checkout root when running from source/editable checkout."""
     pkg_file = (package_file or Path(__file__)).resolve()
     for parent in pkg_file.parents[:3]:
-        if (parent / ".git").exists():
+        if _is_fmu_git_repo(parent):
             return parent
     return None
 
@@ -138,13 +182,13 @@ def detect_install_kind(
     repo_dir: Path | None = None,
 ) -> str:
     """Detect how faster-mac-use is installed: git, uvx, uv_tool, homebrew, pipx, or pip."""
-    if repo_dir is not None and (repo_dir.resolve() / ".git").exists():
+    if repo_dir is not None and _is_fmu_git_repo(repo_dir.resolve()):
         return "git"
 
     pkg_file = package_file or Path(__file__)
     if package_file is not None:
         for parent in pkg_file.parents[:3]:
-            if (parent / ".git").exists():
+            if _is_fmu_git_repo(parent):
                 return "git"
     elif find_git_repo_root(pkg_file) is not None:
         return "git"
@@ -335,7 +379,7 @@ def _build_update_status_from_cache(
     )
 
     last_notified_ver = str(cache_data.get("last_notified_version") or "").strip()
-    last_notified_ts = float(cache_data.get("last_notified_ts") or 0.0)
+    last_notified_ts = _safe_float(cache_data.get("last_notified_ts"), 0.0)
     if is_update_notifier_disabled():
         should_notify = False
     elif update_available and latest_ver:
@@ -380,8 +424,8 @@ def get_update_status(
     upgrade_cmd = format_upgrade_command(kind, repo_dir=repo_dir)
     cur_ver = current_version or __version__
 
-    checked_ts = float(cached.get("checked_ts") or 0.0)
-    failed_ts = float(cached.get("failed_ts") or 0.0)
+    checked_ts = _safe_float(cached.get("checked_ts"), 0.0)
+    failed_ts = _safe_float(cached.get("failed_ts"), 0.0)
     cache_fresh = checked_ts > 0 and (now_ts - checked_ts) < UPDATE_CHECK_TTL_SECONDS
     in_backoff = failed_ts > 0 and (now_ts - failed_ts) < UPDATE_FAILURE_BACKOFF_SECONDS
 
@@ -618,10 +662,18 @@ def _restart_warm_daemon(socket_path: str) -> dict[str, Any]:
             break
         time.sleep(0.025)
 
-    cli_entry = Path(__file__).resolve().parent / "cli.py"
+    fmu_bin = None if find_git_repo_root() is not None else shutil.which("fmu")
+    if fmu_bin:
+        daemon_cmd = [fmu_bin, "--daemon", socket_path]
+    else:
+        sibling_fmu = Path(sys.executable).parent / "fmu"
+        if find_git_repo_root() is None and sibling_fmu.is_file() and os.access(sibling_fmu, os.X_OK):
+            daemon_cmd = [str(sibling_fmu), "--daemon", socket_path]
+        else:
+            daemon_cmd = [sys.executable, "-m", "fmu.cli", "--daemon", socket_path]
     try:
         proc = subprocess.Popen(
-            [sys.executable, str(cli_entry), "--daemon", socket_path],
+            daemon_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
