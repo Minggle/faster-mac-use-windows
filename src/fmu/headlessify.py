@@ -1383,13 +1383,28 @@ def _enforce_rate_limit(domain: str, rate_limit_ms: int) -> None:
     if rate_limit_ms <= 0:
         return
     min_gap = rate_limit_ms / 1000.0
+    rl_file = get_headlessify_dir() / "ratelimit.json"
     with _RATE_LOCK:
-        now = time.monotonic()
-        last = _DOMAIN_LAST_HIT.get(domain, 0.0)
+        now = time.time()
+        state: dict[str, float] = {}
+        if rl_file.is_file():
+            try:
+                loaded = json.loads(rl_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state = {str(k): float(v) for k, v in loaded.items()}
+            except (OSError, ValueError):
+                state = {}
+        last = max(_DOMAIN_LAST_HIT.get(domain, 0.0), state.get(domain, 0.0))
         wait_s = min_gap - (now - last)
         if wait_s > 0:
-            time.sleep(wait_s)
-        _DOMAIN_LAST_HIT[domain] = time.monotonic()
+            time.sleep(min(wait_s, 10.0))
+            now = time.time()
+        _DOMAIN_LAST_HIT[domain] = now
+        state[domain] = now
+        try:
+            _write_private_text(rl_file, json.dumps(state))
+        except OSError:
+            pass
 
 
 def run_site_action(
@@ -1457,24 +1472,36 @@ def run_site_action(
             "message": "Write action blocked pending explicit user confirmation (re-run with --confirm-write / confirmWrite=true).",
         }
 
-    _enforce_rate_limit(domain, int(adapter.get("rate_limit_ms") or DEFAULT_RATE_LIMIT_MS))
+    rate_ms = int(adapter.get("rate_limit_ms") or DEFAULT_RATE_LIMIT_MS)
+    _enforce_rate_limit(domain, rate_ms)
     t0 = time.perf_counter()
 
     req_spec = action.get("request") or {}
     auth = req_spec.get("auth") or {}
-    if tier == "http":
-        res = execute_http_tier1(url, method=method, headers=headers, body=body)
-    elif tier == "mv3_fetch":
-        if bg_fetch_fn is None:
-            return {"ok": False, "error": "Tier 2 mv3_fetch requires connected Chrome MV3 extension bridge"}
-        res = bg_fetch_fn(url, {"method": method, "headers": headers, "body": body})
-    elif tier == "page_fetch":
-        if tab_fetch_fn is None:
-            return {"ok": False, "error": "Tier 3 page_fetch requires a live browser session"}
-        csrf_bindings = auth.get("bindings") or auth.get("csrf_bindings") or []
-        res = tab_fetch_fn(domain, url, {"method": method, "headers": headers, "body": body, "csrfBindings": csrf_bindings})
-    else:
+
+    def _dispatch_once() -> dict[str, Any]:
+        if tier == "http":
+            return execute_http_tier1(url, method=method, headers=headers, body=body)
+        if tier == "mv3_fetch":
+            if bg_fetch_fn is None:
+                return {"ok": False, "error": "Tier 2 mv3_fetch requires connected Chrome MV3 extension bridge"}
+            return bg_fetch_fn(url, {"method": method, "headers": headers, "body": body})
+        if tier == "page_fetch":
+            if tab_fetch_fn is None:
+                return {"ok": False, "error": "Tier 3 page_fetch requires a live browser session"}
+            csrf_bindings = auth.get("bindings") or auth.get("csrf_bindings") or []
+            return tab_fetch_fn(domain, url, {"method": method, "headers": headers, "body": body, "csrfBindings": csrf_bindings})
         return {"ok": False, "error": f"Unsupported adapter tier: {tier}"}
+
+    res = _dispatch_once()
+    if int(res.get("status") or 0) == 429 and side_effect == "read":
+        time.sleep(min(max(rate_ms / 1000.0, 2.0), 3.0))
+        _enforce_rate_limit(domain, rate_ms)
+        res = _dispatch_once()
+    if res.get("error") and not res.get("status") and tier not in ("http", "mv3_fetch", "page_fetch"):
+        return res
+    if res.get("error") and "requires" in str(res["error"]) and not res.get("status"):
+        return res
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     status = int(res.get("status") or 0)
