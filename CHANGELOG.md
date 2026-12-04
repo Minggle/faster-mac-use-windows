@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.13 (2026-12-03)
+
+### Added
+- **Autofill setup & atomic form-metadata / OTP bridge (#294)**:
+  - Added `fmu setup --with-autofill` to wire the companion `agent-autofill` broker and added an atomic form-metadata + OTP handoff bridge (`src/fmu/autofill_bridge.py`, `src/fmu/setup_cmd.py`, `src/fmu/cua_runtime.py`).
+- **CDP Fetch POST/one-time attachment capture & chunked streaming downloads**:
+  - Captured POST and one-time attachment responses via CDP Fetch and streamed large MV3 downloads in chunks over the WebSocket bridge (`extension/background.js`, `src/fmu/browser_engine.py`).
+- **Offline/headless GitHub Actions CI workflow**:
+  - Added macOS CI running offline/headless unit tests, MV3 syntax checks, Swift native helper build, and CLI/MCP smoke checks (`.github/workflows/ci.yml`).
+
+### Fixed
+- **Detached JS file inputs & >150MB streaming uploads (#303)**:
+  - Made `tab.upload` and MV3/CDP upload plumbing fail loudly with an actionable error instead of silently falling back to an unrelated `input[type="file"]` when the target triggers a detached JS file input (e.g., Bilibili Studio subtitle modal).
+  - Removed the base64 memory/IPC bottleneck and 150MB upload cap by routing direct CDP `DOM.setFileInputFiles` without eager base64 encoding when file URL access is enabled, adding a one-time loopback HTTP binary stream (`uploadFilesStream`) into Chromium `BlobStorage` when file URL access is disabled, and switching chunked fallback to `Blob`-backed accumulation (`src/fmu/browser_engine.py`, `extension/background.js`).
+- **Multi-hop client-side redirect runtime initialization race (#300)**:
+  - Retried `BrowserTabSession.ensure_runtime` across multi-hop navigation context destructions (`302` -> meta-refresh -> `location.replace` -> history) and expanded `_eval_batch_handling_navigation` slice headroom (`src/fmu/browser_engine.py`).
+- **MV3 `beforeunload` bypass & silent download hardening**:
+  - Bypassed `beforeunload` confirmation prompts during agent tab close/navigation and hardened silent agent download handling (`extension/background.js`).
+- **Browser-routing skill & plugin polish**:
+  - Raised cold `fmu` daemon readiness budget in the bundled `browser-routing` skill from 1.2s to 5.0s and slimmed the Antigravity plugin rule.
+
 ## 0.5.12 (2026-12-01)
 
 ### Fixed
