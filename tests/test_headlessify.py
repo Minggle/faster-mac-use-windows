@@ -392,6 +392,35 @@ class TestHeadlessifyCore(unittest.TestCase):
         # Verify NO skills directory was created automatically
         self.assertFalse((self.tmp / ".agents").exists())
 
+    def test_auto_headlessifier_cooldown_handles_low_monotonic_uptime(self) -> None:
+        from unittest import mock
+        from fmu import headlessify as hf
+
+        auto = AutoHeadlessifier(bg_fetch_fn=lambda _u, _o: {"ok": False}, sites_dir=self.sites_dir, enabled=True)
+        # Fresh VM uptime where time.monotonic() < AUTO_PROBE_COOLDOWN_SEC must still accept first-seen hints
+        with mock.patch.object(hf.time, "monotonic", return_value=12.0):
+            self.assertTrue(
+                auto.on_json_endpoint_hint(
+                    "https://trpc.1point3acres.com/trpc/reward.getCheckInfo",
+                    page_url="https://www.1point3acres.com/next/daily-checkin",
+                )
+            )
+            # Immediate repeat within cooldown window is still suppressed
+            self.assertFalse(
+                auto.on_json_endpoint_hint(
+                    "https://trpc.1point3acres.com/trpc/reward.getCheckInfo",
+                    page_url="https://www.1point3acres.com/next/daily-checkin",
+                )
+            )
+        # After cooldown elapses, the endpoint is accepted again
+        with mock.patch.object(hf.time, "monotonic", return_value=12.0 + hf.AUTO_PROBE_COOLDOWN_SEC + 1.0):
+            self.assertTrue(
+                auto.on_json_endpoint_hint(
+                    "https://trpc.1point3acres.com/trpc/reward.getCheckInfo",
+                    page_url="https://www.1point3acres.com/next/daily-checkin",
+                )
+            )
+
     def test_project_aware_skill_suggestion_and_explicit_scaffolding(self) -> None:
         proj_dir = self.tmp / "my-project"
         proj_dir.mkdir()

@@ -2023,8 +2023,8 @@ class AutoHeadlessifier:
         key = (dom, path_tpl)
         now = time.monotonic()
         with self._lock:
-            last = self._seen_at.get(key, 0.0)
-            if now - last < AUTO_PROBE_COOLDOWN_SEC:
+            last = self._seen_at.get(key)
+            if last is not None and (now - last) < AUTO_PROBE_COOLDOWN_SEC:
                 return False
             self._seen_at[key] = now
         self._ensure_worker()
