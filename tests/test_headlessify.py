@@ -363,7 +363,12 @@ class TestHeadlessifyCore(unittest.TestCase):
 
         auto = AutoHeadlessifier(bg_fetch_fn=_mock_bg, sites_dir=self.sites_dir, enabled=True)
         # Sensitive host rejected at intake
-        self.assertFalse(auto.on_json_endpoint_hint("https://onlinebanking.usbank.com/api/accounts"))
+        self.assertFalse(auto.on_json_endpoint_hint("https://onlinebanking.usbank.com/api/accounts", page_url="https://onlinebanking.usbank.com/"))
+        # Missing page_url fails closed so unattributed third-party trackers never enter queue
+        self.assertFalse(auto.on_json_endpoint_hint("https://consent.cookiebot.com/settings.json"))
+        # Auto-noise CDN/passport hosts and config/flag paths rejected
+        self.assertFalse(auto.on_json_endpoint_hint("https://cdn.example.org/data.json", page_url="https://example.org/"))
+        self.assertFalse(auto.on_json_endpoint_hint("https://api.example.org/x/web/grey", page_url="https://example.org/"))
         # Third-party adtech/WAF JSON on another site rejected via same-site guard
         self.assertFalse(
             auto.on_json_endpoint_hint(
@@ -379,7 +384,7 @@ class TestHeadlessifyCore(unittest.TestCase):
             )
         )
         # Non-GET rejected at intake
-        self.assertFalse(auto.on_json_endpoint_hint("https://forum.example.org/api/posts", method="POST"))
+        self.assertFalse(auto.on_json_endpoint_hint("https://forum.example.org/api/posts", method="POST", page_url="https://forum.example.org/"))
         # Public/non-sensitive GET JSON auto-learns into ~/.fmu/sites/ via process_hint_sync
         saved = auto.process_hint_sync(
             {"url": "https://forum.example.org/latest.json", "domain": "forum.example.org", "mime_type": "application/json"}
@@ -389,8 +394,69 @@ class TestHeadlessifyCore(unittest.TestCase):
         self.assertIsNotNone(adapter)
         assert adapter is not None
         self.assertTrue(adapter["auto_learned"])
+        # Curated adapter (auto_learned=False) is never mutated by AutoHeadlessifier
+        adapter["auto_learned"] = False
+        save_adapter(adapter, sites_dir=self.sites_dir, merge=False)
+        skipped_curated = auto.process_hint_sync(
+            {"url": "https://forum.example.org/extra.json", "domain": "forum.example.org", "mime_type": "application/json"}
+        )
+        self.assertIsNone(skipped_curated)
+        # Tiny scalar flag/IP JSON fails the quality gate and is not saved
+        auto_tiny = AutoHeadlessifier(
+            bg_fetch_fn=lambda u, _o: {"ok": True, "status": 200, "url": u, "json": {"ip": "1.2.3.4"}, "rawBytes": 16, "ms": 5.0},
+            sites_dir=self.sites_dir,
+            enabled=True,
+        )
+        self.assertIsNone(
+            auto_tiny.process_hint_sync(
+                {"url": "https://tiny.example.org/check", "domain": "tiny.example.org", "mime_type": "application/json"}
+            )
+        )
         # Verify NO skills directory was created automatically
         self.assertFalse((self.tmp / ".agents").exists())
+
+    def test_strip_html_projection_and_transient_502_read_retry(self) -> None:
+        from fmu.headlessify import extract_projection
+
+        raw_payload = {
+            "posts": [
+                {
+                    "id": 1,
+                    "cooked": '<p>Hello &amp; <b>world</b><svg viewBox="0 0 10 10"><path d="M0 0"/></svg></p>',
+                }
+            ]
+        }
+        proj = extract_projection(raw_payload, {"items": "posts", "fields": ["id", "cooked"], "strip_html": True})
+        self.assertEqual(proj, [{"id": 1, "cooked": "Hello & world"}])
+
+        save_adapter(
+            {
+                "domain": "flaky.example.org",
+                "rate_limit_ms": 0,
+                "actions": {
+                    "items": {
+                        "side_effect": "read",
+                        "tier": "mv3_fetch",
+                        "request": {"method": "GET", "url": "https://flaky.example.org/items.json"},
+                        "extract": {"items": "items", "fields": ["id", "title"]},
+                        "contract": {"status": 200, "content_type": "json", "required_keys": ["items"], "min_items": 1},
+                    }
+                },
+            },
+            sites_dir=self.sites_dir,
+        )
+        calls = {"n": 0}
+
+        def _flaky_bg(u: str, _o: dict[str, object]) -> dict[str, object]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"ok": False, "status": 502, "url": u, "body": "Bad Gateway", "ms": 20.0}
+            return {"ok": True, "status": 200, "url": u, "json": {"items": [{"id": 7, "title": "Recovered"}]}, "rawBytes": 42, "ms": 15.0}
+
+        res = run_site_action("flaky.example.org", "items", sites_dir=self.sites_dir, bg_fetch_fn=_flaky_bg)
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(res["data"], [{"id": 7, "title": "Recovered"}])
 
     def test_auto_headlessifier_cooldown_handles_low_monotonic_uptime(self) -> None:
         from unittest import mock
@@ -640,6 +706,7 @@ globalThis.chrome = {
         emit({ tabId: 701 }, "Network.requestWillBeSent", {
           requestId: "r1",
           type: "Fetch",
+          documentURL: "https://forum.example.org/",
           request: { method: "GET", url: "https://forum.example.org/api/latest.json", headers: { Accept: "application/json" } }
         });
         emit({ tabId: 701 }, "Network.requestWillBeSentExtraInfo", {
@@ -652,6 +719,18 @@ globalThis.chrome = {
           response: { status: 200, url: "https://forum.example.org/api/latest.json", mimeType: "application/json" }
         });
         emit({ tabId: 701 }, "Network.loadingFinished", { requestId: "r1" });
+        // Cross-site tracker JSON must NOT emit jsonEndpointHint
+        emit({ tabId: 701 }, "Network.requestWillBeSent", {
+          requestId: "r2",
+          type: "Fetch",
+          documentURL: "https://forum.example.org/",
+          request: { method: "GET", url: "https://consentcdn.cookiebot.com/settings.json", headers: {} }
+        });
+        emit({ tabId: 701 }, "Network.responseReceived", {
+          requestId: "r2",
+          type: "Fetch",
+          response: { status: 200, url: "https://consentcdn.cookiebot.com/settings.json", mimeType: "application/json" }
+        });
         return { result: { value: true } };
       }
       if (method === "Runtime.evaluate" && String(params.expression || "").includes("__runIdleDetach")) {
@@ -672,10 +751,12 @@ globalThis.chrome = {
 """
         proc = self._spawn_mv3_node(harness)
         try:
-            # 1. Zero-tab bgFetch against live local HTTP server
+            # 1. Zero-tab bgFetch against live local HTTP server (compact JSON omits duplicate body)
             bf = self.bridge.call_rpc("bgFetch", {"url": f"http://127.0.0.1:{self.port}/api/topics"}, timeout=5.0)
             self.assertTrue(bf["ok"])
             self.assertEqual(bf["status"], 200)
+            self.assertIsNone(bf["body"])
+            self.assertGreater(bf["rawBytes"], 0)
             self.assertEqual(bf["json"]["topic_list"]["topics"][0]["title"], "First Topic")
 
             # 2. Start network capture: bumps Network.enable buffer, does not re-call Fetch.enable extra times
@@ -687,12 +768,14 @@ globalThis.chrome = {
             det = self.bridge.call_rpc("cdp", {"tabId": 701, "cdpMethod": "Runtime.evaluate", "cdpParams": {"expression": "__runIdleDetach"}}, timeout=5.0)
             self.assertEqual(det["result"]["value"], 0)
 
-            # 4. Trigger synthetic CDP network events -> emits BOTH jsonEndpointHint and networkCapture
+            # 4. Trigger synthetic CDP network events -> emits jsonEndpointHint ONLY for same-site (not cookiebot)
             self.bridge.call_rpc("cdp", {"tabId": 701, "cdpMethod": "Runtime.evaluate", "cdpParams": {"expression": "__emitNet"}}, timeout=5.0)
             time.sleep(0.15)
             types = [e.get("type") for e in self.events]
             self.assertIn("jsonEndpointHint", types)
             self.assertIn("networkCapture", types)
+            hint_urls = [e.get("url") for e in self.events if e.get("type") == "jsonEndpointHint"]
+            self.assertEqual(hint_urls, ["https://forum.example.org/api/latest.json"])
 
             # 5. Stop capture resets Network.enable buffers to 0 and returns captured records
             stopped = self.bridge.call_rpc("stopNetworkCapture", {"tabId": 701}, timeout=5.0)

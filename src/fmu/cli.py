@@ -771,15 +771,6 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
-    from fmu.headlessify import (
-        delete_adapter,
-        export_adapter,
-        import_adapter,
-        list_adapters,
-        load_adapter,
-        run_site_action,
-    )
-
     usage = (
         "Usage:\n"
         "  fmu site list [--json]\n"
@@ -797,6 +788,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     rest = argv[1:]
 
     if sub == "list":
+        from fmu.headlessify import list_adapters
+
         items = list_adapters()
         if "--json" in rest:
             sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
@@ -809,6 +802,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         return 0
 
     if sub == "show":
+        from fmu.headlessify import export_adapter
+
         if not rest:
             sys.stderr.write("Usage: fmu site show <site> [--json]\n")
             return 2
@@ -821,6 +816,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 1
 
     if sub == "export":
+        from fmu.headlessify import export_adapter
+
         if not rest:
             sys.stderr.write("Usage: fmu site export <site> [--format yaml|json] [-o file]\n")
             return 2
@@ -840,6 +837,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         return 0
 
     if sub == "import":
+        from fmu.headlessify import import_adapter
+
         if not rest:
             sys.stderr.write("Usage: fmu site import <file>\n")
             return 2
@@ -852,6 +851,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 1
 
     if sub == "delete":
+        from fmu.headlessify import delete_adapter
+
         if not rest:
             sys.stderr.write("Usage: fmu site delete <site>\n")
             return 2
@@ -872,21 +873,28 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         site_name, action_name, flag_tokens = sub, rest[0], rest[1:]
 
     action_args, opts = _parse_kv_flags(flag_tokens)
-    adapter = None
-    if opts["adapter"]:
-        ap = Path(opts["adapter"]).expanduser()
-        if ap.is_file():
-            from fmu.headlessify import _parse_adapter_text
 
-            adapter = _parse_adapter_text(ap.read_text(encoding="utf-8"))
-    else:
-        adapter = load_adapter(site_name)
+    # Fast path: when the warm daemon is already running (and no custom FMU_HOME/FMU_SITES_DIR override is set),
+    # forward directly without loading YAML/curl_cffi locally. Reuses mtime-cached adapters, HTTP/2 TLS pool, and MV3 WS.
+    custom_env = bool(os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
+    use_daemon = (not custom_env) and can_connect_runtime_daemon()
+    if not use_daemon:
+        from fmu.headlessify import _read_adapter_cached, load_adapter, run_site_action
 
-    tier = ""
-    if adapter and isinstance((adapter.get("actions") or {}).get(action_name), dict):
-        tier = str(adapter["actions"][action_name].get("tier") or "http").lower()
+        adapter = None
+        if opts["adapter"]:
+            ap = Path(opts["adapter"]).expanduser()
+            if ap.is_file():
+                adapter = _read_adapter_cached(ap)
+        else:
+            adapter = load_adapter(site_name)
 
-    if tier in ("mv3_fetch", "page_fetch", "dom_macro"):
+        tier = ""
+        if adapter and isinstance((adapter.get("actions") or {}).get(action_name), dict):
+            tier = str(adapter["actions"][action_name].get("tier") or "http").lower()
+        use_daemon = tier in ("mv3_fetch", "page_fetch", "dom_macro")
+
+    if use_daemon:
         entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
         req = {
             "runSite": {

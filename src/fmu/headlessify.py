@@ -13,8 +13,10 @@ Core invariants:
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import copy
 from datetime import datetime, timezone
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -37,19 +39,53 @@ from fmu.telemetry import (
 
 try:
     import yaml as _yaml  # type: ignore[import-untyped]
+    _YAML_LOADER = getattr(_yaml, "CSafeLoader", _yaml.SafeLoader)
+    _YAML_BASE_DUMPER = getattr(_yaml, "CSafeDumper", _yaml.SafeDumper)
+
+    class _NoAliasDumper(_YAML_BASE_DUMPER):  # type: ignore[misc,valid-type]
+        def ignore_aliases(self, data: Any) -> bool:
+            return True
 except ImportError:
     _yaml = None
+    _YAML_LOADER = None
+    _NoAliasDumper = None
 
-try:
-    from curl_cffi import requests as _curl_cffi_requests  # type: ignore[import-untyped]
-except ImportError:
-    _curl_cffi_requests = None
+_CURL_CFFI_STATUS: int = 0  # 0=unloaded, 1=available, -1=unavailable
+_CURL_CFFI_MOD: Any = None
+_CURL_LOCAL = threading.local()
+_CURL_IMPORT_LOCK = threading.Lock()
+_ADAPTER_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+_ADAPTER_CACHE_LOCK = threading.Lock()
+
+
+def _get_curl_session() -> Any:
+    """Lazy-load curl_cffi and keep a per-thread pooled Chrome-impersonated Session (HTTP/2 keep-alive)."""
+    global _CURL_CFFI_STATUS, _CURL_CFFI_MOD
+    if _CURL_CFFI_STATUS == 0:
+        with _CURL_IMPORT_LOCK:
+            if _CURL_CFFI_STATUS == 0:
+                try:
+                    from curl_cffi import requests as _cffi_req  # type: ignore[import-untyped]
+
+                    _CURL_CFFI_MOD = _cffi_req
+                    _CURL_CFFI_STATUS = 1
+                except ImportError:
+                    _CURL_CFFI_MOD = None
+                    _CURL_CFFI_STATUS = -1
+    if _CURL_CFFI_STATUS != 1 or _CURL_CFFI_MOD is None:
+        return None
+    sess = getattr(_CURL_LOCAL, "session", None)
+    if sess is None:
+        sess = _CURL_CFFI_MOD.Session(impersonate="chrome")
+        _CURL_LOCAL.session = sess
+    return sess
+
 
 ADAPTER_SCHEMA_VERSION = 1
 DEFAULT_MAX_FETCH_BYTES = 2 * 1024 * 1024
 DEFAULT_RATE_LIMIT_MS = 350
 AUTO_PROBE_COOLDOWN_SEC = 600.0
-AUTO_MAX_ACTIONS_PER_SITE = 12
+AUTO_MAX_ACTIONS_PER_SITE = 6
 SKILL_NOTICE_COOLDOWN_SEC = 24 * 3600.0
 
 _STATIC_EXTS = frozenset(
@@ -87,6 +123,42 @@ _NOISE_PATH_SUBSTRS = (
     "/telemetry",
     "/metrics/collect",
     "/log/report",
+    "/consent",
+    "/cookie_info",
+    "/cookiebot",
+)
+
+_AUTO_NOISE_HOST_PREFIXES = (
+    "cdn.",
+    "static",
+    "consent",
+    "passport.",
+    "rumt",
+)
+
+_AUTO_NOISE_PATH_WORDS = (
+    "config",
+    "white",
+    "grey",
+    "gray",
+    "version",
+    "whoami",
+    "ip_iscn",
+    "web_ip",
+    "ip_location",
+    "translations",
+    "detectable",
+    "changelogs",
+    "manifest",
+    "prefetch",
+    "risk_",
+    "gaia_",
+    "broadcast_servers",
+    "click_now",
+    "online_total",
+    "pagetip",
+    "newcomer",
+    "collect_whitelist",
 )
 
 _SOFT_AUTH_MSG_SUBSTRS = (
@@ -304,7 +376,7 @@ def _write_private_text(path: Path, text: str) -> None:
 
 def _dump_adapter_text(adapter: dict[str, Any], fmt: str = "yaml") -> str:
     if fmt == "yaml" and _yaml is not None:
-        return _yaml.safe_dump(adapter, sort_keys=False, allow_unicode=True)
+        return _yaml.dump(adapter, Dumper=_NoAliasDumper, sort_keys=False, allow_unicode=True)
     return json.dumps(adapter, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -313,11 +385,29 @@ def _parse_adapter_text(raw: str) -> dict[str, Any]:
     if not txt:
         raise ValueError("Empty adapter specification")
     if _yaml is not None:
-        parsed = _yaml.safe_load(txt)
+        parsed = _yaml.load(txt, Loader=_YAML_LOADER)
     else:
         parsed = json.loads(txt)
     if not isinstance(parsed, dict):
         raise ValueError("Adapter specification must be a mapping/object")
+    return parsed
+
+
+def _read_adapter_cached(path: Path) -> dict[str, Any]:
+    key = str(path)
+    mtime_ns = path.stat().st_mtime_ns
+    with _ADAPTER_CACHE_LOCK:
+        hit = _ADAPTER_CACHE.get(key)
+        if hit is not None and hit[0] == mtime_ns:
+            out = copy.deepcopy(hit[1])
+            out["_path"] = key
+            return out
+    parsed = _parse_adapter_text(path.read_text(encoding="utf-8"))
+    with _ADAPTER_CACHE_LOCK:
+        if len(_ADAPTER_CACHE) > 128:
+            _ADAPTER_CACHE.clear()
+        _ADAPTER_CACHE[key] = (mtime_ns, copy.deepcopy(parsed))
+    parsed["_path"] = key
     return parsed
 
 
@@ -891,29 +981,45 @@ def _resolve_dotted(obj: Any, path: str) -> Any:
     return cur
 
 
+_HTML_DROP_BLOCK_RE = re.compile(r"<(?:svg|style|script)\b[^>]*>.*?</(?:svg|style|script)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_html(text: str) -> str:
+    if "<" not in text:
+        return text
+    cleaned = _HTML_DROP_BLOCK_RE.sub(" ", text)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    return _WS_RE.sub(" ", html.unescape(cleaned)).strip()
+
+
 def extract_projection(payload: Any, extract_spec: dict[str, Any] | None, args: dict[str, Any] | None = None) -> Any:
     if not extract_spec:
         return payload
     args = args or {}
     items_path = str(extract_spec.get("items") or "").strip()
     fields = [str(f) for f in (extract_spec.get("fields") or []) if f]
+    strip_html = bool(extract_spec.get("strip_html"))
     limit_val = args.get("limit")
     limit = int(limit_val) if (limit_val is not None and str(limit_val).isdigit()) else None
+
+    def _project_dict(d: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for f in fields:
+            v = _resolve_dotted(d, f)
+            if v is not None:
+                out[f] = _strip_html(v) if (strip_html and isinstance(v, str)) else v
+        return out
 
     target = _resolve_dotted(payload, items_path) if items_path else payload
     if isinstance(target, list):
         sliced = target[:limit] if (limit is not None and limit > 0) else target
         if not fields:
             return sliced
-        projected = []
-        for row in sliced:
-            if isinstance(row, dict):
-                projected.append({f: _resolve_dotted(row, f) for f in fields if _resolve_dotted(row, f) is not None})
-            else:
-                projected.append(row)
-        return projected
+        return [_project_dict(row) if isinstance(row, dict) else row for row in sliced]
     if isinstance(target, dict) and fields:
-        return {f: _resolve_dotted(target, f) for f in fields if _resolve_dotted(target, f) is not None}
+        return _project_dict(target)
     return target
 
 
@@ -1019,19 +1125,18 @@ def execute_http_tier1(
         else:
             data_bytes = str(body).encode("utf-8")
 
-    # Prefer curl_cffi for external HTTPS (real Chrome TLS fingerprint); stdlib for loopback/no-cffi.
+    # Prefer curl_cffi pooled Session for external HTTPS (real Chrome TLS + HTTP/2 keep-alive); stdlib for loopback.
     parsed = urlparse(url)
-    use_cffi = _curl_cffi_requests is not None and parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+    curl_sess = None if parsed.hostname in ("127.0.0.1", "localhost", "::1") else _get_curl_session()
 
-    if use_cffi:
+    if curl_sess is not None:
         try:
-            resp = _curl_cffi_requests.request(
+            resp = curl_sess.request(
                 method=method.upper(),
                 url=url,
                 headers=req_headers,
                 data=data_bytes,
                 timeout=timeout_s,
-                impersonate="chrome",
             )
             raw = resp.content[:max_bytes]
             ct = str(resp.headers.get("content-type") or "")
@@ -1161,9 +1266,7 @@ def load_adapter(site_or_domain: str, *, sites_dir: Path | str | None = None) ->
     for cand in _adapter_path_candidates(site_or_domain, sdir):
         if cand.is_file():
             try:
-                data = _parse_adapter_text(cand.read_text(encoding="utf-8"))
-                data["_path"] = str(cand)
-                return data
+                return _read_adapter_cached(cand)
             except (OSError, ValueError):
                 continue
     dom = normalize_domain(site_or_domain)
@@ -1172,9 +1275,8 @@ def load_adapter(site_or_domain: str, *, sites_dir: Path | str | None = None) ->
         if p.suffix.lower() not in (".yaml", ".yml", ".json") or not p.is_file():
             continue
         try:
-            data = _parse_adapter_text(p.read_text(encoding="utf-8"))
+            data = _read_adapter_cached(p)
             if normalize_domain(data.get("domain")) == dom or str(data.get("site") or "") == slug:
-                data["_path"] = str(p)
                 return data
         except (OSError, ValueError):
             continue
@@ -1215,6 +1317,8 @@ def save_adapter(
     ext = ".yaml" if _yaml is not None else ".json"
     dest = sdir / f"{dom}{ext}"
     _write_private_text(dest, _dump_adapter_text(clean, fmt="yaml" if ext == ".yaml" else "json"))
+    with _ADAPTER_CACHE_LOCK:
+        _ADAPTER_CACHE.pop(str(dest), None)
     return dest
 
 
@@ -1226,14 +1330,13 @@ def list_adapters(*, sites_dir: Path | str | None = None) -> list[dict[str, Any]
         if not p.is_file() or p.suffix.lower() not in (".yaml", ".yml", ".json"):
             continue
         try:
-            data = _parse_adapter_text(p.read_text(encoding="utf-8"))
+            data = _read_adapter_cached(p)
         except (OSError, ValueError):
             continue
         dom = normalize_domain(data.get("domain")) or p.stem
         if dom in seen_domains:
             continue
         seen_domains.add(dom)
-        data["_path"] = str(p)
         items.append(data)
     return items
 
@@ -1244,6 +1347,8 @@ def delete_adapter(site_or_domain: str, *, sites_dir: Path | str | None = None) 
         return False
     try:
         Path(existing["_path"]).unlink(missing_ok=True)
+        with _ADAPTER_CACHE_LOCK:
+            _ADAPTER_CACHE.pop(str(existing["_path"]), None)
         return True
     except OSError:
         return False
@@ -1354,7 +1459,7 @@ def probe_and_verify_action(
                 updated["contract"] = inferred_contract
             projected = extract_projection(payload, updated.get("extract"), merged_args)
             proj_chars = len(json.dumps(projected, ensure_ascii=False)) if projected is not None else 0
-            raw_chars = len(str(res.get("body") or ""))
+            raw_chars = int(res.get("rawBytes") or len(str(res.get("body") or "")) or proj_chars)
             updated["bench"] = {
                 "ms": round(float(res.get("ms") or 0.0), 1),
                 "raw_chars": raw_chars,
@@ -1376,10 +1481,12 @@ def probe_and_verify_action(
 
 
 _DOMAIN_LAST_HIT: dict[str, float] = {}
+_RATE_FILE_CACHE: tuple[str, int, dict[str, float]] = ("", -1, {})
 _RATE_LOCK = threading.Lock()
 
 
 def _enforce_rate_limit(domain: str, rate_limit_ms: int) -> None:
+    global _RATE_FILE_CACHE
     if rate_limit_ms <= 0:
         return
     min_gap = rate_limit_ms / 1000.0
@@ -1387,13 +1494,17 @@ def _enforce_rate_limit(domain: str, rate_limit_ms: int) -> None:
     with _RATE_LOCK:
         now = time.time()
         state: dict[str, float] = {}
-        if rl_file.is_file():
-            try:
+        try:
+            st_mtime = rl_file.stat().st_mtime_ns
+            if _RATE_FILE_CACHE[0] == str(rl_file) and _RATE_FILE_CACHE[1] == st_mtime:
+                state = dict(_RATE_FILE_CACHE[2])
+            else:
                 loaded = json.loads(rl_file.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     state = {str(k): float(v) for k, v in loaded.items()}
-            except (OSError, ValueError):
-                state = {}
+                _RATE_FILE_CACHE = (str(rl_file), st_mtime, dict(state))
+        except (OSError, ValueError):
+            state = {}
         last = max(_DOMAIN_LAST_HIT.get(domain, 0.0), state.get(domain, 0.0))
         wait_s = min_gap - (now - last)
         if wait_s > 0:
@@ -1403,6 +1514,7 @@ def _enforce_rate_limit(domain: str, rate_limit_ms: int) -> None:
         state[domain] = now
         try:
             _write_private_text(rl_file, json.dumps(state))
+            _RATE_FILE_CACHE = (str(rl_file), rl_file.stat().st_mtime_ns, dict(state))
         except OSError:
             pass
 
@@ -1425,8 +1537,7 @@ def run_site_action(
     if adapter_path is not None:
         ap = Path(adapter_path).expanduser()
         if ap.is_file():
-            adapter = _parse_adapter_text(ap.read_text(encoding="utf-8"))
-            adapter["_path"] = str(ap)
+            adapter = _read_adapter_cached(ap)
     if adapter is None:
         adapter = load_adapter(site_or_domain, sites_dir=sites_dir)
     if not adapter:
@@ -1494,8 +1605,10 @@ def run_site_action(
         return {"ok": False, "error": f"Unsupported adapter tier: {tier}"}
 
     res = _dispatch_once()
-    if int(res.get("status") or 0) == 429 and side_effect == "read":
-        time.sleep(min(max(rate_ms / 1000.0, 2.0), 3.0))
+    retry_status = int(res.get("status") or 0)
+    if side_effect == "read" and retry_status in (429, 502, 503, 504):
+        backoff_s = min(max(rate_ms / 1000.0, 2.0), 3.0) if retry_status == 429 else 0.8
+        time.sleep(backoff_s)
         _enforce_rate_limit(domain, rate_ms)
         res = _dispatch_once()
     if res.get("error") and not res.get("status") and tier not in ("http", "mv3_fetch", "page_fetch"):
@@ -1910,9 +2023,9 @@ def scaffold_site_skill(
     run_py = (
         "#!/usr/bin/env python3\n"
         f'"""Thin runner for the headlessified {dom} skill (delegates to fmu site)."""\n\n'
+        "import os\n"
         "from pathlib import Path\n"
         "import shutil\n"
-        "import subprocess\n"
         "import sys\n\n"
         f'SITE = "{slug}"\n'
         f'ADAPTER = Path(__file__).resolve().parents[1] / "{adapter_ext}"\n\n'
@@ -1924,7 +2037,8 @@ def scaffold_site_skill(
         '    cmd = [fmu_bin, "site", "run", SITE, *sys.argv[1:]]\n'
         "    if ADAPTER.is_file():\n"
         '        cmd.extend(["--adapter", str(ADAPTER)])\n'
-        "    return subprocess.call(cmd)\n\n"
+        "    os.execvp(fmu_bin, cmd)\n"
+        "    return 0\n\n"
         'if __name__ == "__main__":\n'
         "    raise SystemExit(main())\n"
     )
@@ -2011,13 +2125,19 @@ class AutoHeadlessifier:
             return False
         if "json" not in str(mime_type or "").lower():
             return False
-        if page_url and not is_same_site(url, page_url):
+        # Fail closed on missing or cross-site page_url so third-party widgets/trackers never pollute ~/.fmu/sites/
+        if not page_url or not str(page_url).startswith(("http://", "https://")) or not is_same_site(url, page_url):
             return False
         if is_noise_request(url, method="GET", mime_type=mime_type, resource_type="fetch"):
             return False
         parsed = urlparse(url)
         dom = normalize_domain(parsed.hostname)
         if not dom or is_sensitive_host(dom, parsed.path):
+            return False
+        if any(dom.startswith(pref) for pref in _AUTO_NOISE_HOST_PREFIXES):
+            return False
+        low_path = (parsed.path or "").lower()
+        if any(w in low_path for w in _AUTO_NOISE_PATH_WORDS):
             return False
         path_tpl, _ = _normalize_path_template(parsed.path)
         key = (dom, path_tpl)
@@ -2037,8 +2157,12 @@ class AutoHeadlessifier:
         if not dom or not url:
             return None
         existing = load_adapter(dom, sites_dir=self._sites_dir)
-        if existing and len(existing.get("actions") or {}) >= AUTO_MAX_ACTIONS_PER_SITE:
-            return None
+        if existing:
+            # Never auto-pollute hand-curated/probed adapters with background page XHRs
+            if existing.get("auto_learned") is False:
+                return None
+            if len(existing.get("actions") or {}) >= AUTO_MAX_ACTIONS_PER_SITE:
+                return None
 
         synth = synthesize_actions_from_trace(
             [{"url": url, "method": "GET", "status": 200, "mime_type": hint.get("mime_type", "application/json"), "resource_type": "fetch"}],
@@ -2048,6 +2172,8 @@ class AutoHeadlessifier:
         if not site_spec or not site_spec.get("actions"):
             return None
         action_name, cand_action = next(iter(site_spec["actions"].items()))
+        if any(w in action_name for w in _AUTO_NOISE_PATH_WORDS):
+            return None
 
         if existing:
             for ex_act in (existing.get("actions") or {}).values():
@@ -2067,6 +2193,15 @@ class AutoHeadlessifier:
             return None
 
         verified_action = probe_res["action"]
+        # Quality gate: skip tiny scalar feature-flag/IP/status pings; require a list of items or rich structured data
+        ext = verified_action.get("extract") or {}
+        ctr = verified_action.get("contract") or {}
+        bench = verified_action.get("bench") or {}
+        has_items = bool(ext.get("items")) and int(ctr.get("min_items") or 0) >= 1
+        has_rich_obj = int(bench.get("raw_chars") or 0) >= 400 and len(ext.get("fields") or []) >= 3
+        if not (has_items or has_rich_obj):
+            return None
+
         verified_action["auto_learned"] = True
         site_spec["auto_learned"] = True
         site_spec["actions"] = {action_name: verified_action}

@@ -1652,8 +1652,27 @@ function emitTabDiagnostic(tabId, entry) {
   } catch (_) {}
 }
 
+function registrableSiteFromUrl(rawUrl) {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    const parts = host.split(".").filter(Boolean);
+    if (parts.length <= 2) return host;
+    const last = parts[parts.length - 1];
+    const prev = parts[parts.length - 2];
+    if (["uk", "au", "jp", "cn", "kr", "nz", "sg", "hk", "tw"].includes(last) && ["co", "com", "org", "net", "edu", "gov"].includes(prev)) {
+      return parts.slice(-3).join(".");
+    }
+    return parts.slice(-2).join(".");
+  } catch (_) {
+    return "";
+  }
+}
+
 function emitJsonEndpointHint(tabId, url, method, status, mimeType, pageUrl = "") {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !url) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !url || !pageUrl || !pageUrl.startsWith("http")) return;
+  const s1 = registrableSiteFromUrl(url);
+  const s2 = registrableSiteFromUrl(pageUrl);
+  if (!s1 || !s2 || s1 !== s2) return;
   const now = Date.now();
   const last = recentJsonHintUrls.get(url) || 0;
   if (now - last < 60000) return;
@@ -1820,13 +1839,15 @@ async function handleBgFetch(params = {}) {
         parsedJson = JSON.parse(text);
       } catch (_) {}
     }
+    const omitDupBody = parsedJson !== null && !params.includeBody;
     return {
       ok: Boolean(resp.ok),
       status: Number(resp.status || 0),
       url: String(resp.url || rawUrl),
       contentType,
       headers: respHeaders,
-      body: text,
+      body: omitDupBody ? null : text,
+      rawBytes: text.length,
       json: parsedJson,
       truncated,
       ms: Date.now() - t0
@@ -1922,7 +1943,12 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
         pendingNetRequests.set(`${tabId}:${params.requestId}`, {
           method: rMethod,
           url: rUrl,
-          type: rType
+          type: rType,
+          docUrl: String(
+            params.documentURL
+            || (params.request && params.request.headers && (params.request.headers.Referer || params.request.headers.referer))
+            || ""
+          )
         });
       }
       if (capturingNetworkTabs.has(tabId) && shouldCaptureNetworkCandidate(rUrl, rMethod, rType)) {
@@ -1966,7 +1992,7 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
         rememberAgentNetworkUrl(tabId, u);
       }
       if (status === 200 && verb === "GET" && (rType === "Fetch" || rType === "XHR") && mimeType.toLowerCase().includes("json") && u.startsWith("http")) {
-        const pageUrl = String(agentTabUrls.get(Number(tabId)) || (params.response && params.response.headers && (params.response.headers.Referer || params.response.headers.referer)) || "");
+        const pageUrl = String((tracked && tracked.docUrl) || agentTabUrls.get(Number(tabId)) || "");
         emitJsonEndpointHint(tabId, u, verb, status, mimeType, pageUrl);
       }
       if (capturingNetworkTabs.has(tabId)) {
