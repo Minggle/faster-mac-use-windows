@@ -20,6 +20,10 @@ dependencies = [
 benchmarks = [
   "tiktoken>=0.7.0",
 ]
+headlessify = [
+  "curl-cffi>=0.7.0",
+  "pyyaml>=6.0",
+]
 
 [project.urls]
 Homepage = "https://clifan.com/faster-mac-use/"

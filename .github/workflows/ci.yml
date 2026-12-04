@@ -54,7 +54,8 @@ jobs:
             tests/test_audit_fixes.py \
             tests/test_adversarial_fixtures.py \
             tests/test_autofill_bundle.py \
-            tests/test_upload_and_nav_fixes.py
+            tests/test_upload_and_nav_fixes.py \
+            tests/test_headlessify.py
           pytest -v tests/test_fmu.py \
             -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
 
@@ -69,6 +70,7 @@ jobs:
           import fmu.cli
           import fmu.cua_runtime
           import fmu.guard
+          import fmu.headlessify
           import fmu.mac_engine
           import fmu.prefs
           import fmu.replay

@@ -165,6 +165,31 @@ fmu replay ~/.fmu/logs/perf-2026-11-26.jsonl   # perf logs render as a latency t
 
 ![fmu replay of example.com and Calculator 7 × 6 with @uid bounds and latency HUD](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/replay-demo.svg)
 
+## Headlessify repeated websites (`fmu headlessify` & `fmu site`)
+
+Browser DOM interaction is great for discovery and fallback, not steady-state repetition. `fmu` automatically learns verified read-only JSON endpoints into shareable, secret-scrubbed site adapters (`~/.fmu/sites/<domain>.yaml`) across a 5-tier ladder (**T0** official CLI/WebMCP → **T1** direct `curl_cffi` HTTP → **T2** zero-tab Chrome MV3 `cua.fetch()` → **T3** in-tab `tab.fetch()` → **T4** compiled macro):
+
+```bash
+# Rank repeated high-cost browser hosts from ~/.fmu/logs/perf-*.jsonl (suggests project-local vs global skills)
+fmu headlessify suggest --days 14
+
+# Probe an endpoint across T1 HTTP -> T2 zero-tab MV3 fetch -> T3 tab fetch and save a verified adapter
+fmu headlessify probe https://linux.do/latest.json
+
+# Watch a manual Chrome flow once, scrub secrets, and synthesize verified read-only site actions
+fmu headlessify watch https://example.com
+
+# Run a headlessified site action (write actions preview first and require --confirm-write)
+fmu site linux-do latest --limit 10 --json
+
+# Export/import shareable secret-audited adapters, or scaffold a user-approved skill into a project folder
+fmu site export linux-do -o linux-do.yaml
+fmu headlessify skill linux.do --project /path/to/your-project
+```
+
+- **Automatic read-only learning, user-approved skills:** `fmu` auto-learns safe read-only JSON adapters in the background (strictly skipping banking/auth/checkout hosts and mutating requests), while recurring sites surface a skill suggestion (`# headlessify_skill_suggest`) and write `SKILL.md` + `adapter.yaml` + `scripts/run.py` into the user's project folder (or `~/.agents/skills/`) only after explicit approval.
+- **Zero-tab authenticated fetch:** Call `await cua.fetch(url)` inside the `cua` REPL to execute `fetch(url, { credentials: "include" })` inside Chrome's MV3 service worker with full Chrome cookies and TLS—zero tabs opened, zero DOM tokens.
+
 ## How `faster-mac-use` works
 
 - **Logged-in Chrome without popups ([`browser_engine.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/browser_engine.py), [`extension/background.js`](https://github.com/lifan-builds/faster-mac-use/blob/main/extension/background.js))**: An outbound MV3 extension bridge (`ws://127.0.0.1:19222/ext`) drives unfocused tabs inside per-session `"Agent"` tab groups without triggering Chrome 144 `DevToolsActivePort` modal prompts. For public or local dev pages, `mode: "headless"` runs in a background Playwright worker with focus and lifecycle emulation. Agents can also list and toggle Chrome extensions (`cua.listExtensions()`, `cua.setExtensionEnabled()`), fill cross-origin payment/auth iframes via trusted CDP input, edit rich-text `contenteditable` surfaces without touching the clipboard, and upload files via `DOM.setFileInputFiles` without opening `NSOpenPanel`.

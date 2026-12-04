@@ -1177,6 +1177,31 @@ class TabHandle:
 
     clear_errors = clearErrors
 
+    def fetch(self, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Tier 3 in-page authenticated fetch inheriting Origin/Referer/CSRF/cookies without DOM clicks."""
+        self._fresh = False
+        self._flush_pending_for_read()
+        return self.runtime.browser.tab_fetch(self.tab_id, str(url), opts)
+
+    def startCapture(self, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._fresh = False
+        self._flush_pending_for_read()
+        return self.runtime.browser.start_network_capture(self.tab_id, opts)
+
+    def stopCapture(self) -> dict[str, Any]:
+        self._fresh = False
+        self._flush_pending_for_read()
+        return self.runtime.browser.stop_network_capture(self.tab_id)
+
+    def getCapturedNetwork(self, clear: bool = False) -> dict[str, Any]:
+        self._fresh = False
+        self._flush_pending_for_read()
+        return self.runtime.browser.get_captured_network(self.tab_id, clear=bool(clear))
+
+    start_capture = startCapture
+    stop_capture = stopCapture
+    get_captured_network = getCapturedNetwork
+
     def prepareAutofill(
         self,
         options: dict[str, Any] | str | None = None,
@@ -2081,6 +2106,102 @@ class CuaNamespace:
         ok = self.runtime.browser.delete_macro(name=name, domain=domain)
         return f'# macro deleted name="{name}" ok={str(ok).lower()}'
 
+    def fetch(self, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Tier 2 zero-tab authenticated fetch via Chrome's MV3 service worker (0 tabs, full cookies/TLS)."""
+        spec = dict(opts or {})
+        if spec.get("tier") == "http":
+            from fmu.headlessify import execute_http_tier1
+
+            return execute_http_tier1(
+                str(url),
+                method=str(spec.get("method") or "GET"),
+                headers=spec.get("headers") if isinstance(spec.get("headers"), dict) else None,
+                body=spec.get("body"),
+            )
+        return self.runtime.browser.bg_fetch(str(url), spec)
+
+    def listSites(self) -> list[dict[str, Any]]:
+        from fmu.headlessify import list_adapters
+
+        out: list[dict[str, Any]] = []
+        for a in list_adapters():
+            acts = a.get("actions") or {}
+            out.append(
+                {
+                    "site": a.get("site"),
+                    "domain": a.get("domain"),
+                    "auto_learned": bool(a.get("auto_learned")),
+                    "actions": sorted(acts.keys()),
+                }
+            )
+        return out
+
+    def runSite(
+        self,
+        site: str,
+        action: str,
+        args: dict[str, Any] | None = None,
+        opts: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from fmu.headlessify import run_site_action
+
+        o = dict(opts or {})
+        return run_site_action(
+            site,
+            action,
+            args or {},
+            confirm_write=bool(o.get("confirmWrite") or o.get("confirm_write")),
+            raw=bool(o.get("raw")),
+            adapter_path=o.get("adapterPath") or o.get("adapter_path"),
+            bg_fetch_fn=self.runtime.browser.bg_fetch,
+            tab_fetch_fn=self.runtime.browser.tab_fetch,
+        )
+
+    def headlessifySuggest(self, opts: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        from fmu.headlessify import suggest_headlessify_candidates
+
+        o = dict(opts or {})
+        return suggest_headlessify_candidates(
+            days=int(o.get("days", 14)),
+            min_sessions=int(o.get("minSessions", o.get("min_sessions", 3))),
+            min_calls=int(o.get("minCalls", o.get("min_calls", 15))),
+            limit=int(o.get("limit", 15)),
+        )
+
+    def headlessifyProbe(self, domain: str, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        from fmu.headlessify import normalize_domain, probe_and_verify_action, save_adapter, synthesize_actions_from_trace
+
+        o = dict(opts or {})
+        dom = normalize_domain(domain or url)
+        synth = synthesize_actions_from_trace(
+            [{"url": str(url), "method": str(o.get("method") or "GET").upper(), "status": 200, "mime_type": "application/json", "resource_type": "fetch"}],
+            allow_sensitive=bool(o.get("allowSensitive") or o.get("allow_sensitive")),
+        )
+        site_spec = synth.get(dom)
+        if not site_spec or not site_spec.get("actions"):
+            return {"ok": False, "error": f"Could not build probe candidate for {url}"}
+        aname, cand = next(iter(site_spec["actions"].items()))
+        if o.get("action"):
+            aname = str(o["action"]).strip()
+        res = probe_and_verify_action(
+            dom,
+            cand,
+            bg_fetch_fn=self.runtime.browser.bg_fetch,
+            tab_fetch_fn=self.runtime.browser.tab_fetch,
+            allow_write=bool(o.get("allowWrite") or o.get("allow_write")),
+        )
+        if res.get("ok") and o.get("save", True):
+            site_spec["actions"] = {aname: res["action"]}
+            saved = save_adapter(site_spec, merge=True)
+            res["saved_path"] = str(saved)
+            res["action_name"] = aname
+        return res
+
+    list_sites = listSites
+    run_site = runSite
+    headlessify_suggest = headlessifySuggest
+    headlessify_probe = headlessifyProbe
+
     def getCursors(self) -> str:
         return self.runtime.get_cursors()
 
@@ -2645,6 +2766,13 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "errors",
         "clearErrors",
         "clear_errors",
+        "fetch",
+        "startCapture",
+        "start_capture",
+        "stopCapture",
+        "stop_capture",
+        "getCapturedNetwork",
+        "get_captured_network",
         "prepareAutofill",
         "prepare_autofill",
         "autofillPlan",
@@ -4307,6 +4435,111 @@ class FasterMacUseRuntime:
                 agent="parallel",
             )
 
+    def _handle_headlessify_request(self, spec: Any) -> str:
+        from fmu.headlessify import (
+            load_adapter,
+            normalize_domain,
+            probe_and_verify_action,
+            save_adapter,
+            suggest_headlessify_candidates,
+            synthesize_actions_from_trace,
+        )
+
+        if not isinstance(spec, dict):
+            return json.dumps({"ok": False, "error": "headlessify payload must be a JSON object"})
+        op = str(spec.get("op") or "suggest").strip().lower()
+
+        if op == "suggest":
+            cands = suggest_headlessify_candidates(
+                days=int(spec.get("days", 14)),
+                min_sessions=int(spec.get("minSessions", spec.get("min_sessions", 3))),
+                min_calls=int(spec.get("minCalls", spec.get("min_calls", 15))),
+                limit=int(spec.get("limit", 15)),
+            )
+            return json.dumps({"ok": True, "candidates": cands}, ensure_ascii=False, indent=2)
+
+        if op == "probe":
+            url = str(spec.get("url") or "").strip()
+            dom = normalize_domain(spec.get("domain") or url)
+            if not url:
+                return json.dumps({"ok": False, "error": "headlessify probe requires 'url'"})
+            synth = synthesize_actions_from_trace(
+                [{"url": url, "method": str(spec.get("method") or "GET").upper(), "status": 200, "mime_type": "application/json", "resource_type": "fetch"}],
+                allow_sensitive=bool(spec.get("allowSensitive") or spec.get("allow_sensitive")),
+            )
+            site_spec = synth.get(dom)
+            if not site_spec or not site_spec.get("actions"):
+                return json.dumps({"ok": False, "error": f"Could not synthesize candidate for {url}"})
+            aname, cand = next(iter(site_spec["actions"].items()))
+            if spec.get("action"):
+                aname = str(spec["action"]).strip()
+            res = probe_and_verify_action(
+                dom,
+                cand,
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self.browser.tab_fetch,
+                allow_write=bool(spec.get("allowWrite") or spec.get("allow_write")),
+            )
+            if res.get("ok") and spec.get("save", True):
+                site_spec["actions"] = {aname: res["action"]}
+                saved = save_adapter(site_spec, merge=True)
+                res["saved_path"] = str(saved)
+                res["action_name"] = aname
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if op == "heal":
+            dom = normalize_domain(spec.get("domain") or spec.get("site") or "")
+            adapter = load_adapter(dom or str(spec.get("site") or ""))
+            if not adapter:
+                return json.dumps({"ok": False, "error": f"No existing adapter found for '{spec.get('domain') or spec.get('site')}'"})
+            healed: dict[str, Any] = {}
+            failed: dict[str, Any] = {}
+            updated_actions = dict(adapter.get("actions") or {})
+            for aname, aspec in list(updated_actions.items()):
+                if not isinstance(aspec, dict) or str(aspec.get("side_effect") or "read") != "read":
+                    continue
+                res = probe_and_verify_action(
+                    adapter["domain"],
+                    aspec,
+                    bg_fetch_fn=self.browser.bg_fetch,
+                    tab_fetch_fn=self.browser.tab_fetch,
+                    allow_write=False,
+                )
+                if res.get("ok"):
+                    updated_actions[aname] = res["action"]
+                    healed[aname] = {"tier": res["tier"], "bench": res["action"].get("bench")}
+                else:
+                    failed[aname] = res.get("reason") or "probe failed"
+            if healed:
+                adapter["actions"] = updated_actions
+                save_adapter(adapter, merge=False)
+            return json.dumps({"ok": bool(healed), "domain": adapter["domain"], "healed": healed, "failed": failed}, ensure_ascii=False, indent=2)
+
+        if op in ("startcapture", "start_capture"):
+            tab_ref = spec.get("tabId") or spec.get("tab")
+            if not tab_ref and spec.get("url"):
+                mode = str(spec.get("mode") or "chrome")
+                agent_s = self._get_agent_session("default")
+                th = agent_s.cua.createBrowserTab(mode, str(spec["url"]), {"reuseExisting": True, "sessionLabel": "Headlessify"})
+                tab_ref = th.tab_id
+            elif tab_ref and str(tab_ref).isdigit():
+                agent_s = self._get_agent_session("default")
+                th = agent_s.cua.getTab({"chromeTabId": int(tab_ref)})
+                tab_ref = th.tab_id
+            if not tab_ref:
+                return json.dumps({"ok": False, "error": "startCapture requires 'tabId' or 'url'"})
+            res = self.browser.start_network_capture(str(tab_ref), spec)
+            return json.dumps(res, ensure_ascii=False)
+
+        if op in ("stopcapture", "stop_capture"):
+            tab_ref = str(spec.get("tabId") or spec.get("tab") or "")
+            if not tab_ref:
+                return json.dumps({"ok": False, "error": "stopCapture requires 'tabId'"})
+            res = self.browser.stop_network_capture(tab_ref)
+            return json.dumps(res, ensure_ascii=False)
+
+        return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})
+
     def execute_for_client(self, req: dict[str, Any], ident: CallerIdentity | None) -> str:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
         for dead in self.browser.clients.take_dead():
@@ -4314,7 +4547,26 @@ class FasterMacUseRuntime:
         if ident is None:
             return self.execute(req)
         client = self.browser.clients.client_for(ident)
-        return self.execute(self._scope_request(req, client.short_id))
+        from fmu.telemetry import reset_telemetry_context, set_telemetry_context
+
+        if ident.project and ident.project_path:
+            url_hint = str(req.get("url") or "")
+            if not url_hint and isinstance(req.get("code"), str):
+                m_u = re.search(r"https?://[^\s'\"`)]+", req["code"])
+                if m_u:
+                    url_hint = m_u.group(0)
+            if url_hint:
+                try:
+                    from fmu.headlessify import record_project_host
+
+                    record_project_host(ident.project, ident.project_path, url_hint)
+                except Exception:
+                    pass
+        prev_ctx = set_telemetry_context(project=ident.project)
+        try:
+            return self.execute(self._scope_request(req, client.short_id))
+        finally:
+            reset_telemetry_context(prev_ctx)
 
     def _prune_closed_tab_handles(self) -> None:
         with self._global_lock:
@@ -4466,6 +4718,35 @@ class FasterMacUseRuntime:
 
         if req.get("listExtensions") not in (None, False):
             return self.browser.execute_batch(req)
+
+        if req.get("listSites"):
+            from fmu.headlessify import list_adapters
+
+            return json.dumps(list_adapters(), ensure_ascii=False, indent=2)
+
+        if req.get("bgFetch"):
+            bf = req["bgFetch"] if isinstance(req["bgFetch"], dict) else {"url": str(req["bgFetch"])}
+            res = self.browser.bg_fetch(str(bf.get("url") or ""), bf)
+            return json.dumps(res, ensure_ascii=False)
+
+        if req.get("runSite"):
+            from fmu.headlessify import run_site_action
+
+            rs = req["runSite"] if isinstance(req["runSite"], dict) else {}
+            res = run_site_action(
+                str(rs.get("site") or ""),
+                str(rs.get("action") or ""),
+                rs.get("args") if isinstance(rs.get("args"), dict) else {},
+                confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
+                raw=bool(rs.get("raw")),
+                adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self.browser.tab_fetch,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if req.get("headlessify"):
+            return self._handle_headlessify_request(req["headlessify"])
 
         if "perfReport" in req and req["perfReport"]:
             from fmu.telemetry import build_perf_report, clear_perf_logs, get_log_dir
@@ -4683,7 +4964,7 @@ MCP_TOOL_SCHEMA = {
     "description": (
         "Computer-Use Agent (cua): Background Chrome ('Agent' Tab Group) & macOS Accessibility control with multi-cursor isolation, stateful REPL (`code`), "
         "declarative `steps` batching, and `+/~/-` UID diffs. Zero focus/cursor theft. "
-        "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
+        "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.fetch(url)` for zero-tab logged-in Chrome fetch, `cua.runSite(site,action,args)` for headlessified sites, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
         "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
         "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
         "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened)."

@@ -17,6 +17,10 @@ const STRICT_CSP_HOSTS_KEY = "fmuStrictCspHosts";
 const strictCspHosts = new Set();
 let strictCspHostsLoaded = null;
 const pendingNetRequests = new Map();
+const capturingNetworkTabs = new Map();
+const capturePendingRequests = new Map();
+const recentJsonHintUrls = new Map();
+const CAPTURE_STATIC_EXT_RE = /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|svg|ico|bmp|avif|woff2?|ttf|eot|otf|mp4|webm|m4s|m3u8|mp3|ogg|wav|pdf|zip|wasm)(?:[?#]|$)/i;
 let cachedRuntimeJs = "";
 let cachedRuntimeVersion = "";
 let activeScreencastTabId = null;
@@ -1160,7 +1164,7 @@ async function detachIdleDebuggers(now = Date.now(), maxIdleMs = IDLE_DEBUGGER_D
   if (!chrome.debugger || typeof chrome.debugger.detach !== "function") return 0;
   let detached = 0;
   for (const tabId of Array.from(attachedDebuggers)) {
-    if (tabId === activeScreencastTabId) continue;
+    if (tabId === activeScreencastTabId || capturingNetworkTabs.has(tabId)) continue;
     const lastUsed = debuggerLastUsedAt.get(tabId) || 0;
     if (now - lastUsed < maxIdleMs) continue;
     attachedDebuggers.delete(tabId);
@@ -1521,6 +1525,10 @@ if (chrome.debugger && chrome.debugger.onDetach) {
     if (source.tabId) {
       attachedDebuggers.delete(source.tabId);
       fetchEnabledTabs.delete(source.tabId);
+      capturingNetworkTabs.delete(source.tabId);
+      for (const k of Array.from(capturePendingRequests.keys())) {
+        if (k.startsWith(`${source.tabId}:`)) capturePendingRequests.delete(k);
+      }
       debuggerLastUsedAt.delete(source.tabId);
       verifiedRendererTabs.delete(source.tabId);
       initializedRuntimeTabs.delete(source.tabId);
@@ -1555,6 +1563,190 @@ function emitTabDiagnostic(tabId, entry) {
   try {
     ws.send(JSON.stringify({ type: "tabDiagnostic", tabId, entry }));
   } catch (_) {}
+}
+
+function emitJsonEndpointHint(tabId, url, method, status, mimeType) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !url) return;
+  const now = Date.now();
+  const last = recentJsonHintUrls.get(url) || 0;
+  if (now - last < 60000) return;
+  if (recentJsonHintUrls.size > 300) {
+    for (const [k, ts] of recentJsonHintUrls.entries()) {
+      if (now - ts >= 60000) recentJsonHintUrls.delete(k);
+    }
+    if (recentJsonHintUrls.size > 300) {
+      const oldest = recentJsonHintUrls.keys().next().value;
+      if (oldest !== undefined) recentJsonHintUrls.delete(oldest);
+    }
+  }
+  recentJsonHintUrls.set(url, now);
+  try {
+    ws.send(JSON.stringify({ type: "jsonEndpointHint", tabId, url, method, status, mimeType }));
+  } catch (_) {}
+}
+
+function emitNetworkCaptureEntry(tabId, entry) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !entry) return;
+  try {
+    ws.send(JSON.stringify({ type: "networkCapture", tabId, entry }));
+  } catch (_) {}
+}
+
+function shouldCaptureNetworkCandidate(url, method, rType) {
+  if (!url || !url.startsWith("http")) return false;
+  if (method === "OPTIONS") return false;
+  if (rType && rType !== "Fetch" && rType !== "XHR" && rType !== "Document") return false;
+  if (CAPTURE_STATIC_EXT_RE.test(url)) return false;
+  return true;
+}
+
+async function finalizeCapturedNetworkRequest(tabId, reqKey) {
+  const rec = capturePendingRequests.get(reqKey);
+  capturePendingRequests.delete(reqKey);
+  const cap = capturingNetworkTabs.get(tabId);
+  if (!rec || !cap) return;
+  const status = Number(rec.status || 0);
+  if (status && (status < 200 || status >= 300)) return;
+  const mime = String(rec.mimeType || "").toLowerCase();
+  const wantBody = cap.includeBodies !== false && (
+    mime.includes("json")
+    || mime.includes("graphql")
+    || mime.includes("text/plain")
+    || mime.includes("xml")
+  );
+  let responseBody = null;
+  if (wantBody && attachedDebuggers.has(tabId)) {
+    try {
+      const bRes = await chrome.debugger.sendCommand({ tabId }, "Network.getResponseBody", { requestId: rec.requestId });
+      if (bRes && typeof bRes.body === "string" && !bRes.base64Encoded) {
+        responseBody = bRes.body.slice(0, cap.maxBodyChars || 524288);
+      }
+    } catch (_) {}
+  }
+  const entry = {
+    ts: rec.ts,
+    url: rec.url,
+    method: rec.method,
+    status,
+    mime_type: rec.mimeType || "",
+    resource_type: rec.type || "",
+    request_headers: rec.requestHeaders || {},
+    request_body: rec.requestBody || null,
+    response_body: responseBody
+  };
+  if (cap.records.length < (cap.maxEvents || 150)) {
+    cap.records.push(entry);
+  }
+  emitNetworkCaptureEntry(tabId, entry);
+}
+
+async function handleBgFetch(params = {}) {
+  const rawUrl = String(params.url || "").trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    throw new Error("bgFetch requires an http:// or https:// URL");
+  }
+  const method = String(params.method || "GET").toUpperCase();
+  const maxBytes = Math.max(4096, Math.min(8 * 1024 * 1024, Number(params.maxBytes || 1048576)));
+  const timeoutMs = Math.max(500, Math.min(60000, Number(params.timeoutMs || 15000)));
+  const credentials = params.credentials === "omit" ? "omit" : "include";
+  const headers = {};
+  if (params.headers && typeof params.headers === "object") {
+    for (const [k, v] of Object.entries(params.headers)) {
+      if (v !== undefined && v !== null) headers[String(k)] = String(v);
+    }
+  }
+  let body = undefined;
+  if (params.body !== undefined && params.body !== null && method !== "GET" && method !== "HEAD") {
+    if (typeof params.body === "string") {
+      body = params.body;
+    } else {
+      body = JSON.stringify(params.body);
+      if (!Object.keys(headers).some(k => k.toLowerCase() === "content-type")) {
+        headers["Content-Type"] = "application/json";
+      }
+    }
+  }
+  const t0 = Date.now();
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs) : null;
+  try {
+    const resp = await fetch(rawUrl, {
+      method,
+      headers,
+      body,
+      credentials,
+      redirect: "follow",
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    const contentType = (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("content-type")) || "";
+    const respHeaders = {};
+    if (resp.headers && typeof resp.headers.forEach === "function") {
+      resp.headers.forEach((v, k) => {
+        const kl = String(k).toLowerCase();
+        if (kl !== "set-cookie") respHeaders[kl] = String(v).slice(0, 300);
+      });
+    }
+    let text = "";
+    let truncated = false;
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || !value.byteLength) continue;
+          const remaining = maxBytes - total;
+          if (value.byteLength > remaining) {
+            chunks.push(value.subarray(0, remaining));
+            total += remaining;
+            truncated = true;
+            try { await reader.cancel(); } catch (_) {}
+            break;
+          }
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_) {}
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    } else {
+      const fullText = await resp.text();
+      if (fullText.length > maxBytes) {
+        text = fullText.slice(0, maxBytes);
+        truncated = true;
+      } else {
+        text = fullText;
+      }
+    }
+    let parsedJson = null;
+    if (!truncated && (contentType.toLowerCase().includes("json") || text.trimStart().startsWith("{") || text.trimStart().startsWith("["))) {
+      try {
+        parsedJson = JSON.parse(text);
+      } catch (_) {}
+    }
+    return {
+      ok: Boolean(resp.ok),
+      status: Number(resp.status || 0),
+      url: String(resp.url || rawUrl),
+      contentType,
+      headers: respHeaders,
+      body: text,
+      json: parsedJson,
+      truncated,
+      ms: Date.now() - t0
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent.addListener === "function") {
@@ -1646,6 +1838,32 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
           type: rType
         });
       }
+      if (capturingNetworkTabs.has(tabId) && shouldCaptureNetworkCandidate(rUrl, rMethod, rType)) {
+        if (capturePendingRequests.size > 400) {
+          const oldestCap = capturePendingRequests.keys().next().value;
+          if (oldestCap !== undefined) capturePendingRequests.delete(oldestCap);
+        }
+        capturePendingRequests.set(`${tabId}:${params.requestId}`, {
+          requestId: params.requestId,
+          method: rMethod,
+          url: rUrl,
+          type: rType,
+          requestHeaders: Object.assign({}, params.request.headers || {}),
+          requestBody: typeof params.request.postData === "string" ? params.request.postData.slice(0, 65536) : null,
+          status: 0,
+          mimeType: "",
+          ts: Date.now()
+        });
+      }
+      return;
+    }
+    if (method === "Network.requestWillBeSentExtraInfo" && params.requestId && params.headers) {
+      if (capturingNetworkTabs.has(tabId)) {
+        const capRec = capturePendingRequests.get(`${tabId}:${params.requestId}`);
+        if (capRec) {
+          Object.assign(capRec.requestHeaders, params.headers);
+        }
+      }
       return;
     }
     if (method === "Network.responseReceived" && params.response) {
@@ -1655,12 +1873,31 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       const rType = String(params.type || (tracked && tracked.type) || "");
       const status = Number(params.response.status || 0);
       const u = String(params.response.url || (tracked && tracked.url) || "");
+      const mimeType = String(params.response.mimeType || "");
+      const verb = (tracked && tracked.method) || "GET";
       if (u) {
         rememberAgentNetworkUrl(tabId, u);
       }
+      if (status === 200 && verb === "GET" && (rType === "Fetch" || rType === "XHR") && mimeType.toLowerCase().includes("json") && u.startsWith("http")) {
+        emitJsonEndpointHint(tabId, u, verb, status, mimeType);
+      }
+      if (capturingNetworkTabs.has(tabId)) {
+        const capRec = capturePendingRequests.get(reqKey);
+        if (capRec) {
+          capRec.status = status;
+          capRec.mimeType = mimeType;
+          if (u) capRec.url = u;
+        }
+      }
       if (status >= 400 && (rType === "Document" || rType === "Fetch" || rType === "XHR") && !u.endsWith("/favicon.ico")) {
-        const verb = (tracked && tracked.method) || "GET";
         emitTabDiagnostic(tabId, { kind: "http", status, url: u, message: `${status} ${verb} ${u}`.slice(0, 500) });
+      }
+      return;
+    }
+    if (method === "Network.loadingFinished" && params.requestId) {
+      const reqKey = `${tabId}:${params.requestId}`;
+      if (capturingNetworkTabs.has(tabId) && capturePendingRequests.has(reqKey)) {
+        void finalizeCapturedNetworkRequest(tabId, reqKey);
       }
       return;
     }
@@ -1668,6 +1905,7 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       const reqKey = `${tabId}:${params.requestId}`;
       const tracked = pendingNetRequests.get(reqKey);
       pendingNetRequests.delete(reqKey);
+      capturePendingRequests.delete(reqKey);
       const errText = String(params.errorText || "failed");
       if (tracked && !params.canceled && errText !== "net::ERR_ABORTED" && !tracked.url.endsWith("/favicon.ico")) {
         emitTabDiagnostic(tabId, {
@@ -4661,6 +4899,59 @@ async function handleRpc(msg) {
           ? formatExtensionInfo(updated)
           : { id: targetId, name: String(params.name || ""), enabled: params.enabled, type: "", version: "" }
       };
+    }
+    if (method === "bgFetch") {
+      const res = await handleBgFetch(params);
+      return { id, result: res };
+    }
+    if (method === "startNetworkCapture") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("startNetworkCapture requires a valid numeric 'tabId'");
+      }
+      await ensureDebuggerAndFocusEmulation(tabId);
+      const maxEvents = Math.max(10, Math.min(500, Number(params.maxEvents || 150)));
+      const maxBodyChars = Math.max(4096, Math.min(2097152, Number(params.maxBodyChars || 524288)));
+      capturingNetworkTabs.set(tabId, {
+        maxEvents,
+        maxBodyChars,
+        includeBodies: params.includeBodies !== false,
+        startedAt: Date.now(),
+        records: []
+      });
+      await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
+        maxPostDataSize: 262144,
+        maxResourceBufferSize: 2097152,
+        maxTotalBufferSize: 16777216
+      });
+      return { id, result: { ok: true, tabId, capturing: true } };
+    }
+    if (method === "stopNetworkCapture") {
+      const tabId = Number(params.tabId);
+      const cap = capturingNetworkTabs.get(tabId);
+      capturingNetworkTabs.delete(tabId);
+      for (const k of Array.from(capturePendingRequests.keys())) {
+        if (k.startsWith(`${tabId}:`)) capturePendingRequests.delete(k);
+      }
+      if (attachedDebuggers.has(tabId)) {
+        try {
+          await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
+            maxPostDataSize: 0,
+            maxResourceBufferSize: 0,
+            maxTotalBufferSize: 0
+          });
+        } catch (_) {}
+      }
+      return { id, result: { ok: true, tabId, capturing: false, records: cap ? cap.records : [] } };
+    }
+    if (method === "getCapturedNetwork") {
+      const tabId = Number(params.tabId);
+      const cap = capturingNetworkTabs.get(tabId);
+      const records = cap ? cap.records.slice() : [];
+      if (cap && params.clear) {
+        cap.records = [];
+      }
+      return { id, result: { ok: true, tabId, capturing: Boolean(cap), records } };
     }
     if (method === "cdp") {
       const { tabId } = params;

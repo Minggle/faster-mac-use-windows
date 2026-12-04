@@ -4914,6 +4914,11 @@ class BrowserTabSession:
         self._diag_lock = threading.Lock()
         self._diagnostics: list[dict[str, Any]] = []
         self._unreported_diags: list[dict[str, Any]] = []
+        self._net_capture_lock = threading.Lock()
+        self._net_capture_active: bool = False
+        self._net_capture_records: list[dict[str, Any]] = []
+        self._net_action_seq: int = 0
+        self._net_action_log: list[dict[str, Any]] = []
         if not is_extension and hasattr(page, "on"):
             try:
                 page.on("framenavigated", self._on_playwright_main_nav)
@@ -4988,12 +4993,56 @@ class BrowserTabSession:
 
     def _on_playwright_response(self, resp: Any) -> None:
         status = int(resp.status)
+        req = resp.request
+        u = str(resp.url or "")
+        rtype = str(getattr(req, "resource_type", "") or "")
+        if rtype in ("document", "fetch", "xhr"):
+            ct = ""
+            try:
+                ct = str(resp.headers.get("content-type") or "")
+            except Exception:
+                ct = ""
+            if status == 200 and str(req.method or "").upper() == "GET" and rtype in ("fetch", "xhr") and "json" in ct.lower():
+                auto_h = getattr(self._engine, "auto_headlessifier", None)
+                if auto_h is not None:
+                    auto_h.on_json_endpoint_hint(u, method="GET", status=200, mime_type=ct)
+            if self._net_capture_active and 200 <= status < 300:
+                body_txt = None
+                if any(k in ct.lower() for k in ("json", "graphql", "text/plain", "xml")):
+                    try:
+                        body_txt = str(resp.text() or "")[:524288]
+                    except Exception:
+                        body_txt = None
+                req_hdrs = {}
+                try:
+                    req_hdrs = dict(req.headers or {})
+                except Exception:
+                    req_hdrs = {}
+                post_data = None
+                try:
+                    post_data = req.post_data
+                except Exception:
+                    post_data = None
+                with self._net_capture_lock:
+                    if len(self._net_capture_records) < 200:
+                        self._net_capture_records.append(
+                            {
+                                "ts": time.time(),
+                                "action_seq": self._net_action_seq,
+                                "url": u,
+                                "method": str(req.method or "GET").upper(),
+                                "status": status,
+                                "mime_type": ct,
+                                "resource_type": rtype,
+                                "request_headers": req_hdrs,
+                                "request_body": post_data[:65536] if isinstance(post_data, str) else None,
+                                "response_body": body_txt,
+                            }
+                        )
         if status < 400:
             return
-        req = resp.request
-        if req.resource_type not in ("document", "fetch", "xhr"):
+        if rtype not in ("document", "fetch", "xhr"):
             return
-        u = str(resp.url or "")
         self.record_diagnostic("http", f"{status} {req.method} {u}", url=u, status=status)
 
     def _on_playwright_requestfailed(self, req: Any) -> None:
@@ -5266,6 +5315,9 @@ class BrowserEngine:
         self._preview_lock = threading.Lock()
         self._preview_seq: int = 0
         self._preview_timer: threading.Timer | None = None
+        from fmu.headlessify import AutoHeadlessifier
+
+        self.auto_headlessifier = AutoHeadlessifier(bg_fetch_fn=self.bg_fetch)
 
         self._cmd_q: queue.Queue[tuple[Callable[[], Any], threading.Event | None, list[Any] | None] | None] = queue.Queue()
         self._worker_tid: int = 0
@@ -5350,6 +5402,30 @@ class BrowserEngine:
 
     def _on_extension_event(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
+        if mtype == "jsonEndpointHint":
+            u = str(msg.get("url") or "")
+            if u:
+                self.auto_headlessifier.on_json_endpoint_hint(
+                    u,
+                    method=str(msg.get("method") or "GET"),
+                    status=int(msg.get("status") or 200),
+                    mime_type=str(msg.get("mimeType") or "application/json"),
+                )
+            return
+        if mtype == "networkCapture":
+            chrome_tid = msg.get("tabId")
+            entry = msg.get("entry")
+            if chrome_tid is None or not isinstance(entry, dict):
+                return
+            for s in list(self._tabs.values()):
+                if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
+                    with s._net_capture_lock:
+                        if len(s._net_capture_records) < 300:
+                            stamped = dict(entry)
+                            stamped.setdefault("action_seq", s._net_action_seq)
+                            s._net_capture_records.append(stamped)
+                    break
+            return
         if mtype == "tabDiagnostic":
             chrome_tid = msg.get("tabId")
             entry = msg.get("entry")
@@ -5717,11 +5793,12 @@ class BrowserEngine:
             return fn()
         caller_ep = getattr(_telemetry_ctx, "entrypoint", None)
         caller_bid = getattr(_telemetry_ctx, "batch_id", None)
-        if caller_ep or caller_bid:
+        caller_proj = getattr(_telemetry_ctx, "project", None)
+        if caller_ep or caller_bid or caller_proj:
             orig_fn = fn
 
             def _wrapped_fn() -> Any:
-                prev_c = set_telemetry_context(entrypoint=caller_ep, batch_id=caller_bid)
+                prev_c = set_telemetry_context(entrypoint=caller_ep, batch_id=caller_bid, project=caller_proj)
                 try:
                     return orig_fn()
                 finally:
@@ -8008,6 +8085,161 @@ class BrowserEngine:
         if sess is not None:
             sess.clear_diagnostics()
 
+    def bg_fetch(self, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Tier 2 zero-tab authenticated fetch inside Chrome's MV3 service worker."""
+        bridge = self._ext_bridge
+        if not bridge.is_connected():
+            bridge.wait_connected(timeout=1.5)
+        if not bridge.is_connected():
+            return {"ok": False, "status": 0, "url": str(url), "error": "Chrome MV3 extension bridge is not connected"}
+        spec = dict(opts or {})
+        spec["url"] = str(url)
+        timeout_s = max(5.0, min(65.0, float(spec.get("timeoutMs", 15000)) / 1000.0 + 3.0))
+        try:
+            res = bridge.call_rpc("bgFetch", spec, timeout=timeout_s)
+            return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "invalid bgFetch response"}
+        except Exception as exc:
+            return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
+
+    def _find_session_for_tab_or_domain(self, tab_or_domain: str) -> BrowserTabSession | None:
+        key = str(tab_or_domain or "").strip()
+        if not key:
+            return None
+        direct = self._tabs.get(key)
+        if direct is not None and self._is_session_alive(direct):
+            return direct
+        from fmu.headlessify import normalize_domain
+
+        want_dom = normalize_domain(key)
+        if not want_dom:
+            return None
+        for s in list(self._tabs.values()):
+            if self._is_session_alive(s) and normalize_domain(s.last_url) == want_dom:
+                return s
+        return None
+
+    def tab_fetch(self, tab_or_domain: str, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Tier 3 in-page authenticated fetch inheriting Origin/Referer/CSRF and cookies without DOM clicks."""
+        sess = self._find_session_for_tab_or_domain(tab_or_domain)
+        if sess is None:
+            return {"ok": False, "status": 0, "url": str(url), "error": f"No live tab attached for '{tab_or_domain}'"}
+        spec = dict(opts or {})
+        method = str(spec.get("method") or "GET").upper()
+        headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
+        body = spec.get("body")
+        csrf_bindings = spec.get("csrfBindings") if isinstance(spec.get("csrfBindings"), list) else []
+        max_chars = int(spec.get("maxChars") or 524288)
+        payload_js = json.dumps(
+            {
+                "url": str(url),
+                "method": method,
+                "headers": headers,
+                "body": body,
+                "csrfBindings": csrf_bindings,
+                "maxChars": max_chars,
+            },
+            ensure_ascii=False,
+        )
+        expr = (
+            f"(async () => {{ const p = {payload_js}; const t0 = performance.now(); "
+            "const hdrs = Object.assign({}, p.headers || {}); "
+            "if (Array.isArray(p.csrfBindings) && p.csrfBindings.length && typeof document !== 'undefined') { "
+            "  const cmap = {}; for (const part of String(document.cookie || '').split(';')) { "
+            "    const i = part.indexOf('='); if (i > 0) cmap[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); "
+            "  } "
+            "  for (const b of p.csrfBindings) { if (b && b.cookie && b.header && cmap[b.cookie] && !hdrs[b.header]) hdrs[b.header] = cmap[b.cookie]; } "
+            "} "
+            "let reqBody = undefined; "
+            "if (p.body !== undefined && p.body !== null && p.method !== 'GET' && p.method !== 'HEAD') { "
+            "  if (typeof p.body === 'string') { reqBody = p.body; } else { reqBody = JSON.stringify(p.body); "
+            "    if (!Object.keys(hdrs).some(k => k.toLowerCase() === 'content-type')) hdrs['Content-Type'] = 'application/json'; } "
+            "} "
+            "const resp = await fetch(p.url, { method: p.method, headers: hdrs, body: reqBody, credentials: 'include' }); "
+            "const ct = resp.headers.get('content-type') || ''; "
+            "const raw = await resp.text(); "
+            "const truncated = raw.length > p.maxChars; "
+            "const body = truncated ? raw.slice(0, p.maxChars) : raw; "
+            "let parsed = null; "
+            "if (!truncated && (ct.toLowerCase().includes('json') || body.trimStart().startsWith('{') || body.trimStart().startsWith('['))) { "
+            "  try { parsed = JSON.parse(body); } catch (_) {} "
+            "} "
+            "return { ok: resp.ok, status: resp.status, url: resp.url || p.url, contentType: ct, body, json: parsed, truncated, ms: +(performance.now() - t0).toFixed(2) }; "
+            "})()"
+        )
+        try:
+            res = self.evaluate_value(
+                expr,
+                session=sess.tab_id,
+                mode="chrome" if sess.is_extension else "headless",
+                max_chars=0,
+            )
+            return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "non-object tabFetch result"}
+        except Exception as exc:
+            return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
+
+    def start_network_capture(self, tab_id: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        sess = self._tabs.get(tab_id)
+        if sess is None or not self._is_session_alive(sess):
+            raise RuntimeError(f"Tab not found: {tab_id}")
+        spec = dict(opts or {})
+        with sess._net_capture_lock:
+            sess._net_capture_active = True
+            sess._net_capture_records = []
+            sess._net_action_seq = 0
+            sess._net_action_log = []
+        if sess.is_extension:
+            chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None)
+            if not chrome_tid:
+                raise RuntimeError(f"Tab '{tab_id}' has no Chrome tab ID")
+            res = self._ext_bridge.call_rpc(
+                "startNetworkCapture",
+                {
+                    "tabId": int(chrome_tid),
+                    "maxEvents": int(spec.get("maxEvents") or 150),
+                    "maxBodyChars": int(spec.get("maxBodyChars") or 524288),
+                    "includeBodies": bool(spec.get("includeBodies", True)),
+                },
+                timeout=10.0,
+            )
+            return {"ok": True, "tabId": tab_id, "chromeTabId": int(chrome_tid), **(res if isinstance(res, dict) else {})}
+        return {"ok": True, "tabId": tab_id, "capturing": True, "bridge": "playwright"}
+
+    def stop_network_capture(self, tab_id: str) -> dict[str, Any]:
+        sess = self._tabs.get(tab_id)
+        if sess is None:
+            return {"ok": False, "tabId": tab_id, "records": [], "actions": []}
+        ext_records: list[dict[str, Any]] = []
+        if sess.is_extension:
+            chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None)
+            if chrome_tid and self._ext_bridge.is_connected():
+                try:
+                    res = self._ext_bridge.call_rpc("stopNetworkCapture", {"tabId": int(chrome_tid)}, timeout=10.0)
+                    if isinstance(res, dict) and isinstance(res.get("records"), list):
+                        ext_records = res["records"]
+                except Exception:
+                    pass
+        with sess._net_capture_lock:
+            sess._net_capture_active = False
+            local_records = list(sess._net_capture_records)
+            actions = list(sess._net_action_log)
+            sess._net_capture_records = []
+            sess._net_action_log = []
+        records = local_records if len(local_records) >= len(ext_records) else ext_records
+        return {"ok": True, "tabId": tab_id, "capturing": False, "records": records, "actions": actions}
+
+    def get_captured_network(self, tab_id: str, *, clear: bool = False) -> dict[str, Any]:
+        sess = self._tabs.get(tab_id)
+        if sess is None:
+            return {"ok": False, "tabId": tab_id, "capturing": False, "records": [], "actions": []}
+        with sess._net_capture_lock:
+            records = list(sess._net_capture_records)
+            actions = list(sess._net_action_log)
+            active = sess._net_capture_active
+            if clear:
+                sess._net_capture_records = []
+                sess._net_action_log = []
+        return {"ok": True, "tabId": tab_id, "capturing": active, "records": records, "actions": actions}
+
     def audit_tab_layout(
         self,
         tab_id: str,
@@ -8572,6 +8804,23 @@ class BrowserEngine:
             prev_rec.extend(recordable_steps)
             if len(prev_rec) > 40:
                 del prev_rec[:-40]
+            if sess._net_capture_active:
+                input_vals = [
+                    str(st.get("value") if st.get("value") is not None else st.get("text") or "").strip()
+                    for st in recordable_steps
+                    if str(st.get("op") or st.get("action") or "").lower() in ("fill", "set", "type", "select")
+                ]
+                input_vals = [v for v in input_vals if v]
+                with sess._net_capture_lock:
+                    sess._net_action_seq += 1
+                    sess._net_action_log.append(
+                        {
+                            "action_seq": sess._net_action_seq,
+                            "ts": time.time(),
+                            "ops": [str(st.get("op") or st.get("action") or "") for st in recordable_steps],
+                            "input_values": input_vals,
+                        }
+                    )
 
         virtual_tools = self.get_macros_for_url(sess.last_url)
 
@@ -9105,12 +9354,32 @@ class BrowserEngine:
             header += f' vp={res.get("vw") or sess.last_vw}x{res.get("vh") or sess.last_vh}'
         if res.get("webMcpTools"):
             header += f' webmcp={json.dumps(res["webMcpTools"])}'
+        skill_suggest_line: str | None = None
+        if sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
+            try:
+                from fmu.headlessify import load_adapter, maybe_skill_suggestion_notice
+
+                h_adapter = load_adapter(sess.last_url)
+                if h_adapter and isinstance(h_adapter.get("actions"), dict):
+                    verified_acts = [
+                        k for k, v in sorted(h_adapter["actions"].items())
+                        if isinstance(v, dict) and v.get("verified")
+                    ]
+                    if verified_acts:
+                        header += f' headless_site="{h_adapter["site"]}" headless_actions={json.dumps(verified_acts[:6])}'
+                caller_client, _ = self.clients.lookup(agent_id)
+                caller_proj_path = caller_client.ident.project_path if caller_client is not None else None
+                skill_suggest_line = maybe_skill_suggestion_notice(sess.last_url, project_path=caller_proj_path)
+            except Exception:
+                pass
         if (agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs"):
-            header += "\n# api: click(uid|text), fill(uid,val), select(uid,val), move(uid|text), press(key), waitFor(text|sel), wait(ms), text(sel?), eval(code), screenshot(path?,fullPage?), setViewport(w,h), layoutAudit(widths?), errors(), callTool(name,args), saveMacro(name,steps), diff(), snapshot(full=True)"
+            header += "\n# api: click(uid|text), fill(uid,val), select(uid,val), move(uid|text), press(key), waitFor(text|sel), wait(ms), text(sel?), eval(code), fetch(url,opts?), screenshot(path?,fullPage?), setViewport(w,h), layoutAudit(widths?), errors(), callTool(name,args), saveMacro(name,steps), diff(), snapshot(full=True)"
             sess.documented = True
             sess._documented_agents.add(agent_id)
 
         out = [header]
+        if skill_suggest_line:
+            out.append(skill_suggest_line)
         if meta_lines:
             out.extend(meta_lines)
         if res.get("errors"):

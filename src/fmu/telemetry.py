@@ -59,17 +59,33 @@ _pruned_dirs: set[str] = set()
 _telemetry_ctx = threading.local()
 
 
-def set_telemetry_context(*, entrypoint: str | None = None, batch_id: str | None = None) -> tuple[str | None, str | None]:
-    """Attach caller entrypoint ('repl', 'parallel', 'steps') and batch_id to thread-local telemetry."""
+_UNSET = object()
+
+
+def set_telemetry_context(
+    *,
+    entrypoint: Any = _UNSET,
+    batch_id: Any = _UNSET,
+    project: Any = _UNSET,
+) -> tuple[str | None, str | None, str | None]:
+    """Attach caller entrypoint ('repl', 'parallel', 'steps'), batch_id, and project name to thread-local telemetry."""
     prev_ep = getattr(_telemetry_ctx, "entrypoint", None)
     prev_bid = getattr(_telemetry_ctx, "batch_id", None)
-    _telemetry_ctx.entrypoint = entrypoint
-    _telemetry_ctx.batch_id = batch_id
-    return prev_ep, prev_bid
+    prev_proj = getattr(_telemetry_ctx, "project", None)
+    if entrypoint is not _UNSET:
+        _telemetry_ctx.entrypoint = entrypoint
+    if batch_id is not _UNSET:
+        _telemetry_ctx.batch_id = batch_id
+    if project is not _UNSET:
+        _telemetry_ctx.project = project
+    return prev_ep, prev_bid, prev_proj
 
 
-def reset_telemetry_context(prev: tuple[str | None, str | None]) -> None:
-    _telemetry_ctx.entrypoint, _telemetry_ctx.batch_id = prev
+def reset_telemetry_context(prev: tuple[Any, ...]) -> None:
+    _telemetry_ctx.entrypoint = prev[0] if len(prev) > 0 else None
+    _telemetry_ctx.batch_id = prev[1] if len(prev) > 1 else None
+    if len(prev) > 2:
+        _telemetry_ctx.project = prev[2]
 
 
 def telemetry_enabled() -> bool:
@@ -263,11 +279,14 @@ def record_perf_event(event: dict[str, Any], *, sync: bool = False) -> None:
         _prune_old_logs(log_dir)
         ctx_ep = getattr(_telemetry_ctx, "entrypoint", None)
         ctx_bid = getattr(_telemetry_ctx, "batch_id", None)
+        ctx_proj = getattr(_telemetry_ctx, "project", None)
         ctx_fields: dict[str, Any] = {}
         if ctx_ep and "entrypoint" not in event and event.get("surface") in ("web", "app"):
             ctx_fields["entrypoint"] = ctx_ep
         if ctx_bid and "batch_id" not in event and event.get("surface") in ("web", "app"):
             ctx_fields["batch_id"] = ctx_bid
+        if ctx_proj and "project" not in event and event.get("surface") in ("web", "app", "headlessify"):
+            ctx_fields["project"] = ctx_proj
         payload: dict[str, Any] = {
             "ts": now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             **ctx_fields,
@@ -595,6 +614,14 @@ def format_perf_report(summary: dict[str, Any], fmt: str = "markdown") -> str:
         lines.append("## Optimization Hints")
         for rec in summary["recommendations"]:
             lines.append(f"- {rec}")
+    if summary.get("headlessify_candidates"):
+        lines.append("## Headlessify Candidates (run `fmu headlessify suggest` for full list)")
+        for hc in summary["headlessify_candidates"][:3]:
+            status = f"adapter={len(hc.get('adapter_actions') or [])}" if hc.get("has_adapter") else "adapter=none"
+            lines.append(
+                f"- {hc['domain']}: calls={hc['calls']} sess={hc['sessions']} "
+                f"tokens={hc['est_tokens']} {status} suggest_skill={hc['recommended_skill_scope']}"
+            )
     return "\n".join(lines)
 
 
@@ -602,4 +629,13 @@ def build_perf_report(days: int = 7, fmt: str = "markdown", log_dir: Path | None
     flush_telemetry()
     events = load_perf_events(days=days, log_dir=log_dir)
     summary = summarize_perf_events(events, days=days, log_dir=log_dir)
+    if summary.get("total_calls", 0) >= 10:
+        try:
+            from fmu.headlessify import suggest_headlessify_candidates
+
+            summary["headlessify_candidates"] = suggest_headlessify_candidates(
+                days=days, min_sessions=3, min_calls=15, limit=5, log_dir=log_dir
+            )
+        except Exception:
+            pass
     return format_perf_report(summary, fmt=fmt)
