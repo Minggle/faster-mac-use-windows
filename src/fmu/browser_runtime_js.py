@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.5.16"
+_FMU_RUNTIME_VERSION = "0.5.17"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.5.16";
+  const FMU_RUNTIME_VERSION = "0.5.17";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1913,7 +1913,6 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   function inspectCaptchaChallenge() {
-    const href = String(location.href || "");
     const host = String(location.hostname || "").toLowerCase();
     const path = String(location.pathname || "");
     const title = String(document.title || "").trim();
@@ -1923,14 +1922,11 @@ IN_PAGE_RUNTIME_JS = r"""
       provider: "",
       stage: "",
       interstitial: false,
-      visible: false,
       solved: false,
       humanRequired: false,
       action: "none",
-      url: href,
       host,
-      path,
-      title: cleanStr(title, 100)
+      path
     };
     const makeResult = (kind, provider, stage, extra = {}) => {
       const solved = Boolean(extra.solved);
@@ -1942,7 +1938,6 @@ IN_PAGE_RUNTIME_JS = r"""
         stage,
         ...extra
       };
-      out.visible = extra.visible !== false;
       out.solved = solved;
       out.humanRequired = !solved;
       out.action = solved ? "resume" : "human_solve_in_tab";
@@ -1950,7 +1945,6 @@ IN_PAGE_RUNTIME_JS = r"""
         out.handoff = {
           required: true,
           canResumeInSameTab: true,
-          instructions: "Solve the CAPTCHA in this tab; automation should not click, refresh, or replace the challenge while waiting."
         };
       }
       return out;
@@ -1986,7 +1980,9 @@ IN_PAGE_RUNTIME_JS = r"""
     const challengeSized = (row) => row.visible && row.w >= 140 && row.h >= 45;
     const widgetVisible = (sel) => {
       for (const el of Array.from(queryAllDeep(sel, document))) {
-        if (isVisible(el)) return true;
+        const tag = String(el.tagName || "").toLowerCase();
+        const rendered = tag === "frc-captcha" || el.childElementCount > 0 || String(el.textContent || "").trim().length > 0;
+        if (isVisible(el) && rendered) return true;
       }
       return false;
     };
@@ -2007,47 +2003,71 @@ IN_PAGE_RUNTIME_JS = r"""
       && row.src.includes("recaptcha")
       && (row.src.includes("/bframe") || (row.src.includes("/anchor") && !row.src.includes("size=invisible")))
     ));
-    if (reFrame || widgetVisible("div.g-recaptcha:not([data-size='invisible'])")) {
+    if (reFrame) {
       const stage = reFrame && (reFrame.src.includes("/bframe") || reFrame.h >= 160) ? "challenge" : "checkbox";
       return makeResult("recaptcha", "recaptcha", stage, {
         solved: responseSolved(["g-recaptcha-response"]),
-        widget: reFrame ? "iframe" : "dom",
-        frameSrc: reFrame ? cleanStr(reFrame.src, 180) : ""
+        widget: "iframe"
       });
     }
 
     const hFrame = frameRows.find(row => challengeSized(row) && row.src.includes("hcaptcha.com"));
-    if (hFrame || widgetVisible("div.h-captcha:not([data-size='invisible'])")) {
+    if (hFrame) {
       return makeResult("hcaptcha", "hcaptcha", hFrame && hFrame.h >= 160 ? "challenge" : "checkbox", {
         solved: responseSolved(["h-captcha-response"]),
-        widget: hFrame ? "iframe" : "dom",
-        frameSrc: hFrame ? cleanStr(hFrame.src, 180) : ""
+        widget: "iframe"
       });
     }
 
     const turnstileFrame = frameRows.find(row => challengeSized(row) && row.src.includes("challenges.cloudflare.com"));
-    if (turnstileFrame || widgetVisible("div.cf-turnstile:not([data-size='invisible'])")) {
+    if (turnstileFrame) {
       return makeResult("cloudflare_turnstile", "cloudflare", "widget", {
         solved: responseSolved(["cf-turnstile-response"]),
-        widget: turnstileFrame ? "iframe" : "dom",
-        frameSrc: turnstileFrame ? cleanStr(turnstileFrame.src, 180) : ""
+        widget: "iframe"
       });
     }
 
     const arkoseFrame = frameRows.find(row => challengeSized(row) && (row.src.includes("arkoselabs") || row.src.includes("funcaptcha")));
     if (arkoseFrame || widgetVisible("[id*='funcaptcha' i], [class*='funcaptcha' i], [id*='arkose' i], [class*='arkose' i]")) {
       return makeResult("funcaptcha", "arkose", "widget", {
-        solved: responseSolved(["fc-token", "funcaptcha-response"]),
-        widget: arkoseFrame ? "iframe" : "dom",
-        frameSrc: arkoseFrame ? cleanStr(arkoseFrame.src, 180) : ""
+        solved: responseSolved(["fc-token", "funcaptcha-response", "funcaptcha-token", "arkose-token"]),
+        widget: arkoseFrame ? "iframe" : "dom"
+      });
+    }
+
+    const friendlyFrame = frameRows.find(row => challengeSized(row) && row.src.includes("friendlycaptcha"));
+    if (friendlyFrame || widgetVisible("frc-captcha, div.frc-captcha")) {
+      return makeResult("friendly_captcha", "friendlycaptcha", "widget", {
+        solved: responseSolved(["frc-captcha-solution"]),
+        widget: friendlyFrame ? "iframe" : "dom"
+      });
+    }
+
+    const mtFrame = frameRows.find(row => challengeSized(row) && row.src.includes("mtcaptcha"));
+    if (mtFrame || widgetVisible("div.mtcaptcha, [id*='mtcaptcha' i]")) {
+      return makeResult("mtcaptcha", "mtcaptcha", "widget", {
+        solved: responseSolved(["mtcaptcha-verifiedtoken", "mtcaptcha-response"]),
+        widget: mtFrame ? "iframe" : "dom"
+      });
+    }
+
+    const dataDomeFrame = frameRows.find(row => challengeSized(row) && (row.src.includes("captcha.datadome") || row.src.includes("dd.datadome")));
+    if (dataDomeFrame) {
+      return makeResult("datadome", "datadome", "widget", { widget: "iframe" });
+    }
+
+    const awsWafFrame = frameRows.find(row => challengeSized(row) && row.src.includes("awswaf.com"));
+    if (awsWafFrame || widgetVisible("[id*='aws-waf-captcha' i], [class*='aws-waf-captcha' i]")) {
+      return makeResult("aws_waf", "aws", "widget", {
+        solved: responseSolved(["aws-waf-token"]),
+        widget: awsWafFrame ? "iframe" : "dom"
       });
     }
 
     const geetestFrame = frameRows.find(row => challengeSized(row) && row.src.includes("geetest"));
     if (geetestFrame || widgetVisible("[id*='geetest' i], [class*='geetest' i]")) {
       return makeResult("geetest", "geetest", "widget", {
-        widget: geetestFrame ? "iframe" : "dom",
-        frameSrc: geetestFrame ? cleanStr(geetestFrame.src, 180) : ""
+        widget: geetestFrame ? "iframe" : "dom"
       });
     }
 
@@ -2063,19 +2083,21 @@ IN_PAGE_RUNTIME_JS = r"""
     ));
     if (genericFrame) {
       return makeResult("captcha_widget", "generic", "widget", {
-        widget: "iframe",
-        frameSrc: cleanStr(genericFrame.src, 180)
+        widget: "iframe"
       });
     }
 
-    const rawBody = document.body ? String(document.body.innerText || "") : "";
-    const bodyLower = rawBody.toLowerCase();
-    if (
-      rawBody.trim().length < 1800
-      && /i'm not a robot|im not a robot|verify you are human|verify that you are human|complete the security check|unusual traffic|prove you are human/.test(bodyLower)
-    ) {
-      return makeResult("captcha_widget", "generic", "page", { interstitial: true });
+    let captchaControlVisible = false;
+    for (const el of Array.from(queryAllDeep("input[name*='captcha' i], input[id*='captcha' i], textarea[name*='captcha' i], img[src*='captcha' i], img[alt*='captcha' i]", document))) {
+      if (isVisible(el)) {
+        captchaControlVisible = true;
+        break;
+      }
     }
+    if (captchaControlVisible) {
+      return makeResult("captcha_widget", "generic", "widget", { widget: "dom" });
+    }
+
     return base;
   }
 

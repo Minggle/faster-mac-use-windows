@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.17 (2026-12-05)
+
+### Added
+- **CAPTCHA benchmark harness and wider detection coverage**: Added `benchmarks/run_captcha_benchmark.py` with a controlled 26-fixture corpus, accuracy/latency/token budgets, committed baseline results, CI enforcement, and research-backed live-testbed methodology. Detection now covers Friendly Captcha, MTCaptcha, DataDome, and AWS WAF in addition to the v0.5.16 providers.
+
+### Fixed & Optimized
+- **CAPTCHA false-positive and token reductions**: Unrendered provider placeholders, invisible reCAPTCHA, small badges, ordinary prose about CAPTCHAs, and large-DOM negative pages no longer trigger handoffs. The structured status payload was compacted from roughly 158 tokens for an unsolved reCAPTCHA fixture to about 80 tokens (negative statuses about 50), while preserving provider/stage/action/handoff metadata.
+
 ## 0.5.16 (2026-12-05)
 
 ### Added

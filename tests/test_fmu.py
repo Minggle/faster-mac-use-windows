@@ -3799,6 +3799,8 @@ setTimeout(() => {
             self.assertEqual(before["provider"], "recaptcha")
             self.assertTrue(before["humanRequired"])
             self.assertTrue(before["handoff"]["canResumeInSameTab"])
+            self.assertNotIn("instructions", before["handoff"])
+            self.assertNotIn("frameSrc", before)
             self.assertFalse(cap_data["waitErr"])
             self.assertIn("CAPTCHA_FIXTURE_CLEARED", cap_data["waitOut"])
             self.assertTrue(after["solved"])
@@ -3829,6 +3831,24 @@ setTimeout(() => {
                 case_status = json.loads(case_line)
                 self.assertEqual(case_status["detected"], expected_detected, f"{name}: {case_status}")
                 self.assertEqual(case_status["kind"], expected_kind, f"{name}: {case_status}")
+
+            negative_cases = {
+                "empty_recaptcha": '<div class="g-recaptcha" data-sitekey="fixture" style="width:304px;height:78px"></div>',
+                "article_mentions_captcha": '<article><p>Some sites ask users to verify you are human; this article explains why.</p><a href="/more">More</a><a href="/share">Share</a><a href="/comments">Comments</a></article>',
+            }
+            for name, body in negative_cases.items():
+                neg_page = tmp_path / f"captcha_negative_{name}.html"
+                neg_page.write_text(f"<!doctype html><html><body>{body}</body></html>", encoding="utf-8")
+                neg_out = self.rt.execute(
+                    {
+                        "mode": "headless",
+                        "url": neg_page.resolve().as_uri(),
+                        "steps": [{"op": "captchaStatus"}],
+                    }
+                )
+                neg_line = next((line[2:] for line in neg_out.splitlines() if line.startswith("> {")), "")
+                neg_status = json.loads(neg_line)
+                self.assertFalse(neg_status["detected"], f"{name}: {neg_status}")
 
             block_page = tmp_path / "captcha_block.html"
             block_page.write_text(

@@ -75,3 +75,19 @@ Raw benchmark outputs live in [`benchmarks/results/latest_benchmark.json`](https
 | **OpenAI Codex CUA (`cua_repl` + Screenshot Fallback)** | `protocol-exact` | 285 | 5 | 2,956 | 3,929 | 8,355 | 942 | 9.42s | YES | YES | YES | NO |
 | **Stacked MCPs (`@playwright/mcp` + `open-computer-use`)** | `protocol-exact` | 5,888 | 30 | 14,430 | 20,968 | 400,725 | 6,100 | 35.35s | NO | NO | YES | NO |
 | **`Anthropic Pixel CUA` (30-Step Screenshot Loop)** | `protocol-exact` | 310 | 30 | 41,070 | 42,090 | 620,535 | 9,200 | 39.20s | NO | NO | YES | NO |
+
+---
+
+## CAPTCHA Detection & Handoff Benchmark
+
+Controlled fixtures live in [`benchmarks/run_captcha_benchmark.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/benchmarks/run_captcha_benchmark.py); latest output: [`benchmarks/results/latest_captcha_benchmark.md`](https://github.com/lifan-builds/faster-mac-use/blob/main/benchmarks/results/latest_captcha_benchmark.md). The corpus covers rendered widgets, solved response fields, interstitials, invisible/nonblocking reCAPTCHA, unrendered placeholders, prose mentions, ordinary iframes, and a large-DOM negative. It measures accuracy, warm status latency, structured-status tokens, full agent-output tokens, fast-fail latency, and resume latency. Current synthetic baseline: **26/26 correct**, **0 FP / 0 FN**, **25.0 ms** median warm status latency, **70** median status tokens (**80** positive / **50** negative), **133** median full-output tokens.
+
+```bash
+python3 benchmarks/run_captcha_benchmark.py --repeat 3 --strict \
+  --json-out benchmarks/results/latest_captcha_benchmark.json \
+  --md-out benchmarks/results/latest_captcha_benchmark.md
+```
+
+**Competitive research lessons.** Browser Use, Browserbase/Stagehand, Browserless, Steel, and Hyperbrowser converge on the same control loop: detect precisely, stop driving the page, never click/refresh/replace the challenge, expose solver/status events, verify the post-solve state, and use live-view human takeover only after a bounded wait. Browser Use and Browserbase also reduce challenge incidence with cloud fingerprints/residential proxies; open-source stealth browsers (Patchright, nodriver, Camoufox, Botasaurus) are inconsistent against real bot-management targets and are not solvers. Token-solving services (2Captcha, CapSolver, Anti-Captcha) offer broad coverage but require sitekeys, token injection, and often proxy/user-agent consistency, so they are inappropriate as a silent default in FMU's local user-Chrome architecture. FMU therefore optimizes the controllable local path: real Chrome fingerprint/cookies/IP + compact detection + non-interfering wait + same-tab human handoff.
+
+For authorized live evaluation, use a self-owned testbed with identical forms behind reCAPTCHA checkbox/invisible, hCaptcha easy/hard, Turnstile invisible/managed, Friendly Captcha, GeeTest, and a no-CAPTCHA control. Repeat each configuration at least 20 times, verify tokens server-side, and record detection precision/recall, time-to-detect/handoff/resume, human solve time, agent turns, status/observation tokens, recurrence after resume, and false handoffs. Do not benchmark third-party production sites or compare vendor pass rates unless target selection, IP policy, pass criteria, and retry counts are identical.

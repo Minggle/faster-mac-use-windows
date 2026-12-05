@@ -97,7 +97,7 @@ uvx --from faster-mac-use fmu '{
 
 ### CAPTCHA 感知等待与同标签页人工接管
 
-FMU 会在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、FunCaptcha/Arkose、GeeTest 和常见 CAPTCHA 拦截页。验证阻塞流程时，FMU 不会点击/刷新挑战、不会注入第三方 solver token、也不会替换浏览器；它会把当前标签页固定为同会话人工接管，并返回结构化 provider/stage 信息。用户在可见 Chrome 标签页里完成后，用 `tab.waitForCaptchaClear(120000)` 在原会话中继续：
+FMU 会在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、FunCaptcha/Arkose、GeeTest、Friendly Captcha、MTCaptcha、DataDome、AWS WAF 和常见 CAPTCHA 拦截页。验证阻塞流程时，FMU 不会点击/刷新挑战、不会注入第三方 solver token、也不会替换浏览器；它会把当前标签页固定为同会话人工接管，并返回结构化 provider/stage 信息。用户在可见 Chrome 标签页里完成后，用 `tab.waitForCaptchaClear(120000)` 在原会话中继续：
 
 ```javascript
 const cap = await tab.captchaStatus();

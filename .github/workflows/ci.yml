@@ -32,7 +32,7 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          uv pip install --python .venv/bin/python -e . pytest
+          uv pip install --python .venv/bin/python -e ".[benchmarks]" pytest
 
       - name: Install Playwright Chromium
         run: playwright install chromium
@@ -58,6 +58,7 @@ jobs:
             tests/test_headlessify.py
           pytest -v tests/test_fmu.py \
             -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
+          python3 benchmarks/run_captcha_benchmark.py --repeat 2 --strict
 
       - name: Build package and run import/CLI/MCP smoke tests
         run: |

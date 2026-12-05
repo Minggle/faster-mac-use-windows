@@ -133,7 +133,7 @@ return await tab.applyAutofill(matchedRows, approvedValues).diff();
 
 ### CAPTCHA-Aware Waits & Same-Tab Human Handoff
 
-FMU detects rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, and common CAPTCHA interstitials from inside the page. When one blocks a flow, FMU pauses without clicking, refreshing, token-injecting, or replacing the browser, pins the tab as a same-session human handoff, and reports structured provider/stage metadata:
+FMU detects rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, Friendly Captcha, MTCaptcha, DataDome, AWS WAF, and common CAPTCHA interstitials from inside the page. When one blocks a flow, FMU pauses without clicking, refreshing, token-injecting, or replacing the browser, pins the tab as a same-session human handoff, and reports structured provider/stage metadata:
 
 ```javascript
 const tab = await cua.createBrowserTab("chrome", "https://example.com/form", { handoff: true });
@@ -293,6 +293,7 @@ python3 tests/test_headlessify.py
 python3 tests/test_opencli_relay.py
 python3 tests/test_doc_contracts.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
+python3 benchmarks/run_captcha_benchmark.py --repeat 3 --strict
 ```
 
 ## Community
