@@ -3851,6 +3851,85 @@ setTimeout(() => {
                 neg_status = json.loads(neg_line)
                 self.assertFalse(neg_status["detected"], f"{name}: {neg_status}")
 
+            auto_page = tmp_path / "captcha_auto_handoff.html"
+            auto_page.write_text(
+                """<!doctype html><html><body><main>
+<iframe src="./recaptcha/anchor" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" class="g-recaptcha-response" style="display:none"></textarea>
+<div id="ready"></div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="g-recaptcha-response"]').value = 'TEST_TOKEN_1234567890';
+  document.getElementById('ready').textContent = 'HUMAN_HANDOFF_RESUMED';
+}, 250);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            auto_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": auto_page.resolve().as_uri(),
+                    "steps": [
+                        {
+                            "op": "waitFor",
+                            "text": "HUMAN_HANDOFF_RESUMED",
+                            "timeoutMs": 1500,
+                            "captchaHandoff": True,
+                        }
+                    ],
+                }
+            )
+            self.assertNotIn("! errors:", auto_out)
+            self.assertIn("HUMAN_HANDOFF_RESUMED", auto_out)
+            self.assertNotIn("CAPTCHA human handoff required", auto_out)
+
+            turnstile_auto_page = tmp_path / "turnstile_auto_handoff.html"
+            turnstile_auto_page.write_text(
+                """<!doctype html><html><body><main>
+<iframe src="https://challenges.cloudflare.com/turnstile/v0/fixture" style="width:300px;height:65px;border:0"></iframe>
+<textarea name="cf-turnstile-response" style="display:none"></textarea>
+<div id="ready"></div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="cf-turnstile-response"]').value = 'TEST_TOKEN_1234567890';
+  document.getElementById('ready').textContent = 'TURNSTILE_HANDOFF_RESUMED';
+}, 180);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            turnstile_auto_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": turnstile_auto_page.resolve().as_uri(),
+                    "steps": [
+                        {
+                            "op": "waitFor",
+                            "text": "TURNSTILE_HANDOFF_RESUMED",
+                            "timeoutMs": 1500,
+                            "captchaHandoff": True,
+                        }
+                    ],
+                }
+            )
+            self.assertNotIn("! errors:", turnstile_auto_out)
+            self.assertIn("TURNSTILE_HANDOFF_RESUMED", turnstile_auto_out)
+
+            script_text_page = tmp_path / "script_text_negative.html"
+            script_text_page.write_text(
+                '<!doctype html><html><body><div>visible</div><script>const needle = "SCRIPT_ONLY_WAIT_NEEDLE";</script></body></html>',
+                encoding="utf-8",
+            )
+            script_text_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": script_text_page.resolve().as_uri(),
+                    "steps": [{"op": "waitFor", "text": "SCRIPT_ONLY_WAIT_NEEDLE", "timeoutMs": 120}],
+                }
+            )
+            self.assertIn("timed out", script_text_out)
+
             block_page = tmp_path / "captcha_block.html"
             block_page.write_text(
                 """<!doctype html><html><head><title>Captcha Block Fixture</title></head><body><main>
@@ -3874,6 +3953,53 @@ setTimeout(() => {
             self.assertIsNotNone(sess)
             self.assertTrue(sess.keep)
             self.assertEqual(sess.keep_reason, "captcha_handoff:recaptcha")
+
+    def test_33c_captcha_auto_handoff_default_visible_bridge(self) -> None:
+        class FakePage:
+            url = "https://example.com/"
+
+            def __init__(self) -> None:
+                self.calls = []
+
+            def evaluate(self, _script, payload):
+                self.calls.append(payload)
+                return {
+                    "url": self.url,
+                    "title": "x",
+                    "errors": [],
+                    "evalOutputs": [],
+                    "rawEvalValues": [],
+                    "escalations": [],
+                    "lines": [],
+                    "timings": {},
+                }
+
+            def is_closed(self) -> bool:
+                return False
+
+        class FakeSess:
+            def __init__(self, is_extension: bool) -> None:
+                self.is_extension = is_extension
+                self._raw_cdp = None
+                self._raw_page = FakePage()
+                self.last_url = self._raw_page.url
+                self.last_title = "x"
+
+        browser = self.rt.browser
+        prev_cdp = browser._is_cdp_chrome
+        try:
+            for is_extension, is_cdp, expected in ((True, False, True), (False, True, True), (False, False, None)):
+                browser._is_cdp_chrome = is_cdp
+                sess = FakeSess(is_extension)
+                browser._eval_batch_handling_navigation(sess, {"steps": []}, tab_id="fake-captcha-default")
+                self.assertIs(sess._raw_page.calls[0].get("defaultCaptchaHandoff"), expected)
+
+            browser._is_cdp_chrome = False
+            sess = FakeSess(True)
+            browser._eval_batch_handling_navigation(sess, {"steps": [], "defaultCaptchaHandoff": False}, tab_id="fake-captcha-optout")
+            self.assertFalse(sess._raw_page.calls[0]["defaultCaptchaHandoff"])
+        finally:
+            browser._is_cdp_chrome = prev_cdp
 
     def test_34_trusted_cdp_click_istrusted_gated_submit_and_mv3_stepping(self) -> None:
         self.rt.execute({"reset": True})

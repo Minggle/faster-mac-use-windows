@@ -6094,7 +6094,7 @@ function connectRelay() {
     ws.onopen = async () => {
       isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.5.18";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.6.0";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}

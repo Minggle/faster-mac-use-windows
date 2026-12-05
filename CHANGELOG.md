@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 (2026-12-05)
+
+### Added
+- **Automatic same-tab CAPTCHA handoff/resume in visible Chrome**: ordinary `waitFor` in MV3/CDP-attached visible Chrome now pauses across detected CAPTCHAs instead of immediately failing, leaves the challenge untouched for up to `captchaHandoffTimeoutMs` (default 120000 ms), and resumes the original wait after visible completion. Use `captchaHandoff: false` for the prior fast-fail behavior. Headless sessions remain fast-fail by default and can opt in for controlled/self-clearing fixtures.
+- **Benchmark coverage for automatic handoff**: the controlled CAPTCHA benchmark now measures and gates an auto-resume fixture alongside explicit `waitForCaptchaClear()` and ordinary headless fast-fail latency. Turnstile widgets participate in automatic handoff when it is enabled while preserving the prior non-interfering behavior for ordinary headless waits.
+
+### Fixed
+- **Visible-text wait correctness**: text waits no longer match JavaScript source when the page has no visible text.
+- Verified the flow in real visible Chrome using Google's official reCAPTCHA test keys: detection, default automatic handoff waiting, opt-out fast-fail, same-tab completion, structured solved status, and continuation all passed.
+
 ## 0.5.18 (2026-12-05)
 
 ### Fixed & Optimized

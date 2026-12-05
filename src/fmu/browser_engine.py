@@ -1134,6 +1134,7 @@ class BrowserEngine:
                         b_req["steps"] = norm_b_steps
                     if effective_url and effective_url != "about:blank":
                         b_req["intendedUrl"] = _normalize_nav_url(effective_url)
+                    b_req.setdefault("defaultCaptchaHandoff", True)
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
                     if self._ext_bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
@@ -2737,6 +2738,8 @@ class BrowserEngine:
             return out
 
         def _invoke(p: dict[str, Any]) -> dict[str, Any]:
+            if "defaultCaptchaHandoff" not in p and (sess.is_extension or self._is_cdp_chrome):
+                p = {**p, "defaultCaptchaHandoff": True}
             if "strictCsp" not in p and self._strict_csp_hosts:
                 cur_u = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
                 try:

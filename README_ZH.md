@@ -93,19 +93,23 @@ uvx --from faster-mac-use fmu '{
 | **已登录 Chrome / 扩展管理** | `fmu` MV3 扩展桥接（`ws://127.0.0.1:19222/ext`）后台标签组 | **`90.5 ms` p50**（实测） |
 | **原生 Mac 应用与 `<canvas>`** | Swift `AXObserver` 守护进程 + Apple Silicon `Vision` 本地 OCR | **`<1 ms`** 脏子树 diff，`0` 视觉 token |
 | **表单 / 登录 / 结账 / 验证码** | `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill)（`--with-autofill`） | **1 轮** `@uid` 匹配 + 零 FDA 短信/邮件验证码 |
-| **CAPTCHA / 反爬人机验证** | `tab.captchaStatus()` + `tab.waitForCaptchaClear()` 同标签页人工接管 | 识别 provider/stage；不注入 token、不换浏览器 |
+| **CAPTCHA / 反爬人机验证** | 可见 Chrome 中自动同标签页人工接管/恢复 | 识别 provider/stage；不点击、不注入 token、不换浏览器 |
 
 ### CAPTCHA 感知等待与同标签页人工接管
 
-FMU 会在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、FunCaptcha/Arkose、GeeTest、Friendly Captcha、MTCaptcha、DataDome、AWS WAF 和常见 CAPTCHA 拦截页。验证阻塞流程时，FMU 不会点击/刷新挑战、不会注入第三方 solver token、也不会替换浏览器；它会把当前标签页固定为同会话人工接管，并返回结构化 provider/stage 信息。用户在可见 Chrome 标签页里完成后，用 `tab.waitForCaptchaClear(120000)` 在原会话中继续：
+FMU 会在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、FunCaptcha/Arkose、GeeTest、Friendly Captcha、MTCaptcha、DataDome、AWS WAF 和常见 CAPTCHA 拦截页。验证阻塞流程时，FMU 不会点击/刷新挑战、不会注入第三方 solver token、也不会替换浏览器；它会把当前标签页固定为同会话人工接管，并返回结构化 provider/stage 信息。
+
+在可见 MV3/CDP Chrome 标签页中，普通 `waitFor` 默认具备 CAPTCHA 接管感知：挑战出现时，自动化不会点击或刷新，而是在 `captchaHandoffTimeoutMs`（默认 120000 ms）内等待用户在可见标签页中完成；完成后原条件会获得新的 timeout 并自动继续同一个流程。需要旧的立即失败行为时传 `captchaHandoff: false`。headless 会话默认仍立即失败；受控/会自动清除的 fixture 可显式传 `captchaHandoff: true`。
 
 ```javascript
-const cap = await tab.captchaStatus();
-if (cap.detected && cap.humanRequired) {
-  await tab.waitForCaptchaClear(120000).diff();
-}
-return await tab.waitFor("#results", 120000).diff();
+return await tab.waitFor({
+  selector: "#results",
+  timeoutMs: 10000,
+  captchaHandoffTimeoutMs: 120000,
+}).diff();
 ```
+
+`waitForCaptchaClear()` 仍可用于显式分支，并会在挑战完成或 provider response 字段填充后立即返回。
 
 ### 高频站点无头化（`fmu headlessify` / `fmu site`）与 `fmu opencli`（171+ 站点）
 

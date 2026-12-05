@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.5.18"
+_FMU_RUNTIME_VERSION = "0.6.0"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.5.18";
+  const FMU_RUNTIME_VERSION = "0.6.0";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1851,7 +1851,7 @@ IN_PAGE_RUNTIME_JS = r"""
 
   function getVisiblePageText() {
     if (!document.body) return "";
-    return String(document.body.innerText || document.body.textContent || "");
+    return String(document.body.innerText || "");
   }
 
   function extractReadableText(selector = "", maxChars = 4000) {
@@ -2106,7 +2106,7 @@ IN_PAGE_RUNTIME_JS = r"""
     return cap.detected && cap.humanRequired ? cap : null;
   }
 
-  function detectBotChallenge(descLower = "") {
+  function detectBotChallenge(descLower = "", includeTurnstile = false) {
     if (
       descLower.includes("sorry")
       || descLower.includes("captcha")
@@ -2116,7 +2116,7 @@ IN_PAGE_RUNTIME_JS = r"""
       return "";
     }
     const cap = inspectCaptchaChallenge();
-    if (cap.kind === "cloudflare_turnstile") return "";
+    if (cap.kind === "cloudflare_turnstile" && !includeTurnstile) return "";
     return cap.detected && cap.humanRequired ? cap.kind : "";
   }
 
@@ -2240,7 +2240,7 @@ IN_PAGE_RUNTIME_JS = r"""
     return parts.length > 0 ? ` [${parts.join(", ")}]` : "";
   }
 
-  async function waitForCondition(s, intendedUrl = "") {
+  async function waitForCondition(s, intendedUrl = "", defaultCaptchaHandoff = false) {
     const rawTimeout = s.timeoutMs ?? (s.timeout != null ? (Number(s.timeout) > 0 && Number(s.timeout) <= 120 ? Number(s.timeout) * 1000 : Number(s.timeout)) : (s.ms ?? 5000));
     const timeoutMs = Math.max(0, Math.min(Number(rawTimeout), 120000));
     const requireVisible = String(s.state || "visible").toLowerCase() !== "attached";
@@ -2256,6 +2256,13 @@ IN_PAGE_RUNTIME_JS = r"""
     const rawCaptchaClear = s.captchaClear !== undefined ? s.captchaClear : s.captcha_clear;
     const captchaClearNorm = String(rawCaptchaClear || "").toLowerCase();
     const wantCaptchaClear = rawCaptchaClear === true || captchaClearNorm === "true" || captchaClearNorm === "clear";
+    const rawCaptchaHandoff = s.captchaHandoff !== undefined ? s.captchaHandoff : s.captcha_handoff;
+    const autoCaptchaHandoff = rawCaptchaHandoff === undefined || rawCaptchaHandoff === null
+      ? Boolean(defaultCaptchaHandoff)
+      : !(rawCaptchaHandoff === false || ["false", "0", "no", "off"].includes(String(rawCaptchaHandoff).toLowerCase()));
+    const rawCaptchaHandoffTimeout = s.captchaHandoffTimeoutMs ?? s.captcha_handoff_timeout_ms;
+    const captchaHandoffTimeoutNum = Number(rawCaptchaHandoffTimeout ?? 120000);
+    const captchaHandoffTimeoutMs = Math.max(0, Math.min(Number.isFinite(captchaHandoffTimeoutNum) ? captchaHandoffTimeoutNum : 120000, 120000));
 
     let textList = [];
     if (Array.isArray(s.anyText)) {
@@ -2432,6 +2439,26 @@ IN_PAGE_RUNTIME_JS = r"""
     };
 
     const t0 = performance.now();
+    let waitDeadline = t0 + timeoutMs;
+    let captchaHandoffActive = false;
+    let captchaHandoffDeadline = 0;
+    const captchaBlocks = (cap) => Boolean(cap && cap.detected && cap.humanRequired);
+    const beginCaptchaHandoff = () => {
+      if (!autoCaptchaHandoff) return false;
+      if (captchaHandoffActive) return true;
+      captchaHandoffActive = true;
+      captchaHandoffDeadline = performance.now() + captchaHandoffTimeoutMs;
+      return true;
+    };
+    const updateCaptchaHandoff = () => {
+      if (!captchaHandoffActive) return;
+      const capNow = inspectCaptchaChallenge();
+      if (!captchaBlocks(capNow)) {
+        captchaHandoffActive = false;
+        waitDeadline = performance.now() + timeoutMs;
+      }
+    };
+    const activeWaitDeadline = () => captchaHandoffActive ? captchaHandoffDeadline : waitDeadline;
     const descLower = desc.toLowerCase();
     if (await checkOnce()) {
       return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2), evalOutput: lastEvalOutput, evalRaw: lastEvalRaw };
@@ -2451,16 +2478,18 @@ IN_PAGE_RUNTIME_JS = r"""
     if (initialFail) {
       return { ok: false, failOnMatched: initialFail, elapsedMs: +(performance.now() - t0).toFixed(2), desc, contextHint: summarizeWaitTimeoutContext() };
     }
-    const initialChallenge = detectBotChallenge(descLower);
+    const initialChallenge = detectBotChallenge(descLower, autoCaptchaHandoff);
     if (initialChallenge) {
       const capNow = inspectCaptchaChallenge();
-      return { ok: false, botChallenge: initialChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
+      if (!beginCaptchaHandoff()) {
+        return { ok: false, botChallenge: initialChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
+      }
     }
     let pollMs = customIntervalMs || 50;
     let lastCheckAt = performance.now();
-    while (performance.now() - t0 < timeoutMs) {
+    while (performance.now() < activeWaitDeadline()) {
       if (store.navigating) return { navigating: true };
-      const rem = Math.max(1, timeoutMs - (performance.now() - t0));
+      const rem = Math.max(1, activeWaitDeadline() - performance.now());
       let wokenByMutation = false;
       await new Promise(resolve => {
         let done = false;
@@ -2503,15 +2532,18 @@ IN_PAGE_RUNTIME_JS = r"""
           desc
         };
       }
+      updateCaptchaHandoff();
       const midFail = checkFailOn();
       if (midFail) {
         return { ok: false, failOnMatched: midFail, elapsedMs: +(performance.now() - t0).toFixed(2), desc, contextHint: summarizeWaitTimeoutContext() };
       }
       const elapsedNow = +(performance.now() - t0).toFixed(2);
-      const midChallenge = detectBotChallenge(descLower);
+      const midChallenge = detectBotChallenge(descLower, autoCaptchaHandoff);
       if (midChallenge) {
         const capNow = inspectCaptchaChallenge();
-        return { ok: false, botChallenge: midChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: elapsedNow, desc };
+        if (!beginCaptchaHandoff()) {
+          return { ok: false, botChallenge: midChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: elapsedNow, desc };
+        }
       }
       const loginRedir = detectLoginRedirect(descLower, elapsedNow, intendedUrl);
       if (loginRedir) {
@@ -2527,6 +2559,7 @@ IN_PAGE_RUNTIME_JS = r"""
       ok: false,
       timedOut: true,
       timeoutMs,
+      elapsedMs: +(performance.now() - t0).toFixed(2),
       desc,
       contextHint: summarizeWaitTimeoutContext(),
       botChallenge: endCaptcha.detected && endCaptcha.humanRequired ? endCaptcha.kind : undefined,
@@ -3235,7 +3268,7 @@ IN_PAGE_RUNTIME_JS = r"""
           continue;
         }
         if (op === "waitfor" || op === "wait_for" || op === "waituntil" || (op === "wait" && hasWaitCond)) {
-          const wRes = await waitForCondition(s, String(req.intendedUrl || ""));
+          const wRes = await waitForCondition(s, String(req.intendedUrl || ""), Boolean(req.defaultCaptchaHandoff));
           if (wRes.navigating || store.navigating) return makeNavigatedEarlyReturn(i + 1);
           if (wRes.waitEvalCsp) {
             escalations.push({

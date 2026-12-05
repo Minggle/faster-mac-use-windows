@@ -217,7 +217,7 @@ def run_handoff_benchmarks(rt: FasterMacUseRuntime, tmp: Path) -> dict[str, Any]
         f"""<script>
 setTimeout(() => {{
   document.querySelector('[name="g-recaptcha-response"]').value = 'TOKEN_1234567890';
-  document.getElementById('done').textContent = 'CAPTCHA_FIXTURE_CLEARED';
+  document.getElementById('done').textContent = 'HANDOFF_FIXTURE_CLEARED';
 }}, {solve_ms});
 </script>""",
     ), encoding="utf-8")
@@ -226,7 +226,7 @@ setTimeout(() => {{
     clear_out = rt.execute({
         "mode": "headless",
         "url": clear_page.resolve().as_uri(),
-        "steps": [{"op": "waitForCaptchaClear", "timeoutMs": 3000}, {"op": "waitFor", "text": "CAPTCHA_FIXTURE_CLEARED", "timeoutMs": 1000}],
+        "steps": [{"op": "waitForCaptchaClear", "timeoutMs": 3000}, {"op": "waitFor", "text": "HANDOFF_FIXTURE_CLEARED", "timeoutMs": 1000}],
     })
     clear_wall_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -240,6 +240,15 @@ setTimeout(() => {{
         "steps": [{"op": "waitFor", "text": "never appears", "timeoutMs": 5000}],
     })
     block_wall_ms = (time.perf_counter() - t0) * 1000.0
+
+    rt.execute({"reset": True})
+    t0 = time.perf_counter()
+    auto_out = rt.execute({
+        "mode": "headless",
+        "url": clear_page.resolve().as_uri(),
+        "steps": [{"op": "waitFor", "text": "HANDOFF_FIXTURE_CLEARED", "timeoutMs": 1500, "captchaHandoff": True}],
+    })
+    auto_wall_ms = (time.perf_counter() - t0) * 1000.0
 
     clean_page = tmp / "clean.html"
     clean_page.write_text(shell('<button id="ready">Ready</button>'), encoding="utf-8")
@@ -257,7 +266,13 @@ setTimeout(() => {{
             "wall_ms": round(clear_wall_ms, 2),
             "scripted_solve_ms": solve_ms,
             "output_tokens": tok(clear_out),
-            "success": "CAPTCHA_FIXTURE_CLEARED" in clear_out and "! errors:" not in clear_out,
+            "success": "HANDOFF_FIXTURE_CLEARED" in clear_out and "! errors:" not in clear_out,
+        },
+        "auto_handoff_fixture": {
+            "wall_ms": round(auto_wall_ms, 2),
+            "scripted_solve_ms": solve_ms,
+            "output_tokens": tok(auto_out),
+            "success": "HANDOFF_FIXTURE_CLEARED" in auto_out and "! errors:" not in auto_out,
         },
         "ordinary_wait_fastfail": {
             "wall_ms": round(block_wall_ms, 2),
@@ -347,6 +362,7 @@ def main() -> int:
         "positive_output_tokens": {"limit": 150, "actual": round(statistics.median(pos_output_tokens), 2)},
         "negative_output_tokens": {"limit": 120, "actual": round(statistics.median(neg_output_tokens), 2)},
         "clearing_fixture_ms": {"limit": 1500.0, "actual": handoff["clearing_fixture"]["wall_ms"]},
+        "auto_handoff_fixture_ms": {"limit": 1500.0, "actual": handoff["auto_handoff_fixture"]["wall_ms"]},
         "ordinary_wait_fastfail_ms": {"limit": 1500.0, "actual": handoff["ordinary_wait_fastfail"]["wall_ms"]},
     }
     for row in budgets.values():
