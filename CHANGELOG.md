@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.18 (2026-12-05)
+
+### Fixed & Optimized
+- **CAPTCHA provider correctness and agent-token efficiency**: Friendly Captcha v2 `frc-captcha-response` completion is recognized, current DataDome `captcha-delivery.com` challenge frames are detected, and explicit `captchaStatus` calls no longer repeat the passive handoff instruction line. The controlled benchmark now covers 28 fixtures; positive full agent output dropped to a median of 122 tokens while strict accuracy, latency, and token budgets remain enforced in CI.
+
 ## 0.5.17 (2026-12-05)
 
 ### Added

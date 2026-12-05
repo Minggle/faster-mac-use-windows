@@ -4601,7 +4601,13 @@ class BrowserEngine:
             )
             if "bot_challenge" not in all_escalations:
                 all_escalations.append("bot_challenge")
-            if not has_wait_handoff_error:
+            explicit_captcha_status = any(
+                str(st.get("op") or st.get("action") or "").lower()
+                in ("captchastatus", "captcha_status", "detectcaptcha", "detect_captcha", "inspectcaptcha", "inspect_captcha")
+                for st in active_steps
+                if isinstance(st, dict)
+            )
+            if not has_wait_handoff_error and not explicit_captcha_status:
                 cap_host = str(captcha_info.get("host") or "local-page")
                 cap_path = str(captcha_info.get("path") or "")
                 captcha_handoff_line = (

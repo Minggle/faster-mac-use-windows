@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.5.17"
+_FMU_RUNTIME_VERSION = "0.5.18"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.5.17";
+  const FMU_RUNTIME_VERSION = "0.5.18";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -2038,7 +2038,7 @@ IN_PAGE_RUNTIME_JS = r"""
     const friendlyFrame = frameRows.find(row => challengeSized(row) && row.src.includes("friendlycaptcha"));
     if (friendlyFrame || widgetVisible("frc-captcha, div.frc-captcha")) {
       return makeResult("friendly_captcha", "friendlycaptcha", "widget", {
-        solved: responseSolved(["frc-captcha-solution"]),
+        solved: responseSolved(["frc-captcha-solution", "frc-captcha-response"]),
         widget: friendlyFrame ? "iframe" : "dom"
       });
     }
@@ -2051,7 +2051,7 @@ IN_PAGE_RUNTIME_JS = r"""
       });
     }
 
-    const dataDomeFrame = frameRows.find(row => challengeSized(row) && (row.src.includes("captcha.datadome") || row.src.includes("dd.datadome")));
+    const dataDomeFrame = frameRows.find(row => challengeSized(row) && (row.src.includes("captcha.datadome") || row.src.includes("dd.datadome") || row.src.includes("captcha-delivery.com")));
     if (dataDomeFrame) {
       return makeResult("datadome", "datadome", "widget", { widget: "iframe" });
     }

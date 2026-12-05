@@ -3831,6 +3831,7 @@ setTimeout(() => {
                 case_status = json.loads(case_line)
                 self.assertEqual(case_status["detected"], expected_detected, f"{name}: {case_status}")
                 self.assertEqual(case_status["kind"], expected_kind, f"{name}: {case_status}")
+                self.assertNotIn("! captcha_handoff:", case_out)
 
             negative_cases = {
                 "empty_recaptcha": '<div class="g-recaptcha" data-sitekey="fixture" style="width:304px;height:78px"></div>',
