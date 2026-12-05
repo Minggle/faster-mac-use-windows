@@ -636,10 +636,12 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
             # Live socket round-trip with dict wait shorthand succeeds without crashing after sendall
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
-            srv.listen(2)
+            srv.listen(4)
+            ready = threading.Event()
 
             def _serve() -> None:
-                srv.settimeout(2.0)
+                srv.settimeout(10.0)
+                ready.set()
                 while True:
                     try:
                         conn, _ = srv.accept()
@@ -653,6 +655,7 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
 
             t = threading.Thread(target=_serve, daemon=True)
             t.start()
+            ready.wait(timeout=2.0)
             try:
                 out = cli.execute_via_daemon(
                     {"steps": [{"wait": {"text": "Done", "timeoutMs": 5000}}]},
@@ -662,6 +665,7 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                 self.assertEqual(out, "# web ok")
             finally:
                 srv.close()
+                t.join(timeout=2.0)
 
     def test_170_guard_samples_final_focus_for_sub_100ms_runs(self) -> None:
         from fmu import guard as guard_mod
@@ -1528,6 +1532,26 @@ return {
             cmd2 = mock_popen2.call_args.args[0]
             self.assertEqual(cmd2, [fake_py, "-m", "fmu.cli", "--daemon", sock_path])
             self.assertFalse(any(str(part).endswith("cli.py") for part in cmd2))
+
+    def test_sanitize_error_redaction_ordering_invariants(self) -> None:
+        from fmu.telemetry import sanitize_error
+
+        q_path = sanitize_error("GET /search?key=/tmp/file&page=2")
+        self.assertIn("?key=<path>&page=2", q_path)
+        self.assertNotIn("/tmp/file", q_path)
+
+        q_secret_path = sanitize_error("GET /search?token=/tmp/secret.key&page=2")
+        self.assertIn("?token=<redacted>&page=2", q_secret_path)
+        self.assertNotIn("/tmp/secret.key", q_secret_path)
+
+        bearer_short = sanitize_error("auth failed token=Bearer shortSecret123&next=1")
+        self.assertNotIn("shortSecret123", bearer_short)
+        self.assertIn("&next=1", bearer_short)
+
+        card_in_pw = sanitize_error("failed password=4111 1111 1111 1111 on checkout")
+        self.assertNotIn("4111", card_in_pw)
+        self.assertNotIn("1111", card_in_pw)
+        self.assertIn("on checkout", card_in_pw)
 
 
 if __name__ == "__main__":
