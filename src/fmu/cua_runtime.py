@@ -1351,6 +1351,129 @@ class TabHandle:
     fillMatchedFields = applyAutofill
     fill_matched_fields = applyAutofill
 
+    def detectGate(
+        self,
+        options: dict[str, Any] | str | None = None,
+        *,
+        purpose: str | None = None,
+        action: str = "optOut",
+        includeAutofillPlan: bool = True,
+        include_autofill_plan: bool | None = None,
+    ) -> Any:
+        from .gate_solver import inspect_gate
+
+        eff_purpose = purpose
+        eff_action = action
+        eff_include = includeAutofillPlan if include_autofill_plan is None else include_autofill_plan
+        if isinstance(options, str):
+            eff_purpose = eff_purpose or options
+        elif isinstance(options, dict):
+            eff_purpose = eff_purpose or (str(options["purpose"]) if options.get("purpose") else None)
+            if options.get("action"):
+                eff_action = str(options["action"])
+            if options.get("includeAutofillPlan") is not None:
+                eff_include = bool(options["includeAutofillPlan"])
+            elif options.get("include_autofill_plan") is not None:
+                eff_include = bool(options["include_autofill_plan"])
+        return inspect_gate(
+            self,
+            purpose=eff_purpose,
+            action=eff_action,
+            include_autofill_plan=eff_include,
+        )
+
+    detect_gate = detectGate
+    inspectGate = detectGate
+    inspect_gate = detectGate
+
+    def dismissConsent(
+        self,
+        options: dict[str, Any] | str | None = None,
+        *,
+        action: str = "optOut",
+        allowAcceptFallback: bool = True,
+        allow_accept_fallback: bool | None = None,
+    ) -> Any:
+        from .gate_solver import dismiss_consent
+
+        eff_action = action
+        eff_fallback = allowAcceptFallback if allow_accept_fallback is None else allow_accept_fallback
+        if isinstance(options, str):
+            eff_action = options
+        elif isinstance(options, dict):
+            if options.get("action"):
+                eff_action = str(options["action"])
+            if options.get("allowAcceptFallback") is not None:
+                eff_fallback = bool(options["allowAcceptFallback"])
+            elif options.get("allow_accept_fallback") is not None:
+                eff_fallback = bool(options["allow_accept_fallback"])
+        return dismiss_consent(self, action=eff_action, allow_accept_fallback=eff_fallback)
+
+    dismiss_consent = dismissConsent
+
+    def solveGate(
+        self,
+        options: dict[str, Any] | None = None,
+        *,
+        credentials: dict[str, Any] | None = None,
+        otpCode: str | dict[str, Any] | None = None,
+        otp_code: str | dict[str, Any] | None = None,
+        totpSecret: str | None = None,
+        totp_secret: str | None = None,
+        preferredAccount: str | None = None,
+        preferred_account: str | None = None,
+        ssoAccounts: dict[str, str] | None = None,
+        sso_accounts: dict[str, str] | None = None,
+        allowConsent: bool = True,
+        allow_consent: bool | None = None,
+        consentAction: str = "optOut",
+        consent_action: str | None = None,
+        allowRoutineLoginSubmit: bool = True,
+        allow_routine_login_submit: bool | None = None,
+        allowOtpSubmit: bool = True,
+        allow_otp_submit: bool | None = None,
+        maxSteps: int = 4,
+        max_steps: int | None = None,
+        settleMs: int = 600,
+        settle_ms: int | None = None,
+    ) -> Any:
+        from .gate_solver import solve_gate
+
+        opts = dict(options) if isinstance(options, dict) else {}
+        eff_creds = credentials if credentials is not None else opts.get("credentials")
+        eff_otp = otpCode if otpCode is not None else (otp_code if otp_code is not None else opts.get("otpCode", opts.get("otp_code")))
+        eff_totp = totpSecret if totpSecret is not None else (totp_secret if totp_secret is not None else opts.get("totpSecret", opts.get("totp_secret")))
+        eff_acc = preferredAccount if preferredAccount is not None else (preferred_account if preferred_account is not None else opts.get("preferredAccount", opts.get("preferred_account")))
+        eff_sso = ssoAccounts if ssoAccounts is not None else (sso_accounts if sso_accounts is not None else opts.get("ssoAccounts", opts.get("sso_accounts")))
+        eff_consent = allowConsent if allow_consent is None else allow_consent
+        if "allowConsent" in opts or "allow_consent" in opts:
+            eff_consent = bool(opts.get("allowConsent", opts.get("allow_consent")))
+        eff_c_act = consent_action or opts.get("consentAction") or opts.get("consent_action") or consentAction
+        eff_login_sub = allowRoutineLoginSubmit if allow_routine_login_submit is None else allow_routine_login_submit
+        if "allowRoutineLoginSubmit" in opts or "allow_routine_login_submit" in opts:
+            eff_login_sub = bool(opts.get("allowRoutineLoginSubmit", opts.get("allow_routine_login_submit")))
+        eff_otp_sub = allowOtpSubmit if allow_otp_submit is None else allow_otp_submit
+        if "allowOtpSubmit" in opts or "allow_otp_submit" in opts:
+            eff_otp_sub = bool(opts.get("allowOtpSubmit", opts.get("allow_otp_submit")))
+        eff_max = max_steps if max_steps is not None else int(opts.get("maxSteps", opts.get("max_steps", maxSteps)))
+        eff_settle = settle_ms if settle_ms is not None else int(opts.get("settleMs", opts.get("settle_ms", settleMs)))
+        return solve_gate(
+            self,
+            credentials=eff_creds,
+            otp_code=eff_otp,
+            totp_secret=eff_totp,
+            preferred_account=eff_acc,
+            sso_accounts=eff_sso,
+            allow_consent=eff_consent,
+            consent_action=str(eff_c_act),
+            allow_routine_login_submit=eff_login_sub,
+            allow_otp_submit=eff_otp_sub,
+            max_steps=eff_max,
+            settle_ms=eff_settle,
+        )
+
+    solve_gate = solveGate
+
     def upload(self, target: str, files: str | list[str]) -> TabHandle:
         self._fresh = False
         self._pending_steps.append({"op": "click", "uid": str(target), "files": files})
@@ -2613,6 +2736,39 @@ class CuaNamespace:
 
     build_autofill_steps = buildAutofillSteps
 
+    def detectGate(self, source: Any = None, options: dict[str, Any] | str | None = None, **kwargs: Any) -> Any:
+        resolved = self._resolve_autofill_source(source)
+        if not isinstance(resolved, TabHandle):
+            raise ValueError("detectGate requires a TabHandle")
+        return resolved.detectGate(options, **kwargs)
+
+    detect_gate = detectGate
+    inspectGate = detectGate
+    inspect_gate = detectGate
+
+    def dismissConsent(self, source: Any = None, options: dict[str, Any] | str | None = None, **kwargs: Any) -> Any:
+        resolved = self._resolve_autofill_source(source)
+        if not isinstance(resolved, TabHandle):
+            raise ValueError("dismissConsent requires a TabHandle")
+        return resolved.dismissConsent(options, **kwargs)
+
+    dismiss_consent = dismissConsent
+
+    def solveGate(self, source: Any = None, options: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        resolved = self._resolve_autofill_source(source)
+        if not isinstance(resolved, TabHandle):
+            raise ValueError("solveGate requires a TabHandle")
+        return resolved.solveGate(options, **kwargs)
+
+    solve_gate = solveGate
+
+    def generateTotp(self, secret_or_uri: str) -> str:
+        from .gate_solver import generate_totp
+
+        return generate_totp(secret_or_uri)
+
+    generate_totp = generateTotp
+
     def getState(self) -> str:
         items = [f"{k}:{type(v).__name__}" for k, v in self.handles.items()]
         return f"# cua agent={self.agent_id} handles=[{', '.join(items)}]"
@@ -2928,6 +3084,14 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "apply_autofill",
         "fillMatchedFields",
         "fill_matched_fields",
+        "detectGate",
+        "detect_gate",
+        "inspectGate",
+        "inspect_gate",
+        "dismissConsent",
+        "dismiss_consent",
+        "solveGate",
+        "solve_gate",
         "upload",
         "close",
         "diff",
@@ -4355,7 +4519,7 @@ class FasterMacUseRuntime:
                 if isinstance(h, (AppHandle, TabHandle))
             }
             _consumes_pending_re = re.compile(
-                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata)\s*\("
+                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata|detectGate|detect_gate|inspectGate|inspect_gate|dismissConsent|dismiss_consent|solveGate|solve_gate)\s*\("
             )
 
             def _emit_expr_val(val: Any) -> None:

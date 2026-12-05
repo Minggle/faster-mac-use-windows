@@ -4141,6 +4141,21 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
     }
     throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
+  const dispatchSels = matchedSel ? [matchedSel, ...candidateSelectors.filter(s => s !== matchedSel)] : candidateSelectors;
+  try {
+    await evalInTab(
+      tabId,
+      `((sels) => {
+        ${FIND_FILE_INPUT_DEEP_JS}
+        const el = __findFileInputDeep(sels);
+        if (!el) return false;
+        el.__fmuUploadChangeFired = false;
+        el.addEventListener("change", () => { el.__fmuUploadChangeFired = true; }, { once: true, capture: true });
+        return true;
+      })(${JSON.stringify(dispatchSels)})`,
+      false
+    );
+  } catch (_) {}
   try {
     await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
       nodeId,
@@ -4151,21 +4166,30 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
       try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (_) {}
     }
   }
-  const dispatchSels = matchedSel ? [matchedSel, ...candidateSelectors.filter(s => s !== matchedSel)] : candidateSelectors;
   const dispatchExpr = `((sels) => {
     ${FIND_FILE_INPUT_DEEP_JS}
     const el = __findFileInputDeep(sels);
     if (el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
       const count = el.files ? el.files.length : 0;
-      if (count > 0 || ${fileList.length === 0 ? "true" : "false"}) {
+      const changeFiredByCdp = Boolean(el.__fmuUploadChangeFired);
+      try { delete el.__fmuUploadChangeFired; } catch (_) {}
+      if (!changeFiredByCdp && (count > 0 || ${fileList.length === 0 ? "true" : "false"})) {
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      return { found: true, fileCount: count };
+      return { found: true, fileCount: count, changeFiredByCdp };
     }
-    return { found: false, fileCount: 0 };
+    return { found: false, fileCount: 0, changeFiredByCdp: false };
   })(${JSON.stringify(dispatchSels)})`;
   const checkRes = await evalInTab(tabId, dispatchExpr, false);
+  if (checkRes && typeof checkRes === "object" && checkRes.changeFiredByCdp === true) {
+    return {
+      ok: true,
+      files: fileList,
+      via: "cdpSetFileInputFiles",
+      clearedByPage: Number(checkRes.fileCount || 0) === 0
+    };
+  }
   if (
     fileList.length > 0
     && checkRes !== true
