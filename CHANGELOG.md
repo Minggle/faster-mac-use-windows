@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.15 (2026-12-05)
+
+### Added
+- **Default-on background auto-update & version-stamped setup sync**: Added zero-latency detached background auto-updating (`src/fmu/update.py`, `src/fmu/cli.py`), automatic version-stamped skill/plugin setup sync on upgrade, and `fmu update` controls (`tests/test_update.py`).
+- **Claude Code plugin marketplace manifest**: Added `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` for one-command Claude Code marketplace installation.
+- **Gate detection, CMP dismissal, and DPSM solver**: Added `detectGate`, Autoconsent CMP dismissal, Agent Autofill DPSM solver (`src/fmu/gate_solver.py`), and SPA upload fixes (`tests/test_gate_solver.py`).
+
 ## 0.5.14 (2026-12-05)
 
 ### Added
