@@ -610,6 +610,420 @@ globalThis.chrome = {
         finally:
             self._stop_proc(proc)
 
+    def test_mv3_shadow_dom_upload_and_stream_timeout_chunked_fallback(self) -> None:
+        """Shadow DOM <input type=file> resolves via deep lookup; stalled HTTP stream falls back to chunked upload."""
+        harness = f"""
+globalThis.chrome = {{
+  extension: {{ isAllowedFileSchemeAccess: async () => false }},
+  scripting: {{
+    executeScript: async () => {{
+      // Simulate stalled / blocked loopback fetch returning fetchError -> triggers chunked fallback
+      return [{{ result: {{ found: true, fileCount: 0, fetchError: "AbortError: signal aborted" }} }}];
+    }}
+  }},
+  tabs: {{
+    query: async () => [{{ id: 504, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }}],
+    get: async (id) => ({{ id, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }}),
+    onRemoved: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+  }},
+  tabGroups: {{ query: async () => [], update: async () => ({{}}) }},
+  windows: {{ getAll: async () => [{{ id: 50, focused: false, type: "normal" }}] }},
+  debugger: {{
+    attach: async () => {{}},
+    sendCommand: async (_t, method, params) => {{
+      if (method === "Runtime.evaluate") {{
+        const expr = String(params.expression || "");
+        const prevDoc = globalThis.document;
+        const prevWin = globalThis.window;
+        const prevDT = globalThis.DataTransfer;
+        const prevFile = globalThis.File;
+        const prevEvent = globalThis.Event;
+        const prevBlob = globalThis.Blob;
+        globalThis.__shadowEvents = globalThis.__shadowEvents || [];
+        globalThis.__shadowFiles = globalThis.__shadowFiles || [];
+        const shadowInput = {{
+          tagName: "INPUT",
+          type: "file",
+          files: [],
+          dispatchEvent: (ev) => globalThis.__shadowEvents.push(ev.type),
+        }};
+        const shadowRoot = {{
+          querySelector: (sel) => (sel.includes('@u51') ? shadowInput : null),
+          querySelectorAll: () => [],
+        }};
+        const hostEl = {{ tagName: "YTCP-UPLOADS-FILE-PICKER", shadowRoot }};
+        globalThis.window = globalThis;
+        globalThis.document = {{
+          querySelector: () => null,
+          querySelectorAll: () => [hostEl],
+        }};
+        globalThis.Event = class Event {{ constructor(t) {{ this.type = t; }} }};
+        globalThis.Blob = class Blob {{
+          constructor(parts) {{ this.parts = parts; this.size = parts.reduce((a, p) => a + (p.byteLength || p.size || 0), 0); }}
+        }};
+        globalThis.File = class File {{
+          constructor(parts, name, opts) {{ this.parts = parts; this.name = name; this.type = (opts && opts.type) || ""; }}
+        }};
+        globalThis.DataTransfer = class DataTransfer {{
+          constructor() {{ this.files = []; this.items = {{ add: (f) => this.files.push(f) }}; }}
+        }};
+        try {{
+          const val = eval(expr);
+          if (shadowInput.files && shadowInput.files.length) {{
+            globalThis.__shadowFiles = shadowInput.files.map(f => f.name);
+          }}
+          if (expr.includes("__getShadowState")) {{
+            return {{ result: {{ value: {{ files: globalThis.__shadowFiles, events: globalThis.__shadowEvents }} }} }};
+          }}
+          return {{ result: {{ value: val }} }};
+        }} finally {{
+          globalThis.document = prevDoc;
+          globalThis.window = prevWin;
+          globalThis.DataTransfer = prevDT;
+          globalThis.File = prevFile;
+          globalThis.Event = prevEvent;
+          globalThis.Blob = prevBlob;
+        }}
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: () => {{}} }},
+  }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
+}};
+"""
+        proc = self._spawn_mv3_node(harness)
+        try:
+            page = be._ExtensionPageAdapter(self.bridge, 504, "https://studio.youtube.com/videos/upload")
+            with tempfile.TemporaryDirectory(prefix="fmu-shadow-up-") as tmpdir:
+                # 1) Small file -> inlineDataTransfer into Shadow DOM input
+                small_p = Path(tmpdir) / "small.txt"
+                small_p.write_text("hello shadow", encoding="utf-8")
+                res_inline = page.set_input_files('[data-fmu-upload-uid="@u51"]', [str(small_p)])
+                self.assertTrue(res_inline.get("ok"))
+                self.assertEqual(res_inline.get("via"), "inlineDataTransfer")
+
+                # 2) > 25MB inline cap -> stream aborted -> chunkedDataTransfer fallback into Shadow DOM input
+                p = _make_sparse_file(Path(tmpdir) / "clip.mp4", 26 * 1024 * 1024, b"SHDWHEAD", b"SHDWTAIL")
+                res = page.set_input_files('[data-fmu-upload-uid="@u51"]', [str(p)])
+                self.assertTrue(res.get("ok"))
+                self.assertEqual(res.get("via"), "chunkedDataTransfer")
+                st = self.bridge.call_rpc(
+                    "evaluate",
+                    {"tabId": 504, "expression": "() => '__getShadowState'", "runtimeInit": True},
+                    timeout=5.0,
+                )
+                self.assertEqual(st["files"], ["clip.mp4"])
+                self.assertIn("change", st["events"])
+        finally:
+            self._stop_proc(proc)
+
+
+class TestEvalCompactionWaitForFastFailAndReload(unittest.TestCase):
+    def test_large_eval_dedup_append_delta_and_diff_false_override(self) -> None:
+        eng = be.BrowserEngine()
+        try:
+            html = (
+                "<!doctype html><script>"
+                "window._logs = 'line-' + 'A'.repeat(2000);"
+                "</script><body>ready</body>"
+            )
+            url = "data:text/html," + urllib.parse.quote(html)
+            base = "line-" + ("A" * 2000)
+            step = {"op": "eval", "code": "return window._logs;"}
+
+            out1 = eng.execute_batch({"mode": "headless", "session": "t_eval_cmp", "url": url, "steps": [step]})
+            self.assertIn(base, out1)
+
+            out2 = eng.execute_batch({"mode": "headless", "session": "t_eval_cmp", "steps": [step]})
+            self.assertIn("= unchanged eval (", out2)
+            self.assertNotIn("A" * 100, out2)
+
+            eng.execute_batch(
+                {
+                    "mode": "headless",
+                    "session": "t_eval_cmp",
+                    "steps": [{"op": "eval", "code": "window._logs += '\\nstep 2 complete'; return 'ok';"}],
+                }
+            )
+            out3 = eng.execute_batch({"mode": "headless", "session": "t_eval_cmp", "steps": [step]})
+            self.assertIn("chars appended;", out3)
+            self.assertIn("step 2 complete", out3)
+            self.assertNotIn("A" * 100, out3)
+
+            out4 = eng.execute_batch({"mode": "headless", "session": "t_eval_cmp", "diff": False, "steps": [step]})
+            self.assertIn(base + "\nstep 2 complete", out4)
+        finally:
+            eng.shutdown()
+
+    def test_waitfor_failon_and_terminal_404_fast_fail_and_fill_file_input(self) -> None:
+        js_code = f"""
+const listeners = [];
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {{}};
+globalThis.location = {{ href: "https://example.com/404", host: "example.com", hostname: "example.com", pathname: "/404" }};
+globalThis.performance = {{ now: () => Date.now() }};
+globalThis.MutationObserver = class {{ observe() {{}} disconnect() {{}} }};
+globalThis.Element = class {{}};
+globalThis.HTMLElement = class extends globalThis.Element {{}};
+globalThis.HTMLInputElement = class extends globalThis.HTMLElement {{}};
+const fileEl = Object.assign(new globalThis.HTMLInputElement(), {{
+  tagName: "INPUT",
+  type: "file",
+  attrs: {{}},
+  setAttribute(k, v) {{ this.attrs[k] = v; }},
+  getAttribute(k) {{ return this.attrs[k] ?? null; }},
+  removeAttribute(k) {{ delete this.attrs[k]; }},
+  querySelectorAll() {{ return []; }},
+  scrollIntoView() {{}},
+  getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 100, height: 24, right: 100, bottom: 24 }}; }},
+  dispatchEvent() {{}},
+}});
+globalThis.document = {{
+  readyState: "complete",
+  title: "Super.com - 422",
+  body: {{ innerText: "Unprocessable Entity — Login Required", children: [], querySelectorAll: () => [] }},
+  documentElement: {{ clientWidth: 1280, clientHeight: 800, querySelectorAll: () => [] }},
+  querySelector: (s) => (s === "input[type='file']" ? fileEl : null),
+  querySelectorAll: (s) => (s === "input[type='file']" ? [fileEl] : []),
+  getElementById: () => null,
+  addEventListener: () => {{}},
+}};
+globalThis.getComputedStyle = () => ({{ display: "block", visibility: "visible", opacity: "1", position: "static" }});
+{be.IN_PAGE_RUNTIME_JS}
+(async () => {{
+  const t0 = Date.now();
+  const rFailOn = await window.__fmu.executeBatch({{
+    steps: [{{ op: "waitFor", text: "Choose your room", failOn: ["Login Required", "422"], timeoutMs: 8000 }}],
+    skipSnapshot: true,
+  }});
+  const failOnMs = Date.now() - t0;
+
+  const t1 = Date.now();
+  const r404 = await window.__fmu.executeBatch({{
+    steps: [{{ op: "waitFor", text: "Choose your room", timeoutMs: 8000 }}],
+    skipSnapshot: true,
+  }});
+  const err404Ms = Date.now() - t1;
+
+  const rFillFile = await window.__fmu.executeBatch({{
+    steps: [{{ op: "fill", selector: "input[type='file']", value: "/tmp/demo.zip" }}],
+    skipSnapshot: true,
+  }});
+
+  console.log(JSON.stringify({{
+    failOnMs,
+    failOnErrors: rFailOn.errors,
+    err404Ms,
+    err404Errors: r404.errors,
+    fillFileEscs: rFillFile.escalations,
+    fillFileErrors: rFillFile.errors,
+    uploadUid: fileEl.attrs["data-fmu-upload-uid"] || null,
+  }}));
+}})();
+"""
+        res = subprocess.run(["node", "-e", js_code], capture_output=True, text=True, timeout=15, check=True)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertLess(out["failOnMs"], 1000)
+        self.assertTrue(any("failOn matched" in e for e in out["failOnErrors"]), out["failOnErrors"])
+        self.assertLess(out["err404Ms"], 2500)
+        self.assertTrue(any("error page detected" in e for e in out["err404Errors"]), out["err404Errors"])
+        self.assertEqual(out["fillFileErrors"], [])
+        self.assertTrue(any(e.get("reason") == "file_input" for e in out["fillFileEscs"]), out["fillFileEscs"])
+        self.assertTrue(bool(out["uploadUid"]))
+
+    def test_waitfor_regex_cjk_login_redirect_and_waitfor_eval_change(self) -> None:
+        js_code = f"""
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {{}};
+globalThis.location = {{
+  href: "https://www.tencentcloud.com/account/login?next=/edgeone",
+  host: "www.tencentcloud.com",
+  hostname: "www.tencentcloud.com",
+  pathname: "/account/login",
+}};
+globalThis.performance = {{ now: () => Date.now() }};
+globalThis.MutationObserver = class {{ observe() {{}} disconnect() {{}} }};
+globalThis.Element = class {{}};
+globalThis.HTMLElement = class extends globalThis.Element {{}};
+globalThis.HTMLInputElement = class extends globalThis.HTMLElement {{}};
+globalThis.document = {{
+  readyState: "complete",
+  title: "Log in - Tencent Cloud",
+  body: {{ innerText: "工具反饋 · 精選留言 · Log in", children: [], querySelectorAll: () => [] }},
+  documentElement: {{ clientWidth: 1280, clientHeight: 800, querySelectorAll: () => [] }},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  getElementById: () => null,
+  addEventListener: () => {{}},
+}};
+globalThis.getComputedStyle = () => ({{ display: "block", visibility: "visible", opacity: "1", position: "static" }});
+globalThis._counter = 0;
+{be.IN_PAGE_RUNTIME_JS}
+(async () => {{
+  const rCjk = await window.__fmu.executeBatch({{
+    steps: [{{ op: "waitFor", text: "工具反馈", timeoutMs: 2000 }}],
+    skipSnapshot: true,
+  }});
+  const rRegex = await window.__fmu.executeBatch({{
+    steps: [{{ op: "waitFor", text: "/置[顶頂]|精[选選]留言/i", timeoutMs: 2000 }}],
+    skipSnapshot: true,
+  }});
+  const tLogin0 = Date.now();
+  const rLogin = await window.__fmu.executeBatch({{
+    intendedUrl: "https://console.tencentcloud.com/edgeone/makers",
+    steps: [{{ op: "waitFor", text: "Production", timeoutMs: 8000 }}],
+    skipSnapshot: true,
+  }});
+  const loginMs = Date.now() - tLogin0;
+  setTimeout(() => {{ globalThis._counter = 1; }}, 80);
+  const rEval = await window.__fmu.executeBatch({{
+    steps: [{{ op: "waitFor", js: "return window._counter >= 1 ? 'READY_' + window._counter : false;", intervalMs: 50, timeoutMs: 2000 }}],
+    skipSnapshot: true,
+  }});
+  setTimeout(() => {{ globalThis._counter = 2; }}, 80);
+  const rChange = await window.__fmu.executeBatch({{
+    steps: [{{ op: "waitFor", changeJs: "return 'v' + window._counter;", intervalMs: 50, timeoutMs: 2000 }}],
+    skipSnapshot: true,
+  }});
+  const rCspWait = await window.__fmu.executeBatch({{
+    strictCsp: true,
+    steps: [{{ op: "waitFor", changeJs: "return window._counter;", intervalMs: 60, timeoutMs: 3000 }}],
+    skipSnapshot: true,
+  }});
+  console.log(JSON.stringify({{
+    cjkErrors: rCjk.errors,
+    regexErrors: rRegex.errors,
+    loginMs,
+    loginErrors: rLogin.errors,
+    evalErrors: rEval.errors,
+    evalOuts: rEval.evalOutputs,
+    changeErrors: rChange.errors,
+    changeOuts: rChange.evalOutputs,
+    cspEscs: rCspWait.escalations,
+  }}));
+}})();
+"""
+        res = subprocess.run(["node", "-e", js_code], capture_output=True, text=True, timeout=15, check=True)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["cjkErrors"], [])
+        self.assertEqual(out["regexErrors"], [])
+        self.assertLess(out["loginMs"], 2500)
+        self.assertTrue(any("unexpected login redirect detected" in e for e in out["loginErrors"]), out["loginErrors"])
+        self.assertEqual(out["evalErrors"], [])
+        self.assertTrue(any(s.startswith("READY_") for s in out["evalOuts"]), out["evalOuts"])
+        self.assertEqual(out["changeErrors"], [])
+        self.assertTrue(any(s.startswith("v") for s in out["changeOuts"]), out["changeOuts"])
+        self.assertTrue(any(e.get("reason") == "wait_eval_csp" and e.get("change") is True for e in out["cspEscs"]), out["cspEscs"])
+
+    def test_mv3_on_demand_fetch_and_wait_eval_csp_polling(self) -> None:
+        bg_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+        js = f"""
+const cdpMethods = [];
+let pollStep = 0;
+globalThis.WebSocket = class {{
+  static OPEN = 1;
+  static CONNECTING = 0;
+  constructor() {{ this.readyState = 1; }}
+  send() {{}}
+  close() {{}}
+}};
+globalThis.chrome = {{
+  tabs: {{
+    get: async (id) => ({{ id, windowId: 1, groupId: -1, status: "complete", url: "https://colab.research.google.com/drive/1" }}),
+    query: async () => [],
+    onRemoved: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+  }},
+  tabGroups: {{ query: async () => [], update: async () => ({{}}) }},
+  windows: {{ getAll: async () => [{{ id: 1, focused: false, type: "normal" }}] }},
+  downloads: {{ setUiOptions: async () => ({{}}), onCreated: {{ addListener: () => {{}} }}, onDeterminingFilename: {{ addListener: () => {{}} }}, onChanged: {{ addListener: () => {{}} }} }},
+  debugger: {{
+    attach: async () => {{}},
+    sendCommand: async (_t, method, params) => {{
+      cdpMethods.push(method);
+      if (method === "Runtime.evaluate") {{
+        const expr = String((params && params.expression) || "");
+        if (expr === "1") return {{ result: {{ value: 1 }} }};
+        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+          return {{
+            result: {{
+              value: {{
+                url: "https://colab.research.google.com/drive/1",
+                title: "Colab",
+                crc: "1111",
+                seq: 1,
+                count: 0,
+                errors: [],
+                evalOutputs: [],
+                rawEvalValues: [],
+                escalations: [{{ step: 1, reason: "wait_eval_csp", code: "return window._log;", change: true, timeoutMs: 2000, intervalMs: 50, desc: "js change" }}],
+                lines: [],
+                timings: {{ execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }}
+              }}
+            }}
+          }};
+        }}
+        if (expr.includes("__fmuRun")) {{
+          pollStep += 1;
+          const v = pollStep >= 3 ? "epoch-2-done" : "epoch-1";
+          return {{ result: {{ value: {{ __fmuEvalBox: true, hasValue: true, text: v, raw: v }} }} }};
+        }}
+        return {{ result: {{ value: true }} }};
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: () => {{}} }},
+  }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  runtime: {{ getManifest: () => ({{ version: "0.5.13" }}), onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
+}};
+{bg_src}
+(async () => {{
+  ws = new WebSocket();
+  await ensureDebuggerAndFocusEmulation(801);
+  const fetchAfterIdleAttach = cdpMethods.includes("Fetch.enable");
+  beginAgentDownloadAction(801, "https://colab.research.google.com/drive/1");
+  await new Promise(r => setTimeout(r, 20));
+  const fetchDuringAction = cdpMethods.includes("Fetch.enable");
+  endAgentDownloadAction(0);
+  await new Promise(r => setTimeout(r, 20));
+  const fetchDisabledAfterIdle = cdpMethods.includes("Fetch.disable");
+
+  const rpcRes = await handleRpc({{
+    id: 1,
+    method: "executeBatch",
+    params: {{
+      tabId: 801,
+      runtimeVersion: "0.5.13",
+      batchReq: {{ steps: [{{ op: "waitFor", changeJs: "return window._log;", timeoutMs: 2000, intervalMs: 50 }}], skipSnapshot: true }}
+    }}
+  }});
+  console.log("OUT:" + JSON.stringify({{
+    fetchAfterIdleAttach,
+    fetchDuringAction,
+    fetchDisabledAfterIdle,
+    evalOutputs: rpcRes.result.evalOutputs,
+    errors: rpcRes.result.errors,
+    pollStep,
+  }}));
+  process.exit(0);
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=15, check=True)
+        line = [ln for ln in proc.stdout.splitlines() if ln.startswith("OUT:")][-1]
+        out = json.loads(line[4:])
+        self.assertFalse(out["fetchAfterIdleAttach"])
+        self.assertTrue(out["fetchDuringAction"])
+        self.assertTrue(out["fetchDisabledAfterIdle"])
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(out["evalOutputs"], ["epoch-2-done"])
+        self.assertGreaterEqual(out["pollStep"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

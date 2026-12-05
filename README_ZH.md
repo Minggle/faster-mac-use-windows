@@ -18,13 +18,16 @@
 
 ```bash
 uvx --from faster-mac-use fmu setup --antigravity
+
+# 或一键安装完整的「Agent Hands + Vault」组合（faster-mac-use + Agent Autofill 自动填表与零 FDA 验证码）：
+uvx --from faster-mac-use fmu setup --antigravity --with-autofill
 ```
 
 ### 2. Claude Code / Codex / Cursor 用户
 
 ```bash
-# 安装 browser-routing 技能到 ~/.agents/skills 以及已检测到的客户端目录
-uvx --from faster-mac-use fmu setup --all
+# 安装 browser-routing 技能到 ~/.agents/skills 以及已检测到的客户端目录（加 --with-autofill 同时配好 agent-autofill）
+uvx --from faster-mac-use fmu setup --all --with-autofill
 
 # 注册 MCP 服务
 claude mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
@@ -82,18 +85,37 @@ uvx --from faster-mac-use fmu '{
 | 任务类型 | `browser-routing` 路由去向 | 实测速度 / 开销 |
 | --- | --- | --- |
 | **结构化数据 / Git / 接口** | 优先 CLI / API / 本地 MCP（`gh`、`curl` 等） | `0` 浏览器 token |
+| **高频复用站点** | `fmu site` / `cua.fetch()`（自动学习的 T1 `curl_cffi` 与 T2 零标签页 MV3 SW 抓取） | **`~370 ms` p50**，`0` 标签页 |
+| **171+ 热门站点适配器** | `fmu opencli` / `cua.opencli()`（复用 FMU MV3 扩展直连 [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI)） | `0` 额外扩展/守护进程；公开命令 `0` 标签页 |
 | **YouTube / B站 视频内容** | `youtube_transcript_api` + oEmbed / `yt-dlp --skip-download` | 约 `1.5s`，不开网页 |
 | **公开信息检索** | 先用内置 `search_web`，只打开选中的目标页 | 不在搜索结果页瞎点 |
-| **公开页 / 本地前端调试 QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49 ms` p50**（实测） |
-| **已登录 Chrome / 扩展管理** | `fmu` MV3 扩展桥接（`ws://127.0.0.1:19222/ext`）后台标签组 | **`145 ms` p50**（实测） |
-| **原生 Mac 应用与 `<canvas>`** | Swift `AXObserver` 守护进程 + Apple Silicon `Vision` 本地 OCR | **`103 ms` p50**，`0` 视觉 token |
+| **公开页 / 本地前端调试 QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49–198 ms` p50** |
+| **已登录 Chrome / 扩展管理** | `fmu` MV3 扩展桥接（`ws://127.0.0.1:19222/ext`）后台标签组 | **`90.5 ms` p50**（实测） |
+| **原生 Mac 应用与 `<canvas>`** | Swift `AXObserver` 守护进程 + Apple Silicon `Vision` 本地 OCR | **`<1 ms`** 脏子树 diff，`0` 视觉 token |
+| **表单 / 登录 / 结账 / 验证码** | `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill)（`--with-autofill`） | **1 轮** `@uid` 匹配 + 零 FDA 短信/邮件验证码 |
+
+### 高频站点无头化（`fmu headlessify` / `fmu site`）与 `fmu opencli`（171+ 站点）
+
+- **自动学习零标签页适配器（`fmu headlessify` / `fmu site`）：** 后台自动把高频只读 JSON 接口沉淀为脱敏的 `~/.fmu/sites/<domain>.yaml`（支持 T1 `curl_cffi` 直连、T2 零标签页 Chrome MV3 Service Worker `cua.fetch()` 与 T3 页内 `tab.fetch()`，写操作默认 dry-run 并强制 `--confirm-write`）。
+- **零额外插件运行 1,291 条 OpenCLI 命令（`fmu opencli`）：** 通过本地临时 `OPENCLI_CDP_ENDPOINT` 中继（`src/fmu/cdp_relay.py`）直接复用 FMU 现有 MV3 扩展运行 [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI)（Apache-2.0，覆盖 B站、小红书、X/Twitter、Reddit、V2EX、LINUX DO、一亩三分地、Hacker News 等 171+ 站点），**无需安装第二个 Chrome 扩展，无需常驻 OpenCLI daemon**；公开命令 `0` 标签页，登录态/签名 SPA 命令按需拉起 1 个后台 `"Agent"` 标签页并在结束后自动关闭。
+- **2026 W3C WebMCP 支持：** 原生支持 `document.modelContext` / `navigator.modelContext`、Chrome `navigator.modelContextTesting`、声明式 `<form toolname>` 表单工具及本地可复用 Virtual WebMCP 宏（`~/.fmu/macros/`）。
+
+```bash
+# 零标签页直接跑已无头化的高频接口（如 B站/Reddit/LINUX DO，约 0.4–0.8s）
+fmu site linux-do latest --limit 10 --json
+
+# 无需第二个扩展直接调用 171+ OpenCLI 适配器
+fmu opencli list
+fmu opencli hackernews top --limit 2
+fmu opencli bilibili creator-stats BV1pFkrzkENm
+```
 
 ### 7 天真实生产遥测（`fmu --perf 7`）
 
-来自日常 Antigravity 高强度使用的 **8,460 次真实调用**（非玩具 benchmark）：
-- **平均单次消耗 `576.1` tokens**（`p95 = 1,848`），**`67.0%` 命中紧凑 diff / unchanged**（`3,728` 次未变化 + `1,904` 次增量 diff）。
-- **分通道中位延迟：** headless **`48.8 ms`**（`1,182` 次） · 原生 macOS AX **`103.5 ms`**（`845` 次） · 已登录 Chrome MV3 **`144.5 ms`**（`6,387` 次）。
-- **单回合批量执行：** `7,697` 次有状态 REPL 链式调用 + `457` 次多光标并行调用 + `501` 次严格 CSP 缓存直通。
+来自日常 Antigravity 高强度使用的 **16,190 次真实调用**（非玩具 benchmark）：
+- **紧凑 diff / unchanged 命中率：** **`79.2%`**（`9,535` 次未变化 + `3,052` 次增量 diff 对比 `3,313` 次快照；平均单次 `884.4` tokens）。
+- **分通道中位延迟：** 已登录 Chrome MV3 **`90.5 ms`**（`13,832` 次） · headless Playwright **`197.9 ms`**（`961` 次） · 零标签页 `headlessify` HTTP/MV3 **`372–374 ms`**（`238` 次） · 原生 macOS AX **`374.9 ms`**（`1,107` 次）。
+- **单回合批量执行：** `15,286` 次有状态 REPL 链式调用 + `555` 次批量 steps + `82` 次多光标并行调用 + `3,754` 次严格 CSP 缓存直通。
 
 ## 局限说明
 

@@ -29,6 +29,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
+from fmu.sessions import is_non_workspace_path
 from fmu.telemetry import (
     _BEARER_TOKEN_RE,
     _SECRET_TOKEN_RE,
@@ -86,6 +87,7 @@ DEFAULT_MAX_FETCH_BYTES = 2 * 1024 * 1024
 DEFAULT_RATE_LIMIT_MS = 350
 AUTO_PROBE_COOLDOWN_SEC = 600.0
 AUTO_MAX_ACTIONS_PER_SITE = 6
+AUTO_MAX_PROJECTED_TOKENS = 3000
 SKILL_NOTICE_COOLDOWN_SEC = 24 * 3600.0
 
 _STATIC_EXTS = frozenset(
@@ -287,6 +289,18 @@ _PAGE_SIGNER_HEADERS = frozenset(
 )
 
 _PAGE_SIGNER_QUERY_KEYS = frozenset({"w_rid", "x-bogus", "msToken", "a_bogus", "sig", "signature"})
+_SENSITIVE_QUERY_KEY_SUBSTRS = (
+    "token", "csrf", "xsrf", "nonce", "secret", "password", "passwd", "passcode",
+    "cookie", "session", "auth", "apikey", "api_key", "api-key", "payment",
+    "billing", "card", "credential", "ticket", "jwt", "oauth", "hmac", "sig",
+)
+_SENSITIVE_QUERY_EXACT_KEYS = frozenset(
+    {"key", "uin", "uid", "user_id", "userid", "account_id", "sid", "sess", "guild_id", "brp", "sign"}
+)
+_CACHE_BUST_QUERY_KEYS = frozenset({"t", "_", "_t", "ts", "timestamp", "rnd", "rand", "cb", "cachebuster"})
+_EPOCH_TS_RE = re.compile(r"^\d{10,13}$")
+_OPAQUE_BLOB_RE = re.compile(r"^[A-Za-z0-9+/=_-]{48,}$")
+_PCT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HEX_ID_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
@@ -482,6 +496,32 @@ def is_noise_request(url: str, method: str = "GET", mime_type: str = "", resourc
     return False
 
 
+def _is_sensitive_query_key(key: str) -> bool:
+    kl = str(key or "").lower().strip()
+    if not kl:
+        return False
+    if kl in _SENSITIVE_QUERY_EXACT_KEYS:
+        return True
+    return any(sub in kl for sub in _SENSITIVE_QUERY_KEY_SUBSTRS)
+
+
+def _is_opaque_blob_value(val: str) -> bool:
+    s = str(val or "").strip()
+    if len(s) < 48 or _TEMPLATE_VAR_RE.fullmatch(s):
+        return False
+    # parse_qsl decodes unescaped '+' in base64 query values to ' '; tolerate sparse spaces inside base64 blobs
+    # while never matching ordinary prose sentences (which have spaces every ~5-6 chars).
+    space_count = s.count(" ")
+    if space_count > max(2, len(s) // 16):
+        return False
+    compact = s.replace(" ", "")
+    if len(compact) < 48 or not _OPAQUE_BLOB_RE.fullmatch(compact):
+        return False
+    has_letter = any(c.isalpha() for c in compact)
+    has_digit = any(c.isdigit() for c in compact)
+    return has_letter and has_digit
+
+
 def _looks_like_secret_value(val: str) -> str | None:
     if not val:
         return None
@@ -507,6 +547,7 @@ def audit_adapter_for_secrets(adapter: dict[str, Any]) -> list[str]:
 
     def _walk(obj: Any, trail: str) -> None:
         if isinstance(obj, dict):
+            in_query = trail.endswith(".query")
             for k, v in obj.items():
                 k_low = str(k).lower().strip()
                 sub = f"{trail}.{k}" if trail else str(k)
@@ -518,6 +559,13 @@ def audit_adapter_for_secrets(adapter: dict[str, Any]) -> list[str]:
                     if isinstance(v, str) and v.strip() and not _TEMPLATE_VAR_RE.fullmatch(v.strip()):
                         violations.append(f"{sub}: raw sensitive field literal not allowed")
                     continue
+                if in_query and isinstance(v, str) and v.strip() and not _TEMPLATE_VAR_RE.fullmatch(v.strip()):
+                    if _is_sensitive_query_key(k):
+                        violations.append(f"{sub}: sensitive query param literal not allowed")
+                        continue
+                    if _is_opaque_blob_value(v):
+                        violations.append(f"{sub}: opaque session/encrypted query blob not allowed")
+                        continue
                 _walk(v, sub)
         elif isinstance(obj, list):
             for idx, item in enumerate(obj):
@@ -604,9 +652,11 @@ def scrub_network_event(event: dict[str, Any]) -> dict[str, Any]:
 
     clean_query: list[tuple[str, str]] = []
     for qk, qv in query_pairs:
-        if qk in _PAGE_SIGNER_QUERY_KEYS or qk.lower() in ("token", "access_token", "api_key", "apikey", "auth", "key"):
+        if qk.lower() in _CACHE_BUST_QUERY_KEYS and _EPOCH_TS_RE.fullmatch(qv.strip()):
+            continue
+        if qk in _PAGE_SIGNER_QUERY_KEYS or _is_sensitive_query_key(qk):
             clean_query.append((qk, f"{{{{{qk}}}}}"))
-        elif _looks_like_secret_value(qv):
+        elif _looks_like_secret_value(qv) or _is_opaque_blob_value(qv):
             clean_query.append((qk, "<redacted>"))
         else:
             clean_query.append((qk, qv))
@@ -1147,11 +1197,13 @@ def execute_http_tier1(
                     parsed_json = json.loads(text)
                 except ValueError:
                     parsed_json = None
+            ra = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
             return {
                 "ok": 200 <= int(resp.status_code) < 300,
                 "status": int(resp.status_code),
                 "url": str(resp.url or url),
                 "contentType": ct,
+                "headers": {"retry-after": str(ra)} if ra else {},
                 "body": text,
                 "json": parsed_json,
                 "truncated": len(resp.content) > max_bytes,
@@ -1195,11 +1247,13 @@ def execute_http_tier1(
             }
     except HTTPError as exc:
         err_raw = exc.read(8192) if hasattr(exc, "read") else b""
+        ra = exc.headers.get("Retry-After") if exc.headers else None
         return {
             "ok": False,
             "status": int(exc.code),
             "url": url,
             "contentType": str(exc.headers.get("Content-Type") or "") if exc.headers else "",
+            "headers": {"retry-after": str(ra)} if ra else {},
             "body": err_raw.decode("utf-8", errors="replace"),
             "json": None,
             "client": "urllib",
@@ -1607,7 +1661,15 @@ def run_site_action(
     res = _dispatch_once()
     retry_status = int(res.get("status") or 0)
     if side_effect == "read" and retry_status in (429, 502, 503, 504):
+        ra_raw = None
+        if isinstance(res.get("headers"), dict):
+            ra_raw = res["headers"].get("retry-after") or res["headers"].get("Retry-After")
         backoff_s = min(max(rate_ms / 1000.0, 2.0), 3.0) if retry_status == 429 else 0.8
+        if ra_raw is not None:
+            try:
+                backoff_s = min(max(float(str(ra_raw).strip()), 0.5), 5.0)
+            except ValueError:
+                pass
         time.sleep(backoff_s)
         _enforce_rate_limit(domain, rate_ms)
         res = _dispatch_once()
@@ -1618,6 +1680,36 @@ def run_site_action(
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     status = int(res.get("status") or 0)
+    if status in (429, 502, 503, 504) or status == 0:
+        is_rl = status == 429
+        trans_label = "RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"
+        trans_msg = str(res.get("error") or f"HTTP {status}")
+        record_perf_event(
+            {
+                "surface": "headlessify",
+                "bridge": tier,
+                "target": f"{domain}/{action_name}",
+                "ops": [f"site:{action_name}"],
+                "transient_error": True,
+                "error_count": 1,
+                "errors": [f"{trans_label}: {trans_msg}"],
+                "timings_ms": {"total": elapsed_ms},
+            }
+        )
+        return {
+            "ok": False,
+            "transient_error": True,
+            "rate_limited": is_rl,
+            "retryable": True,
+            "drift_detected": False,
+            "domain": domain,
+            "action": action_name,
+            "tier": tier,
+            "status": status,
+            "ms": elapsed_ms,
+            "reason": trans_msg,
+            "fallback": action.get("fallback") or "browser",
+        }
     payload = res.get("json")
     if payload is None and isinstance(res.get("body"), str) and res["body"].lstrip().startswith(("{", "[")):
         try:
@@ -1703,6 +1795,8 @@ def record_project_host(
     pname = str(project_name or "").strip()
     ppath = str(project_path or "").strip()
     if not dom or not pname:
+        return
+    if ppath and is_non_workspace_path(ppath):
         return
     pfile = _projects_state_path(base_dir)
     with _PROJ_LOCK:
@@ -1807,9 +1901,15 @@ def suggest_headlessify_candidates(
         total_proj_hits = sum(proj_counts.values())
         if total_proj_hits > 0:
             top_name, top_hits = proj_counts.most_common(1)[0]
-            if (top_hits / total_proj_hits) >= 0.65 and proj_paths.get(top_name):
+            cand_path = proj_paths.get(top_name)
+            if (
+                (top_hits / total_proj_hits) >= 0.65
+                and cand_path
+                and not is_non_workspace_path(cand_path)
+                and Path(cand_path).expanduser().is_dir()
+            ):
                 dominant_project = top_name
-                dominant_project_path = proj_paths[top_name]
+                dominant_project_path = cand_path
 
         slug = site_slug(dom)
         scope = "project" if dominant_project_path else "global"
@@ -2088,6 +2188,8 @@ class AutoHeadlessifier:
         bg_fetch_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         sites_dir: Path | str | None = None,
         enabled: bool | None = None,
+        min_hits: int = 1,
+        skip_tier0: bool = True,
     ) -> None:
         if enabled is None:
             env_val = os.environ.get("FMU_AUTO_HEADLESSIFY", "1").strip().lower()
@@ -2095,8 +2197,11 @@ class AutoHeadlessifier:
         self.enabled = bool(enabled)
         self._bg_fetch_fn = bg_fetch_fn
         self._sites_dir = sites_dir
+        self._min_hits = max(1, int(min_hits))
+        self._skip_tier0 = bool(skip_tier0)
         self._queue: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self._seen_at: dict[tuple[str, str], float] = {}
+        self._host_hits: Counter[str] = Counter()
         self._lock = threading.Lock()
         self._started = False
 
@@ -2134,15 +2239,37 @@ class AutoHeadlessifier:
         dom = normalize_domain(parsed.hostname)
         if not dom or is_sensitive_host(dom, parsed.path):
             return False
+        if self._skip_tier0 and dom in TIER0_HINTS:
+            return False
         if any(dom.startswith(pref) for pref in _AUTO_NOISE_HOST_PREFIXES):
             return False
         low_path = (parsed.path or "").lower()
+        if "/_next/data/" in low_path:
+            return False
+        if _PCT_ENCODED_RE.search(parsed.path or ""):
+            return False
+        if any(len(seg) > 40 and seg.count("-") >= 3 for seg in (parsed.path or "").split("/")):
+            return False
         if any(w in low_path for w in _AUTO_NOISE_PATH_WORDS):
             return False
+        for qk, qv in parse_qsl(parsed.query, keep_blank_values=True):
+            if qk.lower() in _CACHE_BUST_QUERY_KEYS and _EPOCH_TS_RE.fullmatch(qv.strip()):
+                continue
+            if (
+                qk in _PAGE_SIGNER_QUERY_KEYS
+                or _is_sensitive_query_key(qk)
+                or _looks_like_secret_value(qv)
+                or _is_opaque_blob_value(qv)
+                or len(qv) > 200
+            ):
+                return False
         path_tpl, _ = _normalize_path_template(parsed.path)
         key = (dom, path_tpl)
         now = time.monotonic()
         with self._lock:
+            self._host_hits[dom] += 1
+            if self._host_hits[dom] < self._min_hits:
+                return False
             last = self._seen_at.get(key)
             if last is not None and (now - last) < AUTO_PROBE_COOLDOWN_SEC:
                 return False
@@ -2200,6 +2327,8 @@ class AutoHeadlessifier:
         has_items = bool(ext.get("items")) and int(ctr.get("min_items") or 0) >= 1
         has_rich_obj = int(bench.get("raw_chars") or 0) >= 400 and len(ext.get("fields") or []) >= 3
         if not (has_items or has_rich_obj):
+            return None
+        if int(bench.get("projected_tokens") or 0) > AUTO_MAX_PROJECTED_TOKENS:
             return None
 
         verified_action["auto_learned"] = True

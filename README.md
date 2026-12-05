@@ -99,11 +99,13 @@ Pairing **`faster-mac-use`** (the engine) with **[`browser-routing`](.agents/ski
 | Task | Route chosen by `browser-routing` | Typical speed / footprint |
 | --- | --- | --- |
 | **APIs, Git, structured data** | Native CLI / API / MCP connector (`gh`, `curl`, local MCPs) | `0` browser tokens |
+| **Repeated / headlessified sites** | `fmu site` / `cua.fetch()` (auto-learned T1 `curl_cffi` & T2 zero-tab MV3 SW fetch) | **`~370 ms` p50**, `0` tabs |
+| **Popular sites (171+ adapters)** | `fmu opencli` / `cua.opencli()` ([`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI) via FMU MV3 CDP relay) | `0` extra extensions/daemons; `0` tabs (public) |
 | **YouTube & Bilibili videos** | `youtube_transcript_api` + oEmbed / `yt-dlp --skip-download` | `~1.5s`, zero browser tab |
 | **Public web discovery** | Native `search_web` first, open only the chosen target URL | Zero SERP clicking |
-| **Public / localhost dev QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49 ms` p50** (field) |
-| **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`145 ms` p50** (field) |
-| **Native macOS apps & `<canvas>`** | `fmu` Swift `AXObserver` daemon + Apple Silicon `Vision.framework` OCR | **`103 ms` p50**, `0` vision tokens |
+| **Public / localhost dev QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49–198 ms` p50** |
+| **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`90.5 ms` p50** (field) |
+| **Native macOS apps & `<canvas>`** | `fmu` Swift `AXObserver` daemon + Apple Silicon `Vision.framework` OCR | **`<1 ms`** dirty diff, `0` vision tokens |
 | **Forms, logins, checkout & 2FA** | `fmu` `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) (`--with-autofill`) | **1-turn** `@uid` match + zero-FDA SMS/email OTP |
 
 ### Agent Hands + Vault: 1-Turn Autofill & Zero-FDA 2FA (`--with-autofill`)
@@ -130,10 +132,10 @@ return await tab.applyAutofill(matchedRows, approvedValues).diff();
 
 ### 7-Day Real-World Production Telemetry (`fmu --perf 7`)
 
-Measured across **8,460 live calls** in daily Antigravity usage (not synthetic toy prompts):
-- **Average tokens/call:** **`576.1` tokens** (`p95 = 1,848`), with **`67.0%` compact diff / unchanged hits** (`3,728` unchanged + `1,904` diffs vs `2,777` snapshots).
-- **Median latency by surface:** **`48.8 ms`** headless (`1,182` calls) · **`103.5 ms`** native macOS AX (`845` calls) · **`144.5 ms`** logged-in Chrome MV3 (`6,387` calls).
-- **Batched execution:** `7,697` stateful REPL turns + `457` parallel multi-cursor calls + `501` cached strict-CSP escalations.
+Measured across **16,190 live calls** in daily Antigravity usage (not synthetic toy prompts):
+- **Compact diff / unchanged hit rate:** **`79.2%`** (`9,535` unchanged + `3,052` diffs vs `3,313` snapshots; `884.4` avg tokens/call).
+- **Median latency by surface:** **`90.5 ms`** logged-in Chrome MV3 (`13,832` calls) · **`197.9 ms`** headless Playwright (`961` calls) · **`372–374 ms`** zero-tab `headlessify` HTTP & MV3 fetch (`238` calls) · **`374.9 ms`** native macOS AX (`1,107` calls).
+- **Batched execution:** `15,286` stateful REPL turns + `555` step batches + `82` parallel multi-cursor calls + `3,754` cached strict-CSP escalations.
 
 ## Benchmarks
 
@@ -190,11 +192,29 @@ fmu headlessify skill linux.do --project /path/to/your-project
 - **Automatic read-only learning, user-approved skills:** `fmu` auto-learns safe read-only JSON adapters in the background (strictly skipping banking/auth/checkout hosts and mutating requests), while recurring sites surface a skill suggestion (`# headlessify_skill_suggest`) and write `SKILL.md` + `adapter.yaml` + `scripts/run.py` into the user's project folder (or `~/.agents/skills/`) only after explicit approval.
 - **Zero-tab authenticated fetch:** Call `await cua.fetch(url)` inside the `cua` REPL to execute `fetch(url, { credentials: "include" })` inside Chrome's MV3 service worker with full Chrome cookies and TLS—zero tabs opened, zero DOM tokens.
 
+### Run 171+ OpenCLI adapters through FMU's existing MV3 extension (`fmu opencli`)
+
+Instead of reinventing adapters for popular public and signed-SPA websites (`bilibili`, `xiaohongshu`, `twitter`, `reddit`, `v2ex`, `linux-do`, `1point3acres`, `hackernews`, etc.), `fmu opencli` (and `cua.opencli(...)` inside the REPL) runs all **1,291 commands across 171+ [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI) adapters** (Apache-2.0) directly through FMU's existing MV3 Chrome extension via an ephemeral localhost `OPENCLI_CDP_ENDPOINT` relay ([`src/fmu/cdp_relay.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cdp_relay.py)):
+
+```bash
+# List available OpenCLI commands (0 tabs)
+fmu opencli list
+
+# Public commands never connect to Chrome (0 tabs opened, ~1.7s)
+fmu opencli hackernews top --limit 2
+
+# Authenticated / signed-SPA commands lazily open 1 background "Agent" tab & auto-close it
+fmu opencli bilibili creator-stats BV1pFkrzkENm
+```
+
+- **Zero second extension, zero OpenCLI daemon:** Reuses FMU's live `:19222/ext` bridge with opt-in `cdpSubscribe` / `cdpEvent` forwarding, preserving `0.0 px` cursor drift and zero Chrome 144 consent modals.
+- **Use `fmu site` for hot loops, `fmu opencli` for breadth:** High-frequency workflows (e.g., `member.bilibili.com` creator analytics) run in `~0.4–0.8s` with `0` tabs via `fmu site` (`mv3_fetch`), while `fmu opencli` gives instant coverage across 171+ community-maintained sites without maintaining custom YAML for each one.
+
 ## How `faster-mac-use` works
 
 - **Logged-in Chrome without popups ([`browser_engine.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/browser_engine.py), [`extension/background.js`](https://github.com/lifan-builds/faster-mac-use/blob/main/extension/background.js))**: An outbound MV3 extension bridge (`ws://127.0.0.1:19222/ext`) drives unfocused tabs inside per-session `"Agent"` tab groups without triggering Chrome 144 `DevToolsActivePort` modal prompts. For public or local dev pages, `mode: "headless"` runs in a background Playwright worker with focus and lifecycle emulation. Agents can also list and toggle Chrome extensions (`cua.listExtensions()`, `cua.setExtensionEnabled()`), fill cross-origin payment/auth iframes via trusted CDP input, edit rich-text `contenteditable` surfaces without touching the clipboard, and upload files via `DOM.setFileInputFiles` without opening `NSOpenPanel`.
 - **Sub-millisecond macOS Accessibility & 0-vision-token OCR ([`fmu_ax.swift`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/native/fmu_ax.swift), [`mac_engine.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/mac_engine.py))**: A warm universal2 Swift daemon (`/tmp/fmu-ax.sock`) caches `AXUIElement` handles and subscribes to `AXObserver` dirty-subtree notifications on a dedicated `CFRunLoop` thread so follow-up diffs return in under 1 ms. Built-in Apple Silicon `Vision.framework` OCR (`await tab.ocr()`, `await app.ocr()`) turns `<canvas>` and custom window text into clickable `@ocr1..@ocrN` targets at zero image tokens, alongside an optional non-activating floating Live View PiP monitor and menu bar `Stop` / `Resume` (`fmu --live-view on|off`, `fmu --stop`).
-- **Stateful Python/JS REPL, WebMCP macros & context compaction ([`cua_runtime.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cua_runtime.py))**: Exposes a single `cua` MCP tool (`268`-token schema) supporting stateful REPL scripts (`cua.createBrowserTab`, `cua.getTab`, `cua.getApp`), declarative `steps` batches, reusable per-domain Virtual WebMCP macros (`~/.fmu/macros/`), concurrent swarms (`{"parallel": [...]}`), and 18-token tombstones that mask superseded snapshots so long runs stay linear in tokens.
+- **Stateful Python/JS REPL, 2026 W3C WebMCP & context compaction ([`cua_runtime.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cua_runtime.py), [`browser_runtime_js.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/browser_runtime_js.py))**: Exposes a single `cua` MCP tool (`268`-token schema) supporting stateful REPL scripts (`cua.createBrowserTab`, `cua.getTab`, `cua.getApp`, `cua.fetch`, `cua.runSite`, `cua.opencli`), declarative `steps` batches, 2026 W3C WebMCP (`document.modelContext` / `navigator.modelContext`, Chrome `navigator.modelContextTesting`, declarative `<form toolname>`, and `window.__fmu.listWebMcpTools()`), reusable per-domain Virtual WebMCP macros (`~/.fmu/macros/`), concurrent swarms (`{"parallel": [...]}`), and 18-token tombstones that mask superseded snapshots so long runs stay linear in tokens.
 
 ## Install and CLI usage
 
@@ -250,6 +270,9 @@ The warm daemon reads each caller's PID over the Unix socket (`LOCAL_PEERPID`) a
 
 ```bash
 python3 tests/test_fmu.py
+python3 tests/test_headlessify.py
+python3 tests/test_opencli_relay.py
+python3 tests/test_doc_contracts.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 ```
 

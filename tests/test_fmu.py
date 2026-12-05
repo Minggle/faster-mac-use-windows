@@ -3678,12 +3678,12 @@ setInterval(() => {{}}, 1000);
                     self.assertNotIn('Allow access to file URLs', up_ok)
                     self.assertNotIn("! errors:", up_ok)
 
-                    from fmu import browser_engine as _be_mod
+                    from fmu import ext_bridge as _eb_mod
 
                     big_upload_file = tmp_path / "too_big.bin"
                     big_upload_file.write_bytes(b"0" * 2048)
                     # Exceeding single-shot inline cap (1024) succeeds via chunkedDataTransfer fallback
-                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_be_mod, "UPLOAD_CHUNK_BYTES", 700):
+                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_eb_mod, "UPLOAD_CHUNK_BYTES", 700):
                         up_chunked_ok = self.rt.execute(
                             {
                                 "mode": "chrome",
@@ -3693,7 +3693,7 @@ setInterval(() => {{}}, 1000);
                         )
                     self.assertNotIn("! errors:", up_chunked_ok)
                     # Exceeding MAX_CHUNKED_UPLOAD_BYTES reports clear cap diagnostic
-                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_be_mod, "MAX_CHUNKED_UPLOAD_BYTES", 1500):
+                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_eb_mod, "MAX_CHUNKED_UPLOAD_BYTES", 1500):
                         up_big = self.rt.execute(
                             {
                                 "mode": "chrome",

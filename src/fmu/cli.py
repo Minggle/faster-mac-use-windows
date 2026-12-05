@@ -179,6 +179,10 @@ def execute_via_daemon(
                 "bridgeStatus",
                 "closeAgentTabs",
                 "closeMyTabs",
+                "cleanupTabs",
+                "sweepTabs",
+                "reopenClosedTab",
+                "closedTabs",
                 "agentSessions",
                 "listSites",
             )
@@ -458,6 +462,7 @@ USAGE_TEXT = """Usage:
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
   fmu site ...            Run, list, export, or import headlessified site adapters (list|show|run|export|import|delete|<site> <action>)
+  fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
   fmu headlessify ...     Detect repeated sites, capture/probe headless APIs, heal drift, or scaffold user-approved skills (suggest|watch|probe|analyze|skill|heal)
   fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
   fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
@@ -468,6 +473,9 @@ USAGE_TEXT = """Usage:
   fmu --live-view on|off  Show or permanently hide the floating Live View monitor (saved in ~/.fmu/prefs.json)
   fmu --perf [days]       Summarize recent fmu performance & error logs (~/.fmu/logs)
   fmu --perf --clear      Remove all recorded fmu session/perf logs (~/.fmu/logs/perf-*.jsonl)
+  fmu --cleanup-tabs [--dry-run] [--force]
+                          Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
+  fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
   fmu replay <trace.jsonl> [-o out.html|out.svg]
                           Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay
                           with @uid bounds, +/~/- diff counts, and per-step ms HUD
@@ -498,6 +506,8 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--autofill-plan",
         "site",
         "--site",
+        "opencli",
+        "--opencli",
         "headlessify",
         "--headlessify",
     ):
@@ -934,6 +944,91 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     return 0
 
 
+def _run_opencli_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
+    usage = (
+        "Usage:\n"
+        "  fmu opencli <site> <command> [args...] [--json] [--raw] [--timeout 60] [--keep-tab] [--tab-id <chromeTabId>]\n"
+        "  fmu opencli list\n"
+        "\n"
+        "Runs jackwener/OpenCLI adapters through FMU's existing MV3 Chrome extension via OPENCLI_CDP_ENDPOINT\n"
+        "(0 extra extension, 0 OpenCLI daemon, 0 tabs for public commands, auto-closed background Agent tab for auth).\n"
+    )
+    if not argv or (len(argv) == 1 and argv[0] in ("-h", "--help", "help")):
+        sys.stdout.write(usage)
+        return 0
+
+    pass_args: list[str] = []
+    want_json = False
+    want_raw = False
+    keep_tab = False
+    timeout = 60.0
+    tab_id: int | None = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("--fmu-json", "--json"):
+            want_json = True
+            i += 1
+            continue
+        if tok in ("--fmu-raw", "--raw"):
+            want_raw = True
+            i += 1
+            continue
+        if tok in ("--fmu-keep-tab", "--keep-tab"):
+            keep_tab = True
+            i += 1
+            continue
+        if tok in ("--fmu-timeout", "--timeout") and i + 1 < len(argv):
+            timeout = float(argv[i + 1])
+            i += 2
+            continue
+        if tok in ("--fmu-tab-id", "--tab-id") and i + 1 < len(argv):
+            tab_id = int(argv[i + 1])
+            i += 2
+            continue
+        pass_args.append(tok)
+        i += 1
+
+    if not pass_args:
+        sys.stderr.write(usage)
+        return 2
+
+    entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+    req: dict[str, Any] = {
+        "opencli": {
+            "args": pass_args,
+            "timeout": timeout,
+            "keepTab": keep_tab,
+            "raw": want_raw,
+        }
+    }
+    if tab_id is not None:
+        req["opencli"]["tabId"] = tab_id
+    out_str = execute_via_daemon(req, entry)
+    try:
+        result = json.loads(out_str)
+    except ValueError:
+        sys.stdout.write(out_str + "\n")
+        return 0 if not out_str.startswith("Error:") else 1
+
+    if want_json or not result.get("ok"):
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0 if result.get("ok") else 1
+
+    if "data" in result:
+        sys.stdout.write(
+            f'# fmu-opencli cmd="{" ".join(pass_args)}" '
+            f'tab_used={str(bool(result.get("tab_used"))).lower()} '
+            f'ms={result.get("ms")} tok~{result.get("est_tokens")}\n'
+        )
+        sys.stdout.write(json.dumps(result["data"], ensure_ascii=False, indent=2) + "\n")
+    else:
+        stdout_text = str(result.get("stdout") or "")
+        if stdout_text:
+            sys.stdout.write(stdout_text + "\n")
+    return 0
+
+
 def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     import argparse
 
@@ -1303,6 +1398,8 @@ def _dispatch_cli(bin_path: Path | None = None) -> int:
         return _run_autofill_plan_cli(sys.argv[2:], bin_path=bin_path)
     if len(sys.argv) >= 2 and sys.argv[1] in ("site", "--site"):
         return _run_site_cli(sys.argv[2:], bin_path=bin_path)
+    if len(sys.argv) >= 2 and sys.argv[1] in ("opencli", "--opencli"):
+        return _run_opencli_cli(sys.argv[2:], bin_path=bin_path)
     if len(sys.argv) >= 2 and sys.argv[1] in ("headlessify", "--headlessify"):
         return _run_headlessify_cli(sys.argv[2:], bin_path=bin_path)
     if len(sys.argv) >= 2 and sys.argv[1] in ("mcp", "--mcp"):
@@ -1319,6 +1416,19 @@ def _dispatch_cli(bin_path: Path | None = None) -> int:
 
         clear_user_stop()
         req: dict[str, object] = {"reset": True, "resume": True}
+    elif len(sys.argv) >= 2 and sys.argv[1] in ("--cleanup-tabs", "cleanup-tabs"):
+        flags = set(sys.argv[2:])
+        spec: dict[str, object] = {}
+        if "--dry-run" in flags or "-n" in flags:
+            spec["dryRun"] = True
+        if "--force" in flags or "--safe-reap" in flags:
+            spec["forceSafeReap"] = True
+        if "--json" in flags:
+            spec["format"] = "json"
+        req = {"cleanupTabs": spec or True}
+    elif len(sys.argv) >= 2 and sys.argv[1] in ("--reopen-tab", "reopen-tab"):
+        idx = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0
+        req = {"reopenClosedTab": {"index": idx, "active": True}}
     elif len(sys.argv) >= 2 and sys.argv[1] in ("--shutdown", "shutdown"):
         req = {"shutdown_daemon": True}
     elif len(sys.argv) >= 2:

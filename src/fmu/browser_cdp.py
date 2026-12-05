@@ -349,6 +349,18 @@ _SHORTHAND_STEP_VERBS: tuple[tuple[str, str], ...] = (
 
 def _normalize_waitfor_timeout_fields(step: dict[str, Any]) -> dict[str, Any]:
     sop = str(step.get("op") or step.get("action") or "").lower()
+    if sop in ("waitforeval", "wait_for_eval", "waitforchange", "wait_for_change"):
+        out = dict(step)
+        out["op"] = "waitFor"
+        out.pop("action", None)
+        expr_key = "changeJs" if "change" in sop else "js"
+        if expr_key not in out:
+            for alias in ("code", "js", "expr", "expression", "script", "value"):
+                if out.get(alias) is not None:
+                    out[expr_key] = str(out.pop(alias))
+                    break
+        step = out
+        sop = "waitfor"
     if sop not in ("waitfor", "wait_for", "waituntil"):
         return step
     if "timeoutMs" in step:

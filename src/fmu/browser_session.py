@@ -92,8 +92,15 @@ class BrowserTabSession:
         self.group_name = group_name
         self.group_color = group_color
         self.last_url = last_url
+        self._intended_url = last_url
         self.last_title = last_title
         self.is_extension = is_extension
+        now = time.time()
+        self.created_at: float = now
+        self.last_used_at: float = now
+        self.ephemeral: bool = False
+        self.keep: bool = False
+        self.keep_reason: str = ""
         self._exec_lock = threading.RLock()
         self.documented = False
         self._documented_agents: set[str] = set()
@@ -110,6 +117,7 @@ class BrowserTabSession:
         self.last_vh: int = 800
         self._custom_viewport: bool = False
         self._last_layout_sig: str = ""
+        self._last_eval_outputs: dict[str, str] = {}
         self._diag_lock = threading.Lock()
         self._diagnostics: list[dict[str, Any]] = []
         self._unreported_diags: list[dict[str, Any]] = []
@@ -127,6 +135,9 @@ class BrowserTabSession:
                 page.on("requestfailed", self._on_playwright_requestfailed)
             except _BROWSER_OPS_ERRORS:
                 pass
+
+    def touch(self, now: float | None = None) -> None:
+        self.last_used_at = time.time() if now is None else float(now)
 
     def record_diagnostic(
         self,

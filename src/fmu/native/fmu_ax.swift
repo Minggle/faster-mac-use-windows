@@ -1078,6 +1078,16 @@ func walkAXTree(
     var usedInPass: Set<String> = []
     var didPruneWebArea = false
     let q = query?.lowercased()
+    let hasQueryFilter = (q != nil && !q!.isEmpty)
+    let rootAttrs = readBatchedAttrs(root)
+    let hasRootBounds = rootAttrs.w > 40 && rootAttrs.h > 40
+    let visibleClipRect = CGRect(
+        x: Double(rootAttrs.x) - 40.0,
+        y: Double(rootAttrs.y) - 40.0,
+        width: Double(rootAttrs.w) + 80.0,
+        height: Double(rootAttrs.h) + 80.0
+    )
+    var seenStaticAtPos: Set<String> = []
     let state = EngineState.shared
 
     while !stack.isEmpty && records.count < maxElements && visited < 2800 {
@@ -1114,8 +1124,27 @@ func walkAXTree(
         }
 
         if interactiveRoles.contains(role) && (!label.isEmpty || !val.isEmpty || role == "textfield" || role == "searchfield" || role == "textarea" || role == "sheet" || role == "dialog") {
+            var skipNoise = false
+            if !hasQueryFilter {
+                if attrs.w <= 0 && attrs.h <= 0 && role != "sheet" && role != "dialog" && role != "menuitem" {
+                    skipNoise = true
+                } else if hasRootBounds && (role == "statictext" || role == "row" || role == "cell") && attrs.w > 0 && attrs.h > 0 {
+                    let elRect = CGRect(x: Double(attrs.x), y: Double(attrs.y), width: Double(attrs.w), height: Double(attrs.h))
+                    if !elRect.intersects(visibleClipRect) {
+                        skipNoise = true
+                    }
+                }
+                if !skipNoise && role == "statictext" {
+                    let dedupKey = "\(label)|\(val)|\(attrs.x / 4)|\(attrs.y / 4)"
+                    if !seenStaticAtPos.insert(dedupKey).inserted {
+                        skipNoise = true
+                    }
+                }
+            }
             let matchesQuery: Bool
-            if let q = q, !q.isEmpty {
+            if skipNoise {
+                matchesQuery = false
+            } else if let q = q, !q.isEmpty {
                 matchesQuery = label.lowercased().contains(q) || val.lowercased().contains(q) || role.contains(q)
             } else {
                 matchesQuery = true
@@ -2430,13 +2459,18 @@ func captureAppWindowCGImage(app: TargetApp) -> (CGImage, CGRect)? {
     return nil
 }
 
-func saveAppWindowScreenshot(app: TargetApp, requestedPath: String?) -> (path: String?, w: Int, h: Int, error: String?) {
-    if !CGPreflightScreenCaptureAccess() {
-        return (nil, 0, 0, "Screen Recording permission not granted to host process")
+func saveAppWindowScreenshot(
+    app: TargetApp,
+    requestedPath: String?,
+    preCaptured: (CGImage, CGRect)? = nil
+) -> (path: String?, w: Int, h: Int, error: String?, captured: (CGImage, CGRect)?) {
+    if preCaptured == nil && !CGPreflightScreenCaptureAccess() {
+        return (nil, 0, 0, "Screen Recording permission not granted to host process", nil)
     }
-    guard let (img, _) = captureAppWindowCGImage(app: app) else {
-        return (nil, 0, 0, "could not capture window image for app \"\(app.name)\" (pid=\(app.pid))")
+    guard let cap = preCaptured ?? captureAppWindowCGImage(app: app) else {
+        return (nil, 0, 0, "could not capture window image for app \"\(app.name)\" (pid=\(app.pid))", nil)
     }
+    let img = cap.0
     let rawPath = (requestedPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let destPath: String
     if !rawPath.isEmpty {
@@ -2450,13 +2484,13 @@ func saveAppWindowScreenshot(app: TargetApp, requestedPath: String?) -> (path: S
     try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
     let rep = NSBitmapImageRep(cgImage: img)
     guard let pngData = rep.representation(using: .png, properties: [:]) else {
-        return (nil, 0, 0, "failed to encode PNG for app \"\(app.name)\"")
+        return (nil, 0, 0, "failed to encode PNG for app \"\(app.name)\"", cap)
     }
     do {
         try pngData.write(to: destUrl, options: .atomic)
-        return (destUrl.path, img.width, img.height, nil)
+        return (destUrl.path, img.width, img.height, nil, cap)
     } catch {
-        return (nil, 0, 0, "failed to write screenshot to \(destUrl.path): \(error.localizedDescription)")
+        return (nil, 0, 0, "failed to write screenshot to \(destUrl.path): \(error.localizedDescription)", cap)
     }
 }
 
@@ -2465,11 +2499,13 @@ func performWindowOCRDetailed(
     winKey: String? = nil,
     fallbackNodes: [NodeRecord] = [],
     baselineKey: String? = nil,
-    emitDiffSummary: Bool = false
-) -> (lines: [String], liveTexts: [String], winFrame: CGRect, disconnectReason: String?) {
+    emitDiffSummary: Bool = false,
+    preCaptured: (CGImage, CGRect)? = nil
+) -> (lines: [String], liveTexts: [String], winFrame: CGRect, disconnectReason: String?, captured: (CGImage, CGRect)?) {
     var cgImage: CGImage?
     var winFrame = CGRect.zero
-    if let captured = captureAppWindowCGImage(app: app) {
+    let capturedPair = preCaptured ?? captureAppWindowCGImage(app: app)
+    if let captured = capturedPair {
         cgImage = captured.0
         winFrame = captured.1
     }
@@ -2562,7 +2598,7 @@ func performWindowOCRDetailed(
         }
         bodyLines = ["[ocr: \(ocrLines.count) text blocks\(winTag)]"] + ocrLines
     }
-    return (prefixLines + bodyLines, liveTexts, winFrame, disconnectReason)
+    return (prefixLines + bodyLines, liveTexts, winFrame, disconnectReason, capturedPair)
 }
 
 func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [NodeRecord] = []) -> [String] {
@@ -4884,6 +4920,8 @@ final class MenuBarController: NSObject {
                 menu.addItem(item)
             }
         }
+        addAction("Sweep Safe Stale Agent Tabs", .closeTabs, #selector(menuSweepSafeTabsClicked))
+        addAction("Reopen Last Closed Agent Tab", .reset, #selector(menuReopenClosedTabClicked))
         addAction("Close All Agent-Opened Chrome Tabs", .closeTabs, #selector(menuCloseAgentTabsClicked))
 
         menu.addItem(NSMenuItem.separator())
@@ -4976,6 +5014,20 @@ final class MenuBarController: NSObject {
         let payload = String(data: try! JSONSerialization.data(withJSONObject: ["closeAgentTabs": true, "owner": owner]), encoding: .utf8)!
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: payload)
+        }
+    }
+
+    @objc private func menuSweepSafeTabsClicked() {
+        let rtSock = self.runtimeSocketPath
+        DispatchQueue.global(qos: .userInteractive).async {
+            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"cleanupTabs\":{\"forceSafeReap\":true}}")
+        }
+    }
+
+    @objc private func menuReopenClosedTabClicked() {
+        let rtSock = self.runtimeSocketPath
+        DispatchQueue.global(qos: .userInteractive).async {
+            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"reopenClosedTab\":true}")
         }
     }
 
@@ -5313,8 +5365,15 @@ func executeRequest(_ req: BatchRequest) -> String {
     }
     state.appPidByKey[winKey] = app.pid
     let hadBaseline = state.windowBaselines[baselineKey] != nil
-    let hasSteps = !(req.steps?.isEmpty ?? true)
-    if hasSteps {
+    let stepsList = req.steps ?? []
+    let hasSteps = !stepsList.isEmpty
+    let isPureScreenshotOnly = hasSteps
+        && !hasQuery
+        && req.ocr != true
+        && req.diff != false
+        && stepsList.contains(where: { $0.effectiveOp == "screenshot" })
+        && stepsList.allSatisfy({ let op = $0.effectiveOp; return op == "screenshot" || op == "wait" || op == "sleep" || op == "settle" })
+    if hasSteps && !isPureScreenshotOnly {
         let initAttrs = readBatchedAttrs(root)
         let initBounds = CGRect(
             x: initAttrs.x,
@@ -5336,7 +5395,10 @@ func executeRequest(_ req: BatchRequest) -> String {
 
     var currentNodes: [NodeRecord]
     var currentElements: [AXUIElement]
-    if !pidChanged && !hasQuery && (hasSteps || req.diff != false),
+    if isPureScreenshotOnly {
+        currentNodes = []
+        currentElements = []
+    } else if !pidChanged && !hasQuery && (hasSteps || req.diff != false),
        let cachedNodes = state.latestWindowNodes[winKey] ?? state.windowBaselines[baselineKey],
        !cachedNodes.isEmpty {
         let cachedEls = state.latestWindowElements[winKey] ?? cachedNodes.compactMap { state.uidToElement[$0.uid] }
@@ -5396,6 +5458,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     var stepErrors: [String] = []
     var ocrOutput: [String] = []
     var latestLiveOCRTexts: [String] = []
+    var cachedCapture: (CGImage, CGRect)? = nil
     var didMutate = false
     let continuityMode = isContinuityStreamApp(app)
     var continuityDisconnectedReason: String? = nil
@@ -5459,24 +5522,22 @@ func executeRequest(_ req: BatchRequest) -> String {
             }
         }
     }
-    let initRootAttrs = readBatchedAttrs(root)
-    let liveQBounds = quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds
-    let repOrig: (x: Int, y: Int)
-    if let cached = state.lastReportedWinOrigin[winKey] {
-        repOrig = cached
-    } else if let lb = liveQBounds, lb.width > 40 {
-        repOrig = (x: Int(lb.origin.x), y: Int(lb.origin.y))
-    } else {
-        repOrig = (x: initRootAttrs.x, y: initRootAttrs.y)
-    }
-    let hidSession = ContinuityHIDSession(app: app, rootWin: root, reportedOrigin: repOrig)
-    defer {
-        hidSession.restore()
-    }
-
     if let reason = continuityDisconnectedReason {
         stepErrors.append("Continuity disconnected: \"\(reason)\" — lock the iPhone to reconnect")
     } else if let steps = req.steps, !steps.isEmpty {
+        let initRootAttrs = readBatchedAttrs(root)
+        let repOrig: (x: Int, y: Int)
+        if let cached = state.lastReportedWinOrigin[winKey] {
+            repOrig = cached
+        } else if continuityMode, let lb = quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds, lb.width > 40 {
+            repOrig = (x: Int(lb.origin.x), y: Int(lb.origin.y))
+        } else {
+            repOrig = (x: initRootAttrs.x, y: initRootAttrs.y)
+        }
+        let hidSession = ContinuityHIDSession(app: app, rootWin: root, reportedOrigin: repOrig)
+        defer {
+            hidSession.restore()
+        }
         for (i, step) in steps.enumerated() {
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
@@ -5499,6 +5560,7 @@ func executeRequest(_ req: BatchRequest) -> String {
             }
             if op != "move" && op != "ocr" && op != "screenshot" && op != "snapshot" && op != "diff" {
                 didMutate = true
+                cachedCapture = nil
             }
             switch op {
             case "snapshot", "diff":
@@ -5512,7 +5574,16 @@ func executeRequest(_ req: BatchRequest) -> String {
                     return userStoppedErrorMessage
                 }
             case "ocr":
-                let ocrStepRes = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
+                let ocrStepRes = performWindowOCRDetailed(
+                    app: app,
+                    winKey: winKey,
+                    fallbackNodes: currentNodes,
+                    baselineKey: baselineKey,
+                    preCaptured: cachedCapture
+                )
+                if let cap = ocrStepRes.captured {
+                    cachedCapture = cap
+                }
                 ocrOutput.append(contentsOf: ocrStepRes.lines)
                 latestLiveOCRTexts = ocrStepRes.liveTexts
                 if let reason = ocrStepRes.disconnectReason {
@@ -5586,11 +5657,14 @@ func executeRequest(_ req: BatchRequest) -> String {
                     }
                 }
             case "screenshot":
-                if didMutate {
+                if didMutate && cachedCapture == nil {
                     _ = interruptibleSleep(ms: 25)
                 }
                 let rawShotPath = step.value ?? step.target ?? step.files?.first
-                let shotRes = saveAppWindowScreenshot(app: app, requestedPath: rawShotPath)
+                let shotRes = saveAppWindowScreenshot(app: app, requestedPath: rawShotPath, preCaptured: cachedCapture)
+                if let cap = shotRes.captured {
+                    cachedCapture = cap
+                }
                 if let savedPath = shotRes.path {
                     ocrOutput.append("# screenshot path=\"\(savedPath)\" size=\(shotRes.w)x\(shotRes.h)")
                 } else if let errMsg = shotRes.error, !(step.optional ?? false) {
@@ -6161,7 +6235,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         newCrc = crc32(currentNodes.map { $0.compactLine }.joined(separator: "\n"))
     }
 
-    if req.ocr == true || ((currentNodes.isEmpty || continuityMode) && ocrOutput.isEmpty && !hasQuery) {
+    if req.ocr == true || (!isPureScreenshotOnly && (currentNodes.isEmpty || continuityMode) && ocrOutput.isEmpty && !hasQuery) {
         if didMutate && continuityMode {
             _ = interruptibleSleep(ms: 220)
         }
@@ -6170,7 +6244,8 @@ func executeRequest(_ req: BatchRequest) -> String {
             winKey: winKey,
             fallbackNodes: currentNodes,
             baselineKey: baselineKey,
-            emitDiffSummary: (req.ocr != true && useDiff)
+            emitDiffSummary: (req.ocr != true && useDiff),
+            preCaptured: cachedCapture
         )
         ocrOutput.append(contentsOf: ocrRes.lines)
         if !ocrRes.liveTexts.isEmpty {
@@ -6205,7 +6280,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         }
     }
 
-    if shouldUpdateWindowBaseline(
+    if !isPureScreenshotOnly && shouldUpdateWindowBaseline(
         hasQuery: hasQuery,
         currentNodesEmpty: currentNodes.isEmpty,
         continuityMode: continuityMode,
@@ -6271,7 +6346,9 @@ func executeRequest(_ req: BatchRequest) -> String {
     }
 
     var nodeLines: [String] = []
-    if useDiff && !prevNodes.isEmpty {
+    if isPureScreenshotOnly {
+        nodeLines = []
+    } else if useDiff && !prevNodes.isEmpty {
         if prevCrc == newCrc {
             nodeLines.append("= unchanged (crc=\(newCrc))")
         } else {

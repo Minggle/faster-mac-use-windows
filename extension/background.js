@@ -16,8 +16,10 @@ const initializedRuntimeTabs = new Map();
 const STRICT_CSP_HOSTS_KEY = "fmuStrictCspHosts";
 const strictCspHosts = new Set();
 let strictCspHostsLoaded = null;
+const attachingDebuggers = new Map();
 const pendingNetRequests = new Map();
 const capturingNetworkTabs = new Map();
+const cdpEventTabs = new Set();
 const capturePendingRequests = new Map();
 const recentJsonHintUrls = new Map();
 const CAPTURE_STATIC_EXT_RE = /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|svg|ico|bmp|avif|woff2?|ttf|eot|otf|mp4|webm|m4s|m3u8|mp3|ogg|wav|pdf|zip|wasm)(?:[?#]|$)/i;
@@ -59,6 +61,28 @@ const AGENT_TAB_CLAIMS_KEY = "fmuAgentTabClaims";
 const AGENT_GROUP_TITLE_RE = /^(?:(?:🤖\s*)?Agent(?:$|\s)|(?:Devin|Codex|Claude|Antigravity|Gemini|Cursor|DeepSeek|OpenCode|Goose|Amp)(?:$|\s+\d+$| · ))/;
 const agentTabClaims = new Map();
 let agentTabClaimsLoaded = null;
+const fmuGroupingUntil = new Map();
+const inFlightRpcCounts = new Map();
+const lastClaimTouchSavedAt = new Map();
+const CLAIM_TOUCH_SAVE_INTERVAL_MS = 30000;
+const DEFAULT_CLEANUP_POLICY = {
+  mode: "safe-reap",
+  blankIdleSec: 180,
+  parkIdleSec: 1200,
+  reapIdleSec: 3600,
+  handoffCollapseIdleSec: 1800,
+  maxIdleAgentTabs: 12
+};
+let lastCleanupPolicy = { ...DEFAULT_CLEANUP_POLICY };
+let lastOwnerActivityMs = new Map();
+let lastAutoSweepAt = 0;
+let activeSweepPromise = null;
+const swStartedAt = Date.now();
+const BLANK_OR_ERROR_URL_RE = /^(?:$|about:blank|chrome:\/\/newtab\/?|chrome-error:\/\/|edge:\/\/newtab\/?)/i;
+const PROTECTED_AUTH_URL_RE = /(?:^https?:\/\/(?:passwords\.google\.com|accounts\.google\.com|id\.[^/]+|identity\.[^/]+|auth\.[^/]+|login\.[^/]+|signin\.[^/]+|sso\.[^/]+)\/|(?:\/|[?&#])(?:log[-_]?in|sign[-_]?in|oauth2?|authorize|sso|2fa|mfa|otp|challenge|captcha|verify|password|reset[-_]?password|forgot[-_]?password|change[-_]?password|checkout|pay(?:ment|wall)?|billing|cart|register|enroll|newlogin)(?:[/?#=&_-]|$))/i;
+const PROTECTED_AUTH_TITLE_RE = /(?:\b(?:log\s*in|sign\s*in|two[- ]factor|2fa|verification\s+code|reset\s+password|forgot(?:\s+your)?\s+password|change\s+password|password\s+manager|checkout|payment|captcha|verify\s+you\s+are\s+human|security\s+check)\b|登录|登入|安全验证|找回密码|重置密码|修改密码|结算|支付)/i;
+const PROTECTED_WORK_HOST_RE = /(?:^|\.)(?:colab\.research\.google\.com|vscode\.dev|github\.dev|codespaces\.new|figma\.com|docs\.google\.com|sheets\.google\.com|slides\.google\.com|notion\.so|overleaf\.com|replit\.com|codesandbox\.io|stackblitz\.com)$/i;
+const PROTECTED_WORK_PATH_RE = /(?:\/notebooks\/|\/lab\/tree\/|^\/code\/)/i;
 
 const AGENT_DOWNLOAD_HOLD_MS = 12000;
 const AGENT_DOWNLOAD_POST_COMPLETE_MS = 1500;
@@ -267,6 +291,10 @@ function clearDownloadUiRestoreTimer() {
   }
 }
 
+function isAgentDownloadWindowActive() {
+  return inFlightAgentDownloadActions > 0 || activeAgentDownloadIds.size > 0 || Date.now() < downloadUiHoldUntil;
+}
+
 function restoreDownloadUiIfIdle() {
   clearDownloadUiRestoreTimer();
   if (inFlightAgentDownloadActions > 0 || activeAgentDownloadIds.size > 0) return;
@@ -276,6 +304,7 @@ function restoreDownloadUiIfIdle() {
     return;
   }
   setDownloadUiEnabled(true);
+  void disableAllFetchInterception();
 }
 
 function scheduleDownloadUiRestore(minDelayMs = 0) {
@@ -284,6 +313,7 @@ function scheduleDownloadUiRestore(minDelayMs = 0) {
   const delay = Math.max(0, minDelayMs, downloadUiHoldUntil - Date.now());
   if (delay === 0) {
     setDownloadUiEnabled(true);
+    void disableAllFetchInterception();
   } else {
     downloadUiRestoreTimer = setTimeout(() => restoreDownloadUiIfIdle(), delay);
   }
@@ -296,6 +326,9 @@ function beginAgentDownloadAction(tabId, rawUrl = "") {
   inFlightAgentDownloadActions += 1;
   clearDownloadUiRestoreTimer();
   setDownloadUiEnabled(false);
+  if (tabId !== undefined && tabId !== null && attachedDebuggers.has(tabId)) {
+    void enableFetchDownloadInterception(tabId);
+  }
 }
 
 function endAgentDownloadAction(holdMs = AGENT_DOWNLOAD_HOLD_MS) {
@@ -1071,13 +1104,65 @@ function persistentStorage() {
   return (chrome.storage && (chrome.storage.local || chrome.storage.session)) || null;
 }
 
+function pushBridgeEvent(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !payload) return;
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function markFmuGroupingTabs(tabIds, holdMs = 500) {
+  const until = Date.now() + holdMs;
+  for (const tid of Array.isArray(tabIds) ? tabIds : [tabIds]) {
+    if (tid !== undefined && tid !== null) {
+      fmuGroupingUntil.set(Number(tid), until);
+    }
+  }
+}
+
+function isFmuGroupingTab(tabId) {
+  const until = fmuGroupingUntil.get(Number(tabId)) || 0;
+  if (until > Date.now()) return true;
+  if (until > 0) fmuGroupingUntil.delete(Number(tabId));
+  return false;
+}
+
+function isTabInFlight(tabId) {
+  const n = Number(tabId);
+  return (
+    (inFlightRpcCounts.get(n) || 0) > 0
+    || n === activeScreencastTabId
+    || capturingNetworkTabs.has(n)
+    || cdpEventTabs.has(n)
+    || navigatingTabIds.has(n)
+    || closingTabIds.has(n)
+  );
+}
+
+function normalizeClaimRecord(raw, now = Date.now()) {
+  const base = raw && typeof raw === "object" ? raw : {};
+  return {
+    owner: String(base.owner || ""),
+    opened: Boolean(base.opened),
+    agent: String(base.agent || ""),
+    createdAt: Number(base.createdAt) > 0 ? Number(base.createdAt) : now,
+    lastUsedAt: Number(base.lastUsedAt) > 0 ? Number(base.lastUsedAt) : (Number(base.createdAt) > 0 ? Number(base.createdAt) : now),
+    userTouched: Boolean(base.userTouched),
+    keep: Boolean(base.keep),
+    keepReason: String(base.keepReason || ""),
+    ephemeral: Boolean(base.ephemeral),
+    parkedAt: Number(base.parkedAt) > 0 ? Number(base.parkedAt) : 0
+  };
+}
+
 function loadAgentTabClaims() {
   if (!agentTabClaimsLoaded) {
     const store = claimStorage();
     agentTabClaimsLoaded = store
       ? store.get(AGENT_TAB_CLAIMS_KEY).then(saved => {
+          const now = Date.now();
           for (const [tabId, claim] of Object.entries((saved && saved[AGENT_TAB_CLAIMS_KEY]) || {})) {
-            agentTabClaims.set(Number(tabId), claim);
+            agentTabClaims.set(Number(tabId), normalizeClaimRecord(claim, now));
           }
         })
       : Promise.resolve();
@@ -1101,23 +1186,52 @@ async function isAgentGroupId(groupId) {
   }
 }
 
-async function claimTab(tabId, owner, opened, agent = "") {
+async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   await loadAgentTabClaims();
+  const now = Date.now();
   const prev = agentTabClaims.get(tabId);
+  const m = meta && typeof meta === "object" ? meta : {};
+  const nextKeep = m.keep !== undefined ? Boolean(m.keep) : Boolean(prev && prev.keep);
+  const nextKeepReason = m.keepReason !== undefined
+    ? String(m.keepReason || "")
+    : (nextKeep ? String((prev && prev.keepReason) || "") : "");
+  const nextEphemeral = m.ephemeral !== undefined ? Boolean(m.ephemeral) : Boolean(prev && prev.ephemeral);
   agentTabClaims.set(tabId, {
     owner: owner || (prev ? prev.owner : ""),
     opened: Boolean(opened || (prev && prev.opened)),
-    agent: agent || (prev && prev.agent) || ""
+    agent: agent || (prev && prev.agent) || "",
+    createdAt: (prev && Number(prev.createdAt) > 0) ? Number(prev.createdAt) : now,
+    lastUsedAt: now,
+    userTouched: m.userTouched !== undefined ? Boolean(m.userTouched) : Boolean(prev && prev.userTouched),
+    keep: nextKeep,
+    keepReason: nextKeepReason,
+    ephemeral: nextEphemeral,
+    parkedAt: 0
   });
+  lastClaimTouchSavedAt.set(Number(tabId), now);
   await saveAgentTabClaims();
 }
 
-async function bindSessionTab(sessionId, tabId, owner, prevGroupId = undefined, agent = "") {
+function touchAgentTab(tabId, now = Date.now()) {
+  if (tabId === undefined || tabId === null) return;
+  const tid = Number(tabId);
+  const claim = agentTabClaims.get(tid);
+  if (!claim) return;
+  claim.lastUsedAt = now;
+  claim.parkedAt = 0;
+  const lastSaved = lastClaimTouchSavedAt.get(tid) || 0;
+  if (now - lastSaved >= CLAIM_TOUCH_SAVE_INTERVAL_MS) {
+    lastClaimTouchSavedAt.set(tid, now);
+    void saveAgentTabClaims();
+  }
+}
+
+async function bindSessionTab(sessionId, tabId, owner, prevGroupId = undefined, agent = "", meta = null) {
   sessionTabs.set(sessionId, tabId);
   await loadAgentTabClaims();
   const prev = agentTabClaims.get(tabId);
   const inheritedOpened = !prev && (await isAgentGroupId(prevGroupId));
-  await claimTab(tabId, owner, inheritedOpened, agent);
+  await claimTab(tabId, owner, inheritedOpened, agent, meta);
 }
 
 async function foreignTabIds(owner) {
@@ -1131,9 +1245,516 @@ async function releaseTabClaims(tabIds) {
   let changed = false;
   for (const tabId of tabIds) {
     agentTabUrls.delete(Number(tabId));
+    lastClaimTouchSavedAt.delete(Number(tabId));
     changed = agentTabClaims.delete(tabId) || changed;
   }
   if (changed) await saveAgentTabClaims();
+}
+
+function mergeCleanupPolicy(override = null) {
+  const src = override && typeof override === "object" ? override : {};
+  const modeRaw = String(src.mode || lastCleanupPolicy.mode || DEFAULT_CLEANUP_POLICY.mode).toLowerCase();
+  const mode = (modeRaw === "off" || modeRaw === "park" || modeRaw === "safe-reap") ? modeRaw : DEFAULT_CLEANUP_POLICY.mode;
+  const num = (key) => {
+    const v = src[key] !== undefined ? Number(src[key]) : Number(lastCleanupPolicy[key]);
+    return Number.isFinite(v) && v >= 0 ? v : DEFAULT_CLEANUP_POLICY[key];
+  };
+  return {
+    mode,
+    blankIdleSec: num("blankIdleSec"),
+    parkIdleSec: num("parkIdleSec"),
+    reapIdleSec: num("reapIdleSec"),
+    handoffCollapseIdleSec: num("handoffCollapseIdleSec"),
+    maxIdleAgentTabs: Math.floor(num("maxIdleAgentTabs"))
+  };
+}
+
+function hasActiveDownloadForTab(tabId) {
+  if (activeAgentDownloadIds.size === 0) return false;
+  const n = Number(tabId);
+  const tabInfo = agentTabUrls.get(n);
+  return Boolean(tabInfo && inFlightAgentDownloadActions > 0);
+}
+
+function isProtectedPageUrlOrTitle(rawUrl, rawTitle) {
+  const url = String(rawUrl || "").trim();
+  const title = String(rawTitle || "").trim();
+  if (PROTECTED_AUTH_URL_RE.test(url)) return "auth-or-payment-url";
+  if (PROTECTED_AUTH_TITLE_RE.test(title)) return "auth-or-payment-title";
+  try {
+    const parsed = new URL(url);
+    const host = (parsed.hostname || "").toLowerCase();
+    const path = String(parsed.pathname || "").toLowerCase();
+    if (PROTECTED_WORK_HOST_RE.test(host)) return "stateful-workspace";
+    if (host.endsWith("kaggle.com") && PROTECTED_WORK_PATH_RE.test(path)) return "stateful-workspace";
+    if (PROTECTED_WORK_PATH_RE.test(path)) return "stateful-workspace";
+  } catch (_) {}
+  return "";
+}
+
+function classifyAgentTab(tab, claim, groupTitle, now, ownerActivityMap = lastOwnerActivityMs) {
+  const url = String((tab && (tab.url || tab.pendingUrl)) || "");
+  const title = String((tab && tab.title) || "");
+  if (!claim || !claim.opened) {
+    return { bucket: "user", reason: "user-opened", idleSec: 0, ownerIdleSec: null };
+  }
+  const lastUsedAt = Number(claim.lastUsedAt || claim.createdAt || now);
+  const idleSec = Math.max(0, Math.floor((now - lastUsedAt) / 1000));
+  let ownerIdleSec = null;
+  if (claim.owner && ownerActivityMap && ownerActivityMap.has(claim.owner)) {
+    ownerIdleSec = Math.max(0, Math.floor((now - Number(ownerActivityMap.get(claim.owner) || now)) / 1000));
+  }
+  if (tab.active) return { bucket: "C", reason: "active-tab", idleSec, ownerIdleSec };
+  if (tab.pinned) return { bucket: "C", reason: "pinned", idleSec, ownerIdleSec };
+  if (tab.audible) return { bucket: "C", reason: "audible", idleSec, ownerIdleSec };
+  if (claim.userTouched) return { bucket: "C", reason: "user-touched", idleSec, ownerIdleSec };
+  if (claim.keep) {
+    return {
+      bucket: "C",
+      reason: claim.keepReason ? `keep:${claim.keepReason}` : "keep",
+      idleSec,
+      ownerIdleSec
+    };
+  }
+  if (isTabInFlight(tab.id)) return { bucket: "C", reason: "in-flight", idleSec, ownerIdleSec };
+  if (hasActiveDownloadForTab(tab.id)) return { bucket: "C", reason: "active-download", idleSec, ownerIdleSec };
+  if (BLANK_OR_ERROR_URL_RE.test(url)) return { bucket: "A", reason: "blank-or-error", idleSec, ownerIdleSec };
+  const protectedReason = isProtectedPageUrlOrTitle(url, title);
+  if (protectedReason) return { bucket: "C", reason: protectedReason, idleSec, ownerIdleSec };
+  if (claim.ephemeral) return { bucket: "A", reason: "ephemeral", idleSec, ownerIdleSec };
+  return { bucket: "B", reason: "idle-agent-tab", idleSec, ownerIdleSec };
+}
+
+async function checkTabDomSafeToClose(tabId, tabObj) {
+  if (!tabObj) return { safe: false, reason: "missing-tab" };
+  if (isDiscardedTab(tabObj)) return { safe: true, reason: "discarded" };
+  const url = String(tabObj.url || tabObj.pendingUrl || "");
+  if (BLANK_OR_ERROR_URL_RE.test(url)) return { safe: true, reason: "blank-or-error" };
+  if (!isDebuggableTabUrl(url)) return { safe: false, reason: "non-web-url" };
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+    return { safe: true, reason: "no-scripting-api" };
+  }
+  try {
+    const results = await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: () => {
+          try {
+            if (typeof window.onbeforeunload === "function") {
+              return { safe: false, reason: "beforeunload" };
+            }
+            const media = document.querySelectorAll("video, audio");
+            for (const m of media) {
+              if (!m.paused && !m.ended && m.readyState >= 2) {
+                return { safe: false, reason: "playing-media" };
+              }
+            }
+            const isSearchLike = (el) => {
+              const type = String(el.type || "").toLowerCase();
+              const role = String(el.getAttribute("role") || "").toLowerCase();
+              const name = String(el.name || el.id || el.getAttribute("aria-label") || el.placeholder || "").toLowerCase();
+              return type === "search" || role === "searchbox" || /^(?:q|query|search|s|keyword|filter)$/.test(name) || name.includes("search");
+            };
+            const isVisible = (el) => {
+              const r = el.getBoundingClientRect();
+              return Boolean(r && r.width > 0 && r.height > 0);
+            };
+            for (const ta of document.querySelectorAll("textarea")) {
+              if (!isVisible(ta) || ta.readOnly || ta.disabled) continue;
+              const val = String(ta.value || "").trim();
+              const def = String(ta.defaultValue || "").trim();
+              if (val && val !== def && !isSearchLike(ta)) {
+                return { safe: false, reason: "dirty-textarea" };
+              }
+            }
+            for (const inp of document.querySelectorAll("input")) {
+              if (!isVisible(inp) || inp.readOnly || inp.disabled) continue;
+              const type = String(inp.type || "text").toLowerCase();
+              if (!["text", "email", "tel", "password", "url", "number", "date"].includes(type)) continue;
+              if (isSearchLike(inp)) continue;
+              const val = String(inp.value || "").trim();
+              const def = String(inp.defaultValue || "").trim();
+              if (val && val !== def) {
+                return { safe: false, reason: "dirty-input" };
+              }
+            }
+            for (const ce of document.querySelectorAll('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]')) {
+              if (!isVisible(ce)) continue;
+              const txt = String(ce.innerText || ce.textContent || "").trim();
+              if (txt.length >= 2 && !isSearchLike(ce)) {
+                return { safe: false, reason: "dirty-contenteditable" };
+              }
+            }
+            return { safe: true, reason: "clean" };
+          } catch (_) {
+            return { safe: false, reason: "probe-error" };
+          }
+        }
+      }),
+      800,
+      "dom safety check timed out"
+    );
+    const first = Array.isArray(results) && results[0] ? results[0].result : null;
+    if (first && typeof first === "object" && typeof first.safe === "boolean") {
+      return first;
+    }
+    return { safe: false, reason: "probe-empty" };
+  } catch (_) {
+    return { safe: false, reason: "probe-failed" };
+  }
+}
+
+async function sweepAgentTabsImpl(opts = {}) {
+  await loadAgentTabClaims();
+  if (opts.policy && typeof opts.policy === "object") {
+    lastCleanupPolicy = mergeCleanupPolicy(opts.policy);
+  }
+  if (opts.ownerActivity && typeof opts.ownerActivity === "object") {
+    lastOwnerActivityMs = new Map(
+      Object.entries(opts.ownerActivity).map(([k, v]) => [String(k), Number(v) || 0])
+    );
+  }
+  const policy = mergeCleanupPolicy(opts.mode ? { ...opts.policy, mode: opts.mode } : opts.policy);
+  const dryRun = Boolean(opts.dryRun);
+  const forceSafeReap = Boolean(opts.forceSafeReap);
+  const now = Number(opts.nowMs) > 0 ? Number(opts.nowMs) : Date.now();
+  const allTabs = (chrome.tabs && typeof chrome.tabs.query === "function")
+    ? (await chrome.tabs.query({})) || []
+    : [];
+  const liveIds = new Set(allTabs.filter(t => t && t.id !== undefined).map(t => t.id));
+  const groupById = new Map();
+  if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+    try {
+      const groups = (await chrome.tabGroups.query({})) || [];
+      for (const g of groups) {
+        if (g && g.id !== undefined) groupById.set(g.id, g);
+      }
+    } catch (_) {}
+  }
+
+  let claimsDirty = false;
+  for (const tid of Array.from(agentTabClaims.keys())) {
+    if (!liveIds.has(tid)) {
+      agentTabClaims.delete(tid);
+      lastClaimTouchSavedAt.delete(tid);
+      claimsDirty = true;
+    }
+  }
+  // Adopt unclaimed tabs sitting inside Agent tab groups with a full grace period (lastUsedAt = now)
+  for (const t of allTabs) {
+    if (!t || t.id === undefined || agentTabClaims.has(t.id)) continue;
+    const g = (t.groupId !== undefined && t.groupId >= 0) ? groupById.get(t.groupId) : null;
+    if (g && AGENT_GROUP_TITLE_RE.test(String(g.title || "").trim())) {
+      agentTabClaims.set(t.id, normalizeClaimRecord({ owner: "", opened: true, createdAt: now, lastUsedAt: now }, now));
+      claimsDirty = true;
+    }
+  }
+  if (claimsDirty && !dryRun) {
+    await saveAgentTabClaims();
+  }
+
+  const entries = [];
+  const counts = { total: allTabs.length, user: 0, active: 0, bucketA: 0, bucketB: 0, bucketC: 0, parked: 0, reaped: 0, collapsed: 0 };
+  const ownerGuardSec = Math.min(policy.reapIdleSec, 900);
+
+  for (const t of allTabs) {
+    if (!t || t.id === undefined) continue;
+    const g = (t.groupId !== undefined && t.groupId >= 0) ? groupById.get(t.groupId) : null;
+    const gTitle = g ? String(g.title || "") : "";
+    const claim = agentTabClaims.get(t.id) || null;
+    const cls = classifyAgentTab(t, claim, gTitle, now, lastOwnerActivityMs);
+    if (cls.bucket === "user") counts.user += 1;
+    else if (cls.bucket === "A") counts.bucketA += 1;
+    else if (cls.bucket === "B") counts.bucketB += 1;
+    else if (cls.bucket === "C") counts.bucketC += 1;
+    if (cls.bucket !== "user" && cls.idleSec < policy.parkIdleSec) counts.active += 1;
+    entries.push({
+      tab: t,
+      claim,
+      group: g,
+      groupTitle: gTitle,
+      bucket: cls.bucket,
+      reason: cls.reason,
+      idleSec: cls.idleSec,
+      ownerIdleSec: cls.ownerIdleSec,
+      discarded: isDiscardedTab(t),
+      action: "keep"
+    });
+  }
+
+  const effectiveMode = forceSafeReap ? "safe-reap" : policy.mode;
+  const reapedTabs = [];
+  const parkedTabIds = [];
+  const collapsedGroupIds = [];
+  const reapedIdSet = new Set();
+
+  if (effectiveMode !== "off") {
+    const canReap = effectiveMode === "safe-reap";
+    const reapCandidates = [];
+    const idleBucketB = [];
+
+    for (const item of entries) {
+      if (item.bucket === "A") {
+        const due = forceSafeReap || item.idleSec >= policy.blankIdleSec;
+        if (canReap && due) {
+          reapCandidates.push({ item, reapReason: item.reason });
+        }
+      } else if (item.bucket === "B") {
+        const ownerIdleOk = !item.claim.owner || item.ownerIdleSec === null || item.ownerIdleSec >= ownerGuardSec;
+        const ttlDue = item.idleSec >= policy.reapIdleSec && ownerIdleOk;
+        const manualDue = forceSafeReap && item.idleSec >= Math.min(60, policy.parkIdleSec);
+        if (canReap && (ttlDue || manualDue)) {
+          reapCandidates.push({ item, reapReason: manualDue && !ttlDue ? "manual-safe-sweep" : "idle-ttl" });
+        } else if (item.idleSec >= policy.parkIdleSec) {
+          idleBucketB.push(item);
+        }
+      }
+    }
+
+    // Soft-cap LRU overflow eviction for idle Bucket B tabs (oldest first)
+    if (canReap && policy.maxIdleAgentTabs > 0 && idleBucketB.length > policy.maxIdleAgentTabs) {
+      const sortedIdleB = idleBucketB.slice().sort((a, b) => b.idleSec - a.idleSec);
+      const excess = sortedIdleB.length - policy.maxIdleAgentTabs;
+      for (let i = 0; i < excess; i++) {
+        reapCandidates.push({ item: sortedIdleB[i], reapReason: "idle-cap-lru" });
+      }
+    }
+
+    const plannedReapIds = new Set(reapCandidates.map(c => c.item.tab.id));
+
+    // Reap stage (Bucket A + eligible Bucket B after final live & DOM safety verification)
+    for (const cand of reapCandidates) {
+      const { item, reapReason } = cand;
+      const tid = item.tab.id;
+      let liveTab = item.tab;
+      if (chrome.tabs && typeof chrome.tabs.get === "function") {
+        try {
+          liveTab = await chrome.tabs.get(tid);
+        } catch (_) {
+          continue;
+        }
+      }
+      const freshClaim = agentTabClaims.get(tid);
+      if (!freshClaim || !freshClaim.opened || freshClaim.userTouched || freshClaim.keep || isTabInFlight(tid)) {
+        item.bucket = "C";
+        item.reason = "recheck-protected";
+        plannedReapIds.delete(tid);
+        continue;
+      }
+      if (liveTab.active || liveTab.pinned || liveTab.audible) {
+        item.bucket = "C";
+        item.reason = liveTab.active ? "active-tab" : (liveTab.pinned ? "pinned" : "audible");
+        plannedReapIds.delete(tid);
+        continue;
+      }
+      if (item.bucket === "B") {
+        const domCheck = await checkTabDomSafeToClose(tid, liveTab);
+        if (!domCheck.safe) {
+          item.bucket = "C";
+          item.reason = domCheck.reason;
+          counts.bucketB = Math.max(0, counts.bucketB - 1);
+          counts.bucketC += 1;
+          plannedReapIds.delete(tid);
+          continue;
+        }
+      }
+      item.action = dryRun ? "would-reap" : "reaped";
+      if (!dryRun) {
+        const closed = await closeChromeTabIgnoringBeforeUnload(tid, liveTab);
+        if (closed) {
+          reapedIdSet.add(tid);
+          attachedDebuggers.delete(tid);
+          debuggerLastUsedAt.delete(tid);
+          verifiedRendererTabs.delete(tid);
+          initializedRuntimeTabs.delete(tid);
+          await releaseTabClaims([tid]);
+          for (const [sid, mappedTid] of Array.from(sessionTabs.entries())) {
+            if (mappedTid === tid) sessionTabs.delete(sid);
+          }
+          const rec = {
+            tabId: tid,
+            url: String(liveTab.url || liveTab.pendingUrl || ""),
+            title: String(liveTab.title || ""),
+            groupTitle: item.groupTitle,
+            bucket: item.bucket,
+            reason: reapReason,
+            closedAt: now
+          };
+          reapedTabs.push(rec);
+          counts.reaped += 1;
+        }
+      } else {
+        reapedTabs.push({
+          tabId: tid,
+          url: String(liveTab.url || liveTab.pendingUrl || ""),
+          title: String(liveTab.title || ""),
+          groupTitle: item.groupTitle,
+          bucket: item.bucket,
+          reason: reapReason,
+          closedAt: now
+        });
+        counts.reaped += 1;
+      }
+    }
+
+    // Park stage: discard idle Bucket B tabs that were not reaped
+    for (const item of entries) {
+      const tid = item.tab.id;
+      if (item.bucket !== "B" || plannedReapIds.has(tid) || reapedIdSet.has(tid)) continue;
+      if (item.idleSec < policy.parkIdleSec || item.discarded) continue;
+      const domCheck = await checkTabDomSafeToClose(tid, item.tab);
+      if (!domCheck.safe) {
+        item.bucket = "C";
+        item.reason = domCheck.reason;
+        counts.bucketB = Math.max(0, counts.bucketB - 1);
+        counts.bucketC += 1;
+        continue;
+      }
+      item.action = dryRun ? "would-park" : "parked";
+      if (!dryRun) {
+        if (attachedDebuggers.has(tid) && chrome.debugger && typeof chrome.debugger.detach === "function") {
+          attachedDebuggers.delete(tid);
+          debuggerLastUsedAt.delete(tid);
+          verifiedRendererTabs.delete(tid);
+          try { await chrome.debugger.detach({ tabId: tid }); } catch (_) {}
+        }
+        if (chrome.tabs && typeof chrome.tabs.discard === "function") {
+          try {
+            await chrome.tabs.discard(tid);
+            item.discarded = true;
+            if (item.claim) {
+              item.claim.parkedAt = now;
+              claimsDirty = true;
+            }
+            parkedTabIds.push(tid);
+            counts.parked += 1;
+          } catch (_) {}
+        }
+      } else {
+        parkedTabIds.push(tid);
+        counts.parked += 1;
+      }
+    }
+
+    // Group collapse stage: collapse Agent tab groups whose remaining tabs are all idle and non-active
+    if (chrome.tabGroups && typeof chrome.tabGroups.update === "function") {
+      const byGroup = new Map();
+      for (const item of entries) {
+        if (reapedIdSet.has(item.tab.id)) continue;
+        const gid = item.tab.groupId;
+        if (gid === undefined || gid === null || gid < 0) continue;
+        if (!byGroup.has(gid)) byGroup.set(gid, []);
+        byGroup.get(gid).push(item);
+      }
+      for (const [gid, members] of byGroup.entries()) {
+        const g = groupById.get(gid);
+        if (!g || g.collapsed) continue;
+        const title = String(g.title || "").trim();
+        const isAgentGroup = AGENT_GROUP_TITLE_RE.test(title) || members.every(m => m.claim && m.claim.opened);
+        if (!isAgentGroup) continue;
+        if (members.some(m => m.tab.active || m.tab.audible || isTabInFlight(m.tab.id))) continue;
+        const allIdleForCollapse = members.every(m => {
+          if (m.bucket === "user") return false;
+          const threshold = m.bucket === "C" ? policy.handoffCollapseIdleSec : policy.parkIdleSec;
+          return m.idleSec >= threshold;
+        });
+        if (!allIdleForCollapse) continue;
+        if (!dryRun) {
+          try {
+            await chrome.tabGroups.update(gid, { collapsed: true });
+            collapsedGroupIds.push(gid);
+            counts.collapsed += 1;
+          } catch (_) {}
+        } else {
+          collapsedGroupIds.push(gid);
+          counts.collapsed += 1;
+        }
+      }
+    }
+
+    if (claimsDirty && !dryRun) {
+      await saveAgentTabClaims();
+    }
+    if (!dryRun && reapedTabs.length > 0) {
+      pushBridgeEvent({ type: "tabsReaped", tabs: reapedTabs });
+    }
+  }
+
+  return {
+    mode: effectiveMode,
+    dryRun,
+    policy,
+    counts,
+    parkedTabIds,
+    collapsedGroupIds,
+    reapedTabs,
+    tabs: entries.map(item => ({
+      tabId: item.tab.id,
+      windowId: item.tab.windowId,
+      groupId: item.tab.groupId !== undefined ? item.tab.groupId : -1,
+      groupTitle: item.groupTitle,
+      active: Boolean(item.tab.active),
+      pinned: Boolean(item.tab.pinned),
+      audible: Boolean(item.tab.audible),
+      discarded: Boolean(item.discarded),
+      url: String(item.tab.url || item.tab.pendingUrl || ""),
+      title: String(item.tab.title || ""),
+      bucket: item.bucket,
+      reason: item.reason,
+      idleSec: item.idleSec,
+      ownerIdleSec: item.ownerIdleSec,
+      opened: Boolean(item.claim && item.claim.opened),
+      userTouched: Boolean(item.claim && item.claim.userTouched),
+      keep: Boolean(item.claim && item.claim.keep),
+      keepReason: String((item.claim && item.claim.keepReason) || ""),
+      ephemeral: Boolean(item.claim && item.claim.ephemeral),
+      action: item.action
+    }))
+  };
+}
+
+async function sweepAgentTabs(opts = {}) {
+  if (activeSweepPromise) {
+    try { await activeSweepPromise; } catch (_) {}
+  }
+  const run = sweepAgentTabsImpl(opts);
+  activeSweepPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (activeSweepPromise === run) activeSweepPromise = null;
+  }
+}
+
+async function findRecyclableBlankTab(owner, sessionName, targetWindowId = undefined) {
+  await loadAgentTabClaims();
+  if (!chrome.tabs || typeof chrome.tabs.query !== "function") return null;
+  const allTabs = (await chrome.tabs.query({})) || [];
+  let targetGroupId = undefined;
+  if (sessionName) {
+    const found = await findGroupWindowId(sessionName, targetWindowId);
+    targetGroupId = found.groupId;
+  }
+  const candidates = [];
+  for (const t of allTabs) {
+    if (!t || t.id === undefined) continue;
+    if (t.active || t.pinned || t.audible || isDiscardedTab(t) || isTabInFlight(t.id)) continue;
+    const claim = agentTabClaims.get(t.id);
+    if (!claim || !claim.opened || claim.userTouched || claim.keep) continue;
+    if (owner) {
+      if (claim.owner && claim.owner !== owner) continue;
+      if (!claim.owner && (targetGroupId === undefined || t.groupId !== targetGroupId)) continue;
+    } else if (targetGroupId !== undefined && t.groupId !== targetGroupId) {
+      continue;
+    }
+    const u = String(t.url || t.pendingUrl || "");
+    if (!BLANK_OR_ERROR_URL_RE.test(u)) continue;
+    if (targetWindowId !== undefined && t.windowId !== targetWindowId) continue;
+    candidates.push({ tab: t, sameGroup: targetGroupId !== undefined && t.groupId === targetGroupId });
+  }
+  candidates.sort((a, b) => Number(b.sameGroup) - Number(a.sameGroup));
+  return candidates.length > 0 ? candidates[0].tab : null;
 }
 
 function loadStrictCspHosts() {
@@ -1177,9 +1798,11 @@ chrome.tabs.onRemoved.addListener(tabId => {
   debuggerLastUsedAt.delete(tabId);
   verifiedRendererTabs.delete(tabId);
   attachedDebuggers.delete(tabId);
+  cdpEventTabs.delete(tabId);
   fetchEnabledTabs.delete(tabId);
   initializedRuntimeTabs.delete(tabId);
   agentTabUrls.delete(Number(tabId));
+  fmuGroupingUntil.delete(Number(tabId));
   clearTabNavGeneration(tabId);
   for (const [sid, tid] of Array.from(sessionTabs.entries())) {
     if (tid === tabId) sessionTabs.delete(sid);
@@ -1192,8 +1815,26 @@ chrome.tabs.onRemoved.addListener(tabId => {
     void stopLiveScreencast(tabId);
   }
   clearPendingPreview(tabId);
+  pushBridgeEvent({ type: "tabRemoved", tabId });
   return releaseTabClaims([tabId]);
 });
+
+if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.addListener === "function") {
+  chrome.tabs.onActivated.addListener(activeInfo => {
+    if (!activeInfo || activeInfo.tabId === undefined) return;
+    const tid = Number(activeInfo.tabId);
+    void (async () => {
+      await loadAgentTabClaims();
+      const claim = agentTabClaims.get(tid);
+      if (claim && claim.opened && !claim.userTouched) {
+        claim.userTouched = true;
+        claim.parkedAt = 0;
+        await saveAgentTabClaims();
+        pushBridgeEvent({ type: "tabUserTouched", tabId: tid, reason: "activated" });
+      }
+    })();
+  });
+}
 
 if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === "function") {
   chrome.tabs.onCreated.addListener(tab => {
@@ -1251,7 +1892,7 @@ async function detachIdleDebuggers(now = Date.now(), maxIdleMs = IDLE_DEBUGGER_D
   if (!chrome.debugger || typeof chrome.debugger.detach !== "function") return 0;
   let detached = 0;
   for (const tabId of Array.from(attachedDebuggers)) {
-    if (tabId === activeScreencastTabId || capturingNetworkTabs.has(tabId)) continue;
+    if (tabId === activeScreencastTabId || capturingNetworkTabs.has(tabId) || cdpEventTabs.has(tabId)) continue;
     const lastUsed = debuggerLastUsedAt.get(tabId) || 0;
     if (now - lastUsed < maxIdleMs) continue;
     attachedDebuggers.delete(tabId);
@@ -1272,6 +1913,11 @@ chrome.alarms.onAlarm.addListener(() => {
   }
   void detachIdleDebuggers();
   void reconcileActiveAgentDownloads();
+  const now = Date.now();
+  if (lastCleanupPolicy.mode !== "off" && now - swStartedAt >= 60000 && now - lastAutoSweepAt >= 60000) {
+    lastAutoSweepAt = now;
+    void sweepAgentTabs({ policy: lastCleanupPolicy });
+  }
 });
 if (chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
@@ -1339,10 +1985,12 @@ async function findGroupWindowId(sessionName = "Agent", targetWindowId = undefin
 }
 
 async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
+  markFmuGroupingTabs([tabId]);
   const { groupId: existingGid } = await findGroupWindowId(sessionName, targetWindowId);
   let groupId = existingGid;
   if (groupId !== undefined) {
     try {
+      markFmuGroupingTabs([tabId]);
       await chrome.tabs.group({ tabIds: [tabId], groupId });
       return groupId;
     } catch (_) {
@@ -1356,8 +2004,10 @@ async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color = "blue"
     groupOpts.createProperties = { windowId: targetWindowId };
   }
   try {
+    markFmuGroupingTabs([tabId]);
     groupId = await chrome.tabs.group(groupOpts);
   } catch (_) {
+    markFmuGroupingTabs([tabId]);
     groupId = await chrome.tabs.group({ tabIds: [tabId] });
   }
   await chrome.tabGroups.update(groupId, {
@@ -1535,51 +2185,44 @@ async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
 async function ensureDebuggerAndFocusEmulation(tabId) {
   debuggerLastUsedAt.set(tabId, Date.now());
   if (attachedDebuggers.has(tabId)) return;
-  try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-  } catch (err) {
-    const msg = String((err && err.message) || err || "").toLowerCase();
-    if (!msg.includes("already attached")) {
-      throw err;
+  const inflight = attachingDebuggers.get(tabId);
+  if (inflight) return await inflight;
+  const p = (async () => {
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
+    } catch (err) {
+      const msg = String((err && err.message) || err || "").toLowerCase();
+      if (!msg.includes("already attached")) {
+        throw err;
+      }
     }
+    attachedDebuggers.add(tabId);
+    fetchEnabledTabs.delete(tabId);
+    debuggerLastUsedAt.set(tabId, Date.now());
+    const sendSafe = (method, params) =>
+      chrome.debugger.sendCommand({ tabId }, method, params).catch(() => {});
+    await Promise.allSettled([
+      sendSafe("Emulation.setFocusEmulationEnabled", { enabled: true }),
+      sendSafe("Page.setWebLifecycleState", { state: "active" }),
+      sendSafe("Page.enable", {}),
+      sendSafe("Page.addScriptToEvaluateOnNewDocument", { source: BLOB_REVOKE_DEFER_SCRIPT }),
+      sendSafe("Runtime.enable", {}),
+      sendSafe("Runtime.evaluate", { expression: BLOB_REVOKE_DEFER_SCRIPT, returnByValue: true }),
+      sendSafe("Log.enable", {}),
+      sendSafe("Network.enable", {
+        maxPostDataSize: 0,
+        maxResourceBufferSize: 0,
+        maxTotalBufferSize: 0
+      }),
+      ...(isAgentDownloadWindowActive() ? [enableFetchDownloadInterception(tabId).catch(() => {})] : [])
+    ]);
+  })();
+  attachingDebuggers.set(tabId, p);
+  try {
+    await p;
+  } finally {
+    if (attachingDebuggers.get(tabId) === p) attachingDebuggers.delete(tabId);
   }
-  attachedDebuggers.add(tabId);
-  fetchEnabledTabs.delete(tabId);
-  debuggerLastUsedAt.set(tabId, Date.now());
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true });
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" });
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Page.enable", {});
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Page.addScriptToEvaluateOnNewDocument", {
-      source: BLOB_REVOKE_DEFER_SCRIPT
-    });
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {});
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-      expression: BLOB_REVOKE_DEFER_SCRIPT,
-      returnByValue: true
-    });
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Log.enable", {});
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
-      maxPostDataSize: 0,
-      maxResourceBufferSize: 0,
-      maxTotalBufferSize: 0
-    });
-  } catch (_) {}
-  await enableFetchDownloadInterception(tabId);
 }
 
 async function sendDebuggerCommand(tabId, method, commandParams = {}, expectedNavGen = null) {
@@ -1613,6 +2256,7 @@ if (chrome.debugger && chrome.debugger.onDetach) {
       attachedDebuggers.delete(source.tabId);
       fetchEnabledTabs.delete(source.tabId);
       capturingNetworkTabs.delete(source.tabId);
+      cdpEventTabs.delete(source.tabId);
       for (const k of Array.from(capturePendingRequests.keys())) {
         if (k.startsWith(`${source.tabId}:`)) capturePendingRequests.delete(k);
       }
@@ -1641,6 +2285,36 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
     if (changeInfo && (changeInfo.status === "loading" || changeInfo.url)) {
       initializedRuntimeTabs.delete(tabId);
       bumpTabNavGeneration(tabId);
+    }
+    if (changeInfo && changeInfo.pinned === true) {
+      const claim = agentTabClaims.get(tabId);
+      if (claim && claim.opened && !claim.userTouched) {
+        claim.userTouched = true;
+        void saveAgentTabClaims();
+        pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "pinned" });
+      }
+    }
+    if (changeInfo && changeInfo.groupId !== undefined && !isFmuGroupingTab(tabId)) {
+      const claim = agentTabClaims.get(tabId);
+      if (claim && claim.opened) {
+        if (changeInfo.groupId === -1) {
+          claim.opened = false;
+          claim.userTouched = true;
+          void saveAgentTabClaims();
+          pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "ungrouped" });
+        } else {
+          void (async () => {
+            if (!(await isAgentGroupId(changeInfo.groupId))) {
+              const cur = agentTabClaims.get(tabId);
+              if (cur && cur.opened && !cur.userTouched) {
+                cur.userTouched = true;
+                await saveAgentTabClaims();
+                pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "regrouped" });
+              }
+            }
+          })();
+        }
+      }
     }
   });
 }
@@ -1859,8 +2533,20 @@ async function handleBgFetch(params = {}) {
 
 if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent.addListener === "function") {
   chrome.debugger.onEvent.addListener((source, method, params) => {
-    if (!source || !source.tabId || !params) return;
+    if (!source || !source.tabId) return;
     const tabId = source.tabId;
+    if (
+      cdpEventTabs.has(tabId)
+      && method !== "Page.screencastFrame"
+      && method !== "Fetch.requestPaused"
+      && ws
+      && ws.readyState === WebSocket.OPEN
+    ) {
+      try {
+        ws.send(JSON.stringify({ type: "cdpEvent", tabId, method, params: params || {} }));
+      } catch (_) {}
+    }
+    if (!params) return;
     if (method === "Fetch.requestPaused") {
       handleFetchRequestPaused(tabId, params);
       return;
@@ -3247,7 +3933,7 @@ async function getLiveTabOrThrow(tabId) {
 
 async function ensureResponsiveTabDebugger(tabId, curTabUrl = "", timeoutMs = 3000) {
   const lastVerified = verifiedRendererTabs.get(tabId) || 0;
-  if (attachedDebuggers.has(tabId) && (Date.now() - lastVerified) < 5000) return;
+  if (attachedDebuggers.has(tabId) && (Date.now() - lastVerified) < 20000) return;
   try {
     await withTimeout(
       (async () => {
@@ -3325,18 +4011,46 @@ function buildUploadCandidateSelectors(selector) {
   return { rawSel, candidateSelectors };
 }
 
-async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles) {
-  const expr = `((sels, items) => {
-    let el = null;
-    for (const sel of sels) {
+const FIND_FILE_INPUT_DEEP_JS = `const __findFileInputDeep = (sels, root = document, depth = 0) => {
+  if (!root || depth > 12) return null;
+  for (const sel of sels) {
+    try {
+      const cand = root.querySelector ? root.querySelector(sel) : null;
+      if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
+        return cand;
+      }
+    } catch (_) {}
+  }
+  const ownSr = root.shadowRoot || root._sr || root._shadowRoot || root.__shadowRoot;
+  if (ownSr && typeof ownSr.querySelector === "function") {
+    const hit = __findFileInputDeep(sels, ownSr, depth + 1);
+    if (hit) return hit;
+  }
+  const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    const sr = n && (n.shadowRoot || n._sr || n._shadowRoot || n.__shadowRoot);
+    if (sr && typeof sr.querySelector === "function") {
+      const hit = __findFileInputDeep(sels, sr, depth + 1);
+      if (hit) return hit;
+    }
+    if (n && n.tagName === "IFRAME") {
       try {
-        const cand = document.querySelector(sel);
-        if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
-          el = cand;
-          break;
+        const idoc = n.contentDocument;
+        if (idoc) {
+          const hit = __findFileInputDeep(sels, idoc, depth + 1);
+          if (hit) return hit;
         }
       } catch (_) {}
     }
+  }
+  return null;
+};`;
+
+async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles) {
+  const expr = `((sels, items) => {
+    ${FIND_FILE_INPUT_DEEP_JS}
+    const el = __findFileInputDeep(sels);
     if (!el) return { found: false, fileCount: 0 };
     const dt = new DataTransfer();
     for (const item of items) {
@@ -3403,15 +4117,44 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
       }
     } catch (_) {}
   }
+  let deepObjectId = null;
   if (!nodeId) {
+    try {
+      const evalObj = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
+        expression: `((sels) => { ${FIND_FILE_INPUT_DEEP_JS} return __findFileInputDeep(sels); })(${JSON.stringify(candidateSelectors)})`,
+        returnByValue: false
+      });
+      const objId = evalObj && evalObj.result && evalObj.result.objectId;
+      if (objId) {
+        deepObjectId = objId;
+        const reqNode = await sendDebuggerCommand(tabId, "DOM.requestNode", { objectId: objId });
+        if (reqNode && reqNode.nodeId) {
+          nodeId = reqNode.nodeId;
+          matchedSel = candidateSelectors[0] || rawSel;
+        }
+      }
+    } catch (_) {}
+  }
+  if (!nodeId) {
+    if (deepObjectId) {
+      try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (_) {}
+    }
     throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
-  await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
-    nodeId,
-    files: fileList
-  });
-  const dispatchExpr = `(() => {
-    const el = document.querySelector(${JSON.stringify(matchedSel)});
+  try {
+    await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
+      nodeId,
+      files: fileList
+    });
+  } finally {
+    if (deepObjectId) {
+      try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (_) {}
+    }
+  }
+  const dispatchSels = matchedSel ? [matchedSel, ...candidateSelectors.filter(s => s !== matchedSel)] : candidateSelectors;
+  const dispatchExpr = `((sels) => {
+    ${FIND_FILE_INPUT_DEEP_JS}
+    const el = __findFileInputDeep(sels);
     if (el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
       const count = el.files ? el.files.length : 0;
       if (count > 0 || ${fileList.length === 0 ? "true" : "false"}) {
@@ -3421,7 +4164,7 @@ async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, in
       return { found: true, fileCount: count };
     }
     return { found: false, fileCount: 0 };
-  })()`;
+  })(${JSON.stringify(dispatchSels)})`;
   const checkRes = await evalInTab(tabId, dispatchExpr, false);
   if (
     fileList.length > 0
@@ -3454,21 +4197,58 @@ async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
       world: "ISOLATED",
       args: [candidateSelectors, Array.isArray(fileSpecs) ? fileSpecs : []],
       func: async (sels, specs) => {
-        let el = null;
-        for (const sel of sels) {
-          try {
-            const cand = document.querySelector(sel);
-            if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
-              el = cand;
-              break;
+        const findDeep = (selectors, root = document, depth = 0) => {
+          if (!root || depth > 12) return null;
+          for (const sel of selectors) {
+            try {
+              const cand = root.querySelector ? root.querySelector(sel) : null;
+              if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
+                return cand;
+              }
+            } catch (_) {}
+          }
+          const ownSr = root.shadowRoot || root._sr || root._shadowRoot || root.__shadowRoot;
+          if (ownSr && typeof ownSr.querySelector === "function") {
+            const hit = findDeep(selectors, ownSr, depth + 1);
+            if (hit) return hit;
+          }
+          const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
+          for (let i = 0; i < nodes.length; i++) {
+            const n = nodes[i];
+            const sr = n && (n.shadowRoot || n._sr || n._shadowRoot || n.__shadowRoot);
+            if (sr && typeof sr.querySelector === "function") {
+              const hit = findDeep(selectors, sr, depth + 1);
+              if (hit) return hit;
             }
-          } catch (_) {}
-        }
+            if (n && n.tagName === "IFRAME") {
+              try {
+                const idoc = n.contentDocument;
+                if (idoc) {
+                  const hit = findDeep(selectors, idoc, depth + 1);
+                  if (hit) return hit;
+                }
+              } catch (_) {}
+            }
+          }
+          return null;
+        };
+        const el = findDeep(sels);
         if (!el) return { found: false, fileCount: 0 };
         const dt = new DataTransfer();
         let totalBytes = 0;
         for (const spec of specs) {
-          const resp = await fetch(String(spec.url || ""), { cache: "no-store", mode: "cors" });
+          const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+          const hdrTimer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 5000) : null;
+          let resp;
+          try {
+            const fetchOpts = { cache: "no-store", mode: "cors" };
+            if (ctrl) fetchOpts.signal = ctrl.signal;
+            resp = await fetch(String(spec.url || ""), fetchOpts);
+          } catch (fetchErr) {
+            if (hdrTimer) clearTimeout(hdrTimer);
+            return { found: true, fileCount: 0, fetchError: `fetch failed streaming ${spec.name || "upload.bin"}: ${(fetchErr && fetchErr.message) || fetchErr}` };
+          }
+          if (hdrTimer) clearTimeout(hdrTimer);
           if (!resp.ok) {
             return { found: true, fileCount: 0, fetchError: `HTTP ${resp.status} streaming ${spec.name || "upload.bin"}` };
           }
@@ -3507,8 +4287,32 @@ async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
   return { ok: true, fileCount: Number(first.fileCount), totalBytes: Number(first.totalBytes || 0), via: "httpStreamBlob" };
 }
 
+const PASSIVE_RPC_METHODS = new Set([
+  "ping",
+  "listTabs",
+  "sweepTabs",
+  "setTabKeep",
+  "setCleanupPolicy",
+  "reopenTab",
+  "closeTab",
+  "closeAgentTabs",
+  "retireOwner",
+  "closeTabGroup",
+  "listExtensions",
+  "setExtensionEnabled",
+  "reloadExtension"
+]);
+
 async function handleRpc(msg) {
   const { id, method, params = {} } = msg;
+  const rawRpcTid = params && (params.tabId !== undefined ? params.tabId : params.chromeTabId);
+  const rpcTabId = (!PASSIVE_RPC_METHODS.has(method) && rawRpcTid !== undefined && rawRpcTid !== null && !Number.isNaN(Number(rawRpcTid)))
+    ? Number(rawRpcTid)
+    : null;
+  if (rpcTabId !== null) {
+    inFlightRpcCounts.set(rpcTabId, (inFlightRpcCounts.get(rpcTabId) || 0) + 1);
+    touchAgentTab(rpcTabId);
+  }
   try {
     if (method === "ping") {
       let allowFileSchemeAccess = null;
@@ -3579,16 +4383,8 @@ async function handleRpc(msg) {
             const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[uid];
             if (window.__fmuChunkedUploads) delete window.__fmuChunkedUploads[uid];
             if (!st) return { found: false, fileCount: 0 };
-            let el = null;
-            for (const sel of sels) {
-              try {
-                const cand = document.querySelector(sel);
-                if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
-                  el = cand;
-                  break;
-                }
-              } catch (_) {}
-            }
+            ${FIND_FILE_INPUT_DEEP_JS}
+            const el = __findFileInputDeep(sels);
             if (!el) return { found: false, fileCount: 0 };
             const dt = new DataTransfer();
             for (const f of st.files) {
@@ -3634,8 +4430,29 @@ async function handleRpc(msg) {
         navigateIfReused = false,
         timeoutMs = 10000,
         owner = "",
-        agent = ""
+        agent = "",
+        ephemeral = undefined,
+        keep = undefined,
+        keepReason = undefined,
+        handoff = false,
+        recycle = true,
+        cleanupPolicy = null
       } = params;
+      if (cleanupPolicy && typeof cleanupPolicy === "object") {
+        lastCleanupPolicy = mergeCleanupPolicy(cleanupPolicy);
+      }
+      const claimMeta = {};
+      if (handoff) {
+        claimMeta.keep = true;
+        claimMeta.keepReason = String(keepReason || "handoff");
+      } else if (keep !== undefined) {
+        claimMeta.keep = Boolean(keep);
+        if (keepReason !== undefined) claimMeta.keepReason = String(keepReason || "");
+      }
+      if (ephemeral !== undefined) {
+        claimMeta.ephemeral = Boolean(ephemeral);
+      }
+      const hasClaimMeta = Object.keys(claimMeta).length > 0;
 
       const finalizeCreateTabResult = async (baseRes) => {
         if (params.batchReq && baseRes && baseRes.tabId !== undefined) {
@@ -3688,7 +4505,7 @@ async function handleRpc(msg) {
         const groupId = params.assignGroup === false
           ? directTab.groupId
           : await ensureAgentGroup(directTab.id, sessionName, color, directTab.windowId);
-        await bindSessionTab(sessionId, directTab.id, owner, prevGroupId, agent);
+        await bindSessionTab(sessionId, directTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
         if (params.focusEmulation !== false) {
           try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (_) {}
         }
@@ -3741,7 +4558,7 @@ async function handleRpc(msg) {
         if (reattachedTab && reattachedTab.id !== undefined) {
           const prevGroupId = reattachedTab.groupId;
           const groupId = await ensureAgentGroup(reattachedTab.id, sessionName, color, reattachedTab.windowId);
-          await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent);
+          await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
           if (params.focusEmulation !== false) {
             try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (_) {}
           }
@@ -3781,7 +4598,7 @@ async function handleRpc(msg) {
             if (match && match.id !== undefined) {
               const prevGroupId = match.groupId;
               const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
-              await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent);
+              await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
               const curMatchUrl = String(match.url || match.pendingUrl || "");
               const alreadyMatchesUrl = !urlStr
                 || urlStr === "about:blank"
@@ -3837,7 +4654,7 @@ async function handleRpc(msg) {
         if (match && match.id !== undefined) {
           const prevGroupId = match.groupId;
           const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
-          await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent);
+          await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
           if (params.focusEmulation !== false) {
             try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
           }
@@ -3865,7 +4682,7 @@ async function handleRpc(msg) {
           if (match && match.id !== undefined) {
             const prevGroupId = match.groupId;
             const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
-            await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent);
+            await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
             if (params.focusEmulation !== false) {
               try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
             }
@@ -3920,24 +4737,41 @@ async function handleRpc(msg) {
       const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
       if (trackDownloadAction) beginAgentDownloadAction(null, navUrl);
       try {
-        let tab;
-        try {
-          tab = await chrome.tabs.create(createOpts);
-        } catch (err) {
-          if (String(err && err.message || err).includes("No current window") && chrome.windows && typeof chrome.windows.create === "function") {
-            const win = await chrome.windows.create({ url: navUrl, focused: false });
-            tab = (win && Array.isArray(win.tabs) && win.tabs[0])
-              ? win.tabs[0]
-              : await chrome.tabs.create({ url: navUrl, active: false, windowId: win.id });
-          } else {
-            throw err;
+        let tab = null;
+        let recycled = false;
+        if (recycle !== false && navUrl && navUrl !== "about:blank") {
+          const blankCand = await findRecyclableBlankTab(owner, sessionName, targetWindowId);
+          if (blankCand && blankCand.id !== undefined) {
+            try {
+              initializedRuntimeTabs.delete(blankCand.id);
+              bumpTabNavGeneration(blankCand.id);
+              await chrome.tabs.update(blankCand.id, { url: navUrl, active: false });
+              tab = blankCand;
+              recycled = true;
+            } catch (_) {
+              tab = null;
+            }
+          }
+        }
+        if (!tab) {
+          try {
+            tab = await chrome.tabs.create(createOpts);
+          } catch (err) {
+            if (String(err && err.message || err).includes("No current window") && chrome.windows && typeof chrome.windows.create === "function") {
+              const win = await chrome.windows.create({ url: navUrl, focused: false });
+              tab = (win && Array.isArray(win.tabs) && win.tabs[0])
+                ? win.tabs[0]
+                : await chrome.tabs.create({ url: navUrl, active: false, windowId: win.id });
+            } else {
+              throw err;
+            }
           }
         }
         rememberAgentTabUrl(tab.id, tab.pendingUrl || tab.url || navUrl);
-        await claimTab(tab.id, owner, true, agent);
+        await claimTab(tab.id, owner, true, agent, hasClaimMeta ? claimMeta : null);
         const effectiveWinId = tab.windowId !== undefined ? tab.windowId : targetWindowId;
         const groupId = await ensureAgentGroup(tab.id, sessionName, color, effectiveWinId);
-        await bindSessionTab(sessionId, tab.id, owner, undefined, agent);
+        await bindSessionTab(sessionId, tab.id, owner, undefined, agent, hasClaimMeta ? claimMeta : null);
         if (params.focusEmulation !== false && params.skipPreview !== true) {
           startLiveScreencast(tab.id);
         }
@@ -3945,7 +4779,7 @@ async function handleRpc(msg) {
           await waitForTabLoad(tab.id, timeoutMs, navUrl);
         }
         if (params.focusEmulation !== false) {
-          try { await ensureDebuggerAndFocusEmulation(tab.id); } catch (_) {}
+          try { await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 2500, "debugger attach timed out"); } catch (_) {}
         }
         let finalUrl = tab.pendingUrl || tab.url || url;
         let finalTitle = tab.title || "";
@@ -3965,6 +4799,7 @@ async function handleRpc(msg) {
           windowId: effectiveWinId,
           groupId,
           sessionName,
+          ...(recycled ? { recycled: true } : {}),
           url: finalUrl,
           title: finalTitle
         });
@@ -4652,6 +5487,52 @@ async function handleRpc(msg) {
             } catch (evalErr) {
               batchRes.errors.push(`step ${esc.step || 1} (eval): ${(evalErr && evalErr.message) || evalErr}`);
             }
+          } else if (esc.reason === "wait_eval_csp" && !esc.handled) {
+            esc.handled = true;
+            didMutate = true;
+            const escHost = getHostname((batchRes && batchRes.url) || curTabUrl);
+            if (escHost) await rememberStrictCspHost(escHost);
+            const timeoutMs = Math.max(0, Math.min(Number(esc.timeoutMs || 5000), 120000));
+            const intervalMs = Math.max(50, Math.min(Number(esc.intervalMs || 250), 5000));
+            const isChange = Boolean(esc.change);
+            const tWait0 = Date.now();
+            let baseText = null;
+            let hasBase = false;
+            let matched = false;
+            let matchedBox = null;
+            while (true) {
+              try {
+                const evalBox = await evalStepCodeOnTab(tabId, esc.code);
+                if (isChange) {
+                  const curTxt = evalBox && evalBox.hasValue ? String(evalBox.text) : "";
+                  if (!hasBase) {
+                    baseText = curTxt;
+                    hasBase = true;
+                  } else if (curTxt !== baseText) {
+                    matched = true;
+                    matchedBox = evalBox;
+                    break;
+                  }
+                } else if (evalBox && evalBox.hasValue && Boolean(evalBox.raw)) {
+                  matched = true;
+                  matchedBox = evalBox;
+                  break;
+                }
+              } catch (_) {}
+              const rem = timeoutMs - (Date.now() - tWait0);
+              if (rem <= 0) break;
+              await new Promise(r => setTimeout(r, Math.min(intervalMs, rem)));
+            }
+            if (matched && matchedBox && matchedBox.hasValue) {
+              if (isChange || typeof matchedBox.raw !== "boolean") {
+                batchRes.evalOutputs.push(matchedBox.text);
+                if (reqPayload && reqPayload.returnRawEval) {
+                  batchRes.rawEvalValues.push(matchedBox.raw);
+                }
+              }
+            } else if (!matched && !esc.optional) {
+              batchRes.errors.push(`step ${esc.step || 1} (waitFor): timed out after ${timeoutMs}ms waiting for ${esc.desc || (isChange ? "js change" : "js condition")}`);
+            }
           } else if (esc.reason === "file_input" && !esc.handled && !reqPayload.skipSnapshot) {
             const stepObj = steps[(esc.step || 1) - 1] || {};
             const files = stepObj.files || stepObj.value;
@@ -4756,6 +5637,7 @@ async function handleRpc(msg) {
         let ungrouped = false;
         if (tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
           try {
+            markFmuGroupingTabs([targetId]);
             await chrome.tabs.ungroup([targetId]);
             ungrouped = true;
           } catch (_) {}
@@ -4886,6 +5768,7 @@ async function handleRpc(msg) {
       let ungroupedCount = 0;
       if (filteredUngroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
         try {
+          markFmuGroupingTabs(filteredUngroupIds);
           await chrome.tabs.ungroup(filteredUngroupIds);
           ungroupedCount = filteredUngroupIds.length;
         } catch (_) {}
@@ -4935,6 +5818,7 @@ async function handleRpc(msg) {
       await Promise.allSettled(blankIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
       if (ungroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
         try {
+          markFmuGroupingTabs(ungroupIds);
           await chrome.tabs.ungroup(ungroupIds);
         } catch (_) {}
       }
@@ -4944,7 +5828,7 @@ async function handleRpc(msg) {
         if (dropIds.has(tid) || !claim.opened) {
           changed = agentTabClaims.delete(tid) || changed;
         } else {
-          agentTabClaims.set(tid, { owner: "", opened: true, agent: claim.agent || "" });
+          agentTabClaims.set(tid, { ...normalizeClaimRecord(claim), owner: "", opened: true, agent: claim.agent || "" });
           changed = true;
         }
       }
@@ -4960,6 +5844,69 @@ async function handleRpc(msg) {
         sessionGroups.delete(title);
       }
       return { id, result: { closedCount: blankIds.length, collapsed } };
+    }
+    if (method === "sweepTabs") {
+      const res = await sweepAgentTabs(params || {});
+      return { id, result: res };
+    }
+    if (method === "setCleanupPolicy") {
+      if (params && params.policy && typeof params.policy === "object") {
+        lastCleanupPolicy = mergeCleanupPolicy(params.policy);
+      } else if (params && typeof params === "object") {
+        lastCleanupPolicy = mergeCleanupPolicy(params);
+      }
+      if (params && params.ownerActivity && typeof params.ownerActivity === "object") {
+        lastOwnerActivityMs = new Map(
+          Object.entries(params.ownerActivity).map(([k, v]) => [String(k), Number(v) || 0])
+        );
+      }
+      return { id, result: { ok: true, policy: lastCleanupPolicy } };
+    }
+    if (method === "setTabKeep") {
+      const targetId = Number(params.tabId);
+      if (!Number.isFinite(targetId) || targetId <= 0) {
+        throw new Error("setTabKeep requires a valid numeric 'tabId'");
+      }
+      await loadAgentTabClaims();
+      const prev = agentTabClaims.get(targetId);
+      const nextKeep = params.keep !== undefined ? Boolean(params.keep) : true;
+      const nextReason = nextKeep ? String(params.reason || params.keepReason || (prev && prev.keepReason) || "handoff") : "";
+      const nextEphemeral = params.ephemeral !== undefined ? Boolean(params.ephemeral) : (nextKeep ? false : Boolean(prev && prev.ephemeral));
+      if (prev) {
+        prev.keep = nextKeep;
+        prev.keepReason = nextReason;
+        prev.ephemeral = nextEphemeral;
+        prev.lastUsedAt = Date.now();
+        await saveAgentTabClaims();
+      } else {
+        await claimTab(targetId, String(params.owner || ""), false, "", {
+          keep: nextKeep,
+          keepReason: nextReason,
+          ephemeral: nextEphemeral
+        });
+      }
+      return { id, result: { ok: true, tabId: targetId, keep: nextKeep, keepReason: nextReason, ephemeral: nextEphemeral } };
+    }
+    if (method === "reopenTab") {
+      const rawUrl = String(params.url || "").trim();
+      if (!rawUrl) {
+        throw new Error("reopenTab requires a non-empty 'url'");
+      }
+      const navUrl = normalizeNavUrl(rawUrl);
+      const active = params.active !== false;
+      const tab = await chrome.tabs.create({ url: navUrl, active });
+      if (tab && tab.id !== undefined) {
+        await claimTab(tab.id, "", false, "", { userTouched: true, keep: true, keepReason: "reopened" });
+      }
+      return {
+        id,
+        result: {
+          ok: true,
+          tabId: tab ? tab.id : null,
+          windowId: tab ? tab.windowId : null,
+          url: (tab && (tab.pendingUrl || tab.url)) || navUrl
+        }
+      };
     }
     if (method === "closeTabGroup") {
       const { sessionName = "Agent" } = params;
@@ -5078,16 +6025,38 @@ async function handleRpc(msg) {
       }
       return { id, result: { ok: true, tabId, capturing: Boolean(cap), records } };
     }
+    if (method === "cdpSubscribe") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("cdpSubscribe requires a valid numeric 'tabId'");
+      }
+      await ensureDebuggerAndFocusEmulation(tabId);
+      cdpEventTabs.add(tabId);
+      return { id, result: { ok: true, tabId, subscribed: true } };
+    }
+    if (method === "cdpUnsubscribe") {
+      const tabId = Number(params.tabId);
+      cdpEventTabs.delete(tabId);
+      return { id, result: { ok: true, tabId, subscribed: false } };
+    }
     if (method === "cdp") {
       const { tabId } = params;
       const cdpMethod = params.cdpMethod || params.method;
       const cdpParams = params.cdpParams || params.commandParams || {};
+      debuggerLastUsedAt.set(tabId, Date.now());
       const res = await sendDebuggerCommand(tabId, cdpMethod, cdpParams);
       return { id, result: res };
     }
     throw new Error(`Unknown extension RPC method: ${method}`);
   } catch (err) {
     return { id, error: String(err.message || err) };
+  } finally {
+    if (rpcTabId !== null) {
+      const nextCount = Math.max(0, (inFlightRpcCounts.get(rpcTabId) || 1) - 1);
+      if (nextCount === 0) inFlightRpcCounts.delete(rpcTabId);
+      else inFlightRpcCounts.set(rpcTabId, nextCount);
+      touchAgentTab(rpcTabId);
+    }
   }
 }
 
@@ -5101,15 +6070,17 @@ function connectRelay() {
     ws.onopen = async () => {
       isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.5.13";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.5.14";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess }));
-          for (const tid of Array.from(attachedDebuggers)) {
-            void enableFetchDownloadInterception(tid);
+          if (isAgentDownloadWindowActive()) {
+            for (const tid of Array.from(attachedDebuggers)) {
+              void enableFetchDownloadInterception(tid);
+            }
           }
         }
       } catch (_) {}
@@ -5133,6 +6104,7 @@ function connectRelay() {
     ws.onclose = () => {
       isConnecting = false;
       ws = null;
+      cdpEventTabs.clear();
       clearPendingPreview();
       void stopLiveScreencast();
       void disableAllFetchInterception();
@@ -5143,6 +6115,7 @@ function connectRelay() {
     ws.onerror = () => {
       isConnecting = false;
       ws = null;
+      cdpEventTabs.clear();
       clearPendingPreview();
       void stopLiveScreencast();
       void disableAllFetchInterception();

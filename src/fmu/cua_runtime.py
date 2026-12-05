@@ -560,6 +560,10 @@ class TabHandle:
         chrome_tab_id: int | None = None,
         reuse_existing: bool = False,
         require_extension: bool = False,
+        ephemeral: bool = False,
+        keep: bool = False,
+        keep_reason: str = "",
+        recycle: bool = True,
         *,
         defer_init: bool = False,
     ) -> None:
@@ -573,6 +577,10 @@ class TabHandle:
         self.chrome_tab_id = chrome_tab_id
         self.reuse_existing = reuse_existing
         self.require_extension = require_extension
+        self.ephemeral = ephemeral
+        self.keep_flag = keep
+        self.keep_reason = keep_reason
+        self.recycle = recycle
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
         self._force_ocr: bool = False
@@ -593,6 +601,14 @@ class TabHandle:
             init_req["reuseExisting"] = True
         if require_extension:
             init_req["requireExtension"] = True
+        if ephemeral:
+            init_req["ephemeral"] = True
+        if keep:
+            init_req["keep"] = True
+            if keep_reason:
+                init_req["keepReason"] = keep_reason
+        if not recycle:
+            init_req["recycle"] = False
         self._init_req = init_req
         if defer_init:
             self._uninitialized = True
@@ -684,6 +700,14 @@ class TabHandle:
         return self
 
     navigate = goto
+
+    def reload(self) -> TabHandle:
+        self._fresh = False
+        cur_url = self._live_url()
+        if not cur_url or cur_url == "about:blank":
+            raise RuntimeError(f"Tab {self.tab_id} has no URL to reload")
+        self._pending_steps.append({"op": "goto", "url": cur_url})
+        return self
 
     def click(
         self,
@@ -800,6 +824,14 @@ class TabHandle:
                     step["textGone"] = str(v)
                 elif k == "selector_gone":
                     step["selectorGone"] = str(v)
+                elif k == "fail_on":
+                    step["failOn"] = v
+                elif k == "abort_on":
+                    step["abortOn"] = v
+                elif k == "interval_ms":
+                    step["intervalMs"] = max(50, int(round(float(v))))
+                elif k == "change_js":
+                    step["changeJs"] = str(v)
                 else:
                     step[k] = v
         if "timeoutMs" not in step:
@@ -816,6 +848,26 @@ class TabHandle:
 
     wait_for = waitFor
     waitUntil = waitFor
+
+    def waitForEval(
+        self,
+        code: str,
+        timeoutMs: int | float | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> TabHandle:
+        return self.waitFor({"js": str(code)}, timeoutMs, **kwargs)
+
+    wait_for_eval = waitForEval
+
+    def waitForChange(
+        self,
+        code: str,
+        timeoutMs: int | float | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> TabHandle:
+        return self.waitFor({"changeJs": str(code)}, timeoutMs, **kwargs)
+
+    wait_for_change = waitForChange
 
     def text(self, selector: str | dict[str, Any] = "", maxChars: int = 4000, **kwargs: Any) -> TabHandle:
         self._fresh = False
@@ -1304,6 +1356,23 @@ class TabHandle:
         self._pending_steps.append({"op": "click", "uid": str(target), "files": files})
         return self
 
+    def keep(self, reason: str = "handoff") -> TabHandle:
+        self._ensure_initialized()
+        self.keep_flag = True
+        self.keep_reason = str(reason or "handoff")
+        self.ephemeral = False
+        self.runtime.browser.set_tab_keep(self.tab_id, keep=True, reason=self.keep_reason, ephemeral=False)
+        return self
+
+    def unkeep(self, *, ephemeral: bool | None = None) -> TabHandle:
+        self._ensure_initialized()
+        self.keep_flag = False
+        self.keep_reason = ""
+        if ephemeral is not None:
+            self.ephemeral = bool(ephemeral)
+        self.runtime.browser.set_tab_keep(self.tab_id, keep=False, reason="", ephemeral=ephemeral)
+        return self
+
     def close(self, options: dict[str, Any] | bool | None = None, *, force: bool = False) -> str:
         self._fresh = False
         self._pending_steps.clear()
@@ -1372,6 +1441,14 @@ class TabHandle:
                 payload["url"] = self._init_req["url"]
             if self.reuse_existing:
                 payload["reuseExisting"] = True
+            if self.ephemeral:
+                payload["ephemeral"] = True
+            if self.keep_flag:
+                payload["keep"] = True
+                if self.keep_reason:
+                    payload["keepReason"] = self.keep_reason
+            if not self.recycle:
+                payload["recycle"] = False
         if self.window:
             payload["window"] = self.window
         if self.window_id is not None:
@@ -1602,6 +1679,16 @@ class CuaNamespace:
             eff_init_url = None
         sess_obj = self.runtime._agents.get(self.agent_id)
         defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
+        handoff_opt = bool(opts.get("handoff"))
+        keep_opt = bool(opts.get("keep")) or handoff_opt
+        keep_reason_opt = str(
+            opts.get("keepReason")
+            or opts.get("keep_reason")
+            or ("handoff" if handoff_opt else "")
+        )
+        ephemeral_opt = bool(opts.get("ephemeral"))
+        recycle_raw = opts.get("recycle")
+        recycle_opt = True if recycle_raw is None else bool(recycle_raw)
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -1614,6 +1701,10 @@ class CuaNamespace:
             chrome_tab_id=chrome_tid,
             reuse_existing=reuse_existing,
             require_extension=require_ext,
+            ephemeral=ephemeral_opt,
+            keep=keep_opt,
+            keep_reason=keep_reason_opt,
+            recycle=recycle_opt,
             defer_init=defer_init,
         )
         self.handles[tab_id] = h
@@ -1656,10 +1747,40 @@ class CuaNamespace:
                 or None,
                 include_internal=bool(opts.get("includeInternal") or opts.get("include_internal")),
                 mode=str(opts.get("mode") or "chrome"),
+                stale=bool(opts.get("stale") or opts.get("lifecycle")),
             )
         )
 
     list_tabs = listTabs
+
+    def cleanupTabs(self, options: dict[str, Any] | bool | None = None, **kwargs: Any) -> str:
+        opts: dict[str, Any] = {}
+        if isinstance(options, dict):
+            opts.update(options)
+        if kwargs:
+            opts.update(kwargs)
+        res = self.runtime.run_maintenance_sweep(
+            dry_run=bool(opts.get("dryRun") or opts.get("dry_run")),
+            force_safe_reap=bool(opts.get("forceSafeReap") or opts.get("force_safe_reap")),
+            mode=str(opts["mode"]) if opts.get("mode") else None,
+        )
+        if str(opts.get("format") or "").lower() == "json":
+            return json.dumps(res, ensure_ascii=False)
+        return self.runtime.browser.format_sweep_report(res)
+
+    cleanup_tabs = cleanupTabs
+    sweepTabs = cleanupTabs
+    sweep_tabs = cleanupTabs
+
+    def closedTabs(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.runtime.browser.list_closed_tabs(limit=limit)
+
+    closed_tabs = closedTabs
+
+    def reopenClosedTab(self, index: int = 0, *, active: bool = True) -> dict[str, Any]:
+        return self.runtime.browser.reopen_last_closed_tab(index=index, active=active)
+
+    reopen_closed_tab = reopenClosedTab
 
     def listExtensions(self, query: str | dict[str, Any] = "", **kwargs: Any) -> str:
         opts: dict[str, Any] = {}
@@ -2155,6 +2276,30 @@ class CuaNamespace:
             adapter_path=o.get("adapterPath") or o.get("adapter_path"),
             bg_fetch_fn=self.runtime.browser.bg_fetch,
             tab_fetch_fn=self.runtime.browser.tab_fetch,
+        )
+
+    def opencli(
+        self,
+        *args: Any,
+        timeout: float = 60.0,
+        tabId: int | None = None,
+        keepTab: bool = False,
+        raw: bool = False,
+    ) -> dict[str, Any]:
+        """Run any jackwener/OpenCLI site adapter over FMU's existing MV3 extension (0 extra extension/daemon)."""
+        from fmu.cdp_relay import run_opencli
+
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            cli_args = [str(x) for x in args[0]]
+        else:
+            cli_args = [str(x) for x in args]
+        return run_opencli(
+            cli_args,
+            bridge=self.runtime.browser.ensure_bridge(),
+            timeout=float(timeout),
+            tab_id=int(tabId) if tabId is not None else None,
+            keep_tab=bool(keepTab),
+            raw=bool(raw),
         )
 
     def headlessifySuggest(self, opts: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -3639,6 +3784,7 @@ class FasterMacUseRuntime:
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="fmu-agent")
         self.mac = MacNativeEngine(in_daemon=True)
         self.browser = BrowserEngine()
+        self.browser._on_tabs_pruned = self._prune_closed_tab_handles
         self.bounds_agents: set[str] = set()
         self.mac.bounds_agents = self.browser.bounds_agents = self.bounds_agents
         self._agents: dict[str, AgentSession] = {}
@@ -4544,6 +4690,7 @@ class FasterMacUseRuntime:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
         for dead in self.browser.clients.take_dead():
             self._pool.submit(self._retire_client, dead)
+        self._prune_idle_clients()
         if ident is None:
             return self.execute(req)
         client = self.browser.clients.client_for(ident)
@@ -4574,6 +4721,63 @@ class FasterMacUseRuntime:
                 for hid, h in list(a_sess.cua.handles.items()):
                     if isinstance(h, TabHandle) and h.tab_id not in self.browser._tabs:
                         a_sess.cua.handles.pop(hid, None)
+
+    def _prune_idle_clients(
+        self,
+        *,
+        idle_sec: float | None = None,
+        min_interval_s: float = 10.0,
+        now: float | None = None,
+    ) -> list[AgentClient]:
+        from fmu.prefs import get_tab_cleanup_policy
+
+        eff_idle = float(get_tab_cleanup_policy().get("sessionIdleSec", 1800)) if idle_sec is None else float(idle_sec)
+        busy = self.browser.active_session_short_ids()
+        idle_clients = self.browser.clients.take_idle(
+            eff_idle,
+            busy_short_ids=busy,
+            min_interval_s=min_interval_s,
+            now=now,
+        )
+        if idle_clients:
+            with self._global_lock:
+                for client in idle_clients:
+                    for key in [k for k in self._agents if k == client.short_id or k.startswith(f"{client.short_id}.")]:
+                        self._agents.pop(key, None)
+        return idle_clients
+
+    def run_maintenance_sweep(
+        self,
+        *,
+        dry_run: bool = False,
+        force_safe_reap: bool = False,
+        mode: str | None = None,
+        now_ms: int | None = None,
+        policy_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        for dead in self.browser.clients.take_dead(min_interval_s=0.0):
+            if not dry_run:
+                self._retire_client(dead)
+        sweep_res = self.browser.sweep_tabs(
+            dry_run=dry_run,
+            mode=mode,
+            force_safe_reap=force_safe_reap,
+            now_ms=now_ms,
+            policy_override=policy_override,
+        )
+        retired_idle: list[str] = []
+        if not dry_run:
+            now_s = (float(now_ms) / 1000.0) if now_ms is not None else None
+            pol = sweep_res.get("policy") if isinstance(sweep_res.get("policy"), dict) else {}
+            idle_clients = self._prune_idle_clients(
+                idle_sec=float(pol.get("sessionIdleSec", 1800)),
+                min_interval_s=0.0,
+                now=now_s,
+            )
+            retired_idle = [c.short_id for c in idle_clients]
+            self._prune_closed_tab_handles()
+        sweep_res["retiredIdleSessions"] = retired_idle
+        return sweep_res
 
     def _retire_client(self, client: AgentClient) -> None:
         with self._global_lock:
@@ -4716,6 +4920,48 @@ class FasterMacUseRuntime:
         if req.get("listTabs") not in (None, False):
             return self.browser.execute_batch(req)
 
+        if req.get("cleanupTabs") not in (None, False) or req.get("sweepTabs") not in (None, False):
+            raw_spec = req.get("cleanupTabs") if req.get("cleanupTabs") not in (None, False) else req.get("sweepTabs")
+            spec = raw_spec if isinstance(raw_spec, dict) else {}
+            res = self.run_maintenance_sweep(
+                dry_run=bool(spec.get("dryRun") or spec.get("dry_run") or req.get("dryRun")),
+                force_safe_reap=bool(spec.get("forceSafeReap") or spec.get("force_safe_reap") or req.get("forceSafeReap")),
+                mode=str(spec.get("mode") or req.get("mode")) if (spec.get("mode") or req.get("mode")) else None,
+                now_ms=int(spec["nowMs"]) if spec.get("nowMs") is not None else None,
+                policy_override=spec.get("policy") if isinstance(spec.get("policy"), dict) else None,
+            )
+            fmt = str(spec.get("format") or req.get("format") or "text").lower()
+            if fmt == "json":
+                return json.dumps(res, ensure_ascii=False)
+            return self.browser.format_sweep_report(res)
+
+        if req.get("closedTabs") not in (None, False):
+            raw_ct = req.get("closedTabs")
+            spec = raw_ct if isinstance(raw_ct, dict) else {}
+            limit = int(spec.get("limit") or req.get("limit") or 20)
+            items = self.browser.list_closed_tabs(limit=limit)
+            if str(spec.get("format") or req.get("format") or "text").lower() == "json":
+                return json.dumps(items, ensure_ascii=False)
+            lines = [f"# closed agent tabs count={len(items)}"]
+            for idx, it in enumerate(items):
+                lines.append(
+                    f'@closed idx={idx} bucket={it.get("bucket", "B")} reason={it.get("reason", "")} '
+                    f'{json.dumps(str(it.get("title") or ""), ensure_ascii=False)} {it.get("url") or ""}'
+                )
+            return "\n".join(lines)
+
+        if req.get("reopenClosedTab") not in (None, False):
+            raw_ro = req.get("reopenClosedTab")
+            spec = raw_ro if isinstance(raw_ro, dict) else {}
+            idx = int(spec.get("index") if spec.get("index") is not None else (raw_ro if isinstance(raw_ro, int) and not isinstance(raw_ro, bool) else 0))
+            active = spec.get("active", True) is not False
+            res = self.browser.reopen_last_closed_tab(index=idx, active=active)
+            if str(spec.get("format") or req.get("format") or "text").lower() == "json":
+                return json.dumps(res, ensure_ascii=False)
+            if not res.get("ok"):
+                return f'# reopen failed: {res.get("error") or "unknown error"}'
+            return f'# web tab reopened id={res.get("tabId")} {res.get("url")}'
+
         if req.get("listExtensions") not in (None, False):
             return self.browser.execute_batch(req)
 
@@ -4742,6 +4988,34 @@ class FasterMacUseRuntime:
                 adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
                 bg_fetch_fn=self.browser.bg_fetch,
                 tab_fetch_fn=self.browser.tab_fetch,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if req.get("opencli") is not None:
+            from fmu.cdp_relay import run_opencli
+
+            oc = req["opencli"]
+            if isinstance(oc, list):
+                oc_args = [str(x) for x in oc]
+                oc_opts: dict[str, Any] = {}
+            elif isinstance(oc, str):
+                oc_args = oc.split()
+                oc_opts = {}
+            elif isinstance(oc, dict):
+                raw_args = oc.get("args")
+                oc_args = [str(x) for x in raw_args] if isinstance(raw_args, list) else []
+                oc_opts = oc
+            else:
+                oc_args = []
+                oc_opts = {}
+            tab_raw = oc_opts.get("tabId") if "tabId" in oc_opts else oc_opts.get("tab_id")
+            res = run_opencli(
+                oc_args,
+                bridge=self.browser.ensure_bridge(),
+                timeout=float(oc_opts.get("timeout", 60.0)),
+                tab_id=int(tab_raw) if tab_raw is not None else None,
+                keep_tab=bool(oc_opts.get("keepTab") or oc_opts.get("keep_tab")),
+                raw=bool(oc_opts.get("raw")),
             )
             return json.dumps(res, ensure_ascii=False, indent=2)
 
@@ -4902,6 +5176,17 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     runtime.browser.ensure_bridge()
     stop_ev = threading.Event()
 
+    def _maintenance_sweeper() -> None:
+        while not stop_ev.wait(30.0):
+            if is_user_stopped():
+                continue
+            try:
+                runtime.run_maintenance_sweep()
+            except Exception:
+                pass
+
+    threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
+
     def _handle_client(conn: socket.socket) -> None:
         try:
             chunks: list[bytes] = []
@@ -4967,7 +5252,8 @@ MCP_TOOL_SCHEMA = {
         "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.fetch(url)` for zero-tab logged-in Chrome fetch, `cua.runSite(site,action,args)` for headlessified sites, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
         "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
         "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
-        "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened)."
+        "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened). "
+        "Use `tab.keep('reason')` / `{handoff:true}` to pin pending handoff tabs, `{ephemeral:true}` for short-lived lookups, `cua.listTabs({stale:true})` to inspect lifecycle state, and `cua.cleanupTabs()` / `cua.reopenClosedTab()` to sweep or undo."
     ),
     "inputSchema": {
         "type": "object",
@@ -4977,6 +5263,11 @@ MCP_TOOL_SCHEMA = {
             "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
             "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},
             "closeAgentTabs": {"type": ["boolean", "object"]},
+            "cleanupTabs": {"type": ["boolean", "object"], "description": "Run safe Park/Reap sweep ({dryRun, forceSafeReap, mode})"},
+            "reopenClosedTab": {"type": ["boolean", "integer", "object"], "description": "Reopen a recently auto-reaped agent tab"},
+            "closedTabs": {"type": ["boolean", "object"], "description": "List recently auto-reaped agent tabs"},
+            "handoff": {"type": "boolean", "description": "Mark tab as human handoff (never auto-closed)"},
+            "ephemeral": {"type": "boolean", "description": "Mark tab as short-TTL ephemeral lookup"},
             "keep": {"type": "array", "items": {"type": ["integer", "string"]}},
             "tabs": {"type": "array", "items": {"type": ["integer", "string"]}},
             "parallel": {"type": "array", "items": {"type": "object"}, "description": "Concurrent multi-cursor requests"},

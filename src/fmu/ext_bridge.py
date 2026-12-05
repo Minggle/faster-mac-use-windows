@@ -112,6 +112,8 @@ class ExtensionWebSocketBridge:
         self._next_req_id = 1
         self._pending: dict[int, tuple[threading.Event, list[Any]]] = {}
         self._pending_lock = threading.Lock()
+        self._cdp_listeners: dict[int, list[Callable[[str, dict[str, Any]], None]]] = {}
+        self._cdp_listeners_lock = threading.Lock()
         self._stopped = False
         self._start_server()
 
@@ -465,6 +467,19 @@ class ExtensionWebSocketBridge:
                     if msg_type == "saveAgentDownloadEnd":
                         self._handle_save_agent_download_end(conn, msg)
                         continue
+                    if msg_type == "cdpEvent":
+                        tid_raw = msg.get("tabId")
+                        cdp_method = msg.get("method")
+                        if tid_raw is not None and isinstance(cdp_method, str):
+                            with self._cdp_listeners_lock:
+                                listeners = list(self._cdp_listeners.get(int(tid_raw), ()))
+                            ev_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                            for cb in listeners:
+                                try:
+                                    cb(cdp_method, ev_params)
+                                except Exception:
+                                    pass
+                        continue
                     if msg_type and self.on_event is not None:
                         try:
                             self.on_event(msg)
@@ -788,6 +803,30 @@ class ExtensionWebSocketBridge:
             raise RuntimeError(str(box[1]))
         return box[0] if box else None
 
+    def subscribe_cdp_events(
+        self, tab_id: int, callback: Callable[[str, dict[str, Any]], None]
+    ) -> None:
+        tid = int(tab_id)
+        with self._cdp_listeners_lock:
+            lst = self._cdp_listeners.setdefault(tid, [])
+            if callback not in lst:
+                lst.append(callback)
+
+    def unsubscribe_cdp_events(
+        self, tab_id: int, callback: Callable[[str, dict[str, Any]], None]
+    ) -> None:
+        tid = int(tab_id)
+        with self._cdp_listeners_lock:
+            lst = self._cdp_listeners.get(tid)
+            if not lst:
+                return
+            try:
+                lst.remove(callback)
+            except ValueError:
+                pass
+            if not lst:
+                self._cdp_listeners.pop(tid, None)
+
     def shutdown(self) -> None:
         self._stopped = True
         with self._client_lock:
@@ -812,6 +851,7 @@ class _ExtensionCdpAdapter:
 
     def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
         cmd_params = params or {}
+        rpc_timeout = 20.0 if method == "Page.captureScreenshot" else 10.0
         return self._bridge.call_rpc(
             "cdp",
             {
@@ -821,6 +861,7 @@ class _ExtensionCdpAdapter:
                 "commandParams": cmd_params,
                 "cdpParams": cmd_params,
             },
+            timeout=rpc_timeout,
         )
 
 
@@ -890,16 +931,22 @@ class _ExtensionPageAdapter:
                 tok, url = self._bridge.register_upload_stream(p, mime)
                 tokens.append(tok)
                 specs.append({"url": url, "name": p.name, "type": mime, "size": size})
-            stream_timeout = max(30.0, (total_bytes / (20 * 1024 * 1024)) + 30.0)
-            res = self._bridge.call_rpc(
-                "uploadFilesStream",
-                {
-                    "tabId": self.chrome_tab_id,
-                    "selector": selector,
-                    "files": specs,
-                },
-                timeout=stream_timeout,
-            )
+            stream_timeout = max(15.0, (total_bytes / (20 * 1024 * 1024)) + 15.0)
+            try:
+                res = self._bridge.call_rpc(
+                    "uploadFilesStream",
+                    {
+                        "tabId": self.chrome_tab_id,
+                        "selector": selector,
+                        "files": specs,
+                    },
+                    timeout=stream_timeout,
+                )
+            except (TimeoutError, RuntimeError) as exc:
+                msg = str(exc)
+                if "No <input type=\"file\">" in msg or "refusing to fall back" in msg:
+                    raise
+                return None
             if isinstance(res, dict) and res.get("ok"):
                 return res
             if isinstance(res, dict) and res.get("unsupported"):

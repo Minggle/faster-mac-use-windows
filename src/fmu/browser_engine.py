@@ -14,7 +14,7 @@ import time
 from urllib.parse import urljoin, urlparse
 from typing import Any, Callable
 
-from fmu.prefs import load_prefs
+from fmu.prefs import get_tab_cleanup_policy, load_prefs
 from fmu.sessions import SessionRegistry
 from fmu.mac_engine import (
     USER_STOPPED_ERROR,
@@ -124,9 +124,12 @@ class BrowserEngine:
         self._preview_lock = threading.Lock()
         self._preview_seq: int = 0
         self._preview_timer: threading.Timer | None = None
+        self._on_tabs_pruned: Callable[[], None] | None = None
+        self._closed_tabs_lock = threading.Lock()
+        self._recorded_reaped_keys: set[tuple[int, int]] = set()
         from fmu.headlessify import AutoHeadlessifier
 
-        self.auto_headlessifier = AutoHeadlessifier(bg_fetch_fn=self.bg_fetch)
+        self.auto_headlessifier = AutoHeadlessifier(bg_fetch_fn=self.bg_fetch, min_hits=2, skip_tier0=True)
 
         self._cmd_q: queue.Queue[tuple[Callable[[], Any], threading.Event | None, list[Any] | None] | None] = queue.Queue()
         self._worker_tid: int = 0
@@ -211,6 +214,68 @@ class BrowserEngine:
 
     def _on_extension_event(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
+        if mtype == "tabRemoved":
+            raw_tid = msg.get("tabId")
+            if raw_tid is None:
+                return
+            try:
+                chrome_tid = int(raw_tid)
+            except (TypeError, ValueError):
+                return
+            removed_any = False
+            with self._state_lock:
+                for tid_k, s_v in list(self._tabs.items()):
+                    if s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) == chrome_tid:
+                        s_v._raw_page._closed = True
+                        self._tabs.pop(tid_k, None)
+                        self._tab_last_urls.pop(tid_k, None)
+                        self._tab_last_titles.pop(tid_k, None)
+                        self._last_tab_steps.pop(tid_k, None)
+                        removed_any = True
+            if removed_any and self._on_tabs_pruned is not None:
+                try:
+                    self._on_tabs_pruned()
+                except Exception:
+                    pass
+            return
+        if mtype == "tabUserTouched":
+            raw_tid = msg.get("tabId")
+            if raw_tid is None:
+                return
+            try:
+                chrome_tid = int(raw_tid)
+            except (TypeError, ValueError):
+                return
+            reason = str(msg.get("reason") or "user-touched")
+            with self._state_lock:
+                for s_v in list(self._tabs.values()):
+                    if s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) == chrome_tid:
+                        s_v.keep = True
+                        if not s_v.keep_reason:
+                            s_v.keep_reason = reason
+            return
+        if mtype == "tabsReaped":
+            tabs = msg.get("tabs")
+            if isinstance(tabs, list) and tabs:
+                self._record_closed_tabs(tabs)
+                reaped_ids = {int(t["tabId"]) for t in tabs if isinstance(t, dict) and t.get("tabId") is not None}
+                removed_any = False
+                if reaped_ids:
+                    with self._state_lock:
+                        for tid_k, s_v in list(self._tabs.items()):
+                            if s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) in reaped_ids:
+                                s_v._raw_page._closed = True
+                                self._tabs.pop(tid_k, None)
+                                self._tab_last_urls.pop(tid_k, None)
+                                self._tab_last_titles.pop(tid_k, None)
+                                self._last_tab_steps.pop(tid_k, None)
+                                removed_any = True
+                if removed_any and self._on_tabs_pruned is not None:
+                    try:
+                        self._on_tabs_pruned()
+                    except Exception:
+                        pass
+            return
         if mtype == "jsonEndpointHint":
             u = str(msg.get("url") or "")
             if u:
@@ -943,6 +1008,10 @@ class BrowserEngine:
         reattach: bool = False,
         schedule_preview: bool = True,
         initial_batch_req: dict[str, Any] | None = None,
+        ephemeral: bool = False,
+        keep: bool = False,
+        keep_reason: str = "",
+        recycle: bool = True,
     ) -> BrowserTabSession:
         self._cancel_pending_preview()
         with self._state_lock:
@@ -994,6 +1063,12 @@ class BrowserEngine:
                         sess._ocr_populated = False
                         sess.enable_background_focus_emulation()
                         sess.ensure_runtime()
+                sess.touch()
+                if keep:
+                    sess.keep = True
+                    sess.keep_reason = keep_reason or sess.keep_reason or "handoff"
+                if ephemeral:
+                    sess.ephemeral = True
                 return sess
             self._tabs.pop(tid, None)
 
@@ -1016,7 +1091,14 @@ class BrowserEngine:
                     "owner": self.owner_for(tid),
                     "agent": self.agent_tag_for(tid),
                     "skipPreview": not _preview_enabled(),
+                    "recycle": bool(recycle),
                 }
+                if ephemeral:
+                    rpc_params["ephemeral"] = True
+                if keep:
+                    rpc_params["keep"] = True
+                    if keep_reason:
+                        rpc_params["keepReason"] = str(keep_reason)
                 if window:
                     rpc_params["window"] = str(window)
                 if window_id is not None:
@@ -1050,11 +1132,13 @@ class BrowserEngine:
                             norm_b_steps.append(st)
                     if norm_b_steps:
                         b_req["steps"] = norm_b_steps
+                    if effective_url and effective_url != "about:blank":
+                        b_req["intendedUrl"] = _normalize_nav_url(effective_url)
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
                     if self._ext_bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
                         rpc_params["runtimeJs"] = IN_PAGE_RUNTIME_JS
-                    create_timeout = max(18.0, step_wait_s + 15.0)
+                    create_timeout = max(24.0, step_wait_s + 20.0)
                 t_create_rpc0 = time.perf_counter()
                 ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=create_timeout)
                 create_rpc_ms = (time.perf_counter() - t_create_rpc0) * 1000.0
@@ -1094,10 +1178,25 @@ class BrowserEngine:
                     last_title=actual_title,
                     is_extension=True,
                 )
+                if effective_url and effective_url != "about:blank":
+                    sess._intended_url = _normalize_nav_url(effective_url)
+                sess.ephemeral = bool(ephemeral)
+                sess.keep = bool(keep)
+                sess.keep_reason = str(keep_reason or ("handoff" if keep else ""))
                 sess_holder.append(sess)
                 with self._state_lock:
                     if tab_id:
                         self._next_tab_num += 1
+                    if ext_res.get("recycled"):
+                        for old_tid, old_sess in list(self._tabs.items()):
+                            if (
+                                old_tid != tid
+                                and old_sess.is_extension
+                                and getattr(old_sess._raw_page, "chrome_tab_id", None) == ext_chrome_tid
+                            ):
+                                self._tabs.pop(old_tid, None)
+                                self._tab_last_urls.pop(old_tid, None)
+                                self._tab_last_titles.pop(old_tid, None)
                     self._tabs[tid] = sess
                     self._tab_last_urls[tid] = actual_url
                     if actual_title:
@@ -1144,6 +1243,9 @@ class BrowserEngine:
                 last_url=norm_eff_url,
                 is_extension=False,
             )
+            pw_sess.ephemeral = bool(ephemeral)
+            pw_sess.keep = bool(keep)
+            pw_sess.keep_reason = str(keep_reason or ("handoff" if keep else ""))
             pw_sess.enable_background_focus_emulation()
             pw_sess.start_playwright_screencast()
             with self._state_lock:
@@ -1164,6 +1266,9 @@ class BrowserEngine:
                         is_headless=(not self._is_cdp_chrome),
                     )
             pw_sess.ensure_runtime()
+            policy = get_tab_cleanup_policy()
+            if policy.get("mode") != "off":
+                self._reap_headless_tabs_inner(policy=policy, exclude_tid=tid, cap_only=True)
             return pw_sess
 
         if threading.get_ident() != self._worker_tid:
@@ -1422,6 +1527,7 @@ class BrowserEngine:
         session_name: str | None = None,
         include_internal: bool = False,
         mode: str = "chrome",
+        stale: bool = False,
     ) -> str:
         return self._run_sync(
             lambda: self._list_tabs_inner(
@@ -1431,6 +1537,7 @@ class BrowserEngine:
                 session_name=session_name,
                 include_internal=include_internal,
                 mode=mode,
+                stale=stale,
             )
         )
 
@@ -1443,7 +1550,17 @@ class BrowserEngine:
         session_name: str | None = None,
         include_internal: bool = False,
         mode: str = "chrome",
+        stale: bool = False,
     ) -> str:
+        if stale:
+            return self._list_stale_tabs_inner(
+                query=query,
+                window=window,
+                window_id=window_id,
+                session_name=session_name,
+                include_internal=include_internal,
+                mode=mode,
+            )
         q_low = str(query or "").strip().lower()
         chrome_tid_to_sess: dict[int, str] = {}
         for tid_k, s_v in list(self._tabs.items()):
@@ -1856,6 +1973,536 @@ class BrowserEngine:
             )
         return out
 
+    def active_session_short_ids(self) -> set[str]:
+        active: set[str] = set()
+        for tid, sess in list(self._tabs.items()):
+            if not self._is_session_alive(sess):
+                continue
+            client, _ = self.clients.lookup(tid)
+            if client is not None:
+                active.add(client.short_id)
+        return active
+
+    @staticmethod
+    def _closed_tabs_log_path() -> Path:
+        custom = os.environ.get("FMU_CLOSED_TABS_LOG", "").strip()
+        p = Path(custom).expanduser() if custom else (Path.home() / ".fmu" / "closed_tabs.jsonl")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def _record_closed_tabs(self, records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        with self._closed_tabs_lock:
+            to_add: list[dict[str, Any]] = []
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                url = str(rec.get("url") or "").strip()
+                if not url or url in ("about:blank", "chrome://newtab", "chrome://newtab/"):
+                    continue
+                tid_i = int(rec.get("tabId") or 0)
+                closed_at = int(rec.get("closedAt") or int(time.time() * 1000))
+                dedup_key = (tid_i, closed_at)
+                if dedup_key in self._recorded_reaped_keys:
+                    continue
+                self._recorded_reaped_keys.add(dedup_key)
+                if len(self._recorded_reaped_keys) > 256:
+                    self._recorded_reaped_keys.clear()
+                    self._recorded_reaped_keys.add(dedup_key)
+                to_add.append(
+                    {
+                        "tabId": tid_i,
+                        "url": url,
+                        "title": str(rec.get("title") or ""),
+                        "groupTitle": str(rec.get("groupTitle") or ""),
+                        "bucket": str(rec.get("bucket") or "B"),
+                        "reason": str(rec.get("reason") or "reaped"),
+                        "closedAt": closed_at,
+                    }
+                )
+            if not to_add:
+                return
+            log_path = self._closed_tabs_log_path()
+            existing: list[dict[str, Any]] = []
+            if log_path.is_file():
+                try:
+                    for line in log_path.read_text(encoding="utf-8").splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        if isinstance(obj, dict) and obj.get("url"):
+                            existing.append(obj)
+                except (OSError, ValueError):
+                    existing = []
+            merged = (existing + to_add)[-100:]
+            try:
+                log_path.write_text(
+                    "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in merged),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+    def list_closed_tabs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._closed_tabs_lock:
+            log_path = self._closed_tabs_log_path()
+            if not log_path.is_file():
+                return []
+            items: list[dict[str, Any]] = []
+            try:
+                for line in log_path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and obj.get("url"):
+                        items.append(obj)
+            except (OSError, ValueError):
+                return []
+            items.reverse()
+            return items[: max(1, int(limit))]
+
+    def reopen_last_closed_tab(self, index: int = 0, *, active: bool = True) -> dict[str, Any]:
+        with self._closed_tabs_lock:
+            log_path = self._closed_tabs_log_path()
+            if not log_path.is_file():
+                return {"ok": False, "error": "No recently closed agent tabs recorded"}
+            items: list[dict[str, Any]] = []
+            try:
+                for line in log_path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and obj.get("url"):
+                        items.append(obj)
+            except (OSError, ValueError):
+                items = []
+            if not items:
+                return {"ok": False, "error": "No recently closed agent tabs recorded"}
+            idx = max(0, int(index))
+            if idx >= len(items):
+                return {"ok": False, "error": f"Closed tab index {idx} out of range (have {len(items)})"}
+            target_pos = len(items) - 1 - idx
+            rec = items[target_pos]
+
+        bridge = self._require_ext_bridge()
+        res = bridge.call_rpc(
+            "reopenTab",
+            {"url": rec["url"], "groupTitle": rec.get("groupTitle") or "", "active": bool(active)},
+            timeout=6.0,
+            check_stopped=False,
+        )
+        with self._closed_tabs_lock:
+            remaining = items[:target_pos] + items[target_pos + 1 :]
+            try:
+                log_path.write_text(
+                    "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in remaining),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "tabId": res.get("tabId") if isinstance(res, dict) else None,
+            "url": rec["url"],
+            "title": rec.get("title") or "",
+            "groupTitle": rec.get("groupTitle") or "",
+        }
+
+    def set_tab_keep(
+        self,
+        tab_id: str,
+        *,
+        keep: bool = True,
+        reason: str = "",
+        ephemeral: bool | None = None,
+    ) -> dict[str, Any]:
+        return self._run_sync(
+            lambda: self._set_tab_keep_inner(tab_id, keep=keep, reason=reason, ephemeral=ephemeral)
+        )
+
+    def _set_tab_keep_inner(
+        self,
+        tab_id: str,
+        *,
+        keep: bool = True,
+        reason: str = "",
+        ephemeral: bool | None = None,
+    ) -> dict[str, Any]:
+        sess = self._tabs.get(tab_id)
+        if sess is None:
+            raise RuntimeError(f"Tab '{tab_id}' not found")
+        sess.keep = bool(keep)
+        sess.keep_reason = str(reason or ("handoff" if keep else "")) if keep else ""
+        if ephemeral is not None:
+            sess.ephemeral = bool(ephemeral)
+        elif keep:
+            sess.ephemeral = False
+        sess.touch()
+        if sess.is_extension and self._ext_bridge_inst is not None and self._ext_bridge.is_connected():
+            ctid = getattr(sess._raw_page, "chrome_tab_id", None)
+            if ctid is not None:
+                params: dict[str, Any] = {
+                    "tabId": int(ctid),
+                    "keep": sess.keep,
+                    "reason": sess.keep_reason,
+                }
+                if ephemeral is not None:
+                    params["ephemeral"] = sess.ephemeral
+                self._ext_bridge.call_rpc("setTabKeep", params, timeout=4.0, check_stopped=False)
+        return {
+            "ok": True,
+            "tabId": tab_id,
+            "keep": sess.keep,
+            "keepReason": sess.keep_reason,
+            "ephemeral": sess.ephemeral,
+        }
+
+    def _reap_headless_tabs_inner(
+        self,
+        *,
+        policy: dict[str, Any] | None = None,
+        now: float | None = None,
+        dry_run: bool = False,
+        exclude_tid: str | None = None,
+        cap_only: bool = False,
+        force_safe_reap: bool = False,
+    ) -> dict[str, Any]:
+        pol = policy or get_tab_cleanup_policy()
+        cur_now = time.time() if now is None else float(now)
+        headless_idle_sec = int(pol.get("headlessIdleSec", 900))
+        blank_idle_sec = int(pol.get("blankIdleSec", 180))
+        max_headless = int(pol.get("maxHeadlessTabs", 8))
+
+        candidates: list[tuple[str, BrowserTabSession, float, str]] = []
+        remaining: list[tuple[str, BrowserTabSession, float]] = []
+        reaped: list[dict[str, Any]] = []
+        kept_entries: list[dict[str, Any]] = []
+
+        for tid, sess in list(self._tabs.items()):
+            if sess.is_extension:
+                continue
+            if not self._is_session_alive(sess):
+                if not dry_run:
+                    self._tabs.pop(tid, None)
+                    self._tab_last_urls.pop(tid, None)
+                    self._tab_last_titles.pop(tid, None)
+                continue
+            idle_s = max(0.0, cur_now - float(getattr(sess, "last_used_at", cur_now)))
+            u_str = str(getattr(sess._raw_page, "url", "") or sess.last_url or "about:blank")
+            if tid == exclude_tid or sess.keep:
+                kept_entries.append(
+                    {
+                        "tabId": tid,
+                        "url": u_str,
+                        "title": str(sess.last_title or ""),
+                        "idleSec": int(idle_s),
+                        "bucket": "C",
+                        "reason": sess.keep_reason or ("active" if tid == exclude_tid else "keep"),
+                        "action": "keep",
+                    }
+                )
+                continue
+            is_blank = (not u_str) or u_str == "about:blank" or bool(sess.ephemeral)
+            ttl = blank_idle_sec if is_blank else headless_idle_sec
+            if not cap_only and (force_safe_reap or idle_s >= ttl):
+                reason = "ephemeral-or-blank" if is_blank else ("manual-safe-sweep" if force_safe_reap and idle_s < ttl else "headless-idle-ttl")
+                candidates.append((tid, sess, idle_s, reason))
+            else:
+                remaining.append((tid, sess, idle_s))
+
+        if max_headless > 0 and len(remaining) > max_headless:
+            remaining.sort(key=lambda item: item[2], reverse=True)
+            excess = len(remaining) - max_headless
+            for tid, sess, idle_s in remaining[:excess]:
+                candidates.append((tid, sess, idle_s, "headless-lru-cap"))
+            remaining = remaining[excess:]
+
+        for tid, sess, idle_s in remaining:
+            u_str = str(getattr(sess._raw_page, "url", "") or sess.last_url or "about:blank")
+            kept_entries.append(
+                {
+                    "tabId": tid,
+                    "url": u_str,
+                    "title": str(sess.last_title or ""),
+                    "idleSec": int(idle_s),
+                    "bucket": "A" if (u_str == "about:blank" or sess.ephemeral) else "B",
+                    "reason": "headless-tab",
+                    "action": "keep",
+                }
+            )
+
+        for tid, sess, idle_s, reason in candidates:
+            u_str = str(getattr(sess._raw_page, "url", "") or sess.last_url or "about:blank")
+            rec = {
+                "tabId": tid,
+                "url": u_str,
+                "title": str(sess.last_title or ""),
+                "idleSec": int(idle_s),
+                "bucket": "A" if (u_str == "about:blank" or sess.ephemeral) else "B",
+                "reason": reason,
+                "action": "would-reap" if dry_run else "reaped",
+            }
+            if not dry_run:
+                if not sess._exec_lock.acquire(blocking=False):
+                    kept_entries.append({**rec, "bucket": "C", "reason": "in-flight", "action": "keep"})
+                    continue
+                try:
+                    try:
+                        sess._raw_page.close()
+                    except _BROWSER_OPS_ERRORS:
+                        pass
+                    self._tabs.pop(tid, None)
+                    self._tab_last_urls.pop(tid, None)
+                    self._tab_last_titles.pop(tid, None)
+                    self._last_tab_steps.pop(tid, None)
+                finally:
+                    sess._exec_lock.release()
+            reaped.append(rec)
+
+        browser_closed = False
+        if (
+            not dry_run
+            and reaped
+            and self._raw_browser is not None
+            and not self._is_cdp_chrome
+            and not any(not s.is_extension for s in self._tabs.values())
+        ):
+            self._evict_dead_browser()
+            browser_closed = True
+
+        if not dry_run and reaped and self._on_tabs_pruned is not None:
+            try:
+                self._on_tabs_pruned()
+            except Exception:
+                pass
+
+        return {
+            "reapedCount": len(reaped),
+            "reapedTabs": reaped,
+            "keptTabs": kept_entries,
+            "browserClosed": browser_closed,
+        }
+
+    def reap_headless_tabs(
+        self,
+        *,
+        policy: dict[str, Any] | None = None,
+        now: float | None = None,
+        dry_run: bool = False,
+        force_safe_reap: bool = False,
+    ) -> dict[str, Any]:
+        return self._run_sync(
+            lambda: self._reap_headless_tabs_inner(
+                policy=policy,
+                now=now,
+                dry_run=dry_run,
+                force_safe_reap=force_safe_reap,
+            )
+        )
+
+    def sweep_tabs(
+        self,
+        *,
+        dry_run: bool = False,
+        mode: str | None = None,
+        force_safe_reap: bool = False,
+        now_ms: int | None = None,
+        policy_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._run_sync(
+            lambda: self._sweep_tabs_inner(
+                dry_run=dry_run,
+                mode=mode,
+                force_safe_reap=force_safe_reap,
+                now_ms=now_ms,
+                policy_override=policy_override,
+            )
+        )
+
+    def _sweep_tabs_inner(
+        self,
+        *,
+        dry_run: bool = False,
+        mode: str | None = None,
+        force_safe_reap: bool = False,
+        now_ms: int | None = None,
+        policy_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        override = dict(policy_override or {})
+        if mode is not None:
+            override["mode"] = mode
+        policy = get_tab_cleanup_policy(override if override else None)
+        cur_now_s = (float(now_ms) / 1000.0) if now_ms is not None else time.time()
+
+        headless_res = (
+            self._reap_headless_tabs_inner(
+                policy=policy,
+                now=cur_now_s,
+                dry_run=dry_run,
+                force_safe_reap=force_safe_reap,
+            )
+            if (policy["mode"] != "off" or force_safe_reap)
+            else {"reapedCount": 0, "reapedTabs": [], "keptTabs": [], "browserClosed": False}
+        )
+
+        chrome_res: dict[str, Any] | None = None
+        if os.environ.get("FMU_USE_EXTENSION", "1") != "0" and self._ext_bridge_inst is not None and self._ext_bridge.is_connected():
+            rpc_params: dict[str, Any] = {
+                "dryRun": bool(dry_run),
+                "forceSafeReap": bool(force_safe_reap),
+                "policy": policy,
+                "ownerActivity": self.clients.owner_activity_ms(),
+            }
+            if mode is not None:
+                rpc_params["mode"] = mode
+            if now_ms is not None:
+                rpc_params["nowMs"] = int(now_ms)
+            try:
+                raw_res = self._ext_bridge.call_rpc("sweepTabs", rpc_params, timeout=10.0, check_stopped=False)
+                if isinstance(raw_res, dict):
+                    chrome_res = raw_res
+                    reaped_list = raw_res.get("reapedTabs") or []
+                    if not dry_run and isinstance(reaped_list, list) and reaped_list:
+                        self._record_closed_tabs(reaped_list)
+                        reaped_cids = {int(r["tabId"]) for r in reaped_list if isinstance(r, dict) and r.get("tabId") is not None}
+                        if reaped_cids:
+                            with self._state_lock:
+                                for tid_k, s_v in list(self._tabs.items()):
+                                    if s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) in reaped_cids:
+                                        s_v._raw_page._closed = True
+                                        self._tabs.pop(tid_k, None)
+                                        self._tab_last_urls.pop(tid_k, None)
+                                        self._tab_last_titles.pop(tid_k, None)
+                            if self._on_tabs_pruned is not None:
+                                try:
+                                    self._on_tabs_pruned()
+                                except Exception:
+                                    pass
+            except _BROWSER_OPS_ERRORS:
+                chrome_res = None
+
+        return {
+            "mode": "safe-reap" if force_safe_reap else policy["mode"],
+            "dryRun": bool(dry_run),
+            "policy": policy,
+            "chrome": chrome_res,
+            "headless": headless_res,
+        }
+
+    def _list_stale_tabs_inner(
+        self,
+        *,
+        query: str = "",
+        window: str | None = None,
+        window_id: int | None = None,
+        session_name: str | None = None,
+        include_internal: bool = False,
+        mode: str = "chrome",
+    ) -> str:
+        res = self._sweep_tabs_inner(dry_run=True)
+        q_low = str(query or "").strip().lower()
+        win_low = str(window or "").strip().lower()
+        sn = str(session_name or "").strip()
+        chrome_tid_to_sess: dict[int, str] = {}
+        for tid_k, s_v in list(self._tabs.items()):
+            if s_v.is_extension and self._is_session_alive(s_v):
+                ctid = getattr(s_v._raw_page, "chrome_tab_id", None)
+                if ctid is not None:
+                    chrome_tid_to_sess[int(ctid)] = tid_k
+
+        lines: list[str] = []
+        chrome_data = res.get("chrome") if isinstance(res.get("chrome"), dict) else None
+        if mode != "headless" and chrome_data and isinstance(chrome_data.get("tabs"), list):
+            for t in chrome_data["tabs"]:
+                if not isinstance(t, dict) or t.get("tabId") is None:
+                    continue
+                u = str(t.get("url") or "")
+                if not include_internal and u.startswith(("chrome://", "devtools://", "chrome-extension://")):
+                    continue
+                if window_id is not None and t.get("windowId") != int(window_id):
+                    continue
+                g_title = str(t.get("groupTitle") or "")
+                if sn and g_title != sn:
+                    continue
+                t_title = str(t.get("title") or "").replace("\n", " ").strip()
+                if q_low and q_low not in u.lower() and q_low not in t_title.lower() and q_low not in g_title.lower():
+                    continue
+                if win_low and win_low not in u.lower() and win_low not in t_title.lower():
+                    continue
+                ctid_i = int(t["tabId"])
+                parts = [f"@tab id={ctid_i}"]
+                if ctid_i in chrome_tid_to_sess:
+                    parts.append(f"session={chrome_tid_to_sess[ctid_i]}")
+                parts.append(f"bucket={t.get('bucket', 'user')}")
+                if t.get("bucket") != "user":
+                    parts.append(f"idle={int(t.get('idleSec') or 0)}s")
+                    parts.append(f"reason={t.get('reason') or ''}")
+                if t.get("action") and t.get("action") != "keep":
+                    parts.append(f"[{t['action']}]")
+                if t.get("discarded"):
+                    parts.append("[discarded]")
+                if t.get("active"):
+                    parts.append("[active]")
+                if g_title:
+                    parts.append(f"group={json.dumps(g_title, ensure_ascii=False)}")
+                if len(t_title) > 80:
+                    t_title = t_title[:77] + "..."
+                parts.append(json.dumps(t_title, ensure_ascii=False))
+                parts.append(u)
+                lines.append(" ".join(parts))
+
+        hl_data = res.get("headless") if isinstance(res.get("headless"), dict) else {}
+        for item in list(hl_data.get("keptTabs") or []) + list(hl_data.get("reapedTabs") or []):
+            u = str(item.get("url") or "")
+            t_title = str(item.get("title") or "")
+            tid_k = str(item.get("tabId") or "")
+            if q_low and q_low not in u.lower() and q_low not in t_title.lower() and q_low not in tid_k.lower():
+                continue
+            act_flag = f" [{item['action']}]" if item.get("action") and item.get("action") != "keep" else ""
+            lines.append(
+                f'@tab session={tid_k} bridge="playwright" bucket={item.get("bucket", "B")} '
+                f'idle={int(item.get("idleSec") or 0)}s reason={item.get("reason") or ""}{act_flag} '
+                f'{json.dumps(t_title, ensure_ascii=False)} {u}'
+            )
+
+        c_counts = (chrome_data or {}).get("counts") or {}
+        hl_reap = int(hl_data.get("reapedCount") or 0)
+        header = (
+            f'# tabs-lifecycle count={len(lines)} mode="{res["mode"]}" '
+            f'chrome_park={int(c_counts.get("parked") or 0)} chrome_reap={int(c_counts.get("reaped") or 0)} '
+            f'chrome_collapse={int(c_counts.get("collapsed") or 0)} headless_reap={hl_reap}'
+        )
+        return "\n".join([header] + lines)
+
+    @staticmethod
+    def format_sweep_report(res: dict[str, Any]) -> str:
+        c_data = res.get("chrome") if isinstance(res.get("chrome"), dict) else {}
+        c_counts = c_data.get("counts") if isinstance(c_data.get("counts"), dict) else {}
+        hl = res.get("headless") if isinstance(res.get("headless"), dict) else {}
+        verb = "dry-run" if res.get("dryRun") else "done"
+        lines = [
+            f'# tab-cleanup {verb} mode="{res.get("mode")}" '
+            f'chrome_reaped={int(c_counts.get("reaped") or 0)} '
+            f'chrome_parked={int(c_counts.get("parked") or 0)} '
+            f'chrome_collapsed={int(c_counts.get("collapsed") or 0)} '
+            f'protected={int(c_counts.get("bucketC") or 0)} '
+            f'headless_reaped={int(hl.get("reapedCount") or 0)}'
+        ]
+        for rec in list(c_data.get("reapedTabs") or []):
+            lines.append(
+                f'- chrome id={rec.get("tabId")} bucket={rec.get("bucket")} reason={rec.get("reason")} '
+                f'{json.dumps(str(rec.get("title") or ""), ensure_ascii=False)} {rec.get("url") or ""}'
+            )
+        for rec in list(hl.get("reapedTabs") or []):
+            lines.append(
+                f'- headless session={rec.get("tabId")} reason={rec.get("reason")} {rec.get("url") or ""}'
+            )
+        return "\n".join(lines)
+
     def _eval_step_via_cdp(self, sess: BrowserTabSession, raw_code: str) -> tuple[bool, Any]:
         return eval_step_via_cdp(sess, raw_code)
 
@@ -1880,24 +2527,78 @@ class BrowserEngine:
         errs = list(res.get("errors") or [])
         ran_any = False
         for esc in escs:
-            if not isinstance(esc, dict) or esc.get("reason") != "eval_csp" or esc.get("handled"):
+            if not isinstance(esc, dict) or esc.get("handled"):
                 continue
-            ran_any = True
-            esc["handled"] = True
-            try:
-                cur_host = (urlparse(_normalize_nav_url(str(res.get("url") or sess.last_url or ""))).hostname or "").lower()
-                if cur_host:
-                    self._strict_csp_hosts.add(cur_host)
-            except ValueError:
-                pass
-            try:
-                has_val, val = self._eval_step_via_cdp(sess, str(esc.get("code") or ""))
-                if has_val:
-                    eval_outs.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
-                raw_vals.append(val if has_val else None)
-            except Exception as exc:
-                step_no = esc.get("step", 1)
-                errs.append(f"step {step_no} (eval): {exc}")
+            reason = esc.get("reason")
+            if reason == "eval_csp":
+                ran_any = True
+                esc["handled"] = True
+                try:
+                    cur_host = (urlparse(_normalize_nav_url(str(res.get("url") or sess.last_url or ""))).hostname or "").lower()
+                    if cur_host:
+                        self._strict_csp_hosts.add(cur_host)
+                except ValueError:
+                    pass
+                try:
+                    has_val, val = self._eval_step_via_cdp(sess, str(esc.get("code") or ""))
+                    if has_val:
+                        eval_outs.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
+                    raw_vals.append(val if has_val else None)
+                except Exception as exc:
+                    step_no = esc.get("step", 1)
+                    errs.append(f"step {step_no} (eval): {exc}")
+            elif reason == "wait_eval_csp":
+                ran_any = True
+                esc["handled"] = True
+                try:
+                    cur_host = (urlparse(_normalize_nav_url(str(res.get("url") or sess.last_url or ""))).hostname or "").lower()
+                    if cur_host:
+                        self._strict_csp_hosts.add(cur_host)
+                except ValueError:
+                    pass
+                timeout_s = max(0.0, min(float(esc.get("timeoutMs") or 5000) / 1000.0, 120.0))
+                interval_s = max(0.05, min(float(esc.get("intervalMs") or 250) / 1000.0, 5.0))
+                is_change = bool(esc.get("change"))
+                deadline = time.monotonic() + timeout_s
+                base_str: str | None = None
+                has_base = False
+                matched = False
+                matched_val: Any = None
+                matched_str = ""
+                while True:
+                    if is_user_stopped():
+                        break
+                    try:
+                        has_val, val = self._eval_step_via_cdp(sess, str(esc.get("code") or ""))
+                        val_str = (val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)) if has_val else ""
+                        if is_change:
+                            if not has_base:
+                                base_str = val_str
+                                has_base = True
+                            elif val_str != base_str:
+                                matched = True
+                                matched_val = val
+                                matched_str = val_str
+                                break
+                        elif has_val and bool(val):
+                            matched = True
+                            matched_val = val
+                            matched_str = val_str
+                            break
+                    except Exception:
+                        pass
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    time.sleep(min(interval_s, rem))
+                if matched:
+                    if is_change or not isinstance(matched_val, bool):
+                        eval_outs.append(matched_str)
+                        raw_vals.append(matched_val)
+                elif not esc.get("optional"):
+                    step_no = esc.get("step", 1)
+                    desc = esc.get("desc") or ("js change" if is_change else "js condition")
+                    errs.append(f"step {step_no} (waitFor): timed out after {int(round(timeout_s * 1000))}ms waiting for {desc}")
         if not ran_any:
             return
         res["evalOutputs"] = eval_outs
@@ -3003,6 +3704,7 @@ class BrowserEngine:
                     session_name=str(lt_spec["sessionName"]) if lt_spec.get("sessionName") else (str(req["sessionName"]) if req.get("sessionName") else None),
                     include_internal=bool(lt_spec.get("includeInternal", False)),
                     mode=str(lt_spec.get("mode") or req.get("mode") or "chrome"),
+                    stale=bool(lt_spec.get("stale") or lt_spec.get("lifecycle") or req.get("stale")),
                 )
             q_val = lt_spec if isinstance(lt_spec, str) else str(req.get("query") or "")
             return self._list_tabs_inner(
@@ -3012,6 +3714,7 @@ class BrowserEngine:
                 session_name=str(req["sessionName"]) if req.get("sessionName") else None,
                 include_internal=bool(req.get("includeInternal", False)),
                 mode=str(req.get("mode") or "chrome"),
+                stale=bool(req.get("stale") or req.get("lifecycle")),
             )
 
         if req.get("saveMacro"):
@@ -3217,6 +3920,11 @@ class BrowserEngine:
                     "fullPage": bool(req.get("fullPage", False)),
                     "settle": req.get("settle", True),
                 }
+            eff_handoff = bool(req.get("handoff"))
+            eff_keep = bool(req.get("keep")) or eff_handoff
+            eff_keep_reason = str(req.get("keepReason") or req.get("keep_reason") or ("handoff" if eff_handoff else ""))
+            eff_ephemeral = bool(req.get("ephemeral"))
+            eff_recycle = req.get("recycle") is not False
             sess = self._create_tab_inner(
                 url=restore_url,
                 mode=mode,
@@ -3231,6 +3939,10 @@ class BrowserEngine:
                 reattach=reattach_candidate,
                 schedule_preview=False,
                 initial_batch_req=pipe_req,
+                ephemeral=eff_ephemeral,
+                keep=eff_keep,
+                keep_reason=eff_keep_reason,
+                recycle=eff_recycle,
             )
         else:
             sess = self._tabs[tab_id]
@@ -3242,6 +3954,7 @@ class BrowserEngine:
             ):
                 norm_u = _normalize_nav_url(url)
                 if norm_u != sess._raw_page.url:
+                    sess._intended_url = norm_u
                     sess._raw_page.goto(norm_u, wait_until="domcontentloaded", timeout=15000)
                     sess.last_url = str(getattr(sess._raw_page, "url", "") or norm_u)
                     self._tab_last_urls[tab_id] = sess.last_url
@@ -3251,6 +3964,7 @@ class BrowserEngine:
                     sess._ocr_populated = False
                     sess.documented = False
                     sess._documented_agents.clear()
+                    sess._last_eval_outputs.clear()
                     self._last_tab_steps.pop(tab_id, None)
 
         sess._exec_lock.acquire()
@@ -3284,6 +3998,7 @@ class BrowserEngine:
         mb_op: str,
         done_payload: dict[str, Any],
     ) -> str:
+        sess.touch()
         sess.enable_background_focus_emulation()
         sess.start_playwright_screencast()
         sess.ensure_runtime()
@@ -3542,6 +4257,7 @@ class BrowserEngine:
                         t_nav0 = time.perf_counter()
                         if not sess.is_extension and not self._is_cdp_chrome and mode == "chrome" and self._is_external_url(nav_url):
                             self._should_use_extension_bridge(mode, require_extension=require_ext, url=nav_url)
+                        sess._intended_url = nav_url
                         sess._raw_page.goto(nav_url, wait_until="domcontentloaded", timeout=15000)
                         sess.last_url = str(getattr(sess._raw_page, "url", "") or nav_url)
                         self._tab_last_urls[tab_id] = sess.last_url
@@ -3732,6 +4448,7 @@ class BrowserEngine:
                     "settle": req.get("settle", True),
                     "hadPreSteps": had_pre_on_current_page or bool(post_steps),
                     "expectedViewportWidth": sess.last_vw if sess._custom_viewport else None,
+                    "intendedUrl": sess._intended_url,
                 },
                 tab_id=tab_id,
             )
@@ -3748,6 +4465,30 @@ class BrowserEngine:
                 full_page=full_page,
                 skip_snapshot=False,
             )
+            if not sess.is_extension:
+                for f_esc in (res.get("escalations") or []):
+                    if not isinstance(f_esc, dict) or f_esc.get("reason") != "file_input" or f_esc.get("handled"):
+                        continue
+                    f_uid = str(f_esc.get("uid") or "").strip()
+                    st_idx = int(f_esc.get("step") or 1) - 1
+                    st_obj = post_steps[st_idx] if 0 <= st_idx < len(post_steps) and isinstance(post_steps[st_idx], dict) else {}
+                    raw_f = st_obj.get("files") or st_obj.get("value")
+                    if f_uid and raw_f:
+                        flist = [
+                            os.path.abspath(os.path.expanduser(str(f)))
+                            for f in ([raw_f] if isinstance(raw_f, (str, Path)) else list(raw_f))
+                        ]
+                        sel = f'[data-fmu-upload-uid="{f_uid}"]'
+                        try:
+                            if sess._raw_page.locator(sel).count() == 0:
+                                raise RuntimeError(
+                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
+                                    'refusing to fall back to an unrelated input[type="file"]'
+                                )
+                            sess._raw_page.set_input_files(sel, flist)
+                            f_esc["handled"] = True
+                        except Exception as up_exc:
+                            res["errors"] = list(res.get("errors") or []) + [str(up_exc)]
             escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
             res["errors"] = combined_errors + (res.get("errors") or [])
             res["evalOutputs"] = combined_evals + (res.get("evalOutputs") or [])
@@ -3785,6 +4526,7 @@ class BrowserEngine:
                         "fullPage": full_page,
                         "settle": req.get("settle", True),
                         "expectedViewportWidth": sess.last_vw if sess._custom_viewport else None,
+                    "intendedUrl": sess._intended_url,
                     },
                     tab_id=tab_id,
                 )
@@ -3801,6 +4543,30 @@ class BrowserEngine:
                 full_page=full_page,
                 skip_snapshot=False,
             )
+            if not sess.is_extension:
+                for f_esc in (res.get("escalations") or []):
+                    if not isinstance(f_esc, dict) or f_esc.get("reason") != "file_input" or f_esc.get("handled"):
+                        continue
+                    f_uid = str(f_esc.get("uid") or "").strip()
+                    st_idx = int(f_esc.get("step") or 1) - 1
+                    st_obj = active_steps[st_idx] if 0 <= st_idx < len(active_steps) and isinstance(active_steps[st_idx], dict) else {}
+                    raw_f = st_obj.get("files") or st_obj.get("value")
+                    if f_uid and raw_f:
+                        flist = [
+                            os.path.abspath(os.path.expanduser(str(f)))
+                            for f in ([raw_f] if isinstance(raw_f, (str, Path)) else list(raw_f))
+                        ]
+                        sel = f'[data-fmu-upload-uid="{f_uid}"]'
+                        try:
+                            if sess._raw_page.locator(sel).count() == 0:
+                                raise RuntimeError(
+                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
+                                    'refusing to fall back to an unrelated input[type="file"]'
+                                )
+                            sess._raw_page.set_input_files(sel, flist)
+                            f_esc["handled"] = True
+                        except Exception as up_exc:
+                            res["errors"] = list(res.get("errors") or []) + [str(up_exc)]
             escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
 
         if is_user_stopped():
@@ -3945,19 +4711,50 @@ class BrowserEngine:
                     out.append(f"! layout_issues({len(layout_issues)}): {l_prev}")
             else:
                 sess._last_layout_sig = ""
+        if navigated_in_batch:
+            sess._last_eval_outputs.clear()
         any_eval_truncated = False
         if res.get("evalOutputs"):
-            eval_max_overrides = [
-                int(s["maxChars"]) if isinstance(s, dict) and s.get("maxChars") is not None else None
+            eval_steps_meta = [
+                s
                 for s in active_steps
                 if isinstance(s, dict) and str(s.get("op") or s.get("action") or "").lower() in ("eval", "evaluate")
             ]
+            allow_eval_diff = req.get("diff") is not False
             for idx_ev, ev in enumerate(res["evalOutputs"]):
-                ov = eval_max_overrides[idx_ev] if idx_ev < len(eval_max_overrides) else None
+                ev_step = eval_steps_meta[idx_ev] if idx_ev < len(eval_steps_meta) else None
+                ov = int(ev_step["maxChars"]) if ev_step and ev_step.get("maxChars") is not None else None
                 fmt_ev, was_trunc = _format_eval_output_with_flag(ev, max_chars_override=ov)
                 if was_trunc:
                     any_eval_truncated = True
-                out.append(f"> {fmt_ev}")
+                emitted_ev = fmt_ev
+                if (
+                    allow_eval_diff
+                    and ev_step is not None
+                    and ev_step.get("diff") is not False
+                    and len(fmt_ev) >= 1500
+                ):
+                    ev_code = str(
+                        ev_step.get("code")
+                        or ev_step.get("js")
+                        or ev_step.get("script")
+                        or ev_step.get("expression")
+                        or ev_step.get("expr")
+                        or ""
+                    ).strip()
+                    if ev_code:
+                        prev_ev = sess._last_eval_outputs.get(ev_code)
+                        if prev_ev == fmt_ev:
+                            emitted_ev = f"= unchanged eval ({len(fmt_ev)} chars; pass diff=False for full output)"
+                        elif prev_ev and len(prev_ev) >= 1500 and fmt_ev.startswith(prev_ev):
+                            delta = fmt_ev[len(prev_ev) :]
+                            emitted_ev = f"... [+{len(delta)} chars appended; {len(fmt_ev)} total] ...\n{delta}"
+                        sess._last_eval_outputs[ev_code] = fmt_ev
+                        if len(sess._last_eval_outputs) > 8:
+                            oldest_k = next(iter(sess._last_eval_outputs))
+                            if oldest_k != ev_code:
+                                sess._last_eval_outputs.pop(oldest_k, None)
+                out.append(f"> {emitted_ev}")
         res_lines = res.get("lines") or []
         if req.get("bounds"):
             res_lines = _append_uid_boxes(sess, res_lines)

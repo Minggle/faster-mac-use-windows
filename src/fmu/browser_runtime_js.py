@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.5.13"
+_FMU_RUNTIME_VERSION = "0.5.14"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.5.13";
+  const FMU_RUNTIME_VERSION = "0.5.14";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1942,6 +1942,110 @@ IN_PAGE_RUNTIME_JS = r"""
     return "";
   }
 
+  const CJK_TC_TO_SC = {
+    "饋": "馈", "頂": "顶", "選": "选", "評": "评", "論": "论", "發": "发", "訊": "讯", "錄": "录",
+    "賬": "账", "帳": "帐", "號": "号", "傳": "传", "設": "设", "編": "编", "輯": "辑", "刪": "删",
+    "確": "确", "認": "认", "繼": "继", "續": "续", "開": "开", "處": "处", "綜": "综", "討": "讨",
+    "視": "视", "頻": "频", "訂": "订", "閱": "阅", "載": "载", "尋": "寻", "關": "关", "閉": "闭",
+    "儲": "储", "顯": "显", "隱": "隐", "權": "权", "網": "网", "標": "标", "籤": "签", "點": "点",
+    "擊": "击", "連": "连", "換": "换", "題": "题", "頁": "页", "檢": "检", "復": "复", "診": "诊",
+    "裝": "装", "無": "无", "錯": "错", "誤": "误", "敗": "败", "戶": "户", "碼": "码", "鍵": "键",
+    "盤": "盘", "圖": "图", "檔": "档", "資": "资", "夾": "夹", "歷": "历", "記": "记", "書": "书",
+    "導": "导", "匯": "汇", "庫": "库", "購": "购", "買": "买", "賣": "卖", "價": "价", "錢": "钱",
+    "單": "单", "貨": "货", "運": "运", "郵": "邮", "電": "电", "話": "话", "語": "语", "體": "体",
+    "簡": "简", "時": "时", "間": "间", "進": "进", "這": "这", "個": "个", "們": "们", "為": "为",
+    "與": "与", "對": "对", "從": "从", "後": "后", "來": "来", "說": "说", "請": "请", "試": "试",
+    "驗": "验", "證": "证", "結": "结", "條": "条", "項": "项", "數": "数", "據": "据", "檔": "档"
+  };
+
+  function foldCjk(str) {
+    const s = String(str || "");
+    if (!/[\u4e00-\u9fff]/.test(s)) return s;
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      out += CJK_TC_TO_SC[ch] || ch;
+    }
+    return out;
+  }
+
+  function parseRegexLiteral(pat) {
+    const s = String(pat || "");
+    const m = s.match(/^\/(.+)\/([gimsuy]*)$/);
+    if (!m) return null;
+    try {
+      return new RegExp(m[1], m[2] || "i");
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function matchTextPattern(pat, rawPage, pageLower, pageFolded) {
+    const re = parseRegexLiteral(pat);
+    if (re) {
+      return re.test(rawPage) || re.test(pageFolded);
+    }
+    const pl = String(pat || "").toLowerCase();
+    if (!pl) return false;
+    if (pageLower.includes(pl)) return true;
+    const folded = foldCjk(pl);
+    return folded !== pl ? pageFolded.includes(folded) : pageFolded.includes(pl);
+  }
+
+  function isCspEvalError(err) {
+    const msg = String((err && err.message) || err || "");
+    return Boolean(
+      (err && err.name === "EvalError")
+      || msg.includes("Content Security Policy")
+      || msg.includes("unsafe-eval")
+      || msg.includes("TrustedScript")
+    );
+  }
+
+  const AUTH_PATH_RE = /(?:^|\/)(?:account\/|accounts\/|user\/|users\/)?(?:log[-_]?in|sign[-_]?in|auth\/login|oauth\/authorize|sso\/login|session\/new)(?:\/|$)/i;
+  const AUTH_HOST_RE = /^(?:accounts|login|signin|sign-in|auth|sso|id)\./i;
+
+  function detectLoginRedirect(descLower = "", elapsedMs = 0, intendedUrl = "") {
+    if (elapsedMs < 1000 || document.readyState !== "complete" || store.navigating) return "";
+    if (!intendedUrl || !/^https?:\/\//i.test(String(intendedUrl))) return "";
+    if (/(?:log\s*in|sign\s*in|login|signin|password|passwd|otp|2fa|mfa|oauth|sso|auth|登录|登入|登錄)/i.test(descLower)) {
+      return "";
+    }
+    let intendedParsed = null;
+    try { intendedParsed = new URL(String(intendedUrl)); } catch (_) { return ""; }
+    const intHost = String(intendedParsed.hostname || "").toLowerCase();
+    const intPath = String(intendedParsed.pathname || "");
+    if (AUTH_PATH_RE.test(intPath) || AUTH_HOST_RE.test(intHost)) return "";
+    const curHost = String(location.hostname || "").toLowerCase();
+    const curPath = String(location.pathname || "");
+    if (AUTH_PATH_RE.test(curPath)) {
+      return `login_path(${curHost}${curPath})`;
+    }
+    if (AUTH_HOST_RE.test(curHost) && curHost !== intHost) {
+      return `login_host(${curHost}${curPath})`;
+    }
+    return "";
+  }
+
+  function detectTerminalErrorPage(descLower = "", elapsedMs = 0) {
+    if (elapsedMs < 1200 || document.readyState !== "complete" || store.navigating) return "";
+    if (/\b(404|422|500|502|503|504|error|not found)\b/.test(descLower)) return "";
+    const path = String(location.pathname || "").toLowerCase();
+    const title = String(document.title || "").trim();
+    if (/^\/404(?:\.html|\/)?$/.test(path)) {
+      return "http_404_path";
+    }
+    const statusMatch = title.match(/(?:^|\s|[-|—–:])(404|422|500|502|503|504)(?:\s|$|[-|—–:])/);
+    if (statusMatch) {
+      return `http_${statusMatch[1]}_title`;
+    }
+    if (/\bpage not found\b/i.test(title)) {
+      const bodyLen = document.body ? String(document.body.innerText || "").trim().length : 0;
+      if (bodyLen < 2500) return "page_not_found";
+    }
+    return "";
+  }
+
   function summarizeWaitTimeoutContext() {
     const parts = [];
     const title = cleanStr(document.title || "", 60);
@@ -1958,13 +2062,15 @@ IN_PAGE_RUNTIME_JS = r"""
     return parts.length > 0 ? ` [${parts.join(", ")}]` : "";
   }
 
-  async function waitForCondition(s) {
+  async function waitForCondition(s, intendedUrl = "") {
     const rawTimeout = s.timeoutMs ?? (s.timeout != null ? (Number(s.timeout) > 0 && Number(s.timeout) <= 120 ? Number(s.timeout) * 1000 : Number(s.timeout)) : (s.ms ?? 5000));
     const timeoutMs = Math.max(0, Math.min(Number(rawTimeout), 120000));
     const requireVisible = String(s.state || "visible").toLowerCase() !== "attached";
     const wantUrl = s.url !== undefined ? String(s.url) : "";
     const wantSel = s.selector !== undefined ? String(s.selector) : "";
     const wantJs = s.js !== undefined ? String(s.js) : (s.expr !== undefined ? String(s.expr) : "");
+    const wantChangeJs = s.changeJs !== undefined ? String(s.changeJs) : (s.changeExpr !== undefined ? String(s.changeExpr) : "");
+    const customIntervalMs = s.intervalMs != null ? Math.max(50, Math.min(Number(s.intervalMs) || 250, 5000)) : 0;
     const invertFlag = s.gone === true || String(s.state || "").toLowerCase() === "hidden" || String(s.state || "").toLowerCase() === "detached";
     const explicitGone = typeof s.gone === "string" ? s.gone : "";
     const wantTextGone = s.textGone !== undefined ? String(s.textGone) : "";
@@ -1979,7 +2085,7 @@ IN_PAGE_RUNTIME_JS = r"""
       textList = [String(s.text)];
     }
 
-    const fallbackTarget = (!wantUrl && !wantSel && !wantJs && !explicitGone && !wantTextGone && !wantSelGone && textList.length === 0)
+    const fallbackTarget = (!wantUrl && !wantSel && !wantJs && !wantChangeJs && !explicitGone && !wantTextGone && !wantSelGone && textList.length === 0)
       ? String(s.target || s.uid || s.ref || s.name || s.value || "").trim()
       : "";
 
@@ -1991,35 +2097,55 @@ IN_PAGE_RUNTIME_JS = r"""
     if (wantTextGone) descParts.push(`textGone=${JSON.stringify(wantTextGone)}`);
     if (wantSelGone) descParts.push(`selectorGone=${JSON.stringify(wantSelGone)}`);
     if (wantJs) descParts.push("js condition");
+    if (wantChangeJs) descParts.push("js change");
     if (fallbackTarget) descParts.push(JSON.stringify(fallbackTarget));
     const desc = descParts.join(", ") || "condition";
 
+    if ((wantJs || wantChangeJs) && store.strictCsp) {
+      return {
+        ok: false,
+        waitEvalCsp: true,
+        code: wantChangeJs || wantJs,
+        change: Boolean(wantChangeJs),
+        timeoutMs,
+        intervalMs: customIntervalMs || 250,
+        desc
+      };
+    }
+
     const looksLikeCss = (str) => /^[#.@\[]|[>+~]/.test(str);
+    let changeBaseline = null;
+    let changeHasBaseline = false;
+    let lastEvalOutput = undefined;
+    let lastEvalRaw = undefined;
+    let cspEscalation = null;
 
     const checkOnce = async () => {
       if (wantUrl) {
         const href = String(location.href || "");
-        if (wantUrl.startsWith("/") && wantUrl.lastIndexOf("/") > 0) {
-          const lastSlash = wantUrl.lastIndexOf("/");
-          try {
-            const re = new RegExp(wantUrl.slice(1, lastSlash), wantUrl.slice(lastSlash + 1) || "i");
-            if (!re.test(href)) return false;
-          } catch (_) {
-            if (!href.toLowerCase().includes(wantUrl.toLowerCase())) return false;
-          }
+        const reUrl = parseRegexLiteral(wantUrl);
+        if (reUrl) {
+          if (!reUrl.test(href)) return false;
         } else if (!href.toLowerCase().includes(wantUrl.toLowerCase())) {
           return false;
         }
       }
+      let pageTxtRaw = null;
       let pageTxtLower = null;
-      const getPageLower = () => {
-        if (pageTxtLower === null) pageTxtLower = getVisiblePageText().toLowerCase();
-        return pageTxtLower;
+      let pageTxtFolded = null;
+      const getPageTexts = () => {
+        if (pageTxtRaw === null) {
+          pageTxtRaw = getVisiblePageText();
+          pageTxtLower = pageTxtRaw.toLowerCase();
+          pageTxtFolded = foldCjk(pageTxtLower);
+        }
+        return { raw: pageTxtRaw, lower: pageTxtLower, folded: pageTxtFolded };
       };
       if (textList.length > 0) {
+        const pt = getPageTexts();
         const matchedAny = textList.some(t => {
-          const tl = t.toLowerCase();
-          if (getPageLower().includes(tl)) return true;
+          if (matchTextPattern(t, pt.raw, pt.lower, pt.folded)) return true;
+          if (parseRegexLiteral(t)) return false;
           const el = resolveEl(t);
           return Boolean(el && isVisible(el));
         });
@@ -2030,65 +2156,182 @@ IN_PAGE_RUNTIME_JS = r"""
         if (invertFlag ? matchedSel : !matchedSel) return false;
       }
       if (explicitGone) {
+        const pt = getPageTexts();
         const present = looksLikeCss(explicitGone)
           ? matchSingleSelectorOrUid(explicitGone, true)
-          : (getPageLower().includes(explicitGone.toLowerCase()) || Boolean(resolveEl(explicitGone)));
+          : (matchTextPattern(explicitGone, pt.raw, pt.lower, pt.folded) || (!parseRegexLiteral(explicitGone) && Boolean(resolveEl(explicitGone))));
         if (present) return false;
       }
       if (wantTextGone) {
-        if (getPageLower().includes(wantTextGone.toLowerCase())) return false;
+        const pt = getPageTexts();
+        if (matchTextPattern(wantTextGone, pt.raw, pt.lower, pt.folded)) return false;
       }
       if (wantSelGone) {
         if (matchSingleSelectorOrUid(wantSelGone, true)) return false;
       }
       if (fallbackTarget) {
+        const pt = getPageTexts();
+        const isRe = Boolean(parseRegexLiteral(fallbackTarget));
         const matchedFb = looksLikeCss(fallbackTarget)
-          ? (matchSingleSelectorOrUid(fallbackTarget, requireVisible) || getPageLower().includes(fallbackTarget.toLowerCase()))
-          : (getPageLower().includes(fallbackTarget.toLowerCase()) || matchSingleSelectorOrUid(fallbackTarget, requireVisible));
+          ? (matchSingleSelectorOrUid(fallbackTarget, requireVisible) || matchTextPattern(fallbackTarget, pt.raw, pt.lower, pt.folded))
+          : (matchTextPattern(fallbackTarget, pt.raw, pt.lower, pt.folded) || (!isRe && matchSingleSelectorOrUid(fallbackTarget, requireVisible)));
         if (invertFlag ? matchedFb : !matchedFb) return false;
       }
       if (wantJs) {
         try {
           const jsRes = await runInPageEval(wantJs);
           if (!jsRes) return false;
-        } catch (_) {
+          if (typeof jsRes !== "boolean") {
+            lastEvalOutput = safeStringifyEval(jsRes);
+            lastEvalRaw = toCloneableEval(jsRes);
+          }
+        } catch (err) {
+          if (isCspEvalError(err)) {
+            store.strictCsp = true;
+            cspEscalation = { code: wantJs, change: false };
+            return false;
+          }
+          return false;
+        }
+      }
+      if (wantChangeJs) {
+        try {
+          const curVal = await runInPageEval(wantChangeJs);
+          const curStr = curVal === undefined ? "" : safeStringifyEval(curVal);
+          if (!changeHasBaseline) {
+            changeBaseline = curStr;
+            changeHasBaseline = true;
+            return false;
+          }
+          if (curStr === changeBaseline) return false;
+          lastEvalOutput = curStr;
+          lastEvalRaw = toCloneableEval(curVal);
+        } catch (err) {
+          if (isCspEvalError(err)) {
+            store.strictCsp = true;
+            cspEscalation = { code: wantChangeJs, change: true };
+            return false;
+          }
           return false;
         }
       }
       return true;
     };
 
+    const rawFailOn = s.failOn !== undefined ? s.failOn : s.abortOn;
+    let failOnList = [];
+    if (Array.isArray(rawFailOn)) {
+      failOnList = rawFailOn.map(x => String(x)).filter(Boolean);
+    } else if (rawFailOn !== undefined && rawFailOn !== null && String(rawFailOn) !== "") {
+      failOnList = [String(rawFailOn)];
+    }
+
+    const checkFailOn = () => {
+      if (failOnList.length === 0) return "";
+      const hrefRaw = String(location.href || "");
+      const hrefLower = hrefRaw.toLowerCase();
+      const pageRaw = getVisiblePageText();
+      const pageLower = pageRaw.toLowerCase();
+      const pageFolded = foldCjk(pageLower);
+      for (const pat of failOnList) {
+        const re = parseRegexLiteral(pat);
+        if (re) {
+          if (re.test(hrefRaw) || re.test(pageRaw) || re.test(pageFolded)) return pat;
+        } else {
+          const pl = pat.toLowerCase();
+          if (hrefLower.includes(pl) || matchTextPattern(pat, pageRaw, pageLower, pageFolded)) return pat;
+        }
+      }
+      return "";
+    };
+
     const t0 = performance.now();
     const descLower = desc.toLowerCase();
     if (await checkOnce()) {
-      return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2) };
+      return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2), evalOutput: lastEvalOutput, evalRaw: lastEvalRaw };
+    }
+    if (cspEscalation) {
+      return {
+        ok: false,
+        waitEvalCsp: true,
+        code: cspEscalation.code,
+        change: cspEscalation.change,
+        timeoutMs,
+        intervalMs: customIntervalMs || 250,
+        desc
+      };
+    }
+    const initialFail = checkFailOn();
+    if (initialFail) {
+      return { ok: false, failOnMatched: initialFail, elapsedMs: +(performance.now() - t0).toFixed(2), desc, contextHint: summarizeWaitTimeoutContext() };
     }
     const initialChallenge = detectBotChallenge(descLower);
     if (initialChallenge) {
       return { ok: false, botChallenge: initialChallenge, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
     }
+    let pollMs = customIntervalMs || 50;
+    let lastCheckAt = performance.now();
     while (performance.now() - t0 < timeoutMs) {
       if (store.navigating) return { navigating: true };
       const rem = Math.max(1, timeoutMs - (performance.now() - t0));
+      let wokenByMutation = false;
       await new Promise(resolve => {
         let done = false;
-        const finish = () => {
+        const finish = (fromMut) => {
           if (done) return;
           done = true;
-          waiters.delete(finish);
+          wokenByMutation = Boolean(fromMut);
+          waiters.delete(onMut);
           clearTimeout(tid);
           resolve();
         };
-        const tid = setTimeout(finish, Math.min(35, rem));
-        waiters.add(finish);
+        const onMut = () => finish(true);
+        const tid = setTimeout(() => finish(false), Math.min(pollMs, rem));
+        if (!customIntervalMs) waiters.add(onMut);
       });
       if (store.navigating) return { navigating: true };
-      if (await checkOnce()) {
-        return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2) };
+      if (wokenByMutation) {
+        pollMs = 50;
+        const sinceLast = performance.now() - lastCheckAt;
+        if (sinceLast < 60) {
+          const waitRem = Math.min(60 - sinceLast, Math.max(0, timeoutMs - (performance.now() - t0)));
+          if (waitRem > 0) await new Promise(r => setTimeout(r, waitRem));
+          if (store.navigating) return { navigating: true };
+        }
+      } else if (!customIntervalMs) {
+        pollMs = Math.min(250, Math.round(pollMs * 1.6));
       }
+      lastCheckAt = performance.now();
+      if (await checkOnce()) {
+        return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2), evalOutput: lastEvalOutput, evalRaw: lastEvalRaw };
+      }
+      if (cspEscalation) {
+        return {
+          ok: false,
+          waitEvalCsp: true,
+          code: cspEscalation.code,
+          change: cspEscalation.change,
+          timeoutMs: Math.max(200, timeoutMs - Math.round(performance.now() - t0)),
+          intervalMs: customIntervalMs || 250,
+          desc
+        };
+      }
+      const midFail = checkFailOn();
+      if (midFail) {
+        return { ok: false, failOnMatched: midFail, elapsedMs: +(performance.now() - t0).toFixed(2), desc, contextHint: summarizeWaitTimeoutContext() };
+      }
+      const elapsedNow = +(performance.now() - t0).toFixed(2);
       const midChallenge = detectBotChallenge(descLower);
       if (midChallenge) {
-        return { ok: false, botChallenge: midChallenge, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
+        return { ok: false, botChallenge: midChallenge, elapsedMs: elapsedNow, desc };
+      }
+      const loginRedir = detectLoginRedirect(descLower, elapsedNow, intendedUrl);
+      if (loginRedir) {
+        return { ok: false, loginRedirect: loginRedir, elapsedMs: elapsedNow, desc, contextHint: summarizeWaitTimeoutContext() };
+      }
+      const termErr = detectTerminalErrorPage(descLower, elapsedNow);
+      if (termErr) {
+        return { ok: false, terminalError: termErr, elapsedMs: elapsedNow, desc, contextHint: summarizeWaitTimeoutContext() };
       }
     }
     return { ok: false, timedOut: true, timeoutMs, desc, contextHint: summarizeWaitTimeoutContext() };
@@ -2120,25 +2363,232 @@ IN_PAGE_RUNTIME_JS = r"""
     return val;
   }
 
-  async function invokeWebMcp(toolName, args) {
-    const ctx = navigator.modelContext;
-    if (ctx) {
-      const tools = Array.isArray(ctx.tools) ? ctx.tools : [];
-      const found = tools.find(t => t.name === toolName);
-      if (found && typeof found.execute === "function") {
-        return await found.execute(args || {});
+  function getWebMcpContext() {
+    if (typeof document !== "undefined" && document && document.modelContext) {
+      return document.modelContext;
+    }
+    if (typeof navigator !== "undefined" && navigator && navigator.modelContext) {
+      return navigator.modelContext;
+    }
+    return null;
+  }
+
+  function getWebMcpTestingContext() {
+    if (typeof navigator !== "undefined" && navigator && navigator.modelContextTesting) {
+      return navigator.modelContextTesting;
+    }
+    return null;
+  }
+
+  function collectDeclarativeWebMcpForms() {
+    if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
+      return [];
+    }
+    const forms = Array.from(document.querySelectorAll("form[toolname]"));
+    const out = [];
+    for (const form of forms) {
+      const name = String(form.getAttribute("toolname") || "").trim();
+      if (!name || !form.isConnected) continue;
+      const description = String(form.getAttribute("tooldescription") || "").trim();
+      const autoSubmit = form.hasAttribute("toolautosubmit");
+      const properties = {};
+      const required = [];
+      const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
+      for (const ctrl of controls) {
+        const fieldName = String(ctrl.getAttribute("name") || "").trim();
+        if (!fieldName) continue;
+        const fType = String(ctrl.getAttribute("type") || ctrl.tagName || "text").toLowerCase();
+        if (fType === "submit" || fType === "button" || fType === "reset") continue;
+        const prop = {
+          type: fType === "checkbox" ? "boolean" : (fType === "number" || fType === "range" ? "number" : "string")
+        };
+        const pDesc = String(
+          ctrl.getAttribute("toolparamdescription")
+          || ctrl.getAttribute("toolparamtitle")
+          || ctrl.getAttribute("aria-label")
+          || ctrl.getAttribute("placeholder")
+          || ""
+        ).trim();
+        if (pDesc) prop.description = pDesc;
+        if (ctrl.tagName === "SELECT") {
+          const vals = Array.from(ctrl.options || []).map(o => o.value).filter(Boolean);
+          if (vals.length) prop.enum = vals;
+        }
+        properties[fieldName] = prop;
+        if (ctrl.required && !required.includes(fieldName)) required.push(fieldName);
       }
-      if (typeof ctx.callTool === "function" && (!virtualTools.has(toolName) || found)) {
+      out.push({
+        name,
+        description,
+        autoSubmit,
+        source: "declarative",
+        inputSchema: { type: "object", properties, ...(required.length ? { required } : {}) },
+        form
+      });
+    }
+    return out;
+  }
+
+  function readSyncModelContextTools(ctx) {
+    if (!ctx) return [];
+    if (Array.isArray(ctx.tools)) return ctx.tools;
+    try {
+      if (typeof ctx.listTools === "function") {
+        const res = ctx.listTools();
+        if (Array.isArray(res)) return res;
+      }
+    } catch (_) {}
+    try {
+      if (typeof ctx.getTools === "function") {
+        const res = ctx.getTools();
+        if (Array.isArray(res)) return res;
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  function listWebMcpTools() {
+    const out = [];
+    const seen = new Set();
+    const pushTool = (t, source) => {
+      if (!t || !t.name) return;
+      const name = String(t.name);
+      if (seen.has(name)) return;
+      seen.add(name);
+      const entry = { name, source };
+      if (t.description) entry.description = String(t.description);
+      if (t.inputSchema) entry.inputSchema = t.inputSchema;
+      if (source === "declarative") entry.autoSubmit = Boolean(t.autoSubmit);
+      out.push(entry);
+    };
+    const testCtx = getWebMcpTestingContext();
+    if (testCtx && typeof testCtx.listTools === "function") {
+      try {
+        const listed = testCtx.listTools();
+        if (Array.isArray(listed)) {
+          for (const t of listed) pushTool(t, "modelContextTesting");
+        }
+      } catch (_) {}
+    }
+    const ctx = getWebMcpContext();
+    for (const t of readSyncModelContextTools(ctx)) {
+      pushTool(t, document && document.modelContext === ctx ? "document.modelContext" : "navigator.modelContext");
+    }
+    for (const d of collectDeclarativeWebMcpForms()) {
+      pushTool(d, "declarative");
+    }
+    for (const [name, vt] of virtualTools.entries()) {
+      pushTool({ name, description: vt && vt.description ? vt.description : "" }, "virtual");
+    }
+    return out;
+  }
+
+  function invokeDeclarativeWebMcpForm(decl, args) {
+    const form = decl.form;
+    const payload = (args && typeof args === "object") ? args : {};
+    const fieldsFilled = [];
+    const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
+    for (const ctrl of controls) {
+      const fieldName = String(ctrl.getAttribute("name") || "").trim();
+      if (!fieldName || !(fieldName in payload)) continue;
+      const val = payload[fieldName];
+      const tag = String(ctrl.tagName || "").toUpperCase();
+      const fType = String(ctrl.getAttribute("type") || "").toLowerCase();
+      if (tag === "INPUT" && fType === "checkbox") {
+        ctrl.checked = Boolean(val);
+        ctrl.dispatchEvent(new Event("input", { bubbles: true }));
+        ctrl.dispatchEvent(new Event("change", { bubbles: true }));
+        fieldsFilled.push(fieldName);
+      } else if (tag === "INPUT" && fType === "radio") {
+        if (String(ctrl.value) === String(val)) {
+          ctrl.checked = true;
+          ctrl.dispatchEvent(new Event("input", { bubbles: true }));
+          ctrl.dispatchEvent(new Event("change", { bubbles: true }));
+          fieldsFilled.push(fieldName);
+        }
+      } else if (tag === "SELECT") {
+        ctrl.value = String(val);
+        ctrl.dispatchEvent(new Event("input", { bubbles: true }));
+        ctrl.dispatchEvent(new Event("change", { bubbles: true }));
+        fieldsFilled.push(fieldName);
+      } else {
+        setNativeValue(ctrl, String(val ?? ""), false);
+        fieldsFilled.push(fieldName);
+      }
+    }
+    const shouldSubmit = payload.__submit !== false;
+    let submitted = false;
+    if (shouldSubmit) {
+      if (typeof form.requestSubmit === "function") {
+        form.requestSubmit();
+        submitted = true;
+      } else if (typeof form.submit === "function") {
+        form.submit();
+        submitted = true;
+      }
+    }
+    return {
+      ok: true,
+      declarative: true,
+      tool: decl.name,
+      fieldsFilled,
+      submitted
+    };
+  }
+
+  async function invokeWebMcp(toolName, args) {
+    const targetName = String(toolName);
+    const callArgs = args || {};
+    const testCtx = getWebMcpTestingContext();
+    if (testCtx && typeof testCtx.executeTool === "function") {
+      let testHas = false;
+      if (typeof testCtx.listTools === "function") {
         try {
-          return await ctx.callTool(toolName, args || {});
+          const listed = await testCtx.listTools();
+          if (Array.isArray(listed)) {
+            testHas = listed.some(t => t && String(t.name) === targetName);
+          }
+        } catch (_) {}
+      }
+      if (testHas) {
+        const rawRes = await testCtx.executeTool(targetName, JSON.stringify(callArgs));
+        if (typeof rawRes === "string") {
+          try { return JSON.parse(rawRes); } catch (_) { return rawRes; }
+        }
+        return rawRes;
+      }
+    }
+    const ctx = getWebMcpContext();
+    if (ctx) {
+      let tools = readSyncModelContextTools(ctx);
+      if (tools.length === 0 && typeof ctx.listTools === "function") {
+        try {
+          const listed = await ctx.listTools();
+          if (Array.isArray(listed)) tools = listed;
+        } catch (_) {}
+      }
+      const found = tools.find(t => t && String(t.name) === targetName);
+      if (found && typeof found.execute === "function") {
+        return await found.execute(callArgs);
+      }
+      const callFn = typeof ctx.callTool === "function"
+        ? ctx.callTool.bind(ctx)
+        : (typeof ctx.executeTool === "function" ? ctx.executeTool.bind(ctx) : null);
+      if (callFn && (!virtualTools.has(targetName) || found)) {
+        try {
+          return await callFn(targetName, callArgs);
         } catch (err) {
-          if (!virtualTools.has(toolName)) throw err;
+          if (!virtualTools.has(targetName)) throw err;
         }
       }
     }
-    const vTool = virtualTools.get(String(toolName));
+    const decl = collectDeclarativeWebMcpForms().find(d => d.name === targetName);
+    if (decl) {
+      return invokeDeclarativeWebMcpForm(decl, callArgs);
+    }
+    const vTool = virtualTools.get(targetName);
     if (vTool) {
-      const interpolatedSteps = interpolateTemplate(vTool.steps, args || {});
+      const interpolatedSteps = interpolateTemplate(vTool.steps, callArgs);
       const subRes = await executeBatch({
         agent: "macro",
         steps: interpolatedSteps,
@@ -2146,17 +2596,19 @@ IN_PAGE_RUNTIME_JS = r"""
         settle: true
       });
       if (subRes.errors && subRes.errors.length > 0) {
-        throw new Error(`Virtual WebMCP macro '${toolName}' failed: ${subRes.errors.join("; ")}`);
+        throw new Error(`Virtual WebMCP macro '${targetName}' failed: ${subRes.errors.join("; ")}`);
       }
       return {
         ok: true,
-        macro: toolName,
+        macro: targetName,
         stepsExecuted: interpolatedSteps.length,
         outputs: subRes.evalOutputs || []
       };
     }
-    if (!ctx) throw new Error("navigator.modelContext (WebMCP) not available on page and no virtual macro registered");
-    throw new Error(`WebMCP tool not found or not executable: ${toolName}`);
+    if (!ctx && !testCtx) {
+      throw new Error("WebMCP (document.modelContext / navigator.modelContext / form[toolname]) not available on page and no virtual macro registered");
+    }
+    throw new Error(`WebMCP tool not found or not executable: ${targetName}`);
   }
 
   function updateAgentCursor(st, el, op, explicitX, explicitY) {
@@ -2567,14 +3019,50 @@ IN_PAGE_RUNTIME_JS = r"""
           s.text !== undefined || s.anyText !== undefined || s.selector !== undefined
           || s.url !== undefined || s.gone !== undefined || s.textGone !== undefined
           || s.selectorGone !== undefined || s.js !== undefined || s.expr !== undefined
+          || s.changeJs !== undefined || s.changeExpr !== undefined
         );
         if (op === "waitfor" || op === "wait_for" || op === "waituntil" || (op === "wait" && hasWaitCond)) {
-          const wRes = await waitForCondition(s);
+          const wRes = await waitForCondition(s, String(req.intendedUrl || ""));
           if (wRes.navigating || store.navigating) return makeNavigatedEarlyReturn(i + 1);
+          if (wRes.waitEvalCsp) {
+            escalations.push({
+              step: stepNum,
+              reason: "wait_eval_csp",
+              code: wRes.code,
+              change: Boolean(wRes.change),
+              timeoutMs: wRes.timeoutMs,
+              intervalMs: wRes.intervalMs || 250,
+              desc: wRes.desc,
+              optional: Boolean(s.optional)
+            });
+            continue;
+          }
+          if (wRes.ok && wRes.evalOutput !== undefined) {
+            evalOutputs.push(wRes.evalOutput);
+            if (req.returnRawEval) rawEvalValues.push(wRes.evalRaw);
+          }
           if (wRes.botChallenge) {
             escalations.push({ step: stepNum, reason: "bot_challenge", kind: wRes.botChallenge });
             if (!s.optional) {
               errors.push(`step ${stepNum} (waitFor): aborted early after ${wRes.elapsedMs}ms — bot/CAPTCHA interstitial detected (${wRes.botChallenge} at ${location.host}${location.pathname}); use mode="chrome" MV3 tab instead of headless while waiting for ${wRes.desc}`);
+            }
+            continue;
+          }
+          if (wRes.loginRedirect) {
+            if (!s.optional) {
+              errors.push(`step ${stepNum} (waitFor): aborted early after ${wRes.elapsedMs}ms — unexpected login redirect detected (${wRes.loginRedirect}) while waiting for ${wRes.desc}${wRes.contextHint || ""}`);
+            }
+            continue;
+          }
+          if (wRes.failOnMatched) {
+            if (!s.optional) {
+              errors.push(`step ${stepNum} (waitFor): aborted early after ${wRes.elapsedMs}ms — failOn matched ${JSON.stringify(wRes.failOnMatched)} while waiting for ${wRes.desc}${wRes.contextHint || ""}`);
+            }
+            continue;
+          }
+          if (wRes.terminalError) {
+            if (!s.optional) {
+              errors.push(`step ${stepNum} (waitFor): aborted early after ${wRes.elapsedMs}ms — error page detected (${wRes.terminalError} at ${location.host}${location.pathname}) while waiting for ${wRes.desc}${wRes.contextHint || ""}`);
             }
             continue;
           }
@@ -2741,7 +3229,7 @@ IN_PAGE_RUNTIME_JS = r"""
             const dialogScope = el.closest && el.closest("[role='dialog'], [aria-modal='true'], dialog");
             const findScopedFileInput = (root) => {
               if (!root || !root.querySelectorAll) return null;
-              const matches = Array.from(root.querySelectorAll("input[type='file']")).filter((inp) => {
+              const matches = Array.from(queryAllDeep("input[type='file']", root)).filter((inp) => {
                 const inpDialog = inp.closest && inp.closest("[role='dialog'], [aria-modal='true'], dialog");
                 return inpDialog === dialogScope;
               });
@@ -2753,7 +3241,8 @@ IN_PAGE_RUNTIME_JS = r"""
               if (lbl) {
                 fileEl = findScopedFileInput(lbl);
                 if (!fileEl && lbl.htmlFor) {
-                  const forEl = document.getElementById(lbl.htmlFor);
+                  const lblRoot = lbl.getRootNode ? lbl.getRootNode() : document;
+                  const forEl = (lblRoot && lblRoot.getElementById ? lblRoot.getElementById(lbl.htmlFor) : null) || document.getElementById(lbl.htmlFor);
                   if (forEl && tagOf(forEl) === "input" && String(forEl.type || "").toLowerCase() === "file") {
                     fileEl = forEl;
                   }
@@ -2761,8 +3250,8 @@ IN_PAGE_RUNTIME_JS = r"""
               }
             }
             if (!fileEl) {
-              let anc = el.parentElement;
-              for (let d = 0; d < 4 && anc && anc !== document.body && anc !== document.documentElement; d++, anc = anc.parentElement) {
+              let anc = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+              for (let d = 0; d < 6 && anc && anc !== document.body && anc !== document.documentElement; d++, anc = anc.parentElement || (anc.getRootNode && anc.getRootNode().host) || null) {
                 if (dialogScope && !dialogScope.contains(anc)) break;
                 const ancTag = tagOf(anc);
                 const ancId = String(anc.id || "").toLowerCase();
@@ -2798,7 +3287,7 @@ IN_PAGE_RUNTIME_JS = r"""
               continue;
             }
             const fUid = getUid(fileEl);
-            for (const old of document.querySelectorAll("[data-fmu-upload-uid]")) {
+            for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
               old.removeAttribute("data-fmu-upload-uid");
             }
             fileEl.setAttribute("data-fmu-upload-uid", fUid);
@@ -2854,6 +3343,22 @@ IN_PAGE_RUNTIME_JS = r"""
             if (!s.optional) {
               errors.push(`step ${stepNum} (${op}): cannot fill cross-origin iframe ${getUid(el)} without CDP input support`);
             }
+            continue;
+          }
+          if (tagOf(el) === "input" && String(el.type || "").toLowerCase() === "file") {
+            const rawFiles = s.files || (stepValue !== undefined && stepValue !== null && String(stepValue).trim() !== "" ? stepValue : null);
+            if (!rawFiles) {
+              el.value = "";
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              continue;
+            }
+            const fUid = getUid(el);
+            for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
+              old.removeAttribute("data-fmu-upload-uid");
+            }
+            el.setAttribute("data-fmu-upload-uid", fUid);
+            escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
           el.focus({ preventScroll: true });
@@ -2924,10 +3429,7 @@ IN_PAGE_RUNTIME_JS = r"""
     st.lastFoldTables = foldTables;
     st.lastFullPage = fullPage;
 
-    const nativeTools = (navigator.modelContext && Array.isArray(navigator.modelContext.tools))
-      ? navigator.modelContext.tools.map(t => t.name)
-      : [];
-    const webMcpTools = Array.from(new Set([...nativeTools, ...virtualTools.keys()]));
+    const webMcpTools = listWebMcpTools().map(t => t.name);
 
     let useDiff = !forceFull && !query && (hadBaseline || steps.length > 0 || req.hadPreSteps) && (req.diff === true || ((steps.length > 0 || req.hadPreSteps) && hadBaseline));
     let outLines = [];
@@ -3185,6 +3687,7 @@ IN_PAGE_RUNTIME_JS = r"""
     resolveEl,
     prepIframeTarget,
     invokeWebMcp,
+    listWebMcpTools,
     registerVirtualTools,
     registerOcrTargets,
     resolveOcrTarget,

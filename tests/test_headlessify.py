@@ -801,5 +801,156 @@ globalThis.chrome = {
                 proc.stderr.close()
 
 
+class TestHeadlessifyHardeningAndAttribution(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fmu-hl-harden-")
+        self.root = Path(self._tmp.name)
+        self.sites_dir = self.root / "sites"
+        self.log_dir = self.root / "logs"
+        self.h_dir = self.root / "headlessify"
+        self.sites_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._prev_log_dir = os.environ.get("FMU_PERF_LOG_DIR")
+        os.environ["FMU_PERF_LOG_DIR"] = str(self.log_dir)
+
+    def tearDown(self) -> None:
+        if self._prev_log_dir is None:
+            os.environ.pop("FMU_PERF_LOG_DIR", None)
+        else:
+            os.environ["FMU_PERF_LOG_DIR"] = self._prev_log_dir
+        self._tmp.cleanup()
+
+    def test_sensitive_query_scrub_audit_and_auto_learn_filters(self) -> None:
+        ev = scrub_network_event(
+            {
+                "url": "https://buy.example.com/cgi/v2/getRegion?t=1796402389535&uin=450200633019&csrfCode=903076709&region=us&brp=3z4izIlSNkqM7I3g5eKzglIHK25NDi9pHSv55b/y6+vUf3UKUaywGAiRVIziohfj&enc_state=9z4izIlSNkqM7I3g5eKzglIHK25NDi9pHSv55b/y6+vUf3UKUaywGAiRVIziohfj",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/json",
+            }
+        )
+        self.assertNotIn("t", ev["query"])
+        self.assertEqual(ev["query"]["uin"], "{{uin}}")
+        self.assertEqual(ev["query"]["csrfCode"], "{{csrfCode}}")
+        self.assertEqual(ev["query"]["brp"], "{{brp}}")
+        self.assertEqual(ev["query"]["enc_state"], "<redacted>")
+        self.assertEqual(ev["query"]["region"], "us")
+
+        dirty = {
+            "schema_version": 1,
+            "site": "buy-example-com",
+            "domain": "buy.example.com",
+            "actions": {
+                "get_region": {
+                    "request": {
+                        "method": "GET",
+                        "url": "https://buy.example.com/cgi/v2/getRegion",
+                        "query": {
+                            "csrfCode": "903076709",
+                            "payment_source_id": "1055730079566663770",
+                            "brp": "3z4izIlSNkqM7I3g5eKzglIHK25NDi9pHSv55b/y6+vUf3UKUaywGAiRVIziohfj",
+                        },
+                    }
+                }
+            },
+        }
+        viols = audit_adapter_for_secrets(dirty)
+        self.assertTrue(any("csrfCode" in v for v in viols), viols)
+        self.assertTrue(any("payment_source_id" in v for v in viols), viols)
+        self.assertTrue(any("brp" in v for v in viols), viols)
+
+        learner = AutoHeadlessifier(sites_dir=self.sites_dir, enabled=True)
+        bad_urls = [
+            "https://www.trivago.com/_next/data/dailyrelease-55f63186/en-US/bng/hotel-foo.json",
+            "https://www.trivago.com/bng/%E9%A3%AF%E5%BA%97-stonebridge.json",
+            "https://www.trivago.com/api/hotel-stonebridge-inn-a-destination-residence-snowmass.json",
+            "https://buy.tencentcloud.com/cgi/v2/getRegion?csrfCode=903076709&uin=12345",
+            "https://discord.com/api/v9/store/skus?payment_source_id=12345",
+            "https://www.super.com/api/trpc/getDeals?input=" + ("x" * 240),
+        ]
+        for u in bad_urls:
+            dom = u.split("/")[2]
+            accepted = learner.on_json_endpoint_hint(u, page_url=f"https://{dom}/")
+            self.assertFalse(accepted, f"Expected auto-learn to reject {u}")
+
+    def test_persistent_429_and_502_return_transient_error_not_drift(self) -> None:
+        adapter = {
+            "schema_version": 1,
+            "site": "rate-example-org",
+            "domain": "rate.example.org",
+            "rate_limit_ms": 10,
+            "actions": {
+                "notifications": {
+                    "side_effect": "read",
+                    "tier": "mv3_fetch",
+                    "args": {},
+                    "request": {"method": "GET", "url": "https://rate.example.org/notifications.json"},
+                    "contract": {"status": 200, "content_type": "json", "required_keys": ["notifications"]},
+                    "fallback": "browser",
+                    "verified": True,
+                }
+            },
+        }
+        save_adapter(adapter, sites_dir=self.sites_dir, merge=False)
+
+        calls = {"n": 0}
+
+        def fake_429(_url: str, _opts: dict[str, Any]) -> dict[str, Any]:
+            calls["n"] += 1
+            return {"ok": False, "status": 429, "headers": {"retry-after": "0.5"}, "body": "rate limited"}
+
+        res_429 = run_site_action(
+            "rate.example.org",
+            "notifications",
+            sites_dir=self.sites_dir,
+            bg_fetch_fn=fake_429,
+        )
+        self.assertEqual(calls["n"], 2)
+        self.assertFalse(res_429["ok"])
+        self.assertTrue(res_429["transient_error"])
+        self.assertTrue(res_429["rate_limited"])
+        self.assertFalse(res_429["drift_detected"])
+        self.assertNotIn("heal_command", res_429)
+
+        def fake_502(_url: str, _opts: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": False, "status": 502, "body": "bad gateway"}
+
+        res_502 = run_site_action(
+            "rate.example.org",
+            "notifications",
+            sites_dir=self.sites_dir,
+            bg_fetch_fn=fake_502,
+        )
+        self.assertFalse(res_502["ok"])
+        self.assertTrue(res_502["transient_error"])
+        self.assertFalse(res_502["rate_limited"])
+        self.assertFalse(res_502["drift_detected"])
+
+    def test_plugin_and_delegate_temp_paths_excluded_from_project_attribution(self) -> None:
+        from fmu.sessions import is_non_workspace_path, project_root
+
+        plugin_dir = str(Path.home() / ".gemini" / "config" / "plugins" / "faster-mac-use")
+        delegate_dir = "/private/var/folders/nr/abc/T/gpt-delegate-cua-xyz/reddit"
+        self.assertTrue(is_non_workspace_path(plugin_dir))
+        self.assertTrue(is_non_workspace_path(delegate_dir))
+        self.assertIsNone(project_root(plugin_dir))
+        self.assertIsNone(project_root(delegate_dir))
+
+        record_project_host("faster-mac-use", plugin_dir, "https://colab.research.google.com/", base_dir=self.h_dir)
+        record_project_host("reddit", delegate_dir, "https://old.reddit.com/", base_dir=self.h_dir)
+        pfile = self.h_dir / "headlessify" / "projects.json"
+        self.assertFalse(pfile.exists())
+
+    def test_auto_headlessifier_min_hits_and_tier0_skip(self) -> None:
+        learner = AutoHeadlessifier(sites_dir=self.sites_dir, enabled=True, min_hits=2, skip_tier0=True)
+        # Tier-0 CLI domains (github.com, discord.com, linux.do) are skipped in passive auto-learning
+        self.assertFalse(learner.on_json_endpoint_hint("https://github.com/api/repos", page_url="https://github.com/"))
+        self.assertFalse(learner.on_json_endpoint_hint("https://discord.com/api/v9/channels", page_url="https://discord.com/"))
+        self.assertFalse(learner.on_json_endpoint_hint("https://linux.do/latest.json", page_url="https://linux.do/"))
+        # New non-tier0 domain requires >= min_hits visits before queuing probe
+        self.assertFalse(learner.on_json_endpoint_hint("https://shop.example.org/api/items", page_url="https://shop.example.org/"))
+        self.assertTrue(learner.on_json_endpoint_hint("https://shop.example.org/api/items", page_url="https://shop.example.org/"))
+
+
 if __name__ == "__main__":
     unittest.main()
