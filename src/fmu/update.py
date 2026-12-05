@@ -16,12 +16,9 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
-import urllib.error
-import urllib.request
 
 try:
     import tomllib
@@ -37,6 +34,8 @@ UPDATE_CHECK_TTL_SECONDS: float = 43200.0  # 12 hours
 UPDATE_FAILURE_BACKOFF_SECONDS: float = 1800.0  # 30 minutes
 UPDATE_NOTIFY_SNOOZE_SECONDS: float = 86400.0  # 24 hours
 UPDATE_HTTP_TIMEOUT_SECONDS: float = 1.5
+AUTO_UPDATE_RETRY_COOLDOWN_SECONDS: float = 21600.0  # 6 hours
+AUTO_UPDATE_LOCK_STALE_SECONDS: float = 900.0  # 15 minutes
 
 USER_AGENT = f"faster-mac-use/{__version__}"
 MCP_RELOAD_HINT = (
@@ -59,6 +58,9 @@ class UpdateStatus:
     upgrade_command: str = "pip install -U faster-mac-use"
     mcp_reload_hint: str = MCP_RELOAD_HINT
     chrome_extension_hint: str = CHROME_EXTENSION_HINT
+    auto_update_enabled: bool = True
+    auto_updated_to: str | None = None
+    synced_setup_version: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +73,9 @@ class UpdateStatus:
             "upgrade_command": self.upgrade_command,
             "mcp_reload_hint": self.mcp_reload_hint,
             "chrome_extension_hint": self.chrome_extension_hint,
+            "auto_update_enabled": self.auto_update_enabled,
+            "auto_updated_to": self.auto_updated_to,
+            "synced_setup_version": self.synced_setup_version,
         }
 
 
@@ -105,6 +110,14 @@ def is_update_check_disabled(*, allow_in_tests: bool = False) -> bool:
     return not allow_in_tests and bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
+def is_auto_update_disabled(*, allow_in_tests: bool = False) -> bool:
+    return (
+        is_update_check_disabled(allow_in_tests=allow_in_tests)
+        or _truthy_env("FMU_NO_AUTO_UPDATE")
+        or _truthy_env("DISABLE_AUTOUPDATER")
+    )
+
+
 def get_cache_dir() -> Path:
     override = os.environ.get("FMU_CACHE_DIR", "").strip()
     if override:
@@ -116,6 +129,10 @@ def get_update_check_cache_path(cache_path: Path | None = None) -> Path:
     if cache_path is not None:
         return cache_path
     return get_cache_dir() / "update-check.json"
+
+
+def get_auto_update_lock_path(cache_path: Path | None = None) -> Path:
+    return get_update_check_cache_path(cache_path).parent / "auto-update.lock"
 
 
 def _norm_posix(path_like: str | Path) -> str:
@@ -219,7 +236,13 @@ def detect_install_kind(
 
     for path_str in candidates:
         if "/cellar/faster-mac-use" in path_str or (
-            ("homebrew" in path_str or "/usr/local/opt/" in path_str)
+            (
+                "homebrew" in path_str
+                or "linuxbrew" in path_str
+                or "/usr/local/opt/" in path_str
+                or "/usr/local/cellar/" in path_str
+                or "/opt/homebrew/" in path_str
+            )
             and "faster-mac-use" in path_str
         ):
             return "homebrew"
@@ -231,6 +254,31 @@ def detect_install_kind(
     return "pip"
 
 
+def _is_pip_prefix_writable(
+    *,
+    package_file: Path | None = None,
+    executable: str | None = None,
+) -> bool:
+    pkg_root = (package_file or Path(__file__)).parent.parent
+    exe_parent = Path(executable if executable is not None else sys.executable).parent
+    if (pkg_root.parent / "EXTERNALLY-MANAGED").exists():
+        return False
+    return os.access(pkg_root, os.W_OK) and os.access(exe_parent, os.W_OK)
+
+
+def is_auto_updatable_install_kind(
+    install_kind: str,
+    *,
+    package_file: Path | None = None,
+    executable: str | None = None,
+) -> bool:
+    if install_kind in {"uvx", "uv_tool", "pipx"}:
+        return True
+    if install_kind == "pip":
+        return _is_pip_prefix_writable(package_file=package_file, executable=executable)
+    return False
+
+
 def format_upgrade_command(
     install_kind: str | None = None,
     *,
@@ -238,7 +286,7 @@ def format_upgrade_command(
 ) -> str:
     kind = install_kind or detect_install_kind(repo_dir=repo_dir)
     if kind == "uvx":
-        return "uvx --refresh --from faster-mac-use@latest fmu --version"
+        return "uvx --refresh-package faster-mac-use --from faster-mac-use fmu --version"
     if kind == "uv_tool":
         return "uv tool upgrade faster-mac-use"
     if kind == "homebrew":
@@ -314,6 +362,9 @@ def _parse_remote_version_payload(text: str) -> str | None:
 
 
 def _fetch_url_text(url: str, timeout: float = UPDATE_HTTP_TIMEOUT_SECONDS) -> str | None:
+    import urllib.error
+    import urllib.request
+
     req = urllib.request.Request(
         url,
         headers={
@@ -342,6 +393,8 @@ def _read_update_cache_file(cache_path: Path) -> dict[str, Any]:
 
 
 def _write_update_cache_file(cache_path: Path, data: dict[str, Any]) -> None:
+    import tempfile
+
     tmp_path: Path | None = None
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -370,25 +423,38 @@ def _build_update_status_from_cache(
     install_kind: str,
     upgrade_command: str,
     now_ts: float,
+    allow_in_tests: bool = False,
 ) -> UpdateStatus:
     latest_ver = str(cache_data.get("latest_version") or "").strip() or None
     checked_at = str(cache_data.get("checked_at") or "").strip() or None
+    auto_updated_to = str(cache_data.get("auto_updated_to") or "").strip() or None
+    synced_setup_version = str(cache_data.get("synced_setup_version") or "").strip() or None
 
     update_available = bool(
         latest_ver and parse_version_tuple(latest_ver) > parse_version_tuple(current_version)
     )
 
+    notify_target = (
+        auto_updated_to
+        if (auto_updated_to and parse_version_tuple(auto_updated_to) > parse_version_tuple(current_version))
+        else (latest_ver if update_available else None)
+    )
     last_notified_ver = str(cache_data.get("last_notified_version") or "").strip()
     last_notified_ts = _safe_float(cache_data.get("last_notified_ts"), 0.0)
     if is_update_notifier_disabled():
         should_notify = False
-    elif update_available and latest_ver:
+    elif notify_target:
         should_notify = (
-            last_notified_ver != latest_ver
+            last_notified_ver != notify_target
             or (now_ts - last_notified_ts) >= UPDATE_NOTIFY_SNOOZE_SECONDS
         )
     else:
         should_notify = False
+
+    auto_enabled = (
+        not is_auto_update_disabled(allow_in_tests=allow_in_tests)
+        and is_auto_updatable_install_kind(install_kind)
+    )
 
     return UpdateStatus(
         current_version=current_version,
@@ -400,6 +466,9 @@ def _build_update_status_from_cache(
         upgrade_command=upgrade_command,
         mcp_reload_hint=MCP_RELOAD_HINT,
         chrome_extension_hint=CHROME_EXTENSION_HINT,
+        auto_update_enabled=auto_enabled,
+        auto_updated_to=auto_updated_to,
+        synced_setup_version=synced_setup_version,
     )
 
 
@@ -441,6 +510,7 @@ def get_update_status(
             install_kind=kind,
             upgrade_command=upgrade_cmd,
             now_ts=now_ts,
+            allow_in_tests=allow_in_tests,
         )
 
     fetch_fn = fetcher or _fetch_url_text
@@ -470,6 +540,7 @@ def get_update_status(
             install_kind=kind,
             upgrade_command=upgrade_cmd,
             now_ts=now_ts,
+            allow_in_tests=allow_in_tests,
         )
 
     _write_update_cache_file(resolved_cache, {**cached, "failed_ts": now_ts})
@@ -479,6 +550,7 @@ def get_update_status(
         install_kind=kind,
         upgrade_command=upgrade_cmd,
         now_ts=now_ts,
+        allow_in_tests=allow_in_tests,
     )
 
 
@@ -581,7 +653,12 @@ def _resync_installed_setup(home: Path) -> dict[str, Any]:
             "targets": [],
         }
 
-    setup_env = {**os.environ, "FMU_NO_UPDATE_CHECK": "1"}
+    setup_env = {
+        **os.environ,
+        "FMU_NO_UPDATE_CHECK": "1",
+        "FMU_NO_AUTO_UPDATE": "1",
+        "DISABLE_AUTOUPDATER": "1",
+    }
     runner = "import sys; from fmu.setup_cmd import run_setup; sys.exit(run_setup(sys.argv[1:]))"
     outputs: list[str] = []
     errors: list[str] = []
@@ -725,11 +802,311 @@ def _probe_installed_version() -> str:
     rc, out, _ = _run_subprocess(
         [sys.executable, "-c", "from fmu import __version__; print(__version__)"],
         timeout=15,
-        env={**os.environ, "FMU_NO_UPDATE_CHECK": "1"},
+        env={
+            **os.environ,
+            "FMU_NO_UPDATE_CHECK": "1",
+            "FMU_NO_AUTO_UPDATE": "1",
+            "DISABLE_AUTOUPDATER": "1",
+        },
     )
     if rc == 0 and out:
         return out.splitlines()[-1].strip()
     return __version__
+
+
+def _parse_version_output(text: str) -> str | None:
+    for line in text.splitlines():
+        match = re.search(r"\bfaster-mac-use\s+v?(\d+(?:\.\d+)+)\b", line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _is_lock_stale(lock_path: Path, now_ts: float) -> bool:
+    try:
+        mtime = lock_path.stat().st_mtime
+    except OSError:
+        return False
+    return (now_ts - mtime) >= AUTO_UPDATE_LOCK_STALE_SECONDS
+
+
+def _is_auto_update_locked(lock_path: Path, now_ts: float) -> bool:
+    if not lock_path.exists():
+        return False
+    return not _is_lock_stale(lock_path, now_ts)
+
+
+def _acquire_auto_update_lock(lock_path: Path, *, now_ts: float) -> bool:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(2):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if attempt == 0 and _is_lock_stale(lock_path, now_ts):
+                lock_path.unlink(missing_ok=True)
+                continue
+            return False
+        except OSError:
+            return False
+        try:
+            os.write(fd, f"{os.getpid()}\n{now_ts}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+        try:
+            os.utime(lock_path, (now_ts, now_ts))
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def _release_auto_update_lock(lock_path: Path) -> None:
+    lock_path.unlink(missing_ok=True)
+
+
+def _auto_update_child_env(cache_path: Path | None = None) -> dict[str, str]:
+    env = {
+        **os.environ,
+        "FMU_NO_AUTO_UPDATE": "1",
+        "FMU_NO_UPDATE_CHECK": "1",
+        "DISABLE_AUTOUPDATER": "1",
+    }
+    if cache_path is not None:
+        env["FMU_CACHE_DIR"] = str(cache_path.parent)
+    return env
+
+
+def _build_auto_update_command(kind: str) -> list[str] | None:
+    if kind == "uvx":
+        uvx_exe = shutil.which("uvx") or "uvx"
+        return [uvx_exe, "--refresh-package", "faster-mac-use", "--from", "faster-mac-use", "fmu", "--version"]
+    if kind == "uv_tool":
+        uv_exe = shutil.which("uv") or "uv"
+        return [uv_exe, "tool", "upgrade", "faster-mac-use"]
+    if kind == "pipx":
+        pipx_exe = shutil.which("pipx") or "pipx"
+        return [pipx_exe, "upgrade", "faster-mac-use"]
+    if kind == "pip":
+        return [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", "faster-mac-use"]
+    return None
+
+
+def maybe_trigger_auto_update(
+    status: UpdateStatus | None = None,
+    *,
+    allow_in_tests: bool = False,
+    cache_path: Path | None = None,
+    repo_dir: Path | None = None,
+    install_kind: str | None = None,
+    package_file: Path | None = None,
+    executable: str | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> bool:
+    """Spawn a detached background auto-update worker when an update is available and allowed."""
+    if is_auto_update_disabled(allow_in_tests=allow_in_tests):
+        return False
+
+    resolved_cache = get_update_check_cache_path(cache_path)
+    now_ts = now_fn()
+    upd = status or get_update_status(
+        cached_only=True,
+        allow_in_tests=allow_in_tests,
+        cache_path=resolved_cache,
+        repo_dir=repo_dir,
+        install_kind=install_kind,
+        now_fn=now_fn,
+    )
+    if not upd.update_available or not upd.latest_version:
+        return False
+
+    kind = install_kind or upd.install_kind
+    if not is_auto_updatable_install_kind(kind, package_file=package_file, executable=executable):
+        return False
+
+    cached = _read_update_cache_file(resolved_cache)
+    auto_updated_to = str(cached.get("auto_updated_to") or "").strip()
+    if auto_updated_to and parse_version_tuple(auto_updated_to) >= parse_version_tuple(upd.latest_version):
+        return False
+
+    attempted_ver = str(cached.get("auto_update_attempted_version") or "").strip()
+    attempted_ts = _safe_float(cached.get("auto_update_attempted_ts"), 0.0)
+    if (
+        attempted_ver == upd.latest_version
+        and attempted_ts > 0
+        and (now_ts - attempted_ts) < AUTO_UPDATE_RETRY_COOLDOWN_SECONDS
+    ):
+        return False
+
+    lock_path = get_auto_update_lock_path(resolved_cache)
+    if _is_auto_update_locked(lock_path, now_ts):
+        return False
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": _auto_update_child_env(resolved_cache if cache_path is not None else None),
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "fmu.update", "--background-apply"],
+            **popen_kwargs,
+        )
+    except OSError:
+        return False
+
+    _write_update_cache_file(
+        resolved_cache,
+        {
+            **cached,
+            "auto_update_attempted_version": upd.latest_version,
+            "auto_update_attempted_ts": now_ts,
+        },
+    )
+    return True
+
+
+def run_background_auto_update(
+    *,
+    cache_path: Path | None = None,
+    repo_dir: Path | None = None,
+    install_kind: str | None = None,
+    package_file: Path | None = None,
+    executable: str | None = None,
+    target_version: str | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Apply a pending background upgrade under an atomic lockfile and update cache state."""
+    kind = install_kind or detect_install_kind(
+        package_file=package_file,
+        executable=executable,
+        repo_dir=repo_dir,
+    )
+    if not is_auto_updatable_install_kind(kind, package_file=package_file, executable=executable):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "non_auto_updatable",
+            "install_kind": kind,
+        }
+
+    resolved_cache = get_update_check_cache_path(cache_path)
+    lock_path = get_auto_update_lock_path(resolved_cache)
+    now_ts = now_fn()
+    if not _acquire_auto_update_lock(lock_path, now_ts=now_ts):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "locked",
+            "install_kind": kind,
+        }
+
+    try:
+        cached = _read_update_cache_file(resolved_cache)
+        latest_ver = (
+            (target_version or "").strip()
+            or str(cached.get("latest_version") or "").strip()
+            or None
+        )
+        cmd = _build_auto_update_command(kind)
+        if not cmd:
+            return {
+                "ok": False,
+                "skipped": True,
+                "reason": "unsupported_install_kind",
+                "install_kind": kind,
+            }
+
+        attempt_cache = dict(cached)
+        if latest_ver:
+            attempt_cache["auto_update_attempted_version"] = latest_ver
+        attempt_cache["auto_update_attempted_ts"] = now_ts
+        _write_update_cache_file(resolved_cache, attempt_cache)
+
+        rc, out, err = _run_subprocess(cmd, timeout=180, env=_auto_update_child_env(resolved_cache))
+        latest_cached = _read_update_cache_file(resolved_cache)
+        if rc == 0:
+            updated_ver = (
+                (_parse_version_output(out) if kind == "uvx" else None)
+                or latest_ver
+                or _probe_installed_version()
+            )
+            next_cache = {
+                **latest_cached,
+                "auto_updated_to": updated_ver,
+                "auto_update_attempted_version": updated_ver,
+                "auto_update_attempted_ts": now_ts,
+            }
+            next_cache.pop("auto_update_error", None)
+            _write_update_cache_file(resolved_cache, next_cache)
+            return {
+                "ok": True,
+                "install_kind": kind,
+                "auto_updated_to": updated_ver,
+                "command": cmd,
+            }
+
+        error_msg = (err or out or f"background auto-update exited with code {rc}")[:400]
+        next_cache = {
+            **latest_cached,
+            "auto_update_attempted_ts": now_ts,
+            "auto_update_error": error_msg,
+        }
+        if latest_ver:
+            next_cache["auto_update_attempted_version"] = latest_ver
+        _write_update_cache_file(resolved_cache, next_cache)
+        return {
+            "ok": False,
+            "install_kind": kind,
+            "target_version": latest_ver,
+            "error": error_msg,
+            "command": cmd,
+        }
+    finally:
+        _release_auto_update_lock(lock_path)
+
+
+def maybe_sync_installed_setup_on_version_change(
+    *,
+    allow_in_tests: bool = False,
+    cache_path: Path | None = None,
+    home: Path | None = None,
+    repo_dir: Path | None = None,
+    install_kind: str | None = None,
+    current_version: str | None = None,
+) -> bool:
+    """Refresh already-installed skills/plugins once per new fmu version (<1ms steady state)."""
+    if is_auto_update_disabled(allow_in_tests=allow_in_tests):
+        return False
+
+    cur_ver = current_version or __version__
+    resolved_cache = get_update_check_cache_path(cache_path)
+    cached = _read_update_cache_file(resolved_cache)
+    if str(cached.get("synced_setup_version") or "").strip() == cur_ver:
+        return False
+
+    kind = install_kind or detect_install_kind(repo_dir=repo_dir)
+    if kind == "git":
+        return False
+
+    resolved_home = (home or Path.home()).expanduser().resolve()
+    step = _resync_installed_setup(resolved_home)
+    if not step.get("ok"):
+        return False
+
+    latest_cached = _read_update_cache_file(resolved_cache)
+    latest_cached["synced_setup_version"] = cur_ver
+    _write_update_cache_file(resolved_cache, latest_cached)
+    return not bool(step.get("skipped"))
 
 
 def run_update(
@@ -771,29 +1148,27 @@ def run_update(
             "steps": [],
         }
 
-    if kind == "uvx":
-        return {
-            "ok": True,
-            "action_required": True,
-            "current_version": __version__,
-            "version": __version__,
-            "install_kind": "uvx",
-            "upgrade_command": upgrade_cmd,
-            "message": f"Ephemeral uvx install detected; run `{upgrade_cmd}` to refresh to the latest release.",
-            "mcp_reload_hint": MCP_RELOAD_HINT,
-            "chrome_extension_hint": CHROME_EXTENSION_HINT,
-            "steps": [
-                {
-                    "step": "uvx_refresh_hint",
-                    "ok": True,
-                    "skipped": True,
-                    "command": upgrade_cmd,
-                }
-            ],
-        }
-
     steps: list[dict[str, Any]] = []
-    if kind == "git":
+    uvx_version: str | None = None
+    if kind == "uvx":
+        uvx_exe = shutil.which("uvx") or "uvx"
+        rc, out, err = _run_subprocess(
+            [uvx_exe, "--refresh-package", "faster-mac-use", "--from", "faster-mac-use", "fmu", "--version"]
+        )
+        steps.append({"step": "uvx_refresh", "ok": rc == 0, "stdout": out, "stderr": err})
+        if rc != 0:
+            return {
+                "ok": False,
+                "current_version": __version__,
+                "install_kind": kind,
+                "upgrade_command": upgrade_cmd,
+                "mcp_reload_hint": MCP_RELOAD_HINT,
+                "chrome_extension_hint": CHROME_EXTENSION_HINT,
+                "steps": steps,
+                "error": err or "uvx --refresh-package faster-mac-use failed.",
+            }
+        uvx_version = _parse_version_output(out)
+    elif kind == "git":
         git_root = (repo_dir or find_git_repo_root())
         if git_root is None:
             return {
@@ -924,7 +1299,7 @@ def run_update(
         errors.append(str(daemon_step.get("stderr") or "warm daemon restart failed"))
 
     clear_update_check_cache(cache_path)
-    new_version = _probe_installed_version()
+    new_version = uvx_version or _probe_installed_version()
 
     result: dict[str, Any] = {
         "ok": overall_ok,
@@ -939,3 +1314,15 @@ def run_update(
     if not overall_ok:
         result["error"] = "; ".join(errors)
     return result
+
+
+def _main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if "--background-apply" in args:
+        res = run_background_auto_update()
+        return 0 if res.get("ok") or res.get("skipped") else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

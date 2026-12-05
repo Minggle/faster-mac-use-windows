@@ -226,7 +226,9 @@ uv tool install faster-mac-use      # or: pip install faster-mac-use
 # Homebrew:    brew install --Formula ./Formula/faster-mac-use.rb
 ```
 
-Once installed globally, you can run `fmu setup --antigravity --use-installed-bin` or invoke `fmu` directly from the shell. Run `fmu update` (`fmu update --check` to check only) to upgrade `fmu`, resync installed skills/plugins, and restart the warm daemon.
+Once installed globally, you can run `fmu setup --antigravity --use-installed-bin` or invoke `fmu` directly from the shell.
+
+**Automatic updates & skill/plugin sync:** Enabled by default for `uvx`, `uv tool`, `pipx`, and writable `pip` installs — `fmu` refreshes the package in a detached background worker (zero startup latency, offline-safe) and automatically re-syncs already-installed skills/plugins when a newer version boots (skipped on local `git` checkouts, Homebrew/system installs, and CI). Run `fmu update` (`fmu update --check` to check only) to upgrade immediately, or set `DISABLE_AUTOUPDATER=1` or `FMU_NO_AUTO_UPDATE=1` to opt out (`FMU_NO_UPDATE_CHECK=1` disables checks too). Claude Code users can also subscribe via the bundled native marketplace (`.claude-plugin/marketplace.json`).
 
 ### Load the bundled Chrome MV3 extension (for logged-in Chrome tabs)
 
