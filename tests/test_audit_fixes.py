@@ -648,8 +648,13 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                     except OSError:
                         break
                     with conn:
-                        data = conn.recv(65536)
-                        if not data:
+                        chunks = []
+                        while True:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                        if not chunks:
                             continue
                         conn.sendall(b"# web ok\n")
 
