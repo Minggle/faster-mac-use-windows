@@ -34,11 +34,6 @@ def _clean_update_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("FMU_CACHE_DIR", str(tmp_path / "cache"))
 
 
-# ---------------------------------------------------------------------------
-# Version & payload parsing
-# ---------------------------------------------------------------------------
-
-
 def test_parse_version_tuple() -> None:
     assert update.parse_version_tuple("0.5.10") == (0, 5, 10)
     assert update.parse_version_tuple("v0.6.1") == (0, 6, 1)
@@ -69,11 +64,6 @@ def test_parse_remote_version_payload_pypi_and_pyproject(monkeypatch: pytest.Mon
     assert update._parse_remote_version_payload("") is None
     assert update._parse_remote_version_payload("{bad json") is None
     assert update._parse_remote_version_payload("[other]\nversion = '9.9.9'\n") is None
-
-
-# ---------------------------------------------------------------------------
-# Cache TTL, fallback URL, failure backoff, 24h snooze, and opt-out env vars
-# ---------------------------------------------------------------------------
 
 
 def test_cache_ttl_and_atomic_write(tmp_path: Path) -> None:
@@ -309,11 +299,6 @@ def test_version_check_url_override(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert st.update_available is True
 
 
-# ---------------------------------------------------------------------------
-# Install-kind detection & upgrade commands
-# ---------------------------------------------------------------------------
-
-
 def test_install_kind_detection_and_upgrade_commands(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -335,7 +320,6 @@ def test_install_kind_detection_and_upgrade_commands(
     assert update.detect_install_kind(package_file=uvx_linux, executable="/usr/bin/python3", sys_prefix="/usr") == "uvx"
     assert update.format_upgrade_command("uvx") == "uvx --refresh --from faster-mac-use@latest fmu --version"
 
-    # 3. uv_tool
     uv_tool_pkg = Path("/Users/alice/.local/share/uv/tools/faster-mac-use/lib/python3.12/site-packages/fmu/update.py")
     assert (
         update.detect_install_kind(
@@ -347,7 +331,6 @@ def test_install_kind_detection_and_upgrade_commands(
     )
     assert update.format_upgrade_command("uv_tool") == "uv tool upgrade faster-mac-use"
 
-    # 4. homebrew Cellar / opt/homebrew formula
     brew_pkg = Path("/opt/homebrew/Cellar/faster-mac-use/0.5.10/libexec/lib/python3.12/site-packages/fmu/update.py")
     assert (
         update.detect_install_kind(
@@ -370,7 +353,6 @@ def test_install_kind_detection_and_upgrade_commands(
         == "pip"
     )
 
-    # 5. pipx
     pipx_pkg = Path("/Users/alice/.local/pipx/venvs/faster-mac-use/lib/python3.12/site-packages/fmu/update.py")
     assert (
         update.detect_install_kind(
@@ -398,11 +380,6 @@ def test_install_kind_detection_and_upgrade_commands(
     monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "custom-tools"))
     custom_tool = tmp_path / "custom-tools" / "faster-mac-use" / "lib" / "fmu" / "update.py"
     assert update.detect_install_kind(package_file=custom_tool, executable="/usr/bin/python3", sys_prefix="/usr") == "uv_tool"
-
-
-# ---------------------------------------------------------------------------
-# run_update flows (mocked subprocess & socket — zero real network calls)
-# ---------------------------------------------------------------------------
 
 
 def test_run_update_check_only(tmp_path: Path) -> None:
@@ -569,11 +546,6 @@ def test_run_update_restarts_active_warm_daemon(tmp_path: Path) -> None:
     popen_cmd = mock_popen.call_args.args[0]
     assert "--daemon" in popen_cmd
     assert sock_path in popen_cmd
-
-
-# ---------------------------------------------------------------------------
-# CLI & MCP integration
-# ---------------------------------------------------------------------------
 
 
 def test_cli_update_check_json_and_text(

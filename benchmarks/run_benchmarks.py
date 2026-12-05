@@ -188,10 +188,6 @@ def _run_legacy_agy_cua_web_v0(orders_url: str) -> tuple[list[str], list[str], f
     return [c1, c2, c3], [o1, o2, o3], ms
 
 
-# =============================================================================
-# WORKLOAD A: 10-Action Enterprise SaaS Order Console (Dense DOM + Top Banners)
-# =============================================================================
-
 def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
     results: list[CompetitorResult] = []
     orders_url = f"{base_url}/orders"
@@ -200,7 +196,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
     legacy_agy_schema_tok = 334
     playwriter_schema_tok = measure_live_mcp_schema_tokens(["playwriter"]) or 12592
 
-    # --- 1: faster-mac-use + WebMCP (navigator.modelContext Direct Tool FastPath) ---
     rt_wmcp = FasterMacUseRuntime()
     # Warm up browser daemon + initial page creation so we measure steady-state execution
     rt_wmcp.browser._ensure_browser("chrome")
@@ -244,7 +239,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="Calls page-registered WebMCP tool directly + folded table + UID delta + stale masking",
     ))
 
-    # --- 1b: faster-mac-use + Auto-Synthesized Virtual WebMCP Macro (~/.fmu/macros/) ---
     with tempfile.TemporaryDirectory() as tmp_macro_dir:
         import os as _os
 
@@ -309,7 +303,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
             else:
                 _os.environ.pop("FMU_MACROS_DIR", None)
 
-    # --- 2 & 3: Faster Mac Use DOM/AX Path (Warm Daemon Masked & Unmasked) ---
     rt_wmcp.execute({"reset": True})
     with BackgroundIntrusionGuard() as guard:
         t0 = time.perf_counter()
@@ -397,7 +390,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
     full_fmu_snap = rt_wmcp.execute({"session": "t1", "diff": False, "fullTable": True})
     rt_wmcp.shutdown()
 
-    # --- 4: OpenAI Codex Computer Use (`cua_repl` Reference Architecture) ---
     codex_schema_tok = 285
     codex_handle_docs = (
         "# BrowserTab handle methods:\n"
@@ -468,7 +460,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="Python CodeAgent over CDP; re-emits full indexed DOM (~1.8k tok) without UID diffing",
     ))
 
-    # --- 6: Reflex MCP (Batched Actions + Scoped Compressed Reader) ---
     rf_schema_tok = 890
     rf_calls = [
         f'{{"tool":"browse","url":"{orders_url}"}}',
@@ -500,7 +491,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="Batched MCP + condensed reader; lacks WeakRef UID delta & Mac AX fallback",
     ))
 
-    # --- 7: agy-cua Legacy v0 Baseline (Live Executed!) ---
     agy_calls, agy_obs, agy_ms = _run_legacy_agy_cua_web_v0(orders_url)
     raw_ag, call_ag, peak_ag, cum_ag = simulate_transcript_metrics(
         legacy_agy_schema_tok, agy_calls, agy_obs
@@ -582,7 +572,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="Fast Rust CLI + diff snapshot, but no Chrome Tab Groups & no Mac AX fallback",
     ))
 
-    # --- 9: playwriter v0.4.0 (Live Measured 49.6k-char MCP Schema!) ---
     pw_calls = [
         f'execute({{code: "await page.goto(\'{orders_url}\'); return await accessibilitySnapshot({{page}});"}})',
         'execute({code: "await page.fill(\'#search-input\',\'Enterprise\'); await page.selectOption(\'#status-select\',\'pending\'); await page.click(\'#priority-only\'); await page.click(\'#apply-btn\'); await page.getByRole(\'button\',{name:\'Inspect #ORD-409\'}).click(); return await accessibilitySnapshot({page});"})',
@@ -612,7 +601,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes=f"Massive {playwriter_schema_tok:,}-token upfront MCP tool description re-read every turn!",
     ))
 
-    # --- 10: Microsoft @playwright/mcp (v0.0.84 — 25 tools, YAML ARIA tree every action) ---
     pw_mcp_schema_tok = 4380
     pw_mcp_calls = [f'{{"tool":"browser_action_{i+1}","ref":"e{i+1}"}}' for i in range(10)]
     pw_mcp_obs = [aria_yaml_step for _ in range(10)]
@@ -639,7 +627,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="1 op/turn + full YAML ARIA snapshot accumulated on all 10 turns (O(N^2) bloat)",
     ))
 
-    # --- 11: Microsoft @playwright/cli (Bash Skill) ---
     pw_cli_schema_tok = 420
     pw_cli_calls = [f"playwright-cli batch-step-{i+1}" for i in range(5)]
     pw_cli_obs = [aria_yaml_step, "OK", aria_yaml_step, "OK", "APPROVED #ORD-409"]
@@ -694,7 +681,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="26 MCP tools (~4.1k schema tok); raw CDP lacks chrome.tabGroups & Mac AX fallback",
     ))
 
-    # --- 13: Browserbase Stagehand v4 (Uncached Cold Flow) ---
     sh_schema_tok = 650
     sh_calls = ['stagehand.goto(url)', 'stagehand.act("filter pending priority Enterprise orders and inspect #ORD-409")', 'stagehand.act("fill note, select Express, confirm approval")', 'stagehand.extract("approval status")']
     sh_obs = ["Navigated", "Act completed (5 sub-ops)", "Act completed (3 sub-ops)", '{"status":"APPROVED #ORD-409"}']
@@ -753,7 +739,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
         notes="Has session Tab Groups, but 1-tool-per-turn MCP + periodic screenshots inflate context",
     ))
 
-    # --- 15: Anthropic Computer Use (`computer_20250124` Vision Pixel Loop) ---
     cua_vis_schema = 310
     vis_calls = [f'{{"action":"left_click","coordinate":[{400+i*15},{220+i*10}]}}' for i in range(11)]
     vis_obs = ["screenshot_captured" for _ in range(11)]
@@ -784,10 +769,6 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
 
     return results
 
-
-# =============================================================================
-# WORKLOAD B: macOS Native App Background Workflow (Calculator 11 UI Actions)
-# =============================================================================
 
 def run_workload_b_mac() -> list[CompetitorResult]:
     results: list[CompetitorResult] = []
@@ -841,7 +822,6 @@ def run_workload_b_mac() -> list[CompetitorResult]:
         notes="Cached PID/AXWindow + single-walk settle + 2-line CFHash UID diff + per-agent virtual cursor",
     ))
 
-    # --- 2: OpenAI Codex CUA (`cua_repl` getApp Reference) ---
     codex_app_docs = "# AppHandle methods: app.click(id), app.typeText(str), app.pressKey(key), app.getAXState()\n"
     codex_o1 = codex_app_docs + o1
     codex_o2 = o1  # getAXState() returns full 23-element window tree
@@ -897,7 +877,6 @@ def run_workload_b_mac() -> list[CompetitorResult]:
         notes="Background AX + SkyLight PID events; multi-turn MCP without JS REPL or Chrome Tab Groups",
     ))
 
-    # --- 4: steipete/Peekaboo (`AXorcist` Swift CLI/MCP) ---
     pk_schema_tok = 1120
     pk_calls = [f'{{"tool":"peekaboo_click","target":"btn_{i+1}"}}' for i in range(5)]
     pk_obs = [o1 + "\n# Bounds map (23 elements)" for _ in range(5)]
@@ -925,7 +904,6 @@ def run_workload_b_mac() -> list[CompetitorResult]:
         notes="Fast Swift AXorcist + ScreenCaptureKit; returns full element map per turn",
     ))
 
-    # --- 5: agy-cua Legacy v0 Baseline (MenuBar + [idx] shift) ---
     ag_c1 = json.dumps({"app": "Calculator"})
     ag_c2 = json.dumps({
         "app": "Calculator",
@@ -966,7 +944,6 @@ def run_workload_b_mac() -> list[CompetitorResult]:
         notes="Walks 146 Apple MenuBar items when off-Space; re-walks tree on every step",
     ))
 
-    # --- 6: open-computer-use (`ocu v0.2.1` — Live Executed Snapshot + 9-Tool MCP) ---
     t0 = time.perf_counter()
     ocu_snap = subprocess.check_output(["open-computer-use", "snapshot", "Calculator"], text=True, timeout=15)
     ocu_one_ms = (time.perf_counter() - t0) * 1000.0
@@ -998,10 +975,6 @@ def run_workload_b_mac() -> list[CompetitorResult]:
 
     return results
 
-
-# =============================================================================
-# WORKLOAD C: Cross-Surface Hybrid (Multi-Tab 'Agent' Focus Emulation + File Upload + Mac AX)
-# =============================================================================
 
 def run_workload_c_hybrid(base_url: str) -> list[CompetitorResult]:
     results: list[CompetitorResult] = []
@@ -1143,10 +1116,6 @@ def run_workload_c_hybrid(base_url: str) -> list[CompetitorResult]:
     return results
 
 
-# =============================================================================
-# WORKLOAD D: Multi-Cursor / Multi-Agent Parallel Swarm (3 Concurrent Agents, 25 UI Ops)
-# =============================================================================
-
 def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
     results: list[CompetitorResult] = []
     fmu_schema_tok = tok(json.dumps([MCP_TOOL_SCHEMA]))
@@ -1255,7 +1224,6 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
         notes="3 concurrent agents (2 Chrome Tab Groups + Mac Calculator) with isolated virtual cursors & diffs",
     ))
 
-    # --- 2: OpenAI Codex CUA (3 Agents Serialized on Single-Cursor Session) ---
     codex_calls = [c1_str if i % 2 == 0 else c2_str for i in range(6)]
     codex_obs = [o1 + ("\n@n row" * 95), o1, o2 + ("\n@n row" * 95), o2, o1, o2]
     raw_cx, call_cx, peak_cx, cum_cx = simulate_transcript_metrics(285, codex_calls, codex_obs, mask_stale_snapshots=False)
@@ -1282,7 +1250,6 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
         notes="Single REPL session lock forces 6 sequential turns without per-agent virtual cursors or diff baselines",
     ))
 
-    # --- 3: trycua/cua (`cua-driver` + `OpenBrowser` Multi-Agent Stack) ---
     cua_stack_schema = 520 + 980
     cua_stack_calls = [f'{{"tool":"swarm_step_{i+1}","actions":{json.dumps(p1["parallel"][i%3])}}}' for i in range(9)]
     cua_stack_obs = [o1 + ("\n[idx] dom_node" * 110) if i % 2 == 0 else o2 for i in range(9)]
@@ -1338,7 +1305,6 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
         notes="Supports parallel CDP TargetIDs, but cannot control native macOS Calculator (no Mac AX)",
     ))
 
-    # --- 5: Stacked MCPs (@playwright/mcp --isolated + open-computer-use) ---
     st_schema = 4380 + 1508
     st_calls = [f'{{"tool":"swarm_op_{i+1}"}}' for i in range(25)]
     st_obs = [("node " * 450) for _ in range(25)]
@@ -1366,7 +1332,6 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
         notes="1 op/turn across 25 ops with 5,888 schema tokens = >400k cumulative input token explosion",
     ))
 
-    # --- 6: Anthropic Pixel CUA (Single Physical OS Cursor — Collides Without VM) ---
     vis_calls = [f'{{"action":"left_click","coordinate":[{300+i*10},{200+i*8}]}}' for i in range(25)]
     vis_obs = ["screenshot_captured" for _ in range(25)]
     vis_imgs = [1365 for _ in range(25)]
@@ -1396,10 +1361,6 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
 
     return results
 
-
-# =============================================================================
-# WORKLOAD E: Long-Horizon 30-Op Triage + Zero-Vision Window OCR (OSWorld 2.0 / MacArena Regime)
-# =============================================================================
 
 def run_workload_e_long_horizon_ocr(base_url: str) -> list[CompetitorResult]:
     results: list[CompetitorResult] = []

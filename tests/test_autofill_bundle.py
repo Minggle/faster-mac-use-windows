@@ -22,11 +22,6 @@ from fmu import autofill_bridge, setup_cmd  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
 
 
-# ---------------------------------------------------------------------------
-# 1. `fmu setup --with-autofill` installer & non-clobbering guarantees
-# ---------------------------------------------------------------------------
-
-
 def test_setup_with_autofill_antigravity_uvx_fallback_and_no_hard_fail(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -205,11 +200,6 @@ def test_setup_generic_mcp_config_and_dry_run(tmp_path: Path) -> None:
     assert "agent-autofill" in data["mcpServers"]
 
 
-# ---------------------------------------------------------------------------
-# 2. `autofill_bridge` snapshot & HTML extraction, OTP handoff & gate safety
-# ---------------------------------------------------------------------------
-
-
 def test_snapshot_extraction_strips_values_and_classifies_handoffs() -> None:
     snapshot = "\n".join(
         [
@@ -365,7 +355,6 @@ def test_build_autofill_steps_maps_matched_rows_and_blocks_submit_and_consent() 
         {"op": "select", "uid": "@u2", "value": "CA"},
     ]
 
-    # Targeting submit control raises ValueError
     with pytest.raises(ValueError, match="submit control"):
         autofill_bridge.build_autofill_steps(
             matched_rows,
@@ -379,11 +368,6 @@ def test_build_autofill_steps_maps_matched_rows_and_blocks_submit_and_consent() 
             matched_rows,
             {"@u3": "true"},
         )
-
-
-# ---------------------------------------------------------------------------
-# 3. Runtime REPL, CLI `fmu autofill-plan`, and headless DOM round-trip
-# ---------------------------------------------------------------------------
 
 
 def test_cli_autofill_plan_snapshot_html_stdin_and_help(
