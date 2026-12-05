@@ -5869,6 +5869,16 @@ setInterval(() => {{}}, 1000);
         self.assertNotIn("/Users/", skill_text)
         self.assertNotIn("gpt-delegate", skill_text)
         self.assertIn("name: browser-routing", skill_text)
+        self.assertIn("description:", skill_text)
+        self.assertLessEqual(len(skill_text.splitlines()), 60)
+
+        bundled_rule = (ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertNotIn("/Users/", bundled_rule)
+        self.assertLessEqual(len(bundled_rule.splitlines()), 15)
+
+        root_agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- lifan-builds:agent-notice -->", root_agents)
+        self.assertIn("<!-- /lifan-builds:agent-notice -->", root_agents)
 
         plugin_meta = json.loads((ANTIGRAVITY_SOURCE / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "faster-mac-use")
