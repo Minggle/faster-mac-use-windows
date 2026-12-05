@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.16 (2026-12-05)
+
+### Added
+- **CAPTCHA-aware same-tab human handoff**: Added provider-aware in-page detection for rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, and CAPTCHA interstitials; strict-CSP-safe `tab.captchaStatus()` / declarative `captchaStatus` steps; `tab.waitForCaptchaClear()` / `waitForCaptchaClear` waits; automatic `captcha_handoff:*` tab pinning; and explicit no-click/no-refresh resume guidance. FMU intentionally does not bypass CAPTCHAs or inject third-party solver tokens.
+
+### Removed
+- **Experimental generic gate solver**: Removed the unused `gate_solver` / Autoconsent DPSM experiment while retaining its SPA upload fix; CAPTCHA handling now ships as a focused detection + same-session human-handoff primitive.
+
 ## 0.5.15 (2026-12-05)
 
 ### Added

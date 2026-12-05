@@ -107,6 +107,7 @@ Pairing **`faster-mac-use`** (the engine) with **[`browser-routing`](.agents/ski
 | **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`90.5 ms` p50** (field) |
 | **Native macOS apps & `<canvas>`** | `fmu` Swift `AXObserver` daemon + Apple Silicon `Vision.framework` OCR | **`<1 ms`** dirty diff, `0` vision tokens |
 | **Forms, logins, checkout & 2FA** | `fmu` `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) (`--with-autofill`) | **1-turn** `@uid` match + zero-FDA SMS/email OTP |
+| **CAPTCHA / anti-bot gates** | `tab.captchaStatus()` + `tab.waitForCaptchaClear()` in the same pinned tab | Provider-aware detection; no token injection or browser replacement |
 
 ### Agent Hands + Vault: 1-Turn Autofill & Zero-FDA 2FA (`--with-autofill`)
 
@@ -129,6 +130,22 @@ return await tab.prepareAutofill("checkout");
 // Turn 2 (cua): Batch-fill matched @uid controls; refuses to click submit controls before user confirmation
 return await tab.applyAutofill(matchedRows, approvedValues).diff();
 ```
+
+### CAPTCHA-Aware Waits & Same-Tab Human Handoff
+
+FMU detects rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, and common CAPTCHA interstitials from inside the page. When one blocks a flow, FMU pauses without clicking, refreshing, token-injecting, or replacing the browser, pins the tab as a same-session human handoff, and reports structured provider/stage metadata:
+
+```javascript
+const tab = await cua.createBrowserTab("chrome", "https://example.com/form", { handoff: true });
+const cap = await tab.captchaStatus();       // strict-CSP-safe structured detection
+if (cap.detected && cap.humanRequired) {
+  // Solve visibly in the pinned Chrome tab; do not refresh or click the challenge.
+  await tab.waitForCaptchaClear(120000).diff();
+}
+return await tab.waitFor("#results", 120000).diff();
+```
+
+`waitForCaptchaClear()` returns as soon as the visible challenge is solved or its provider response field is populated; unresolved challenges produce an explicit `CAPTCHA human handoff required` error instead of an opaque timeout. FMU intentionally does not bypass CAPTCHAs or automate third-party solver token injection; the safe equivalent of cloud-browser live-view handoff is the user's real same-session Chrome tab.
 
 ### 7-Day Real-World Production Telemetry (`fmu --perf 7`)
 

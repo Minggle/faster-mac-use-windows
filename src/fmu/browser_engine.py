@@ -4573,6 +4573,42 @@ class BrowserEngine:
             return USER_STOPPED_ERROR
         sess._ocr_checked = True
 
+        captcha_info = res.get("captcha") if isinstance(res, dict) else None
+        captcha_detected = (
+            isinstance(captcha_info, dict)
+            and bool(captcha_info.get("detected"))
+            and bool(captcha_info.get("humanRequired", True))
+        )
+        captcha_handoff_line: str | None = None
+        if captcha_detected:
+            cap_kind = str(captcha_info.get("kind") or "captcha")
+            cap_reason = f"captcha_handoff:{cap_kind}"
+            if not sess.keep or str(sess.keep_reason or "").startswith("captcha_handoff:"):
+                try:
+                    self._set_tab_keep_inner(
+                        tab_id,
+                        keep=True,
+                        reason=cap_reason,
+                        ephemeral=False,
+                    )
+                except Exception:
+                    sess.keep = True
+                    sess.keep_reason = cap_reason
+                    sess.ephemeral = False
+            has_wait_handoff_error = any(
+                "CAPTCHA human handoff required" in str(err)
+                for err in (res.get("errors") or [])
+            )
+            if "bot_challenge" not in all_escalations:
+                all_escalations.append("bot_challenge")
+            if not has_wait_handoff_error:
+                cap_host = str(captcha_info.get("host") or "local-page")
+                cap_path = str(captcha_info.get("path") or "")
+                captcha_handoff_line = (
+                    f"! captcha_handoff: {cap_kind} at {cap_host}{cap_path}; tab pinned for same-session human solve. "
+                    "Do not click or refresh the challenge; resume with tab.waitForCaptchaClear(120000)."
+                )
+
         canvases_found = res.get("canvases") if isinstance(res.get("canvases"), list) else []
         non_ocr_dom_count = max(0, int(res.get("count") or 0) - len(sess._last_ocr_items or []))
         should_auto_ocr = bool(
@@ -4677,7 +4713,7 @@ class BrowserEngine:
             except Exception:
                 pass
         if (agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs"):
-            header += "\n# api: click(uid|text), fill(uid,val), select(uid,val), move(uid|text), press(key), waitFor(text|sel), wait(ms), text(sel?), eval(code), fetch(url,opts?), screenshot(path?,fullPage?), setViewport(w,h), layoutAudit(widths?), errors(), callTool(name,args), saveMacro(name,steps), diff(), snapshot(full=True)"
+            header += "\n# api: click(uid|text), fill(uid,val), select(uid,val), move(uid|text), press(key), waitFor(text|sel), waitForCaptchaClear(), captchaStatus(), wait(ms), text(sel?), eval(code), fetch(url,opts?), screenshot(path?,fullPage?), setViewport(w,h), layoutAudit(widths?), errors(), callTool(name,args), saveMacro(name,steps), diff(), snapshot(full=True)"
             sess.documented = True
             sess._documented_agents.add(agent_id)
 
@@ -4688,6 +4724,8 @@ class BrowserEngine:
             out.extend(meta_lines)
         if res.get("errors"):
             out.append("! errors: " + "; ".join(res["errors"]))
+        if captcha_handoff_line:
+            out.append(captcha_handoff_line)
         new_diags = sess.consume_unreported_diagnostics()
         if new_diags:
             diag_preview = "; ".join(f"[{d['kind']}] {d['message']}" for d in new_diags[:3])

@@ -3511,7 +3511,7 @@ app.run()
                 )
                 bot_elapsed_s = time.perf_counter() - http_captcha_out_t0
                 self.assertLess(bot_elapsed_s, 1.5)
-                self.assertIn("bot/CAPTCHA interstitial detected", bot_out)
+                self.assertIn("CAPTCHA human handoff required", bot_out)
 
                 # Shorthand steps on macOS AX (Calculator)
                 ax_short_out = self.rt.execute(
@@ -3759,6 +3759,100 @@ setInterval(() => {{}}, 1000);
                     os.environ.pop("FMU_LOG_DIR", None)
                 else:
                     os.environ["FMU_LOG_DIR"] = prev_log_dir
+
+    def test_33b_captcha_status_wait_clear_and_handoff_pin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fmu-captcha-hitl-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            cap_page = tmp_path / "captcha_widget.html"
+            cap_page.write_text(
+                """<!doctype html><html><head><title>Captcha Widget Fixture</title></head><body><main>
+<h1>Protected form</h1>
+<iframe src="./recaptcha/anchor" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" class="g-recaptcha-response" style="display:none"></textarea>
+<div id="ready"></div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="g-recaptcha-response"]').value = 'TEST_TOKEN_1234567890';
+  document.getElementById('ready').textContent = 'CAPTCHA_FIXTURE_CLEARED';
+}, 850);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            cap_url = cap_page.resolve().as_uri()
+            cap_out = self.rt.execute(
+                {
+                    "code": (
+                        f'let tab = await cua.createBrowserTab("headless", "{cap_url}");\n'
+                        'let before = await tab.captchaStatus();\n'
+                        'let waitOut = await tab.waitForCaptchaClear(2400).diff();\n'
+                        'let after = await tab.captchaStatus();\n'
+                        'return JSON.stringify({ before, after, waitErr: waitOut.includes("! errors:"), waitOut });'
+                    )
+                }
+            )
+            cap_data = json.loads(cap_out.splitlines()[-1])
+            before = cap_data["before"]
+            after = cap_data["after"]
+            self.assertTrue(before["detected"])
+            self.assertEqual(before["kind"], "recaptcha")
+            self.assertEqual(before["provider"], "recaptcha")
+            self.assertTrue(before["humanRequired"])
+            self.assertTrue(before["handoff"]["canResumeInSameTab"])
+            self.assertFalse(cap_data["waitErr"])
+            self.assertIn("CAPTCHA_FIXTURE_CLEARED", cap_data["waitOut"])
+            self.assertTrue(after["solved"])
+            self.assertFalse(after["humanRequired"])
+            self.assertEqual(after["action"], "resume")
+
+            provider_cases = [
+                ("hcaptcha", "https://hcaptcha.com/captcha/v1/fixture", "hcaptcha", True),
+                ("turnstile", "https://challenges.cloudflare.com/turnstile/v0/fixture", "cloudflare_turnstile", True),
+                ("invisible_recaptcha", "https://www.google.com/recaptcha/api2/anchor?k=fixture&size=invisible", "", False),
+            ]
+            for name, frame_src, expected_kind, expected_detected in provider_cases:
+                case_page = tmp_path / f"captcha_{name}.html"
+                case_page.write_text(
+                    "<!doctype html><html><body>"
+                    f'<iframe src="{frame_src}" style="width:300px;height:72px;border:0"></iframe>'
+                    "</body></html>",
+                    encoding="utf-8",
+                )
+                case_out = self.rt.execute(
+                    {
+                        "mode": "headless",
+                        "url": case_page.resolve().as_uri(),
+                        "steps": [{"op": "captchaStatus"}],
+                    }
+                )
+                case_line = next((line[2:] for line in case_out.splitlines() if line.startswith("> {")), "")
+                case_status = json.loads(case_line)
+                self.assertEqual(case_status["detected"], expected_detected, f"{name}: {case_status}")
+                self.assertEqual(case_status["kind"], expected_kind, f"{name}: {case_status}")
+
+            block_page = tmp_path / "captcha_block.html"
+            block_page.write_text(
+                """<!doctype html><html><head><title>Captcha Block Fixture</title></head><body><main>
+<h1>Protected form</h1>
+<iframe src="./recaptcha/anchor" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" class="g-recaptcha-response" style="display:none"></textarea>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            block_url = block_page.resolve().as_uri()
+            handoff_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": block_url,
+                    "steps": [{"op": "waitFor", "text": "Never appears", "timeoutMs": 5000}],
+                }
+            )
+            self.assertIn("CAPTCHA human handoff required", handoff_out)
+            self.assertIn("automation paused without clicking or refreshing", handoff_out)
+            sess = self.rt.browser._tabs.get("t1")
+            self.assertIsNotNone(sess)
+            self.assertTrue(sess.keep)
+            self.assertEqual(sess.keep_reason, "captcha_handoff:recaptcha")
 
     def test_34_trusted_cdp_click_istrusted_gated_submit_and_mv3_stepping(self) -> None:
         self.rt.execute({"reset": True})

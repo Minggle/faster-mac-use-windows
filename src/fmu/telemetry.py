@@ -522,7 +522,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         )
     if esc_counts.get("bot_challenge", 0) > 0:
         recommendations.append(
-            f"{esc_counts['bot_challenge']} bot/CAPTCHA interstitials aborted early — prefer mode='chrome' MV3 tabs over headless on anti-bot sites."
+            f"{esc_counts['bot_challenge']} CAPTCHA/bot challenges required human handoff — keep the same tab open, solve visibly in mode='chrome', and resume with tab.waitForCaptchaClear(120000) instead of refreshing or replacing the browser."
         )
     if eval_truncations > 0:
         recommendations.append(

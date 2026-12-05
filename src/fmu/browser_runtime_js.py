@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.5.14"
+_FMU_RUNTIME_VERSION = "0.5.16"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.5.14";
+  const FMU_RUNTIME_VERSION = "0.5.16";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1912,6 +1912,178 @@ IN_PAGE_RUNTIME_JS = r"""
     return Boolean(el && (!requireVisible || isVisible(el)));
   }
 
+  function inspectCaptchaChallenge() {
+    const href = String(location.href || "");
+    const host = String(location.hostname || "").toLowerCase();
+    const path = String(location.pathname || "");
+    const title = String(document.title || "").trim();
+    const base = {
+      detected: false,
+      kind: "",
+      provider: "",
+      stage: "",
+      interstitial: false,
+      visible: false,
+      solved: false,
+      humanRequired: false,
+      action: "none",
+      url: href,
+      host,
+      path,
+      title: cleanStr(title, 100)
+    };
+    const makeResult = (kind, provider, stage, extra = {}) => {
+      const solved = Boolean(extra.solved);
+      const out = {
+        ...base,
+        detected: true,
+        kind,
+        provider,
+        stage,
+        ...extra
+      };
+      out.visible = extra.visible !== false;
+      out.solved = solved;
+      out.humanRequired = !solved;
+      out.action = solved ? "resume" : "human_solve_in_tab";
+      if (!solved && !out.handoff) {
+        out.handoff = {
+          required: true,
+          canResumeInSameTab: true,
+          instructions: "Solve the CAPTCHA in this tab; automation should not click, refresh, or replace the challenge while waiting."
+        };
+      }
+      return out;
+    };
+
+    if ((host.startsWith("google.") || host.includes(".google.")) && path.startsWith("/sorry")) {
+      return makeResult("google_sorry_captcha", "recaptcha", "interstitial", { interstitial: true });
+    }
+    if (/\/help\/bots(?:\.html|\/|$)/i.test(path)) {
+      return makeResult("bot_block_page", "generic", "interstitial", { interstitial: true });
+    }
+    if (/\/captcha(?:-v\d+)?(?:\/|\.html|$)/i.test(path) || /\/cdn-cgi\/challenge-platform/i.test(path)) {
+      return makeResult("captcha_interstitial", "generic", "interstitial", { interstitial: true });
+    }
+    if (
+      (title === "Just a moment..." || title === "Attention Required! | Cloudflare")
+      && document.querySelector("#challenge-running, #challenge-stage, .cf-turnstile, iframe[src*='challenges.cloudflare.com']")
+    ) {
+      return makeResult("cloudflare_challenge", "cloudflare", "interstitial", { interstitial: true });
+    }
+
+    const frameRows = Array.from(queryAllDeep("iframe", document)).map((f) => {
+      const vis = isVisible(f);
+      const rect = vis ? getEffectiveRect(f) : { width: 0, height: 0 };
+      return {
+        visible: vis,
+        w: Number(rect.width || 0),
+        h: Number(rect.height || 0),
+        src: resolveIframeSrc(f).toLowerCase(),
+        label: cleanStr(f.getAttribute("title") || f.getAttribute("aria-label") || f.getAttribute("name") || "", 120).toLowerCase()
+      };
+    });
+    const challengeSized = (row) => row.visible && row.w >= 140 && row.h >= 45;
+    const widgetVisible = (sel) => {
+      for (const el of Array.from(queryAllDeep(sel, document))) {
+        if (isVisible(el)) return true;
+      }
+      return false;
+    };
+    const responseSolved = (names) => {
+      const wanted = names.map(n => String(n).toLowerCase());
+      for (const el of Array.from(queryAllDeep("textarea, input", document))) {
+        const sig = [
+          el.getAttribute("name"), el.getAttribute("id"), el.getAttribute("class")
+        ].filter(Boolean).join(" ").toLowerCase();
+        if (!wanted.some(n => sig.includes(n))) continue;
+        if (String(el.value || "").trim().length >= 10) return true;
+      }
+      return false;
+    };
+
+    const reFrame = frameRows.find(row => (
+      challengeSized(row)
+      && row.src.includes("recaptcha")
+      && (row.src.includes("/bframe") || (row.src.includes("/anchor") && !row.src.includes("size=invisible")))
+    ));
+    if (reFrame || widgetVisible("div.g-recaptcha:not([data-size='invisible'])")) {
+      const stage = reFrame && (reFrame.src.includes("/bframe") || reFrame.h >= 160) ? "challenge" : "checkbox";
+      return makeResult("recaptcha", "recaptcha", stage, {
+        solved: responseSolved(["g-recaptcha-response"]),
+        widget: reFrame ? "iframe" : "dom",
+        frameSrc: reFrame ? cleanStr(reFrame.src, 180) : ""
+      });
+    }
+
+    const hFrame = frameRows.find(row => challengeSized(row) && row.src.includes("hcaptcha.com"));
+    if (hFrame || widgetVisible("div.h-captcha:not([data-size='invisible'])")) {
+      return makeResult("hcaptcha", "hcaptcha", hFrame && hFrame.h >= 160 ? "challenge" : "checkbox", {
+        solved: responseSolved(["h-captcha-response"]),
+        widget: hFrame ? "iframe" : "dom",
+        frameSrc: hFrame ? cleanStr(hFrame.src, 180) : ""
+      });
+    }
+
+    const turnstileFrame = frameRows.find(row => challengeSized(row) && row.src.includes("challenges.cloudflare.com"));
+    if (turnstileFrame || widgetVisible("div.cf-turnstile:not([data-size='invisible'])")) {
+      return makeResult("cloudflare_turnstile", "cloudflare", "widget", {
+        solved: responseSolved(["cf-turnstile-response"]),
+        widget: turnstileFrame ? "iframe" : "dom",
+        frameSrc: turnstileFrame ? cleanStr(turnstileFrame.src, 180) : ""
+      });
+    }
+
+    const arkoseFrame = frameRows.find(row => challengeSized(row) && (row.src.includes("arkoselabs") || row.src.includes("funcaptcha")));
+    if (arkoseFrame || widgetVisible("[id*='funcaptcha' i], [class*='funcaptcha' i], [id*='arkose' i], [class*='arkose' i]")) {
+      return makeResult("funcaptcha", "arkose", "widget", {
+        solved: responseSolved(["fc-token", "funcaptcha-response"]),
+        widget: arkoseFrame ? "iframe" : "dom",
+        frameSrc: arkoseFrame ? cleanStr(arkoseFrame.src, 180) : ""
+      });
+    }
+
+    const geetestFrame = frameRows.find(row => challengeSized(row) && row.src.includes("geetest"));
+    if (geetestFrame || widgetVisible("[id*='geetest' i], [class*='geetest' i]")) {
+      return makeResult("geetest", "geetest", "widget", {
+        widget: geetestFrame ? "iframe" : "dom",
+        frameSrc: geetestFrame ? cleanStr(geetestFrame.src, 180) : ""
+      });
+    }
+
+    const genericFrame = frameRows.find(row => (
+      challengeSized(row)
+      && !row.src.includes("recaptcha")
+      && !row.src.includes("hcaptcha.com")
+      && !row.src.includes("challenges.cloudflare.com")
+      && !row.src.includes("arkoselabs")
+      && !row.src.includes("funcaptcha")
+      && !row.src.includes("geetest")
+      && /\bcaptcha\b|robot|verify.*human|human.*verify/.test(`${row.label} ${row.src}`)
+    ));
+    if (genericFrame) {
+      return makeResult("captcha_widget", "generic", "widget", {
+        widget: "iframe",
+        frameSrc: cleanStr(genericFrame.src, 180)
+      });
+    }
+
+    const rawBody = document.body ? String(document.body.innerText || "") : "";
+    const bodyLower = rawBody.toLowerCase();
+    if (
+      rawBody.trim().length < 1800
+      && /i'm not a robot|im not a robot|verify you are human|verify that you are human|complete the security check|unusual traffic|prove you are human/.test(bodyLower)
+    ) {
+      return makeResult("captcha_widget", "generic", "page", { interstitial: true });
+    }
+    return base;
+  }
+
+  function captchaHandoffPayload() {
+    const cap = inspectCaptchaChallenge();
+    return cap.detected && cap.humanRequired ? cap : null;
+  }
+
   function detectBotChallenge(descLower = "") {
     if (
       descLower.includes("sorry")
@@ -1921,25 +2093,9 @@ IN_PAGE_RUNTIME_JS = r"""
     ) {
       return "";
     }
-    const host = String(location.hostname || "").toLowerCase();
-    const path = String(location.pathname || "");
-    const title = String(document.title || "").trim();
-    if ((host.startsWith("google.") || host.includes(".google.")) && path.startsWith("/sorry")) {
-      return "google_sorry_captcha";
-    }
-    if (/\/help\/bots(?:\.html|\/|$)/i.test(path)) {
-      return "bot_block_page";
-    }
-    if (/\/captcha(?:-v\d+)?(?:\/|\.html|$)/i.test(path) || /\/cdn-cgi\/challenge-platform/i.test(path)) {
-      return "captcha_interstitial";
-    }
-    if (
-      (title === "Just a moment..." || title === "Attention Required! | Cloudflare")
-      && document.querySelector("#challenge-running, #challenge-stage, .cf-turnstile, iframe[src*='challenges.cloudflare.com']")
-    ) {
-      return "cloudflare_challenge";
-    }
-    return "";
+    const cap = inspectCaptchaChallenge();
+    if (cap.kind === "cloudflare_turnstile") return "";
+    return cap.detected && cap.humanRequired ? cap.kind : "";
   }
 
   const CJK_TC_TO_SC = {
@@ -2075,6 +2231,9 @@ IN_PAGE_RUNTIME_JS = r"""
     const explicitGone = typeof s.gone === "string" ? s.gone : "";
     const wantTextGone = s.textGone !== undefined ? String(s.textGone) : "";
     const wantSelGone = s.selectorGone !== undefined ? String(s.selectorGone) : "";
+    const rawCaptchaClear = s.captchaClear !== undefined ? s.captchaClear : s.captcha_clear;
+    const captchaClearNorm = String(rawCaptchaClear || "").toLowerCase();
+    const wantCaptchaClear = rawCaptchaClear === true || captchaClearNorm === "true" || captchaClearNorm === "clear";
 
     let textList = [];
     if (Array.isArray(s.anyText)) {
@@ -2085,7 +2244,7 @@ IN_PAGE_RUNTIME_JS = r"""
       textList = [String(s.text)];
     }
 
-    const fallbackTarget = (!wantUrl && !wantSel && !wantJs && !wantChangeJs && !explicitGone && !wantTextGone && !wantSelGone && textList.length === 0)
+    const fallbackTarget = (!wantUrl && !wantSel && !wantJs && !wantChangeJs && !explicitGone && !wantTextGone && !wantSelGone && !wantCaptchaClear && textList.length === 0)
       ? String(s.target || s.uid || s.ref || s.name || s.value || "").trim()
       : "";
 
@@ -2096,6 +2255,7 @@ IN_PAGE_RUNTIME_JS = r"""
     if (explicitGone) descParts.push(`gone=${JSON.stringify(explicitGone)}`);
     if (wantTextGone) descParts.push(`textGone=${JSON.stringify(wantTextGone)}`);
     if (wantSelGone) descParts.push(`selectorGone=${JSON.stringify(wantSelGone)}`);
+    if (wantCaptchaClear) descParts.push("captcha clear");
     if (wantJs) descParts.push("js condition");
     if (wantChangeJs) descParts.push("js change");
     if (fallbackTarget) descParts.push(JSON.stringify(fallbackTarget));
@@ -2121,6 +2281,10 @@ IN_PAGE_RUNTIME_JS = r"""
     let cspEscalation = null;
 
     const checkOnce = async () => {
+      if (wantCaptchaClear) {
+        const capNow = inspectCaptchaChallenge();
+        if (capNow.detected && !capNow.solved) return false;
+      }
       if (wantUrl) {
         const href = String(location.href || "");
         const reUrl = parseRegexLiteral(wantUrl);
@@ -2267,7 +2431,8 @@ IN_PAGE_RUNTIME_JS = r"""
     }
     const initialChallenge = detectBotChallenge(descLower);
     if (initialChallenge) {
-      return { ok: false, botChallenge: initialChallenge, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
+      const capNow = inspectCaptchaChallenge();
+      return { ok: false, botChallenge: initialChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
     }
     let pollMs = customIntervalMs || 50;
     let lastCheckAt = performance.now();
@@ -2323,7 +2488,8 @@ IN_PAGE_RUNTIME_JS = r"""
       const elapsedNow = +(performance.now() - t0).toFixed(2);
       const midChallenge = detectBotChallenge(descLower);
       if (midChallenge) {
-        return { ok: false, botChallenge: midChallenge, elapsedMs: elapsedNow, desc };
+        const capNow = inspectCaptchaChallenge();
+        return { ok: false, botChallenge: midChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: elapsedNow, desc };
       }
       const loginRedir = detectLoginRedirect(descLower, elapsedNow, intendedUrl);
       if (loginRedir) {
@@ -2334,7 +2500,16 @@ IN_PAGE_RUNTIME_JS = r"""
         return { ok: false, terminalError: termErr, elapsedMs: elapsedNow, desc, contextHint: summarizeWaitTimeoutContext() };
       }
     }
-    return { ok: false, timedOut: true, timeoutMs, desc, contextHint: summarizeWaitTimeoutContext() };
+    const endCaptcha = inspectCaptchaChallenge();
+    return {
+      ok: false,
+      timedOut: true,
+      timeoutMs,
+      desc,
+      contextHint: summarizeWaitTimeoutContext(),
+      botChallenge: endCaptcha.detected && endCaptcha.humanRequired ? endCaptcha.kind : undefined,
+      captcha: endCaptcha.detected ? endCaptcha : null
+    };
   }
 
   function interpolateTemplate(val, args) {
@@ -2642,7 +2817,8 @@ IN_PAGE_RUNTIME_JS = r"""
   const VALID_WEB_OPS = new Set([
     "click", "upload", "fill", "set", "type", "select", "move",
     "press", "key", "wait", "sleep", "delay", "settle",
-    "waitfor", "wait_for", "waituntil",
+    "waitfor", "wait_for", "waituntil", "waitforcaptchaclear", "wait_for_captcha_clear",
+    "captchastatus", "captcha_status", "detectcaptcha", "detect_captcha",
     "text", "readtext", "readmain",
     "eval", "evaluate", "webmcp", "calltool",
     "goto", "navigate", "open", "close", "snapshot", "diff", "ocr",
@@ -2871,6 +3047,7 @@ IN_PAGE_RUNTIME_JS = r"""
         count: st.lastLinesByUid.size,
         cursor: st.cursor,
         canvases: [],
+        captcha: captchaHandoffPayload(),
         timings: { execMs: 0, settleMs: 0, snapMs: fastMs, totalInPageMs: fastMs },
         lines: [`= unchanged (crc=${st.lastCrc}, seq=${store.mutationSeq})`]
       };
@@ -2904,6 +3081,7 @@ IN_PAGE_RUNTIME_JS = r"""
       escalations,
       cursor: st.cursor,
       canvases: [],
+      captcha: captchaHandoffPayload(),
       timings: {
         execMs: +(performance.now() - tExecStart).toFixed(2),
         settleMs: 0,
@@ -2924,6 +3102,7 @@ IN_PAGE_RUNTIME_JS = r"""
       escalations,
       cursor: st.cursor,
       canvases: [],
+      captcha: captchaHandoffPayload(),
       timings: {
         execMs: +(performance.now() - tExecStart).toFixed(2),
         settleMs: 0,
@@ -2944,6 +3123,7 @@ IN_PAGE_RUNTIME_JS = r"""
       escalations,
       cursor: st.cursor,
       canvases: [],
+      captcha: captchaHandoffPayload(),
       timings: {
         execMs: +(performance.now() - tExecStart).toFixed(2),
         settleMs: 0,
@@ -2959,8 +3139,8 @@ IN_PAGE_RUNTIME_JS = r"""
       ["click", "target"], ["tap", "target"], ["fill", "value"], ["set", "value"],
       ["type", "text"], ["select", "value"], ["upload", "files"], ["move", "target"],
       ["hover", "target"], ["press", "key"], ["key", "key"], ["waitFor", "target"],
-      ["wait_for", "target"], ["waitUntil", "target"], ["wait", "ms"], ["sleep", "ms"],
-      ["delay", "ms"], ["settle", "ms"], ["eval", "code"], ["evaluate", "code"],
+      ["wait_for", "target"], ["waitUntil", "target"], ["waitForCaptchaClear", "timeoutMs"], ["wait", "ms"], ["sleep", "ms"],
+      ["captchaStatus", ""], ["detectCaptcha", ""], ["delay", "ms"], ["settle", "ms"], ["eval", "code"], ["evaluate", "code"],
       ["screenshot", "path"], ["ocr", ""], ["errors", ""], ["clearErrors", ""]
     ];
 
@@ -3008,9 +3188,13 @@ IN_PAGE_RUNTIME_JS = r"""
       if (op === "hover" || op === "cursor" || op === "point") {
         op = "move";
       }
+      if (op === "waitforcaptchaclear" || op === "wait_for_captcha_clear") {
+        op = "waitfor";
+        if (s.captchaClear === undefined && s.captcha_clear === undefined) s.captchaClear = true;
+      }
       if (!VALID_WEB_OPS.has(op)) {
         if (!s.optional) {
-          errors.push(`step ${stepNum}: unsupported op '${op}'; valid ops: click, fill, set, type, select, upload, move, press, key, waitFor, wait, text, eval, callTool`);
+          errors.push(`step ${stepNum}: unsupported op '${op}'; valid ops: click, fill, set, type, select, upload, move, press, key, waitFor, waitForCaptchaClear, wait, captchaStatus, text, eval, callTool`);
         }
         continue;
       }
@@ -3020,7 +3204,14 @@ IN_PAGE_RUNTIME_JS = r"""
           || s.url !== undefined || s.gone !== undefined || s.textGone !== undefined
           || s.selectorGone !== undefined || s.js !== undefined || s.expr !== undefined
           || s.changeJs !== undefined || s.changeExpr !== undefined
+          || s.captchaClear !== undefined || s.captcha_clear !== undefined
         );
+        if (op === "captchastatus" || op === "captcha_status" || op === "detectcaptcha" || op === "detect_captcha") {
+          const capRes = inspectCaptchaChallenge();
+          evalOutputs.push(safeStringifyEval(capRes));
+          if (req.returnRawEval) rawEvalValues.push(toCloneableEval(capRes));
+          continue;
+        }
         if (op === "waitfor" || op === "wait_for" || op === "waituntil" || (op === "wait" && hasWaitCond)) {
           const wRes = await waitForCondition(s, String(req.intendedUrl || ""));
           if (wRes.navigating || store.navigating) return makeNavigatedEarlyReturn(i + 1);
@@ -3042,9 +3233,12 @@ IN_PAGE_RUNTIME_JS = r"""
             if (req.returnRawEval) rawEvalValues.push(wRes.evalRaw);
           }
           if (wRes.botChallenge) {
-            escalations.push({ step: stepNum, reason: "bot_challenge", kind: wRes.botChallenge });
+            const capInfo = (wRes.captcha && typeof wRes.captcha === "object") ? wRes.captcha : null;
+            escalations.push({ step: stepNum, reason: "bot_challenge", kind: wRes.botChallenge, captcha: capInfo });
             if (!s.optional) {
-              errors.push(`step ${stepNum} (waitFor): aborted early after ${wRes.elapsedMs}ms — bot/CAPTCHA interstitial detected (${wRes.botChallenge} at ${location.host}${location.pathname}); use mode="chrome" MV3 tab instead of headless while waiting for ${wRes.desc}`);
+              const elapsedTxt = wRes.elapsedMs !== undefined ? `${wRes.elapsedMs}ms` : `${wRes.timeoutMs}ms`;
+              const capWhere = `${location.host || location.hostname || "local-page"}${location.pathname}`;
+              errors.push(`step ${stepNum} (waitFor): CAPTCHA human handoff required after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}; automation paused without clicking or refreshing the challenge. Solve it in the pinned tab and resume the same flow; if this tab is headless, reopen it with mode="chrome" while waiting for ${wRes.desc}`);
             }
             continue;
           }
@@ -3399,6 +3593,7 @@ IN_PAGE_RUNTIME_JS = r"""
         escalations,
         cursor: st.cursor,
         canvases: [],
+        captcha: captchaHandoffPayload(),
         timings: { execMs, settleMs: 0, snapMs: 0, totalInPageMs: +(performance.now() - tBatchStart).toFixed(2) },
         lines: []
       };
@@ -3476,6 +3671,7 @@ IN_PAGE_RUNTIME_JS = r"""
       evalOutputs,
       rawEvalValues,
       escalations,
+      captcha: captchaHandoffPayload(),
       timings: { execMs, settleMs, snapMs, totalInPageMs: +(performance.now() - tBatchStart).toFixed(2) },
       lines: outLines
     };
@@ -3682,6 +3878,7 @@ IN_PAGE_RUNTIME_JS = r"""
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     executeBatch,
+    inspectCaptchaChallenge,
     collectSnapshot,
     collectCanvasImages,
     resolveEl,

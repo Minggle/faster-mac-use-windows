@@ -869,6 +869,73 @@ class TabHandle:
 
     wait_for_change = waitForChange
 
+    def waitForCaptchaClear(
+        self,
+        timeoutMs: int | float | dict[str, Any] | None = 120000,
+        **kwargs: Any,
+    ) -> TabHandle:
+        return self.waitFor({"captchaClear": True}, timeoutMs, **kwargs)
+
+    wait_for_captcha_clear = waitForCaptchaClear
+    waitForCaptcha = waitForCaptchaClear
+    wait_for_captcha = waitForCaptchaClear
+
+    def captchaStatus(self) -> dict[str, Any]:
+        self._fresh = False
+        sess_cur = self.runtime._agents.get(self.agent_id)
+        if sess_cur is not None:
+            sess_cur.cua._materialize_deferred_handles(exclude=self)
+        init_url: str | None = None
+        fused_pre: list[dict[str, Any]] | None = None
+        if self._can_fuse_into_value_eval():
+            if self._uninitialized:
+                self._uninitialized = False
+                raw_u = self._init_req.get("url")
+                init_url = str(raw_u) if raw_u is not None else None
+            if self._pending_steps:
+                fused_pre = list(self._pending_steps)
+                self._pending_steps.clear()
+        elif self.has_pending() or self._uninitialized:
+            flushed = self.flush(diff=True)
+            sess = self.runtime._get_agent_session(self.agent_id)
+            if sess.active_outputs is not None and flushed:
+                sess.active_outputs.append(flushed)
+        eval_kwargs: dict[str, Any] = {
+            "code": "",
+            "agent": self.agent_id,
+            "session": self.tab_id,
+            "mode": self.mode,
+            "session_name": self.session_name,
+            "window": self.window,
+            "window_id": self.window_id,
+            "chrome_tab_id": self.chrome_tab_id,
+            "require_extension": self.require_extension,
+            "step_override": {"op": "captchaStatus"},
+        }
+        if init_url is not None:
+            eval_kwargs["url"] = init_url
+        if self.reuse_existing:
+            eval_kwargs["reuse_existing"] = True
+        if fused_pre:
+            eval_kwargs["pre_steps"] = fused_pre
+        raw = self.runtime.browser.evaluate_value(**eval_kwargs)
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        return {"detected": False}
+
+    captcha_status = captchaStatus
+    detectCaptcha = captchaStatus
+    detect_captcha = captchaStatus
+    inspectCaptcha = captchaStatus
+    inspect_captcha = captchaStatus
+
     def text(self, selector: str | dict[str, Any] = "", maxChars: int = 4000, **kwargs: Any) -> TabHandle:
         self._fresh = False
         step: dict[str, Any] = {"op": "text"}
@@ -2883,6 +2950,10 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "waitFor",
         "wait_for",
         "waitUntil",
+        "waitForCaptchaClear",
+        "wait_for_captcha_clear",
+        "waitForCaptcha",
+        "wait_for_captcha",
         "text",
         "readText",
         "readMain",
