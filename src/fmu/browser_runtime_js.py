@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.7.0"
+_FMU_RUNTIME_VERSION = "0.7.1"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.7.0";
+  const FMU_RUNTIME_VERSION = "0.7.1";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -3547,7 +3547,9 @@ IN_PAGE_RUNTIME_JS = r"""
           if (wRes.navigating || store.navigating) return makeNavigatedEarlyReturn(i + 1);
           if (wRes.captchaClick) {
             store.mutationSeq++;
-            return makeCdpClickReturn(i, wRes.captchaClick.x, wRes.captchaClick.y);
+            const capRet = makeCdpClickReturn(i, wRes.captchaClick.x, wRes.captchaClick.y);
+            capRet.captchaClick = true;
+            return capRet;
           }
           if (wRes.captchaSolverNeeded) {
             return makeCaptchaSolverReturn(i, wRes.captchaSolverNeeded);

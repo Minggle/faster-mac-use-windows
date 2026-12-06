@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1 (2026-12-06)
+
+### Improved
+- **Humanized trusted CAPTCHA clicks**: checkbox clicks now use a curved Bezier approach with ease-in-out velocity, behavioral-warmth mouse wandering before the click, sub-pixel jitter, 300-700ms hover dwell, and press/release pixel drift — replacing the teleport click that real-world risk engines flag. Implemented inside the MV3 extension (`dispatchHumanizedClick` RPC) for real-Chrome sessions and in the CDP layer for Playwright/CDP sessions.
+- **Adaptive escalation**: when the risk engine rejects a checkbox click and opens the image challenge, the grace window now cuts to the solver/handoff layers within ~1.5s instead of burning the full 8s.
+- **Solve-rate benchmark harness** (`benchmarks/run_captcha_solve_benchmark.py`): measures real end-to-end soft-solve pass rate and latency on always-pass test keys (reCAPTCHA + hCaptcha) and real risk-scored demos — 3/3 hCaptcha @ 2.8s median, 3/3 reCAPTCHA test-key @ 6.8s median.
+- Click errors in `solveCaptcha` now surface as `detail` instead of being swallowed.
+
+### Notes
+- Controlled-mechanism metrics only; hostile real-scored widgets remain reputation-gated. Opt-in solver services and the audio-challenge path (roadmap) cover the rejected-checkbox case.
+
 ## 0.7.0 (2026-12-06)
 
 ### Added

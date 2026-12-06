@@ -3713,6 +3713,8 @@ async function dispatchCdpInput(tabId, spec) {
   await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, startGen);
   await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 }, startGen);
   await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 }, startGen);
+
+
   await new Promise(r => setTimeout(r, 30));
   const probeRes = await probeAndPrepIframeInTab(tabId, { ...preppedSpec, action: "probe", value: "" });
   const pinnedSpec = (probeRes && probeRes.matched)
@@ -5456,9 +5458,13 @@ async function handleRpc(msg) {
             const actionLabel = cdpPt ? "click" : String((cdpInp && cdpInp.kind) || "input");
             try {
               if (cdpPt) {
-                await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cdpPt.x, y: cdpPt.y, button: "none" });
-                await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 1, clickCount: 1 });
-                await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 0, clickCount: 1 });
+                if (batchRes.captchaClick) {
+                  await dispatchHumanizedClick(tabId, cdpPt.x, cdpPt.y);
+                } else {
+                  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cdpPt.x, y: cdpPt.y, button: "none" });
+                  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 1, clickCount: 1 });
+                  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 0, clickCount: 1 });
+                }
               } else if (cdpInp) {
                 await dispatchCdpInput(tabId, cdpInp);
               }
@@ -6205,6 +6211,15 @@ async function handleRpc(msg) {
       cdpEventTabs.delete(tabId);
       return { id, result: { ok: true, tabId, subscribed: false } };
     }
+    if (method === "humanizedClick") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("humanizedClick requires a valid numeric 'tabId'");
+      }
+      debuggerLastUsedAt.set(tabId, Date.now());
+      await dispatchHumanizedClick(tabId, Number(params.x), Number(params.y));
+      return { id, result: { ok: true } };
+    }
     if (method === "cdp") {
       const { tabId } = params;
       const cdpMethod = params.cdpMethod || params.method;
@@ -6226,6 +6241,104 @@ async function handleRpc(msg) {
   }
 }
 
+// Human-like trusted click for behavioral-analysis-sensitive targets (CAPTCHA
+// checkboxes): random point in a small region, curved Bezier approach with
+// ease-in-out velocity, hover dwell, natural press hold. Teleport clicks are
+// the sharpest behavioral tell reCAPTCHA scores.
+function fmuHumanMousePath(x0, y0, x1, y1) {
+  const dx = x1 - x0, dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 2) return [{ x: x1, y: y1, d: 0 }];
+  let totalMs = 120 + 190 * Math.log2(dist / 28 + 1) + (Math.random() * 90 - 30);
+  totalMs = Math.max(180, Math.min(900, totalMs));
+  const steps = Math.max(6, Math.min(48, Math.round(totalMs / (9 + Math.random() * 4))));
+  const nx = dist ? -dy / dist : 0, ny = dist ? dx / dist : 0;
+  const bow = (Math.random() * 0.56 - 0.28) * dist;
+  const a1 = 0.2 + Math.random() * 0.2, a2 = 0.55 + Math.random() * 0.3;
+  const c1x = x0 + dx * a1 + nx * bow, c1y = y0 + dy * a1 + ny * bow;
+  const bow2 = bow * (0.1 + Math.random() * 0.4);
+  const c2x = x0 + dx * a2 - nx * bow2, c2y = y0 + dy * a2 - ny * bow2;
+  const pts = [];
+  let prevTe = 0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const te = t * t * (3 - 2 * t);
+    const u = 1 - te;
+    let bx = u*u*u*x0 + 3*u*u*te*c1x + 3*u*te*te*c2x + te*te*te*x1;
+    let by = u*u*u*y0 + 3*u*u*te*c1y + 3*u*te*te*c2y + te*te*te*y1;
+    const noise = (1 - te) * 1.6 + 0.25;
+    bx += (Math.random() * 2 - 1) * noise;
+    by += (Math.random() * 2 - 1) * noise;
+    const delay = Math.max(4, (te - prevTe) * totalMs);
+    prevTe = te;
+    pts.push({ x: bx, y: by, d: delay });
+  }
+  pts[pts.length - 1] = { x: x1, y: y1, d: pts[pts.length - 1].d };
+  return pts;
+}
+
+const fmuLastMousePos = new Map();
+async function fmuMouseWander(tabId, tx, ty) {
+  // Behavioral warmth: real users never teleport from page load straight onto
+  // the checkbox. Wander a few short arcs over nearby page regions first,
+  // like someone scanning the form, then pause as if reading.
+  const moves = 2 + Math.floor(Math.random() * 2);
+  let cx = Math.max(30, tx - 150 - Math.random() * 250);
+  let cy = Math.max(40, ty - 180 - Math.random() * 120);
+  for (let i = 0; i < moves; i++) {
+    const wx = tx - 60 - Math.random() * 260;
+    const wy = Math.max(50, ty - 120 + Math.random() * 140 - 130);
+    const path = fmuHumanMousePath(cx, cy, Math.max(15, wx), wy);
+    for (const pt of path) {
+      if (pt.d > 0) await new Promise(r => setTimeout(r, pt.d));
+      await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y, button: "none" });
+    }
+    cx = Math.max(15, wx); cy = wy;
+    await new Promise(r => setTimeout(r, 120 + Math.random() * 380));
+  }
+  return { x: cx, y: cy };
+}
+
+async function dispatchHumanizedClick(tabId, x, y, opts) {
+  const warmth = !opts || opts.warmth !== false;
+  const tx = x + (Math.random() * 7 - 3.5);
+  const ty = y + (Math.random() * 5 - 2.5);
+  let start = fmuLastMousePos.get(tabId);
+  let x0, y0;
+  if (start && Math.abs(start.x - tx) < 20 && Math.abs(start.y - ty) < 15) {
+    x0 = tx - (90 + Math.random() * 170);
+    y0 = ty - (60 + Math.random() * 120);
+  } else if (start) {
+    x0 = start.x; y0 = start.y;
+  } else {
+    x0 = tx - (110 + Math.random() * 210);
+    y0 = ty - (70 + Math.random() * 130);
+  }
+  if (warmth) {
+    const warm = await fmuMouseWander(tabId, tx, ty);
+    x0 = warm.x; y0 = warm.y;
+  }
+  x0 = Math.max(2, x0); y0 = Math.max(2, y0);
+  const path = fmuHumanMousePath(x0, y0, tx, ty);
+  for (const pt of path) {
+    if (pt.d > 0) await new Promise(r => setTimeout(r, pt.d));
+    await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y, button: "none" });
+  }
+  fmuLastMousePos.set(tabId, { x: tx, y: ty });
+  // hover dwell over the checkbox like a real hand settling (300-700ms)
+  await new Promise(r => setTimeout(r, 280 + Math.random() * 420));
+  if (Math.random() < 0.6) {
+    await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: tx + (Math.random() * 1.6 - 0.8), y: ty + (Math.random() * 1.6 - 0.8), button: "none" });
+    await new Promise(r => setTimeout(r, 30 + Math.random() * 80));
+  }
+  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: tx, y: ty, button: "left", buttons: 1, clickCount: 1 });
+  await new Promise(r => setTimeout(r, 55 + Math.random() * 75));
+  // real hands drift a pixel or two between press and release
+  const rx = tx + (Math.random() * 2.4 - 1.2);
+  const ry = ty + (Math.random() * 2.0 - 1.0);
+  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: rx, y: ry, button: "left", buttons: 0, clickCount: 1 });
+}
+
 function connectRelay() {
   if (isConnecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
     return;
@@ -6236,7 +6349,7 @@ function connectRelay() {
     ws.onopen = async () => {
       isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.7.0";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.7.1";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}

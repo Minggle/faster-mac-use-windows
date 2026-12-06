@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import random
 from pathlib import Path
 import re
 import struct
@@ -673,6 +674,107 @@ def eval_step_via_cdp(sess: BrowserTabSession, raw_code: str) -> tuple[bool, Any
     if last_err is not None:
         raise last_err
     return False, None
+
+
+def _bezier_point(t: float, p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], p3: tuple[float, float]) -> tuple[float, float]:
+    u = 1.0 - t
+    return (
+        u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+        u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
+    )
+
+
+def _ease_in_out(t: float) -> float:
+    # smoothstep-ish acceleration: slow start, fast middle, slow end
+    return t * t * (3.0 - 2.0 * t) if t < 1.0 else 1.0
+
+
+def humanized_mouse_path(
+    x0: float, y0: float, x1: float, y1: float, rng: random.Random
+) -> list[tuple[float, float, float]]:
+    """Human-like cursor approach: cubic Bezier with perpendicular bow,
+    ease-in-out velocity (fast when far, slow near the target), ~85Hz sampling,
+    and sub-pixel jitter. Returns (x, y, delay_before_this_move_ms) points."""
+    import math
+
+    dx, dy = x1 - x0, y1 - y0
+    dist = math.hypot(dx, dy)
+    if dist < 2.0:
+        return [(x1, y1, 0.0)]
+    # Fitts's law-ish movement time: a + b * log2(D/W + 1), target width ~28px
+    total_ms = 120.0 + 190.0 * math.log2(dist / 28.0 + 1.0) + rng.uniform(-30.0, 60.0)
+    total_ms = max(180.0, min(900.0, total_ms))
+    steps = max(6, min(48, int(total_ms / rng.uniform(9.0, 13.0))))
+    # control points bow the path off the straight line like a real wrist arc
+    mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    nx, ny = (-dy / dist, dx / dist) if dist else (0.0, 0.0)
+    bow = rng.uniform(-0.28, 0.28) * dist
+    along1 = rng.uniform(0.2, 0.4)
+    along2 = rng.uniform(0.55, 0.85)
+    c1 = (x0 + dx * along1 + nx * bow, y0 + dy * along1 + ny * bow)
+    c2 = (x0 + dx * along2 - nx * bow * rng.uniform(0.1, 0.5), y0 + dy * along2 - ny * bow * rng.uniform(0.1, 0.5))
+    pts: list[tuple[float, float, float]] = []
+    prev_t = 0.0
+    for i in range(1, steps + 1):
+        t = i / steps
+        te = _ease_in_out(t)
+        bx, by = _bezier_point(te, (x0, y0), c1, c2, (x1, y1))
+        # humans don't land pixel-perfect: small noise, shrinking near target
+        noise = (1.0 - te) * 1.6 + 0.25
+        bx += rng.uniform(-noise, noise)
+        by += rng.uniform(-noise, noise)
+        delay = (te - prev_t) * total_ms
+        prev_t = te
+        pts.append((bx, by, max(4.0, delay)))
+    pts[-1] = (x1, y1, pts[-1][2])
+    return pts
+
+
+def dispatch_cdp_humanized_click(sess: BrowserTabSession, x: float, y: float) -> float:
+    """Trusted human-like click for behavioral-analysis-sensitive targets
+    (CAPTCHA checkboxes): random click point in a small region, curved Bezier
+    approach from the last cursor position, hover dwell, natural press hold.
+    Returns the total elapsed ms so callers can budget grace windows."""
+    rng = random.SystemRandom()
+    t_start = time.monotonic()
+    tx = x + rng.uniform(-3.5, 3.5)
+    ty = y + rng.uniform(-2.5, 2.5)
+    last = getattr(sess, "_last_mouse_pos", None)
+    if isinstance(last, (tuple, list)) and len(last) == 2:
+        x0, y0 = float(last[0]), float(last[1])
+        # if the cursor is already on the checkbox, back off to a plausible prior spot
+        if abs(x0 - tx) < 20 and abs(y0 - ty) < 15:
+            x0 = tx - rng.uniform(90, 260)
+            y0 = ty - rng.uniform(60, 180)
+    else:
+        x0 = tx - rng.uniform(110, 320)
+        y0 = ty - rng.uniform(70, 200)
+    x0 = max(2.0, x0)
+    y0 = max(2.0, y0)
+    path = humanized_mouse_path(x0, y0, tx, ty, rng)
+    for px, py, delay_ms in path:
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        sess._raw_cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py, "button": "none"})
+    sess._last_mouse_pos = (tx, ty)
+    # hover dwell over the checkbox like a real hand settling (300-700ms)
+    time.sleep(rng.uniform(0.28, 0.7))
+    if rng.random() < 0.6:
+        jx = tx + rng.uniform(-0.8, 0.8)
+        jy = ty + rng.uniform(-0.8, 0.8)
+        sess._raw_cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": jx, "y": jy, "button": "none"})
+        time.sleep(rng.uniform(0.03, 0.11))
+    sess._raw_cdp.send(
+        "Input.dispatchMouseEvent",
+        {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
+    )
+    time.sleep(rng.uniform(0.055, 0.13))
+    # real hands drift a pixel or two between press and release
+    sess._raw_cdp.send(
+        "Input.dispatchMouseEvent",
+        {"type": "mouseReleased", "x": tx + rng.uniform(-1.2, 1.2), "y": ty + rng.uniform(-1.0, 1.0), "button": "left", "buttons": 0, "clickCount": 1},
+    )
+    return (time.monotonic() - t_start) * 1000.0
 
 
 def dispatch_cdp_mouse_click(sess: BrowserTabSession, x: float, y: float) -> None:

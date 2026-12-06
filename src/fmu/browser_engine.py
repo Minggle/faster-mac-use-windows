@@ -72,6 +72,7 @@ from fmu.browser_cdp import (
     clear_cdp_focused_input,
     dispatch_cdp_input,
     dispatch_cdp_key,
+    dispatch_cdp_humanized_click,
     dispatch_cdp_mouse_click,
     dispatch_cdp_text_keys,
     eval_step_via_cdp,
@@ -2660,6 +2661,19 @@ class BrowserEngine:
     def _dispatch_cdp_mouse_click(self, sess: BrowserTabSession, x: float, y: float) -> None:
         dispatch_cdp_mouse_click(sess, x, y)
 
+    def _dispatch_captcha_click(self, sess: BrowserTabSession, x: float, y: float) -> None:
+        if sess.is_extension:
+            tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
+            if tid > 0:
+                self._ext_bridge.call_rpc("humanizedClick", {"tabId": tid, "x": x, "y": y}, timeout=15.0)
+                return
+            dispatch_cdp_humanized_click(sess, x, y)
+            return
+        if self._is_cdp_chrome or getattr(sess, "_raw_cdp", None) is not None:
+            dispatch_cdp_humanized_click(sess, x, y)
+        else:
+            dispatch_cdp_mouse_click(sess, x, y)
+
     def _dispatch_cdp_key(self, sess: BrowserTabSession, raw_key: str) -> None:
         dispatch_cdp_key(sess, raw_key)
 
@@ -2746,16 +2760,29 @@ class BrowserEngine:
             click_t = self._captcha_eval(sess, "cap => window.__fmu.captchaClickTarget(cap)", cap_now)
             if isinstance(click_t, dict) and click_t.get("x") is not None:
                 try:
-                    self._dispatch_cdp_mouse_click(sess, float(click_t["x"]), float(click_t["y"]))
+                    self._dispatch_captcha_click(sess, float(click_t["x"]), float(click_t["y"]))
                     grace_end = time.monotonic() + 8.0
+                    challenge_open_since = 0.0
                     while time.monotonic() < grace_end:
-                        time.sleep(0.5)
+                        time.sleep(0.25)
                         blocked, cap_now = self._captcha_blocked(sess)
                         if not blocked:
                             out.update(solved=True, method="checkbox-click", ms=round((time.monotonic() - t0) * 1000, 1))
                             return out
-                except Exception:
-                    pass
+                        # Adaptive escalation: if the risk engine rejected the click and
+                        # opened the image-challenge frame instead, further checkbox waiting
+                        # is pointless — escalate to the solver/handoff layers immediately.
+                        if str(cap_now.get("stage") or "") == "challenge":
+                            if not challenge_open_since:
+                                challenge_open_since = time.monotonic()
+                            elif time.monotonic() - challenge_open_since > 1.5:
+                                out["detail"] = "image challenge opened after click"
+                                break
+                        else:
+                            challenge_open_since = 0.0
+                except Exception as click_exc:
+                    out["detail"] = f"click error: {str(click_exc)[:180]}"
+
 
         if blocked and use_solver and time.monotonic() < deadline - 10:
             try:
@@ -3074,7 +3101,10 @@ class BrowserEngine:
                 action_label = "click" if isinstance(cdp_click, dict) else str((cdp_input or {}).get("kind") or "input")
                 try:
                     if isinstance(cdp_click, dict):
-                        self._dispatch_cdp_mouse_click(sess, float(cdp_click["x"]), float(cdp_click["y"]))
+                        if res.get("captchaClick"):
+                            self._dispatch_captcha_click(sess, float(cdp_click["x"]), float(cdp_click["y"]))
+                        else:
+                            self._dispatch_cdp_mouse_click(sess, float(cdp_click["x"]), float(cdp_click["y"]))
                     elif isinstance(cdp_input, dict):
                         self._dispatch_cdp_input(sess, cdp_input)
                 except Exception as click_exc:

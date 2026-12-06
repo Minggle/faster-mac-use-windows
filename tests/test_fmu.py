@@ -4227,6 +4227,24 @@ window.onDone = (t) => { document.getElementById('out').textContent = 'SOLVER_RE
             captcha_solver._cached_config = old_cache
             server.shutdown()
 
+    def test_33g_humanized_mouse_path_invariants(self) -> None:
+        import random
+
+        from fmu.browser_cdp import humanized_mouse_path
+
+        for seed in range(40):
+            rng = random.Random(seed)
+            pts = humanized_mouse_path(600.0, 500.0, 120.0, 220.0, rng)
+            self.assertGreaterEqual(len(pts), 6)
+            self.assertEqual(pts[-1][:2], (120.0, 220.0))
+            total_ms = sum(p[2] for p in pts)
+            self.assertGreater(total_ms, 100.0)
+            self.assertLess(total_ms, 1200.0)
+            self.assertTrue(all(p[2] >= 0 for p in pts))
+        # sub-threshold distance still lands exactly on target
+        pts = humanized_mouse_path(100.0, 100.0, 100.5, 100.5, random.Random(1))
+        self.assertEqual(pts[-1][:2], (100.5, 100.5))
+
     def test_34_trusted_cdp_click_istrusted_gated_submit_and_mv3_stepping(self) -> None:
         self.rt.execute({"reset": True})
         html = (
