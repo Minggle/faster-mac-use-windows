@@ -672,6 +672,29 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                 srv.close()
                 t.join(timeout=2.0)
 
+    def test_170b_cli_wait_budget_scales_code_loops_and_default_nav_waits(self) -> None:
+        from fmu import cli
+
+        # Unparameterized goto + waitFor receives a non-zero default budget
+        est_single = cli._estimate_request_wait_s(
+            {"code": "tab.goto('https://example.com'); tab.waitFor({'anyText': ['Ready']})"}
+        )
+        self.assertGreaterEqual(est_single, 13.0)
+
+        # Nested loop over goto + waitFor(timeoutMs=6000) scales above the 45s floor
+        nested_loop_code = (
+            "for label, vid in vids:\n"
+            "    for sub, url in tabs:\n"
+            "        tab.goto(url)\n"
+            "        tab.waitFor({'anyText': ['Views']}, timeoutMs=6000)\n"
+        )
+        est_loop = cli._estimate_request_wait_s({"code": nested_loop_code})
+        self.assertGreaterEqual(est_loop, 80.0)
+        self.assertLessEqual(est_loop, 155.0)
+
+        # Loops without browser nav/wait calls do not inflate the wait budget
+        self.assertEqual(cli._estimate_request_wait_s({"code": "for x in [1, 2, 3]: print(x)"}), 0.0)
+
     def test_170_guard_samples_final_focus_for_sub_100ms_runs(self) -> None:
         from fmu import guard as guard_mod
 
