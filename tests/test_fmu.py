@@ -3512,7 +3512,7 @@ app.run()
                 )
                 bot_elapsed_s = time.perf_counter() - http_captcha_out_t0
                 self.assertLess(bot_elapsed_s, 1.5)
-                self.assertIn("CAPTCHA human handoff required", bot_out)
+                self.assertIn("CAPTCHA still unsolved", bot_out)
 
                 # Shorthand steps on macOS AX (Calculator)
                 ax_short_out = self.rt.execute(
@@ -3883,7 +3883,7 @@ setTimeout(() => {
             )
             self.assertNotIn("! errors:", auto_out)
             self.assertIn("HUMAN_HANDOFF_RESUMED", auto_out)
-            self.assertNotIn("CAPTCHA human handoff required", auto_out)
+            self.assertNotIn("CAPTCHA still unsolved", auto_out)
 
             turnstile_auto_page = tmp_path / "turnstile_auto_handoff.html"
             turnstile_auto_page.write_text(
@@ -3948,8 +3948,8 @@ setTimeout(() => {
                     "steps": [{"op": "waitFor", "text": "Never appears", "timeoutMs": 5000}],
                 }
             )
-            self.assertIn("CAPTCHA human handoff required", handoff_out)
-            self.assertIn("autonomous solving did not clear it", handoff_out)
+            self.assertIn("CAPTCHA still unsolved", handoff_out)
+            self.assertIn("Stay autonomous before involving the user", handoff_out)
             sess = self.rt.browser._tabs.get("t1")
             self.assertIsNotNone(sess)
             self.assertTrue(sess.keep)

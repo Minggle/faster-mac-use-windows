@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.7.1"
+_FMU_RUNTIME_VERSION = "0.7.2"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.7.1";
+  const FMU_RUNTIME_VERSION = "0.7.2";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1940,7 +1940,7 @@ IN_PAGE_RUNTIME_JS = r"""
       };
       out.solved = solved;
       out.humanRequired = !solved;
-      out.action = solved ? "resume" : "human_solve_in_tab";
+      out.action = solved ? "resume" : "solve_in_tab";
       if (!solved && !out.handoff) {
         out.handoff = {
           required: true,
@@ -3577,7 +3577,7 @@ IN_PAGE_RUNTIME_JS = r"""
             if (!s.optional) {
               const elapsedTxt = wRes.elapsedMs !== undefined ? `${wRes.elapsedMs}ms` : `${wRes.timeoutMs}ms`;
               const capWhere = `${location.host || location.hostname || "local-page"}${location.pathname}`;
-              errors.push(`step ${stepNum} (waitFor): CAPTCHA human handoff required after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}; autonomous solving did not clear it and automation will not refresh or replace the challenge. Finish it in the pinned visible tab and resume the same flow; if this tab is headless, configure a solver service or reopen it with mode="chrome" while waiting for ${wRes.desc}`);
+              errors.push(`step ${stepNum} (waitFor): CAPTCHA still unsolved after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}. Stay autonomous before involving the user: retry tab.solveCaptcha({timeoutMs:60000}) in the same pinned tab (checkbox clicks can miss; solver-service tasks take 15-40s once configured in ~/.fmu/captcha_solver.json or CAPSOLVER_API_KEY). Never refresh, replace, or move the challenge tab. Last resort only: ask the user to finish it visibly in the pinned tab, then resume with tab.waitForCaptchaClear(120000). If this tab is headless, configure a solver service or reopen with mode="chrome" while waiting for ${wRes.desc}`);
             }
             continue;
           }

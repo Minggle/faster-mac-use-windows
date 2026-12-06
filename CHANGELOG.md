@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2 (2026-12-06)
+
+### Improved
+- **Autonomy-first agent guidance for CAPTCHAs**: the browser-routing skill, the waitFor error message, and the captcha-handoff pin line now give agents an explicit escalation ladder — stay autonomous (retry `tab.solveCaptcha({timeoutMs:60000})`; solver-service tasks take 15-40s once configured) and involve the user only as the absolute last resort in the same pinned tab. Previously the failure-path messages read as "finish it visibly in the pinned tab", biasing agents toward premature human handoff.
+- `captchaStatus().action` for unsolved widgets is now `solve_in_tab` (was `human_solve_in_tab`) — solving happens in this tab, autonomously preferred.
+
 ## 0.7.1 (2026-12-06)
 
 ### Improved

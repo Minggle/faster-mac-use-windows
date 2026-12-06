@@ -4857,7 +4857,7 @@ class BrowserEngine:
                     sess.keep_reason = cap_reason
                     sess.ephemeral = False
             has_wait_handoff_error = any(
-                "CAPTCHA human handoff required" in str(err)
+                "CAPTCHA still unsolved" in str(err) or "CAPTCHA human handoff required" in str(err)
                 for err in (res.get("errors") or [])
             )
             if "bot_challenge" not in all_escalations:
@@ -4872,9 +4872,9 @@ class BrowserEngine:
                 cap_host = str(captcha_info.get("host") or "local-page")
                 cap_path = str(captcha_info.get("path") or "")
                 captcha_handoff_line = (
-                    f"! captcha_handoff: {cap_kind} at {cap_host}{cap_path}; tab pinned for same-session solve. "
-                    "FMU already tried autonomous solving; do not refresh or replace the challenge. "
-                    "Finish it visibly in the pinned tab or resume with tab.solveCaptcha() / tab.waitForCaptchaClear(120000)."
+                    f"! captcha_handoff: {cap_kind} at {cap_host}{cap_path}; tab pinned for same-session solving — do not refresh, replace, or close it. "
+                    "Stay autonomous: retry tab.solveCaptcha({timeoutMs:60000}) in this tab (solver-service tasks take 15-40s once configured). "
+                    "Only if that fails, the user may finish it visibly in the pinned tab; resume with tab.waitForCaptchaClear(120000)."
                 )
 
         canvases_found = res.get("canvases") if isinstance(res.get("canvases"), list) else []
