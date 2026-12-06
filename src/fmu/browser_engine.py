@@ -1136,7 +1136,7 @@ class BrowserEngine:
                     if effective_url and effective_url != "about:blank":
                         b_req["intendedUrl"] = _normalize_nav_url(effective_url)
                     b_req.setdefault("defaultCaptchaHandoff", True)
-                    b_req.setdefault("captchaSolverAvailable", self._captcha_solver_available())
+                    b_req.setdefault("captchaSolverAvailable", self._captcha_solver_available(agent_vision=True))
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
                     if self._ext_bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
@@ -2716,39 +2716,143 @@ class BrowserEngine:
     def _dispatch_cdp_input(self, sess: BrowserTabSession, spec: dict[str, Any]) -> None:
         dispatch_cdp_input(sess, spec)
 
-    def _captcha_solver_available(self) -> bool:
+    def _captcha_solver_available(self, agent_vision: bool = False) -> bool:
         try:
             from .captcha_solver import solver_configured
             from .captcha_vision import vision_available
 
-            return bool(solver_configured() or vision_available())
+            return bool(agent_vision or solver_configured() or vision_available())
         except Exception:
             return False
+
+    def _recaptcha_frame(self, sess: BrowserTabSession) -> dict[str, Any]:
+        tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
+        st = self._ext_bridge.call_rpc("recaptchaFrame", {"tabId": tid}, timeout=10.0)
+        return st if isinstance(st, dict) else {}
+
+    def _captcha_open_challenge(self, sess: BrowserTabSession, cap: dict[str, Any]) -> str:
+        """Ensure the reCAPTCHA image grid is open: 'open', 'cleared' (checkbox passed) or 'none'."""
+        if self._recaptcha_frame(sess).get("imageselect"):
+            return "open"
+        click_t = self._captcha_eval(sess, "cap => window.__fmu.captchaClickTarget(cap)", cap)
+        if isinstance(click_t, dict) and click_t.get("x") is not None:
+            self._dispatch_captcha_click(sess, float(click_t["x"]), float(click_t["y"]))
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end:
+            if self._recaptcha_frame(sess).get("imageselect"):
+                return "open"
+            if not self._captcha_blocked(sess)[0]:
+                return "cleared"
+            time.sleep(0.4)
+        return "none"
 
     def _captcha_vision_solve(self, sess: BrowserTabSession, cap: dict[str, Any], deadline: float) -> dict[str, Any]:
         from .captcha_vision import solve_recaptcha_grid
 
-        tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
-
-        def read_frame() -> dict[str, Any]:
-            st = self._ext_bridge.call_rpc("recaptchaFrame", {"tabId": tid}, timeout=10.0)
-            return st if isinstance(st, dict) else {}
-
-        if not read_frame().get("imageselect"):
-            click_t = self._captcha_eval(sess, "cap => window.__fmu.captchaClickTarget(cap)", cap)
-            if isinstance(click_t, dict) and click_t.get("x") is not None:
-                self._dispatch_captcha_click(sess, float(click_t["x"]), float(click_t["y"]))
-            end = time.monotonic() + 5.0
-            while time.monotonic() < end and not read_frame().get("imageselect"):
-                if not self._captcha_blocked(sess)[0]:
-                    return {"solved": True, "rounds": [], "detail": "checkbox cleared"}
-                time.sleep(0.4)
+        state = self._captcha_open_challenge(sess, cap)
+        if state == "cleared":
+            return {"solved": True, "rounds": [], "detail": "checkbox cleared"}
         return solve_recaptcha_grid(
-            read_frame,
+            lambda: self._recaptcha_frame(sess),
             lambda x, y: self._dispatch_captcha_click(sess, x, y, warmth=False),
             lambda: not self._captcha_blocked(sess)[0],
             deadline,
         )
+
+    def _captcha_agent_vision_handoff(self, sess: BrowserTabSession) -> dict[str, Any] | None:
+        """Screenshot the open reCAPTCHA grid so the driving agent can pick tiles."""
+        st = self._recaptcha_frame(sess)
+        fr = st.get("frameRect") or {}
+        if not st.get("imageselect") or st.get("blocked") or not fr.get("w"):
+            return None
+        shot = sess._raw_cdp.send(
+            "Page.captureScreenshot",
+            {
+                "format": "png",
+                # ~400 px wide keeps the grid legible at ~300 image tokens, even on 2x displays.
+                "clip": {"x": fr["pageX"], "y": fr["pageY"], "width": fr["w"], "height": fr["h"], "scale": min(1.0, 400.0 / (fr["w"] * float(fr.get("dpr") or 1)))},
+            },
+        )
+        data = shot.get("data") if isinstance(shot, dict) else None
+        if not data:
+            return None
+        out_dir = Path.home() / ".fmu" / "captcha"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for old in sorted(out_dir.glob("grid-*.png"))[:-19]:
+            old.unlink(missing_ok=True)
+        path = out_dir / f"grid-{int(time.time() * 1000)}.png"
+        path.write_bytes(base64.b64decode(data))
+        title = " ".join(str(st.get("title") or "").split())
+        n = len(st.get("tiles") or [])
+        return {
+            "path": str(path),
+            "prompt": title,
+            "grid": 4 if n == 16 else 3,
+            "tiles": n,
+            "dynamic": "none left" in title.lower(),
+            "errors": [e.replace("rc-imageselect-", "") for e in st.get("errors") or []],
+        }
+
+    def _captcha_agent_vision_line(self, av: dict[str, Any], prefix: str) -> str:
+        g, n = av["grid"], av["tiles"]
+        dyn = (
+            " Clicked tiles get replaced: pass verify:false to see the new tiles, then captchaTiles([]) to verify."
+            if av.get("dynamic")
+            else ""
+        )
+        err = f" reCAPTCHA said: {', '.join(av['errors'])}." if av.get("errors") else ""
+        return (
+            f'{prefix} needs your vision — reCAPTCHA asks "{av["prompt"]}" ({g}x{g} grid, tiles 1-{n} row-major from top-left).'
+            f" View {av['path']} and reply tab.captchaTiles([...]) (step {{\"op\":\"captchaTiles\",\"tiles\":[...]}}).{dyn}{err}"
+            " Unsure? captchaTiles({reload:true}) for a new grid; last resort tab.waitForCaptchaClear(120000) for the user."
+        )
+
+    def _captcha_agent_tiles(self, sess: BrowserTabSession, step: dict[str, Any]) -> tuple[str, bool]:
+        """Click agent-chosen tiles, verify, and report solved or the next round. Returns (line, solved)."""
+        if not sess.is_extension:
+            return "ERROR captchaTiles: needs a visible-Chrome extension tab", False
+        st = self._recaptcha_frame(sess)
+        if not st.get("imageselect"):
+            if not self._captcha_blocked(sess)[0]:
+                return "captchaTiles: challenge already cleared", True
+            return "ERROR captchaTiles: no reCAPTCHA image grid is open; run solveCaptcha first", False
+        tiles = st.get("tiles") or []
+        picks = [int(t) for t in step.get("tiles") or []]
+        bad = [t for t in picks if not 0 < t <= len(tiles)]
+        if bad:
+            return f"ERROR captchaTiles: tiles {bad} out of range 1-{len(tiles)}", False
+        click = lambda pt: self._dispatch_captcha_click(sess, float(pt["x"]), float(pt["y"]), warmth=False)  # noqa: E731
+        before = list(st.get("imgs") or [])
+        if step.get("reload") and st.get("reload"):
+            click(st["reload"])
+        else:
+            for t in picks:
+                click(tiles[t - 1])
+            if step.get("verify", True):
+                time.sleep(0.4)
+                st = self._recaptcha_frame(sess)
+                if st.get("verify"):
+                    click(st["verify"])
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end:
+            time.sleep(0.4)
+            if not self._captcha_blocked(sess)[0]:
+                return "captchaTiles: solved — challenge cleared", True
+            if not step.get("verify", True) and not step.get("reload"):
+                now = self._recaptcha_frame(sess).get("imgs") or []
+                if all(t - 1 < len(now) and t - 1 < len(before) and now[t - 1] != before[t - 1] for t in picks):
+                    time.sleep(2.5)  # replacement tiles fade in slowly on risky sessions
+                    break
+            elif time.monotonic() > end - 7.0 and self._recaptcha_frame(sess).get("imageselect"):
+                time.sleep(0.6)
+                break
+        av = self._captcha_agent_vision_handoff(sess)
+        if av is None:
+            if not self._captcha_blocked(sess)[0]:
+                return "captchaTiles: solved — challenge cleared", True
+            return "ERROR captchaTiles: grid closed but CAPTCHA still unsolved; run solveCaptcha again", False
+        verb = "reloaded" if step.get("reload") else f"clicked {len(picks)} tile(s)" + ("" if step.get("verify", True) else " (no verify)")
+        return self._captcha_agent_vision_line(av, f"captchaTiles: {verb};"), False
 
     def _captcha_eval(self, sess: BrowserTabSession, script: str, arg: Any = None) -> Any:
         try:
@@ -2763,6 +2867,48 @@ class BrowserEngine:
         if isinstance(cap, dict) and cap.get("detected") and cap.get("humanRequired"):
             return True, cap
         return False, cap if isinstance(cap, dict) else {}
+
+    def _captcha_vision_stage(self, sess: BrowserTabSession, cap: dict[str, Any], deadline: float) -> dict[str, Any]:
+        try:
+            vis = self._captcha_vision_solve(sess, cap, deadline - 5)
+        except Exception as vis_exc:
+            return {"solved": False, "method": "local-vision", "detail": f"vision error: {str(vis_exc)[:160]}"}
+        return {
+            "solved": bool(vis.get("solved")),
+            "method": "local-vision",
+            "detail": ",".join(vis.get("rounds") or []) if vis.get("solved") else str(vis.get("detail") or "local vision did not clear the challenge"),
+        }
+
+    def _captcha_solver_stage(self, sess: BrowserTabSession, cap: dict[str, Any], deadline: float) -> dict[str, Any]:
+        from .captcha_solver import CaptchaSolverError, solve_token
+
+        out: dict[str, Any] = {"solved": False, "method": "solver-service", "detail": ""}
+        info = self._captcha_eval(sess, "cap => window.__fmu.extractCaptchaSolveInfo(cap)", cap)
+        if not isinstance(info, dict) or not str(info.get("sitekey") or ""):
+            out["detail"] = "no sitekey extractable for solver service"
+            return out
+        kind = str(info.get("kind") or cap.get("kind") or "recaptcha")
+        try:
+            token = solve_token(
+                kind,
+                str(info["sitekey"]),
+                str(info.get("pageurl") or sess.last_url or ""),
+                enterprise=bool(info.get("enterprise")),
+                timeout_s=min(150.0, max(20.0, deadline - time.monotonic() - 8.0)),
+                extra={k: info.get(k) for k in ("dataS", "sa", "action", "cdata")},
+            )
+        except CaptchaSolverError as exc:
+            out["detail"] = str(exc)[:200]
+            return out
+        inj = self._captcha_eval(sess, "([kind, tok]) => window.__fmu.injectCaptchaToken(kind, tok)", [kind, token])
+        fields = int((inj or {}).get("fields") or 0) if isinstance(inj, dict) else 0
+        verify_end = time.monotonic() + 6.0
+        while time.monotonic() < verify_end:
+            time.sleep(0.5)
+            if not self._captcha_blocked(sess)[0]:
+                return {"solved": True, "method": "solver-service", "detail": f"fields={fields}"}
+        out["detail"] = f"token injected (fields={fields}) but challenge still reported unsolved" if fields else "token could not be injected"
+        return out
 
     def _captcha_pipeline(
         self,
@@ -2815,75 +2961,38 @@ class BrowserEngine:
                     out["detail"] = f"click error: {str(click_exc)[:180]}"
 
 
-        if (
-            blocked
-            and use_solver
-            and sess.is_extension
-            and str(cap_now.get("kind") or "") == "recaptcha"
-            and time.monotonic() < deadline - 10
-        ):
+        if blocked and use_solver and time.monotonic() < deadline - 10:
+            from .captcha_solver import solver_supports
             from .captcha_vision import vision_available
 
-            if vision_available():
-                try:
-                    vis = self._captcha_vision_solve(sess, cap_now, deadline - 5)
-                except Exception as vis_exc:
-                    vis = {"solved": False, "detail": f"vision error: {str(vis_exc)[:160]}"}
-                if vis.get("solved"):
-                    out.update(
-                        solved=True,
-                        method="local-vision",
-                        ms=round((time.monotonic() - t0) * 1000, 1),
-                        detail=",".join(vis.get("rounds") or []),
-                    )
+            kind_now = str(cap_now.get("kind") or "")
+            stages = [("solver", self._captcha_solver_stage)] if solver_supports(kind_now) else []
+            if sess.is_extension and kind_now == "recaptcha" and vision_available():
+                stages.append(("vision", self._captcha_vision_stage))
+            for _name, stage in stages:
+                if time.monotonic() > deadline - 10:
+                    break
+                res = stage(sess, cap_now, deadline)
+                if res.get("solved"):
+                    out.update(solved=True, method=res["method"], ms=round((time.monotonic() - t0) * 1000, 1), detail=str(res.get("detail") or ""))
                     return out
-                out["detail"] = str(vis.get("detail") or "local vision did not clear the challenge")
+                out["detail"] = str(res.get("detail") or out["detail"])
                 blocked, cap_now = self._captcha_blocked(sess)
+                if not blocked:
+                    out.update(solved=True, method=res["method"], ms=round((time.monotonic() - t0) * 1000, 1))
+                    return out
+            if not stages and not out["detail"] and kind_now:
+                out["detail"] = f"no configured solver supports {kind_now}"
 
-        if blocked and use_solver and time.monotonic() < deadline - 10:
-            try:
-                from .captcha_solver import CaptchaSolverError, solve_token, solver_configured
-            except Exception:
-                solver_configured = None  # type: ignore[assignment]
-                CaptchaSolverError = RuntimeError  # type: ignore[assignment]
-            if solver_configured is not None and solver_configured():
-                info = self._captcha_eval(sess, "cap => window.__fmu.extractCaptchaSolveInfo(cap)", cap_now)
-                if isinstance(info, dict) and str(info.get("sitekey") or ""):
-                    try:
-                        remaining = max(20.0, deadline - time.monotonic() - 8.0)
-                        token = solve_token(
-                            str(info.get("kind") or cap_now.get("kind") or "recaptcha"),
-                            str(info["sitekey"]),
-                            str(info.get("pageurl") or sess.last_url or ""),
-                            enterprise=bool(info.get("enterprise")),
-                            timeout_s=min(150.0, remaining),
-                        )
-                        inj = self._captcha_eval(
-                            sess,
-                            "([kind, tok]) => window.__fmu.injectCaptchaToken(kind, tok)",
-                            [str(info.get("kind") or cap_now.get("kind") or "recaptcha"), token],
-                        )
-                        fields = int((inj or {}).get("fields") or 0) if isinstance(inj, dict) else 0
-                        verify_end = time.monotonic() + 6.0
-                        while time.monotonic() < verify_end:
-                            time.sleep(0.5)
-                            blocked, cap_now = self._captcha_blocked(sess)
-                            if not blocked:
-                                out.update(
-                                    solved=True,
-                                    method="solver-service",
-                                    ms=round((time.monotonic() - t0) * 1000, 1),
-                                    detail=f"fields={fields}",
-                                )
-                                return out
-                        if fields > 0:
-                            out["detail"] = f"token injected (fields={fields}) but challenge still reported unsolved"
-                    except CaptchaSolverError as exc:
-                        out["detail"] = str(exc)[:200]
-                    except Exception as exc:
-                        out["detail"] = f"solver error: {str(exc)[:160]}"
-                elif not out["detail"]:
-                    out["detail"] = "no sitekey extractable for solver service"
+        if blocked and sess.is_extension and spec.get("agentVision", True) and str(cap_now.get("kind") or "") == "recaptcha":
+            state = self._captcha_open_challenge(sess, cap_now)
+            if state == "cleared":
+                out.update(solved=True, method="checkbox-click", ms=round((time.monotonic() - t0) * 1000, 1))
+                return out
+            av = self._captcha_agent_vision_handoff(sess) if state == "open" else None
+            if av:
+                out.update(method="agent-vision", agentVision=av, ms=round((time.monotonic() - t0) * 1000, 1))
+                return out
 
         if human_fallback:
             while blocked and time.monotonic() < deadline:
@@ -2899,6 +3008,8 @@ class BrowserEngine:
         return out
 
     def _captcha_pipeline_eval_line(self, pipe: dict[str, Any]) -> str:
+        if pipe.get("agentVision"):
+            return self._captcha_agent_vision_line(pipe["agentVision"], "solveCaptcha:")
         if pipe.get("solved"):
             return f"solveCaptcha: solved via {pipe.get('method')} in {pipe.get('ms')}ms"
         detail = str(pipe.get("detail") or "").strip()
@@ -2917,12 +3028,16 @@ class BrowserEngine:
         (remaining_steps, report_line) when the batch should continue."""
         solve_step = res.get("solveCaptchaStep") if isinstance(res.get("solveCaptchaStep"), dict) else None
         needed = res.get("captchaSolverNeeded") if isinstance(res.get("captchaSolverNeeded"), dict) else None
-        if solve_step is None and needed is None:
+        tiles_step = res.get("captchaTilesStep") if isinstance(res.get("captchaTilesStep"), dict) else None
+        if solve_step is None and needed is None and tiles_step is None:
             return None
         nxt = res.get("nextStepIndex")
         if not isinstance(nxt, int) or nxt > len(cur_steps):
             return None
         rem_steps = [dict(st) if isinstance(st, dict) else st for st in cur_steps[nxt:]]
+        if tiles_step is not None:
+            line, solved = self._captcha_agent_tiles(sess, tiles_step)
+            return (rem_steps if solved else []), line
         if solve_step is not None:
             pipe = self._captcha_pipeline(sess, solve_step, tab_id=tab_id, soft_click=True, human_fallback=True)
         else:
@@ -2931,6 +3046,8 @@ class BrowserEngine:
             if rem_steps and isinstance(rem_steps[0], dict):
                 rem_steps[0] = {**rem_steps[0], "captchaSolverDone": True}
         line = self._captcha_pipeline_eval_line(pipe)
+        if pipe.get("agentVision"):
+            return [], line
         if solve_step is not None and not pipe.get("solved") and not solve_step.get("optional"):
             line = f"ERROR {line}"
         return rem_steps, line
@@ -2983,7 +3100,7 @@ class BrowserEngine:
             if "defaultCaptchaHandoff" not in p and (sess.is_extension or self._is_cdp_chrome):
                 p = {**p, "defaultCaptchaHandoff": True}
             if "captchaSolverAvailable" not in p and p.get("defaultCaptchaHandoff"):
-                p = {**p, "captchaSolverAvailable": self._captcha_solver_available()}
+                p = {**p, "captchaSolverAvailable": self._captcha_solver_available(agent_vision=sess.is_extension)}
             if "strictCsp" not in p and self._strict_csp_hosts:
                 cur_u = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
                 try:
@@ -3198,7 +3315,7 @@ class BrowserEngine:
                     }
                 continue
 
-            if isinstance(res, dict) and (isinstance(res.get("solveCaptchaStep"), dict) or isinstance(res.get("captchaSolverNeeded"), dict)):
+            if isinstance(res, dict) and (isinstance(res.get("solveCaptchaStep"), dict) or isinstance(res.get("captchaSolverNeeded"), dict) or isinstance(res.get("captchaTilesStep"), dict)):
                 cont = self._captcha_continuation(sess, res, cur_steps, tab_id=tab_id)
                 if cont is not None:
                     next_idx = int(res.get("nextStepIndex") if res.get("nextStepIndex") is not None else len(cur_steps))
@@ -4823,6 +4940,34 @@ class BrowserEngine:
                 nav_pref_ms = float(res.get("navWaitMs") or 0.0)
                 tab_attach_ms = max(0.0, tab_attach_ms - js_pref_ms - nav_pref_ms)
                 _accum_in_page(res, js_pref_ms + nav_pref_ms + min(25.0, pref_rpc_ms * 0.1))
+                # The extension ran this batch during navigation, so a CAPTCHA solver
+                # escalation (local vision / solver service) still needs the host.
+                cont = self._captcha_continuation(sess, res, list(active_steps), tab_id=tab_id)
+                if cont is not None:
+                    rem_steps, report_line = cont
+                    t_ip0 = time.perf_counter()
+                    res_cont = self._eval_batch_handling_navigation(
+                        sess,
+                        {
+                            "agent": agent_id,
+                            "steps": rem_steps,
+                            "stepOffset": int(res.get("nextStepIndex") or 0),
+                            "hadPreSteps": True,
+                            "virtualTools": virtual_tools,
+                            "query": req.get("query") or "",
+                            "diff": False,
+                            "fullTable": req.get("fullTable", False),
+                            "fullPage": full_page,
+                            "settle": req.get("settle", True),
+                            "intendedUrl": sess._intended_url,
+                        },
+                        tab_id=tab_id,
+                    )
+                    _accum_in_page(res_cont, (time.perf_counter() - t_ip0) * 1000.0)
+                    for key in ("errors", "evalOutputs", "rawEvalValues", "escalations"):
+                        mid = [report_line] if key == "evalOutputs" else []
+                        res_cont[key] = list(res.get(key) or []) + mid + list(res_cont.get(key) or [])
+                    res = res_cont
             else:
                 t_ip0 = time.perf_counter()
                 captcha_overrides3: dict[str, Any] = {}

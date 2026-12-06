@@ -904,6 +904,24 @@ class TabHandle:
 
     solve_captcha = solveCaptcha
 
+    def captchaTiles(
+        self,
+        tiles: list[int] | dict[str, Any] | None = None,
+        verify: bool = True,
+        **kwargs: Any,
+    ) -> TabHandle:
+        """Click reCAPTCHA grid tiles you picked from solveCaptcha's grid screenshot (1-based, row-major)."""
+        self._fresh = False
+        if isinstance(tiles, dict):
+            kwargs = {**tiles, **kwargs}
+            tiles = kwargs.pop("tiles", None)
+        step: dict[str, Any] = {"op": "captchaTiles", "tiles": [int(t) for t in tiles or []], "verify": bool(kwargs.pop("verify", verify))}
+        step.update({k: v for k, v in kwargs.items() if v is not None})
+        self._pending_steps.append(step)
+        return self
+
+    captcha_tiles = captchaTiles
+
     def captchaStatus(self) -> dict[str, Any]:
         self._fresh = False
         sess_cur = self.runtime._agents.get(self.agent_id)
@@ -2979,6 +2997,10 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "wait_for_captcha_clear",
         "waitForCaptcha",
         "wait_for_captcha",
+        "solveCaptcha",
+        "solve_captcha",
+        "captchaTiles",
+        "captcha_tiles",
         "text",
         "readText",
         "readMain",

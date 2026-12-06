@@ -101,17 +101,18 @@ FMU 在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、F
 
 可见 MV3/CDP Chrome 中出现验证码时，`waitFor` 自动执行：
 
-1. **软求解**：对 widget checkbox 派发可信 CDP 点击——在热身的真实 Chrome 配置下可直接通过大多数 checkbox 挑战；
-2. **本地视觉**（可选，免费）：针对 reCAPTCHA 图片网格，FMU 读取挑战 frame，并点击由 [vision-ai-recaptcha-solver](https://github.com/DannyLuna17/VisionAIRecaptchaSolver) 的 YOLO 模型选出的格子；模型运行在隔离的 `~/.fmu/captcha-vision` venv 中。通过 `fmu setup --captcha-vision` 启用（约 1.2 GB，无需 API key）；
-3. **Solver 服务**（可选）：若挑战在 `captchaSolveGraceMs`（默认 8000 ms）内未通过且已配置 solver key，自动提取 sitekey、向你自己的 CapSolver/2Captcha/Anti-Captcha/CapMonster 账户提交任务、把返回 token 注入同一页面并触发 provider 回调；
-4. **人工接管**（兜底）：否则在固定的同会话标签页内等待用户可见完成（默认 120000 ms），然后以新的 timeout 自动恢复原流程。
+1. **软求解**：对 widget checkbox 派发可信 CDP 点击（包括 Turnstile 的封闭 shadow 组件和 Cloudflare "Just a moment" 页面）——在热身的真实 Chrome 配置下可直接通过大多数 checkbox 挑战；
+2. **Solver 服务**（可选，付费）：若挑战在 `captchaSolveGraceMs`（默认 8000 ms）内未通过且已配置 key，自动提取 sitekey 与页面参数、向你自己的 CapSolver/2Captcha/Anti-Captcha/CapMonster 账户提交任务、把返回 token 注入同一页面并触发 provider 回调。支持 reCAPTCHA v2（含 Enterprise）和 Turnstile 组件；这些服务商均已不再支持 hCaptcha；
+3. **本地视觉**（可选，免费）：针对 reCAPTCHA 图片网格，FMU 读取挑战 frame，并点击由 [vision-ai-recaptcha-solver](https://github.com/DannyLuna17/VisionAIRecaptchaSolver) 的 YOLO 模型选出的格子；模型运行在隔离的 `~/.fmu/captcha-vision` venv 中。通过 `fmu setup --captcha-vision` 启用（约 1.2 GB，无需 API key）。两者都配置时排在 solver 服务之后，未配置 key 时单独运行；
+4. **Agent 视觉**（兜底，reCAPTCHA 图片网格）：若网格仍未通过，该步骤把题目和约 400 px 的网格截图交给驱动 agent，agent 用 `tab.captchaTiles([...])` 作答（从 1 开始、按行编号；动态网格用 `verify:false`，换一题用 `reload:true`）。FMU 点击并提交，返回 `solved` 或下一轮截图。可用 `agentVision:false` 关闭；
+5. **人工接管**（兜底）：否则在固定的同会话标签页内等待用户可见完成（默认 120000 ms），然后以新的 timeout 自动恢复原流程。
 
 ```javascript
 // 显式原语（browser-use 风格）——按需执行完整流水线：
-await tab.solveCaptcha(120000);           // solved via checkbox-click | solver-service | human-handoff
+await tab.solveCaptcha(120000);           // solved via checkbox-click | solver-service | local-vision | human-handoff
 ```
 
-Solver 配置：`~/.fmu/captcha_solver.json` → `{"provider": "capsolver", "api_key": "..."}`，或环境变量（`FMU_CAPTCHA_SOLVER` + `CAPSOLVER_API_KEY` 等，`FMU_CAPTCHA_SOLVER_HOST` 支持兼容/自建端点）。solver 任务由你自己的第三方账户付费并作用于你的真实会话。
+Solver 配置：`fmu setup --captcha-solver capsolver` 会提示输入 key（或从 stdin 读取），通过服务商余额接口校验后写入 `~/.fmu/captcha_solver.json` → `{"provider": "capsolver", "api_key": "..."}`，或环境变量（`FMU_CAPTCHA_SOLVER` + `CAPSOLVER_API_KEY` 等，`FMU_CAPTCHA_SOLVER_HOST` 支持兼容/自建端点）。solver 任务由你自己的第三方账户付费并作用于你的真实会话。
 
 控制项：step 级 `captchaSolve: false` 关闭自动求解，`captchaHandoff: false` 恢复立即失败，headless 默认立即失败（headless solver 流程请用显式 `solveCaptcha`）。`captchaStatus()` 与 `waitForCaptchaClear()` 仍可用于显式分支。FMU 不会刷新或替换挑战，也不会使用真实会话以外的浏览器。
 

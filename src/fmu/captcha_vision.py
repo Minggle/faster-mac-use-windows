@@ -104,7 +104,10 @@ def _round(title: str, keyword: str, on_call: Callable[[dict[str, Any]], Any]) -
 
 
 def _trace(row: dict[str, Any]) -> None:
-    with open(Path.home() / ".fmu" / "logs" / "captcha-vision-rounds.jsonl", "a") as fh:
+    path = Path.home() / ".fmu" / "logs" / "captcha-vision-rounds.jsonl"
+    if path.exists() and path.stat().st_size > 1_000_000:
+        path.replace(path.with_suffix(".jsonl.1"))
+    with open(path, "a") as fh:
         fh.write(json.dumps({"ts": round(time.time(), 1), **row}) + "\n")
 
 

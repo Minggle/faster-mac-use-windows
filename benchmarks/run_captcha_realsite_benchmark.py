@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 FMU_BIN = ROOT / "bin" / "fmu"
 RESULTS = ROOT / "benchmarks" / "results"
 
@@ -70,9 +71,10 @@ def trial(kind: str, url: str, session: str) -> dict:
             "session": session,
             "steps": [
                 {"op": "open", "url": url},
-                {"op": "waitFor", "ms": 12000, "eval": WIDGET_READY, "optional": True, "captchaHandoff": False},
+                {"op": "waitFor", "ms": 12000, "expr": WIDGET_READY, "optional": True, "captchaHandoff": False},
                 {"op": "wait", "ms": 1500},
                 {"op": "captchaStatus"},
+                {"op": "eval", "expr": "'TITLE:' + document.title"},
                 {"op": "solveCaptcha", "timeoutMs": 175000 if kind == "recaptcha" else 45000, "optional": True},
                 {"op": "captchaStatus"},
             ],
@@ -100,7 +102,9 @@ def trial(kind: str, url: str, session: str) -> dict:
         else:
             row.update(method="unsolved", solve_ms=float(g[1] if len(g) == 3 else g[2]), detail=(g[-1] or "")[:200])
     if not before.get("detected"):
-        row["method"] = row["method"] or "no-widget"
+        title = (re.search(r"^> TITLE:(.*)$", out, re.M) or [None, ""])[1]
+        blocked = title.startswith(("Attention Required!", "Access denied", "Just a moment"))
+        row.update(method="site-blocked" if blocked else "no-widget", solved=False if blocked else row["solved"])
     return row
 
 
@@ -129,8 +133,18 @@ def main() -> int:
             rows.append(row)
             print(json.dumps(row), flush=True)
             time.sleep(2.0)
-    rendered = [r for r in rows if r["method"] not in ("no-widget", "timeout")]
-    summary = {"trials": len(rows), "rendered": len(rendered), "solved": sum(r["solved"] for r in rendered)}
+    rendered = [r for r in rows if r["method"] not in ("no-widget", "site-blocked", "timeout")]
+    from fmu.captcha_solver import get_solver_config
+    from fmu.captcha_vision import vision_available
+
+    solver = get_solver_config() or {}
+    summary = {
+        "trials": len(rows),
+        "rendered": len(rendered),
+        "solved": sum(r["solved"] for r in rendered),
+        "solver_service": solver.get("provider", "none"),
+        "local_vision": vision_available(),
+    }
     by_kind = {}
     for kind in sorted({r["kind"] for r in rows}):
         ks = [r for r in rendered if r["kind"] == kind]
@@ -145,6 +159,21 @@ def main() -> int:
     summary["by_kind"] = by_kind
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / "latest_captcha_realsite_benchmark.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=2))
+    md = [
+        "# Real-site CAPTCHA benchmark",
+        "",
+        f"- solver service: **{summary['solver_service']}**; local vision: **{'on' if summary['local_vision'] else 'off'}**",
+        f"- rendered challenges solved: **{summary['solved']}/{summary['rendered']}** ({len(rows)} trials)",
+        "",
+        "| kind | solved | median solve ms | methods | median output tokens |",
+        "| --- | ---: | ---: | --- | ---: |",
+    ]
+    for kind, k in by_kind.items():
+        methods = ", ".join(f"{m} {n}" for m, n in k["methods"].items())
+        md.append(f"| {kind} | {k['solved']}/{k['rendered']} | {k['median_solve_ms'] or '-'} | {methods} | {k['median_output_tokens'] or '-'} |")
+    md += ["", "| site | trial | detected | method | ms | detail |", "| --- | ---: | --- | --- | ---: | --- |"]
+    md += [f"| {r['site']} | {r['trial']} | {r['detected']} | {r['method']} | {r.get('solve_ms', r['ms'])} | {r['detail'][:60]} |" for r in rows]
+    (RESULTS / "latest_captcha_realsite_benchmark.md").write_text("\n".join(md) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

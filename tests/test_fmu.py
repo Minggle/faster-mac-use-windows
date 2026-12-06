@@ -4133,7 +4133,7 @@ setTimeout(() => {
             self.assertTrue(token.startswith("TOKEN_SOLVED_"))
             create_bodies = [b for path, b in calls if path == "/createTask"]
             self.assertTrue(create_bodies)
-            self.assertIn(b"ReCaptchaV2TaskProxyless", create_bodies[0])
+            self.assertIn(b"ReCaptchaV2TaskProxyLess", create_bodies[0])
             self.assertIn(b"SITEKEY_X", create_bodies[0])
             self.assertIn(b"https://example.com/form", create_bodies[0])
         finally:

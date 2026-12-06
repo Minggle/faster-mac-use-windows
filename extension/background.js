@@ -6397,7 +6397,7 @@ function fmuRecaptchaFrameProbe() {
     const f = Array.from(document.querySelectorAll("iframe")).find((el) => /\/recaptcha\/(api2|enterprise)\/bframe/.test(el.src || "") && vis(el));
     if (!f) return { top: true };
     const r = f.getBoundingClientRect();
-    return { top: true, x: r.left + f.clientLeft, y: r.top + f.clientTop, w: f.clientWidth, h: f.clientHeight };
+    return { top: true, x: r.left + f.clientLeft, y: r.top + f.clientTop, w: f.clientWidth, h: f.clientHeight, sx: window.scrollX, sy: window.scrollY, dpr: window.devicePixelRatio || 1 };
   }
   if (!/\/recaptcha\/(api2|enterprise)\/bframe/.test(location.href)) return null;
   const center = (el) => {
@@ -6435,7 +6435,13 @@ async function readRecaptchaChallengeFrame(tabId) {
   const sx = frame.vw ? top.w / frame.vw : 1;
   const sy = frame.vh ? top.h / frame.vh : 1;
   const map = (p) => (p ? { ...p, x: top.x + p.x * sx, y: top.y + p.y * sy } : null);
-  return { ...frame, tiles: frame.tiles.map(map), verify: map(frame.verify), reload: map(frame.reload) };
+  return {
+    ...frame,
+    tiles: frame.tiles.map(map),
+    verify: map(frame.verify),
+    reload: map(frame.reload),
+    frameRect: { x: top.x, y: top.y, w: top.w, h: top.h, pageX: top.x + (top.sx || 0), pageY: top.y + (top.sy || 0), dpr: top.dpr || 1 },
+  };
 }
 
 // Human-like trusted click for behavioral-analysis-sensitive targets (CAPTCHA
@@ -6546,7 +6552,7 @@ function connectRelay() {
     ws.onopen = async () => {
       isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.8.0";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.9.0";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}

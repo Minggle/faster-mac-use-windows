@@ -2,7 +2,7 @@
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """Faster Mac Use (fmu): Background-first Browser ('Agent' Tab Group) & macOS Accessibility engine."""
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 ATTRIBUTION = "Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)"
 
 

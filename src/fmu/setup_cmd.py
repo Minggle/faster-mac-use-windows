@@ -362,9 +362,29 @@ def run_setup(
         action="store_true",
         help="Install free local reCAPTCHA image-grid solving (isolated ~/.fmu/captcha-vision venv, ~1.2 GB with YOLO models)",
     )
+    parser.add_argument(
+        "--captcha-solver",
+        metavar="PROVIDER",
+        choices=("capsolver", "2captcha", "anticaptcha", "capmonster"),
+        help="Save a paid CAPTCHA solver key (prompted, or read from stdin) after validating it with the provider",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Show target paths without writing files")
     parser.add_argument("--home", type=Path, default=None, help="Override home directory (useful for testing)")
     args = parser.parse_args(argv)
+
+    if args.captcha_solver:
+        import getpass
+
+        from .captcha_solver import CaptchaSolverError, configure_solver
+
+        key = getpass.getpass(f"{args.captcha_solver} API key: ") if sys.stdin.isatty() else sys.stdin.readline()
+        try:
+            balance = configure_solver(args.captcha_solver, key)
+        except CaptchaSolverError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"ready: {args.captcha_solver} key saved to ~/.fmu/captcha_solver.json (balance ${balance:.2f})")
+        return 0
 
     if args.captcha_vision:
         from .captcha_vision import install_captcha_vision

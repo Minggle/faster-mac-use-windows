@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0 (2026-12-06)
+
+### Added
+- **Agent-vision fallback for reCAPTCHA image grids.** When the checkbox click, the paid solver service and local vision have all failed, `solveCaptcha` (and an ordinary `waitFor` that escalates) stops before the human-handoff wait and hands the grid to the driving agent: the prompt, grid size and a ~400 px screenshot of the challenge (~300 image tokens) saved under `~/.fmu/captcha/`. The agent answers with `tab.captchaTiles([...])` / `{"op":"captchaTiles","tiles":[...]}`; FMU clicks the tiles with trusted input, verifies, and returns either `solved` (remaining steps run) or the next round's screenshot. Dynamic grids take `verify:false` to inspect replacement tiles, `captchaTiles([])` verifies or skips, and `reload:true` fetches a new grid. Opt out per step with `agentVision:false`. Tested live: multi-round handoff, dynamic replacements and verify work. On today's reputation-degraded profile Google still answered "Please try again" to rounds that were visibly correct, so as with local vision the pass rate depends on session reputation.
+
+### Fixed
+- **Ordinary `waitFor` never escalated a CAPTCHA to the solver service or local vision when the batch started with `open`** (the most common agent call). The extension runs those batches during navigation, and its result skipped the host-side solver continuation, so the batch ended silently after the checkbox grace window and dropped the remaining steps. Verified live: `open` + `waitFor` on a real reCAPTCHA page now resumes via local vision with a 1550-char token.
+- **CapSolver reCAPTCHA tasks used the wrong type name** (`ReCaptchaV2TaskProxyless`; CapSolver documents `ReCaptchaV2TaskProxyLess`). Task names for all four providers were re-checked against their current docs (CapMonster uses `RecaptchaV2Task` / `TurnstileTask`).
+- Solver-service tasks are no longer created for captcha types the providers dropped: none of CapSolver, 2Captcha, Anti-Captcha or CapMonster solve hCaptcha any more, CapSolver/CapMonster dropped FunCaptcha, and a Cloudflare challenge page needs `cf_clearance` rather than a widget token. The step reports `no configured solver supports <kind>` instead of spending a paid request.
+- Restored the optional-dependency floors `tiktoken>=0.7.0` / `curl-cffi>=0.7.0`, which release version bumps since 0.7.1 had been rewriting along with the package version.
+- Provider errors are surfaced verbatim (`clientKey is invalid`) instead of `HTTP Error 400`; `failed` task status stops polling immediately.
+
+### Improved
+- **Paid solver first when configured**: for reCAPTCHA the pipeline is now checkbox click → solver service → local vision → same-tab handoff, so a configured key takes the fast path and local vision stays the free fallback.
+- Solver tasks carry the page parameters providers use to raise token acceptance: reCAPTCHA `data-s` and anchor `sa`, Turnstile `data-action` / `data-cdata`.
+- `fmu setup --captcha-solver <provider>` prompts for the key (or reads stdin), validates it with the provider's `getBalance`, and saves `~/.fmu/captcha_solver.json` with 0600 permissions.
+- First poll after 3s, then every 2s (was a flat 4s).
+- Real-site benchmark: fixed its widget-ready wait (it used an ignored key), labels hard-blocked sites `site-blocked`, records whether a solver service / local vision was active, and writes a Markdown report.
+- Local-vision round log rotates at 1 MB.
+
 ## 0.8.0 (2026-12-06)
 
 Real-website CAPTCHA solving, measured with the new `benchmarks/run_captcha_realsite_benchmark.py` (public real-scored demo pages, production daemon + MV3 extension, real Chrome).

@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.8.0"
+_FMU_RUNTIME_VERSION = "0.9.0"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.8.0";
+  const FMU_RUNTIME_VERSION = "0.9.0";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -2216,6 +2216,9 @@ IN_PAGE_RUNTIME_JS = r"""
       if (cb) info.dataCallback = cleanStr(cb.getAttribute("data-callback"), 200);
       const act = document.querySelector(".g-recaptcha[data-action]");
       if (act) info.action = cleanStr(act.getAttribute("data-action"), 200);
+      const ds = document.querySelector(".g-recaptcha[data-s]");
+      if (ds) info.dataS = cleanStr(ds.getAttribute("data-s"), 4000);
+      if (row) info.sa = urlKey(row, ["sa"]);
     } else if (info.kind === "hcaptcha") {
       info.sitekey = attrSitekey(".h-captcha[data-sitekey]");
       const row = rows.find(r => r.src.includes("hcaptcha.com"));
@@ -2226,6 +2229,11 @@ IN_PAGE_RUNTIME_JS = r"""
       info.sitekey = attrSitekey(".cf-turnstile[data-sitekey]");
       const cb = document.querySelector(".cf-turnstile[data-callback]");
       if (cb) info.dataCallback = cleanStr(cb.getAttribute("data-callback"), 200);
+      const ts = document.querySelector(".cf-turnstile[data-sitekey]");
+      if (ts) {
+        info.action = cleanStr(ts.getAttribute("data-action") || "", 200);
+        info.cdata = cleanStr(ts.getAttribute("data-cdata") || "", 400);
+      }
     }
     return info;
   }
@@ -3122,7 +3130,7 @@ IN_PAGE_RUNTIME_JS = r"""
     "press", "key", "wait", "sleep", "delay", "settle",
     "waitfor", "wait_for", "waituntil", "waitforcaptchaclear", "wait_for_captcha_clear",
     "captchastatus", "captcha_status", "detectcaptcha", "detect_captcha",
-    "solvecaptcha", "solve_captcha", "captchasolve",
+    "solvecaptcha", "solve_captcha", "captchasolve", "captchatiles", "captcha_tiles",
     "text", "readtext", "readmain",
     "eval", "evaluate", "webmcp", "calltool",
     "goto", "navigate", "open", "close", "snapshot", "diff", "ocr",
@@ -3442,6 +3450,7 @@ IN_PAGE_RUNTIME_JS = r"""
         captcha: cap,
         timeoutMs: Number(stepSpec.timeoutMs ?? stepSpec.timeout ?? 120000) || 120000,
         useSolver: stepSpec.useSolver !== false && stepSpec.use_solver !== false,
+        agentVision: stepSpec.agentVision !== false && stepSpec.agent_vision !== false,
         optional: Boolean(stepSpec.optional)
       },
       nextStepIndex: nextIdx,
@@ -3562,6 +3571,19 @@ IN_PAGE_RUNTIME_JS = r"""
           evalOutputs.push(safeStringifyEval(capRes));
           if (req.returnRawEval) rawEvalValues.push(toCloneableEval(capRes));
           continue;
+        }
+        if (op === "captchatiles" || op === "captcha_tiles") {
+          const rawTiles = Array.isArray(s.tiles) ? s.tiles : (s.value !== undefined ? [].concat(s.value) : []);
+          return {
+            ...makeSolveCaptchaStepReturn(i + 1, inspectCaptchaChallenge(), s),
+            solveCaptchaStep: undefined,
+            captchaTilesStep: {
+              tiles: rawTiles.map(Number).filter(n => Number.isInteger(n) && n > 0),
+              verify: s.verify !== false,
+              reload: Boolean(s.reload),
+              optional: Boolean(s.optional)
+            }
+          };
         }
         if (op === "solvecaptcha" || op === "solve_captcha" || op === "captchasolve") {
           const capNow = inspectCaptchaChallenge();

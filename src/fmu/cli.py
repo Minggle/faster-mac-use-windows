@@ -98,7 +98,7 @@ def _step_wait_ms(st_item: dict[str, Any]) -> float:
 # waitFor can escalate into the autonomous CAPTCHA pipeline (click, local
 # vision, solver service, then same-tab handoff), which outlives the step's own
 # timeout; the CLI must keep listening for the daemon's answer.
-_CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve_captcha", "waitforcaptchaclear"}
+_CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve_captcha", "waitforcaptchaclear", "captchatiles", "captcha_tiles"}
 _CAPTCHA_PIPELINE_ALLOWANCE_S = 300.0
 
 

@@ -5,7 +5,8 @@ Same architecture cloud-browser products use: when an interactive challenge
 renders, extract the sitekey, submit a solving task with the user's own API
 key, inject the returned token into the same page, and resume the flow.
 
-Supported providers (all speak the anti-captcha createTask/getTaskResult API):
+Supported providers (all speak the anti-captcha createTask/getTaskResult API;
+none of them solve hCaptcha any more):
 
 - capsolver   (CAPSOLVER_API_KEY / FMU_CAPTCHA_API_KEY)
 - 2captcha    (TWOCAPTCHA_API_KEY / CAPTCHA2_API_KEY / FMU_CAPTCHA_API_KEY)
@@ -27,46 +28,50 @@ from __future__ import annotations
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 _SOLVER_TIMEOUT_S = 150.0
-_POLL_INTERVAL_S = 4.0
+_FIRST_POLL_DELAY_S = 3.0
+_POLL_INTERVAL_S = 2.0
 
+# Task names follow each provider's current docs (Dec 2026). hCaptcha is gone
+# from all four providers; CapSolver/CapMonster also dropped FunCaptcha. A
+# Cloudflare *challenge page* needs cf_clearance, not a widget token, so it is
+# left to FMU's trusted checkbox click.
 _TASK_TYPES: dict[str, dict[str, str]] = {
     "capsolver": {
-        "recaptcha": "ReCaptchaV2TaskProxyless",
-        "recaptcha_enterprise": "ReCaptchaV2EnterpriseTaskProxyless",
-        "hcaptcha": "HCaptchaTaskProxyless",
+        "recaptcha": "ReCaptchaV2TaskProxyLess",
+        "recaptcha_enterprise": "ReCaptchaV2EnterpriseTaskProxyLess",
         "cloudflare_turnstile": "AntiTurnstileTaskProxyLess",
-        "cloudflare_challenge": "AntiTurnstileTaskProxyLess",
-        "funcaptcha": "FunCaptchaTaskProxyless",
     },
     "2captcha": {
         "recaptcha": "RecaptchaV2TaskProxyless",
         "recaptcha_enterprise": "RecaptchaV2EnterpriseTaskProxyless",
-        "hcaptcha": "HCaptchaTaskProxyless",
         "cloudflare_turnstile": "TurnstileTaskProxyless",
-        "cloudflare_challenge": "TurnstileTaskProxyless",
         "funcaptcha": "FunCaptchaTaskProxyless",
     },
     "anticaptcha": {
         "recaptcha": "RecaptchaV2TaskProxyless",
         "recaptcha_enterprise": "RecaptchaV2EnterpriseTaskProxyless",
-        "hcaptcha": "HCaptchaTaskProxyless",
         "cloudflare_turnstile": "TurnstileTaskProxyless",
-        "cloudflare_challenge": "TurnstileTaskProxyless",
         "funcaptcha": "FunCaptchaTaskProxyless",
     },
     "capmonster": {
-        "recaptcha": "RecaptchaV2TaskProxyless",
-        "recaptcha_enterprise": "RecaptchaV2EnterpriseTaskProxyless",
-        "hcaptcha": "HCaptchaTaskProxyless",
-        "cloudflare_turnstile": "TurnstileTaskProxyless",
-        "cloudflare_challenge": "TurnstileTaskProxyless",
-        "funcaptcha": "FunCaptchaTaskProxyless",
+        "recaptcha": "RecaptchaV2Task",
+        "recaptcha_enterprise": "RecaptchaV2EnterpriseTask",
+        "cloudflare_turnstile": "TurnstileTask",
     },
+}
+
+# Optional page parameters (FMU name -> provider field) that raise token acceptance.
+_EXTRA_FIELDS: dict[str, dict[str, str]] = {
+    "capsolver": {"dataS": "recaptchaDataSValue", "sa": "pageAction"},
+    "2captcha": {"dataS": "recaptchaDataSValue", "action": "action", "cdata": "data"},
+    "anticaptcha": {"dataS": "recaptchaDataSValue"},
+    "capmonster": {"dataS": "recaptchaDataSValue", "action": "pageAction", "cdata": "data"},
 }
 
 _API_HOSTS = {
@@ -150,7 +155,12 @@ def _post_json(url: str, payload: dict[str, Any], timeout_s: float = 30.0) -> di
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception as exc:
+    except urllib.error.HTTPError as exc:
+        try:
+            data = json.loads(exc.read().decode("utf-8", "replace"))
+        except ValueError:
+            raise CaptchaSolverError(f"solver API request failed: {exc}") from exc
+    except (OSError, ValueError) as exc:
         raise CaptchaSolverError(f"solver API request failed: {exc}") from exc
     if not isinstance(data, dict):
         raise CaptchaSolverError("solver API returned a non-object response")
@@ -161,7 +171,41 @@ def _post_json(url: str, payload: dict[str, Any], timeout_s: float = 30.0) -> di
     return data
 
 
-def submit_task(kind: str, sitekey: str, pageurl: str, *, enterprise: bool = False) -> str:
+def solver_supports(kind: str) -> bool:
+    cfg = get_solver_config()
+    return bool(cfg and str(kind or "").lower() in _TASK_TYPES.get(cfg["provider"], {}))
+
+
+def get_balance() -> float:
+    cfg = get_solver_config()
+    if not cfg:
+        raise CaptchaSolverError("no CAPTCHA solver API key configured")
+    data = _post_json(f"{_api_host(cfg['provider'])}/getBalance", {"clientKey": cfg["api_key"]})
+    return float(data.get("balance") or 0.0)
+
+
+def configure_solver(provider: str, api_key: str) -> float:
+    """Validate a key with the provider's getBalance and persist it (0600)."""
+    global _cached_config
+    provider = provider.strip().lower()
+    if provider not in _API_HOSTS:
+        raise CaptchaSolverError(f"unknown provider {provider!r}; choose one of {', '.join(_API_HOSTS)}")
+    previous = _cached_config
+    _cached_config = {"provider": provider, "api_key": api_key.strip()}
+    try:
+        balance = get_balance()
+    except CaptchaSolverError:
+        _cached_config = previous
+        raise
+    _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(_CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"provider": provider, "api_key": api_key.strip()}, fh)
+    os.chmod(_CONFIG_PATH, 0o600)
+    return balance
+
+
+def submit_task(kind: str, sitekey: str, pageurl: str, *, enterprise: bool = False, extra: dict[str, Any] | None = None) -> str:
     """Create a solving task and return the task id."""
     cfg = get_solver_config()
     if not cfg:
@@ -179,6 +223,14 @@ def submit_task(kind: str, sitekey: str, pageurl: str, *, enterprise: bool = Fal
         "websiteURL": pageurl,
         "websiteKey": sitekey,
     }
+    for src, dst in _EXTRA_FIELDS.get(provider, {}).items():
+        val = (extra or {}).get(src)
+        if val:
+            task[dst] = val
+    if provider == "capsolver" and kind_norm == "cloudflare_turnstile":
+        meta = {k: v for k, v in (("action", (extra or {}).get("action")), ("cdata", (extra or {}).get("cdata"))) if v}
+        if meta:
+            task["metadata"] = meta
     data = _post_json(f"{_api_host(provider)}/createTask", {"clientKey": cfg["api_key"], "task": task})
     task_id = data.get("taskId") or data.get("task_id")
     if not task_id:
@@ -194,9 +246,12 @@ def poll_task(task_id: str, *, timeout_s: float = _SOLVER_TIMEOUT_S) -> str:
     provider = cfg["provider"]
     deadline = time.monotonic() + max(5.0, float(timeout_s))
     url = f"{_api_host(provider)}/getTaskResult"
+    time.sleep(_FIRST_POLL_DELAY_S)
     while time.monotonic() < deadline:
         data = _post_json(url, {"clientKey": cfg["api_key"], "taskId": task_id})
         status = str(data.get("status") or "").lower()
+        if status == "failed":
+            raise CaptchaSolverError(f"solver task {task_id} failed: {data.get('errorDescription') or data.get('errorCode') or 'unknown'}")
         if status == "ready":
             solution = data.get("solution") or {}
             if isinstance(solution, dict):
@@ -212,7 +267,15 @@ def poll_task(task_id: str, *, timeout_s: float = _SOLVER_TIMEOUT_S) -> str:
     raise CaptchaSolverError(f"solver task {task_id} timed out after {timeout_s:.0f}s")
 
 
-def solve_token(kind: str, sitekey: str, pageurl: str, *, enterprise: bool = False, timeout_s: float = _SOLVER_TIMEOUT_S) -> str:
+def solve_token(
+    kind: str,
+    sitekey: str,
+    pageurl: str,
+    *,
+    enterprise: bool = False,
+    timeout_s: float = _SOLVER_TIMEOUT_S,
+    extra: dict[str, Any] | None = None,
+) -> str:
     """End-to-end: submit a solving task and wait for the token."""
-    task_id = submit_task(kind, sitekey, pageurl, enterprise=enterprise)
+    task_id = submit_task(kind, sitekey, pageurl, enterprise=enterprise, extra=extra)
     return poll_task(task_id, timeout_s=timeout_s)
