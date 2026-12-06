@@ -131,9 +131,9 @@ return await tab.prepareAutofill("checkout");
 return await tab.applyAutofill(matchedRows, approvedValues).diff();
 ```
 
-### CAPTCHA-Aware Waits & Same-Tab Human Handoff
+### Autonomous CAPTCHA Solving & Same-Tab Handoff
 
-FMU detects rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, Friendly Captcha, MTCaptcha, DataDome, AWS WAF, and common CAPTCHA interstitials from inside the page. When one blocks a flow, FMU pauses without clicking, refreshing, token-injecting, or replacing the browser, pins the tab as a same-session human handoff, and reports structured provider/stage metadata:
+FMU detects rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, Friendly Captcha, MTCaptcha, DataDome, AWS WAF, and common CAPTCHA interstitials from inside the page, and **solves checkbox-stage reCAPTCHA/hCaptcha/Turnstile autonomously where they stand** — the same in-page solving model browser-use ships in its cloud browser, running locally in your real Chrome. No solver API key needed for checkbox solving, no agent branching: ordinary `waitFor` does it.
 
 ```javascript
 const tab = await cua.createBrowserTab("chrome", "https://example.com/form", { handoff: true });
@@ -145,9 +145,21 @@ return await tab.waitFor({
 }).diff();
 ```
 
-In visible MV3/CDP Chrome tabs, ordinary `waitFor` is CAPTCHA-handoff-aware by default: when a challenge appears, FMU leaves it untouched, waits up to `captchaHandoffTimeoutMs` (default 120000 ms) for the user to solve it visibly, then gives the original condition a fresh timeout and continues the same flow automatically. Use `captchaHandoff: false` for the old immediate fast-fail. Headless sessions still fast-fail by default; `captchaHandoff: true` is available for controlled/self-clearing fixtures.
+When a challenge appears in visible MV3/CDP Chrome, `waitFor` autonomously:
 
-`waitForCaptchaClear()` remains the explicit branching primitive and returns as soon as the visible challenge is solved or its provider response field is populated; unresolved challenges produce an explicit `CAPTCHA human handoff required` error instead of an opaque timeout. FMU intentionally does not bypass CAPTCHAs, click challenges, or automate third-party solver token injection; the safe equivalent of cloud-browser live-view handoff is the user's real same-session Chrome tab.
+1. **Soft-solves**: fires a trusted CDP click on the widget checkbox (reCAPTCHA/hCaptcha/Turnstile) — in a warm real-Chrome profile this passes most rendered checkbox challenges outright;
+2. **Solver service** (optional): if the challenge survives `captchaSolveGraceMs` (default 8000 ms) and a solver key is configured, extracts the sitekey, submits a task to your own CapSolver/2Captcha/Anti-Captcha/CapMonster account, injects the returned token into the same page, and fires provider callbacks;
+3. **Human handoff** (fallback): otherwise waits up to `captchaHandoffTimeoutMs` (default 120000 ms) for visible completion in the pinned same-session tab, then resumes with a fresh timeout.
+
+```javascript
+// Explicit primitive, browser-use style — full pipeline on demand:
+await tab.solveCaptcha(120000);           // solved via checkbox-click | solver-service | human-handoff
+await tab.solveCaptcha({ useSolver: false });  // clicks + human handoff only
+```
+
+Solver configuration: `~/.fmu/captcha_solver.json` → `{"provider": "capsolver", "api_key": "..."}` or env (`FMU_CAPTCHA_SOLVER` + `CAPSOLVER_API_KEY`/`TWOCAPTCHA_API_KEY`/`ANTICAPTCHA_API_KEY`/`CAPMONSTER_API_KEY`/`FMU_CAPTCHA_API_KEY`; `FMU_CAPTCHA_SOLVER_HOST` for compatible/self-hosted endpoints). Solver tasks are paid for by your own third-party account and run against your real session — the same self-managed solver flow browser-use documents for `solveCaptchas:false` users.
+
+Controls: `captchaSolve: false` per-step disables autonomous solving, `captchaHandoff: false` restores immediate fast-fail, headless sessions fast-fail by default (use explicit `solveCaptcha` for headless solver flows). `captchaStatus()` and `waitForCaptchaClear()` remain for explicit branching. FMU never refreshes or replaces the challenge and never uses a browser other than your real session.
 
 ### 7-Day Real-World Production Telemetry (`fmu --perf 7`)
 

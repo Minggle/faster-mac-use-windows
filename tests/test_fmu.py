@@ -3949,7 +3949,7 @@ setTimeout(() => {
                 }
             )
             self.assertIn("CAPTCHA human handoff required", handoff_out)
-            self.assertIn("automation paused without clicking or refreshing", handoff_out)
+            self.assertIn("autonomous solving did not clear it", handoff_out)
             sess = self.rt.browser._tabs.get("t1")
             self.assertIsNotNone(sess)
             self.assertTrue(sess.keep)
@@ -4001,6 +4001,231 @@ setTimeout(() => {
             self.assertFalse(sess._raw_page.calls[0]["defaultCaptchaHandoff"])
         finally:
             browser._is_cdp_chrome = prev_cdp
+
+    def test_33d_captcha_autonomous_solve_mechanics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cap_page = tmp_path / "captcha_solve.html"
+            cap_page.write_text(
+                """<!doctype html><html><body><main>
+<div class="g-recaptcha" data-sitekey="TESTKEY_ABC" data-callback="onCapDone"></div>
+<iframe src="https://www.google.com/recaptcha/api2/anchor?k=TESTKEY_ABC&size=explicit" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" style="display:none"></textarea>
+<div id="out">waiting</div>
+<script>
+window.onCapDone = (t) => { document.getElementById('out').textContent = 'CB_' + t.slice(0, 12); };
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": cap_page.resolve().as_uri(),
+                    "steps": [
+                        {
+                            "op": "evaluate",
+                            "code": "return JSON.stringify({click: window.__fmu.captchaClickTarget(window.__fmu.inspectCaptchaChallenge()), info: window.__fmu.extractCaptchaSolveInfo(window.__fmu.inspectCaptchaChallenge())});",
+                        }
+                    ],
+                }
+            )
+            self.assertIn('"click":{"x":38,"y":47}', out.replace(" ", ""))
+            self.assertIn('"sitekey":"TESTKEY_ABC"', out.replace(" ", ""))
+            self.assertIn('"dataCallback":"onCapDone"', out.replace(" ", ""))
+
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "steps": [
+                        {"op": "evaluate", "code": "return JSON.stringify(window.__fmu.injectCaptchaToken('recaptcha', 'TOK_1234567890ABCDEF'));"},
+                        {"op": "captchaStatus"},
+                    ],
+                }
+            )
+            self.assertIn('"fields":1', out.replace(" ", ""))
+            self.assertIn('"callback":true', out.replace(" ", ""))
+            self.assertIn('"solved":true', out.replace(" ", ""))
+
+            # waitFor click escalation loop: trusted CDP click fires (clicks=1), passive handoff
+            # resumes the same wait once the fixture self-solves.
+            auto_page = tmp_path / "captcha_auto_solve.html"
+            auto_page.write_text(
+                """<!doctype html><html><body><main>
+<iframe src="https://www.google.com/recaptcha/api2/anchor?k=K&size=explicit" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" style="display:none"></textarea>
+<div id="out">waiting</div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="g-recaptcha-response"]').value = 'SELFSOLVED_1234567890';
+  document.getElementById('out').textContent = 'AUTO_SOLVED_RESUME';
+}, 900);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": auto_page.resolve().as_uri(),
+                    "steps": [
+                        {"op": "waitFor", "text": "AUTO_SOLVED_RESUME", "timeoutMs": 8000, "captchaHandoff": True, "captchaSolve": True},
+                        {"op": "evaluate", "code": "return 'lastClickAt=' + Math.round(window.__fmuStore.captchaLastClickAt || 0);"},
+                    ],
+                }
+            )
+            self.assertNotIn("! errors:", out)
+            self.assertIn("AUTO_SOLVED_RESUME", out)
+            self.assertNotIn("lastClickAt=0", out)
+
+            # solveCaptcha op: no-op when clear, solved report when blocking.
+            out = self.rt.execute({"mode": "headless", "steps": [{"op": "solveCaptcha"}]})
+            self.assertIn("solveCaptcha: no blocking challenge", out)
+            op_page = tmp_path / "captcha_op_solve.html"
+            op_page.write_text(auto_page.read_text(encoding="utf-8"), encoding="utf-8")
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": op_page.resolve().as_uri(),
+                    "steps": [{"op": "solveCaptcha", "timeoutMs": 10000}],
+                }
+            )
+            self.assertNotIn("! errors:", out)
+            self.assertIn("solveCaptcha: solved via checkbox-click", out)
+
+            # repl primitive queues the same op
+            line = self.rt.execute_repl_code("t = cua.createBrowserTab('headless', 'about:blank'); t.solveCaptcha(5000).diff()")
+            self.assertNotIn("Traceback", line)
+
+    def test_33e_captcha_solver_service_client(self) -> None:
+        import http.server
+        import threading
+        from fmu import captcha_solver
+
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                calls.append((self.path, body[:300]))
+                if self.path == "/createTask":
+                    payload = json.dumps({"errorId": 0, "taskId": "task-1"}).encode()
+                else:
+                    payload = json.dumps({"errorId": 0, "status": "ready", "solution": {"gRecaptchaResponse": "TOKEN_SOLVED_ABCDEFGH123456"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host = f"http://127.0.0.1:{server.server_address[1]}"
+        old_hosts = dict(captcha_solver._API_HOSTS)
+        old_cache = captcha_solver._cached_config
+        old_env = {k: os.environ.get(k) for k in ("FMU_CAPTCHA_SOLVER", "CAPSOLVER_API_KEY")}
+        try:
+            captcha_solver._API_HOSTS["capsolver"] = host
+            captcha_solver._cached_config = {"provider": "capsolver", "api_key": "test-key"}
+            token = captcha_solver.solve_token("recaptcha", "SITEKEY_X", "https://example.com/form", timeout_s=8)
+            self.assertTrue(token.startswith("TOKEN_SOLVED_"))
+            create_bodies = [b for path, b in calls if path == "/createTask"]
+            self.assertTrue(create_bodies)
+            self.assertIn(b"ReCaptchaV2TaskProxyless", create_bodies[0])
+            self.assertIn(b"SITEKEY_X", create_bodies[0])
+            self.assertIn(b"https://example.com/form", create_bodies[0])
+        finally:
+            captcha_solver._API_HOSTS.update(old_hosts)
+            captcha_solver._cached_config = old_cache
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            server.shutdown()
+
+        # config resolution: env key alone selects the provider
+        captcha_solver._cached_config = None
+        os.environ["CAPSOLVER_API_KEY"] = "env-key-1"
+        try:
+            cfg = captcha_solver.get_solver_config(refresh=True)
+            self.assertIsNotNone(cfg)
+            self.assertEqual(cfg["provider"], "capsolver")
+        finally:
+            os.environ.pop("CAPSOLVER_API_KEY", None)
+            captcha_solver._cached_config = None
+        old_reader = captcha_solver._read_config_file
+        captcha_solver._read_config_file = lambda: {}
+        try:
+            self.assertFalse(captcha_solver.solver_configured())
+        finally:
+            captcha_solver._read_config_file = old_reader
+            captcha_solver._cached_config = None
+
+    def test_33f_captcha_solver_service_end_to_end_waitfor(self) -> None:
+        import http.server
+        import threading
+        from fmu import captcha_solver
+
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                calls.append((self.path, body[:200]))
+                if self.path == "/createTask":
+                    payload = json.dumps({"errorId": 0, "taskId": "t1"}).encode()
+                else:
+                    payload = json.dumps({"errorId": 0, "status": "ready", "solution": {"gRecaptchaResponse": "SOLVERTOKEN_ABCDEFGHIJ1234567890"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host = f"http://127.0.0.1:{server.server_address[1]}"
+
+        old_cache = captcha_solver._cached_config
+        captcha_solver._cached_config = {"provider": "capsolver", "api_key": "test-key", "api_host": host}
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                page = Path(td) / "cap_e2e.html"
+                page.write_text(
+                    """<!doctype html><html><body><main>
+<div class="g-recaptcha" data-sitekey="E2EKEY" data-callback="onDone"></div>
+<iframe src="https://www.google.com/recaptcha/api2/anchor?k=E2EKEY&size=explicit" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" style="display:none"></textarea>
+<div id="out">blocked</div>
+<script>
+window.onDone = (t) => { document.getElementById('out').textContent = 'SOLVER_RESUMED_' + t.slice(0, 12); };
+</script>
+</main></body></html>""",
+                    encoding="utf-8",
+                )
+                out = self.rt.execute(
+                    {
+                        "mode": "headless",
+                        "url": page.resolve().as_uri(),
+                        "defaultCaptchaHandoff": True,
+                        "steps": [
+                            {"op": "waitFor", "text": "SOLVER_RESUMED_", "timeoutMs": 25000, "captchaSolveGraceMs": 2000}
+                        ],
+                    }
+                )
+                self.assertNotIn("! errors:", out)
+                self.assertIn("SOLVER_RESUMED_SOLVERTOKEN_", out)
+                self.assertIn("solveCaptcha: solved via solver-service", out)
+                self.assertEqual(len([c for c in calls if c[0] == "/createTask"]), 1)
+                self.assertIn(b"E2EKEY", [c for c in calls if c[0] == "/createTask"][0][1])
+        finally:
+            captcha_solver._cached_config = old_cache
+            server.shutdown()
 
     def test_34_trusted_cdp_click_istrusted_gated_submit_and_mv3_stepping(self) -> None:
         self.rt.execute({"reset": True})

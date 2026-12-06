@@ -1135,6 +1135,7 @@ class BrowserEngine:
                     if effective_url and effective_url != "about:blank":
                         b_req["intendedUrl"] = _normalize_nav_url(effective_url)
                     b_req.setdefault("defaultCaptchaHandoff", True)
+                    b_req.setdefault("captchaSolverAvailable", self._captcha_solver_available())
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
                     if self._ext_bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
@@ -2696,6 +2697,161 @@ class BrowserEngine:
     def _dispatch_cdp_input(self, sess: BrowserTabSession, spec: dict[str, Any]) -> None:
         dispatch_cdp_input(sess, spec)
 
+    def _captcha_solver_available(self) -> bool:
+        try:
+            from .captcha_solver import solver_configured
+
+            return bool(solver_configured())
+        except Exception:
+            return False
+
+    def _captcha_eval(self, sess: BrowserTabSession, script: str, arg: Any = None) -> Any:
+        try:
+            if arg is None:
+                return sess._raw_page.evaluate(script)
+            return sess._raw_page.evaluate(script, arg)
+        except _BROWSER_OPS_ERRORS:
+            return None
+
+    def _captcha_blocked(self, sess: BrowserTabSession) -> tuple[bool, dict[str, Any]]:
+        cap = self._captcha_eval(sess, "() => window.__fmu && window.__fmu.inspectCaptchaChallenge ? window.__fmu.inspectCaptchaChallenge() : null")
+        if isinstance(cap, dict) and cap.get("detected") and cap.get("humanRequired"):
+            return True, cap
+        return False, cap if isinstance(cap, dict) else {}
+
+    def _captcha_pipeline(
+        self,
+        sess: BrowserTabSession,
+        spec: dict[str, Any],
+        *,
+        tab_id: str,
+        soft_click: bool = True,
+        human_fallback: bool = True,
+    ) -> dict[str, Any]:
+        """Autonomous in-page CAPTCHA solve pipeline: trusted checkbox click,
+        optional third-party solver-service token injection, then same-tab
+        human handoff as the final fallback. Returns a structured result."""
+        t0 = time.monotonic()
+        timeout_ms = float(spec.get("timeoutMs") or 120000)
+        deadline = t0 + max(5.0, min(timeout_ms, 120000.0)) / 1000.0
+        use_solver = bool(spec.get("useSolver", True))
+        out: dict[str, Any] = {"solved": False, "method": "", "ms": 0.0, "detail": ""}
+
+        blocked, cap_now = self._captcha_blocked(sess)
+        if not blocked:
+            out.update(solved=True, method="already-clear", ms=round((time.monotonic() - t0) * 1000, 1))
+            return out
+
+        if soft_click:
+            click_t = self._captcha_eval(sess, "cap => window.__fmu.captchaClickTarget(cap)", cap_now)
+            if isinstance(click_t, dict) and click_t.get("x") is not None:
+                try:
+                    self._dispatch_cdp_mouse_click(sess, float(click_t["x"]), float(click_t["y"]))
+                    grace_end = time.monotonic() + 8.0
+                    while time.monotonic() < grace_end:
+                        time.sleep(0.5)
+                        blocked, cap_now = self._captcha_blocked(sess)
+                        if not blocked:
+                            out.update(solved=True, method="checkbox-click", ms=round((time.monotonic() - t0) * 1000, 1))
+                            return out
+                except Exception:
+                    pass
+
+        if blocked and use_solver and time.monotonic() < deadline - 10:
+            try:
+                from .captcha_solver import CaptchaSolverError, solve_token, solver_configured
+            except Exception:
+                solver_configured = None  # type: ignore[assignment]
+                CaptchaSolverError = RuntimeError  # type: ignore[assignment]
+            if solver_configured is not None and solver_configured():
+                info = self._captcha_eval(sess, "cap => window.__fmu.extractCaptchaSolveInfo(cap)", cap_now)
+                if isinstance(info, dict) and str(info.get("sitekey") or ""):
+                    try:
+                        remaining = max(20.0, deadline - time.monotonic() - 8.0)
+                        token = solve_token(
+                            str(info.get("kind") or cap_now.get("kind") or "recaptcha"),
+                            str(info["sitekey"]),
+                            str(info.get("pageurl") or sess.last_url or ""),
+                            enterprise=bool(info.get("enterprise")),
+                            timeout_s=min(150.0, remaining),
+                        )
+                        inj = self._captcha_eval(
+                            sess,
+                            "([kind, tok]) => window.__fmu.injectCaptchaToken(kind, tok)",
+                            [str(info.get("kind") or cap_now.get("kind") or "recaptcha"), token],
+                        )
+                        fields = int((inj or {}).get("fields") or 0) if isinstance(inj, dict) else 0
+                        verify_end = time.monotonic() + 6.0
+                        while time.monotonic() < verify_end:
+                            time.sleep(0.5)
+                            blocked, cap_now = self._captcha_blocked(sess)
+                            if not blocked:
+                                out.update(
+                                    solved=True,
+                                    method="solver-service",
+                                    ms=round((time.monotonic() - t0) * 1000, 1),
+                                    detail=f"fields={fields}",
+                                )
+                                return out
+                        if fields > 0:
+                            out["detail"] = f"token injected (fields={fields}) but challenge still reported unsolved"
+                    except CaptchaSolverError as exc:
+                        out["detail"] = str(exc)[:200]
+                    except Exception as exc:
+                        out["detail"] = f"solver error: {str(exc)[:160]}"
+                elif not out["detail"]:
+                    out["detail"] = "no sitekey extractable for solver service"
+
+        if human_fallback:
+            while blocked and time.monotonic() < deadline:
+                time.sleep(1.0)
+                blocked, cap_now = self._captcha_blocked(sess)
+            if not blocked:
+                out.update(solved=True, method="human-handoff", ms=round((time.monotonic() - t0) * 1000, 1))
+                return out
+
+        out["ms"] = round((time.monotonic() - t0) * 1000, 1)
+        if not out["method"]:
+            out["method"] = "unsolved"
+        return out
+
+    def _captcha_pipeline_eval_line(self, pipe: dict[str, Any]) -> str:
+        if pipe.get("solved"):
+            return f"solveCaptcha: solved via {pipe.get('method')} in {pipe.get('ms')}ms"
+        detail = str(pipe.get("detail") or "").strip()
+        suffix = f" — {detail}" if detail else ""
+        return f"solveCaptcha: unsolved after {pipe.get('ms')}ms{suffix}"
+
+    def _captcha_continuation(
+        self,
+        sess: BrowserTabSession,
+        res: dict[str, Any],
+        cur_steps: list[dict[str, Any]],
+        *,
+        tab_id: str,
+    ) -> tuple[list[dict[str, Any]], str] | None:
+        """Run the solve pipeline for a solver escalation result. Returns
+        (remaining_steps, report_line) when the batch should continue."""
+        solve_step = res.get("solveCaptchaStep") if isinstance(res.get("solveCaptchaStep"), dict) else None
+        needed = res.get("captchaSolverNeeded") if isinstance(res.get("captchaSolverNeeded"), dict) else None
+        if solve_step is None and needed is None:
+            return None
+        nxt = res.get("nextStepIndex")
+        if not isinstance(nxt, int) or nxt > len(cur_steps):
+            return None
+        rem_steps = [dict(st) if isinstance(st, dict) else st for st in cur_steps[nxt:]]
+        if solve_step is not None:
+            pipe = self._captcha_pipeline(sess, solve_step, tab_id=tab_id, soft_click=True, human_fallback=True)
+        else:
+            spec = {"captcha": needed, "timeoutMs": 100000, "useSolver": True}
+            pipe = self._captcha_pipeline(sess, spec, tab_id=tab_id, soft_click=False, human_fallback=False)
+            if rem_steps and isinstance(rem_steps[0], dict):
+                rem_steps[0] = {**rem_steps[0], "captchaSolverDone": True}
+        line = self._captcha_pipeline_eval_line(pipe)
+        if solve_step is not None and not pipe.get("solved") and not solve_step.get("optional"):
+            line = f"ERROR {line}"
+        return rem_steps, line
+
     def _eval_batch_handling_navigation(
         self,
         sess: BrowserTabSession,
@@ -2743,6 +2899,8 @@ class BrowserEngine:
         def _invoke(p: dict[str, Any]) -> dict[str, Any]:
             if "defaultCaptchaHandoff" not in p and (sess.is_extension or self._is_cdp_chrome):
                 p = {**p, "defaultCaptchaHandoff": True}
+            if "captchaSolverAvailable" not in p and p.get("defaultCaptchaHandoff"):
+                p = {**p, "captchaSolverAvailable": self._captcha_solver_available()}
             if "strictCsp" not in p and self._strict_csp_hosts:
                 cur_u = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
                 try:
@@ -2769,38 +2927,63 @@ class BrowserEngine:
                 raise
 
         if sess.is_extension:
-            try:
-                return _invoke(payload)
-            except Exception as exc:
-                if not _is_navigation_error(exc) or sess._raw_page.is_closed():
-                    raise
-                time.sleep(0.08)
-                nav_trigger_idx = next(
-                    (
-                        idx
-                        for idx, stp in enumerate(orig_steps)
-                        if str(stp.get("op") or stp.get("action") or "").lower()
-                        in ("click", "press", "key", "eval", "evaluate", "webmcp", "calltool")
-                    ),
-                    -1,
-                )
-                rem_steps = (
-                    [
-                        stp
-                        for stp in orig_steps[nav_trigger_idx + 1 :]
-                        if str(stp.get("op") or stp.get("action") or "").lower() in post_nav_safe_ops
-                    ]
-                    if nav_trigger_idx >= 0
-                    else []
-                )
-                follow_payload = dict(payload)
-                follow_payload["steps"] = rem_steps
-                if not follow_payload.get("skipSnapshot"):
-                    follow_payload["diff"] = False
-                follow_payload["virtualTools"] = self.get_macros_for_url(sess.last_url)
-                res_after_err = _invoke(follow_payload)
-                res_after_err["didNavigate"] = True
-                return res_after_err
+            cur_payload = payload
+            acc: dict[str, Any] | None = None
+            step_offset = int(payload.get("stepOffset") or 0)
+            for _cont in range(4):
+                try:
+                    res = _invoke(cur_payload)
+                except Exception as exc:
+                    if _cont > 0 or not _is_navigation_error(exc) or sess._raw_page.is_closed():
+                        raise
+                    time.sleep(0.08)
+                    nav_trigger_idx = next(
+                        (
+                            idx
+                            for idx, stp in enumerate(orig_steps)
+                            if str(stp.get("op") or stp.get("action") or "").lower()
+                            in ("click", "press", "key", "eval", "evaluate", "webmcp", "calltool")
+                        ),
+                        -1,
+                    )
+                    rem_steps = (
+                        [
+                            stp
+                            for stp in orig_steps[nav_trigger_idx + 1 :]
+                            if str(stp.get("op") or stp.get("action") or "").lower() in post_nav_safe_ops
+                        ]
+                        if nav_trigger_idx >= 0
+                        else []
+                    )
+                    follow_payload = dict(cur_payload)
+                    follow_payload["steps"] = rem_steps
+                    if not follow_payload.get("skipSnapshot"):
+                        follow_payload["diff"] = False
+                    follow_payload["virtualTools"] = self.get_macros_for_url(sess.last_url)
+                    res = _invoke(follow_payload)
+                    res["didNavigate"] = True
+                if acc is not None:
+                    res["errors"] = list(acc.get("errors") or []) + list(res.get("errors") or [])
+                    res["evalOutputs"] = list(acc.get("evalOutputs") or []) + list(res.get("evalOutputs") or [])
+                    res["rawEvalValues"] = list(acc.get("rawEvalValues") or []) + list(res.get("rawEvalValues") or [])
+                    res["escalations"] = list(acc.get("escalations") or []) + list(res.get("escalations") or [])
+                    if isinstance(res.get("timings"), dict) and isinstance(acc.get("timings"), dict):
+                        res["timings"]["execMs"] = round(
+                            float(res["timings"].get("execMs") or 0) + float(acc["timings"].get("execMs") or 0), 2
+                        )
+                cont = self._captcha_continuation(sess, res, list(cur_payload.get("steps") or []), tab_id=tab_id)
+                if cont is None:
+                    return res
+                rem_steps, report_line = cont
+                acc = res
+                acc.setdefault("evalOutputs", [])
+                acc["evalOutputs"] = list(acc.get("evalOutputs") or []) + [report_line]
+                step_offset += int(res.get("nextStepIndex") or 0)
+                cur_payload = dict(cur_payload)
+                cur_payload["steps"] = rem_steps
+                cur_payload["stepOffset"] = step_offset
+                cur_payload["hadPreSteps"] = True
+            return res
 
         cur_steps = orig_steps
         step_offset = int(payload.get("stepOffset") or 0)
@@ -2813,7 +2996,7 @@ class BrowserEngine:
         acc_escalations: list[Any] = []
         acc_exec_ms = 0.0
         last_cursor: Any = None
-        max_slices = max(6, len(orig_steps) + 4)
+        max_slices = max(8, len(orig_steps) + 6)
         res: dict[str, Any] = {}
 
         for _ in range(max_slices):
@@ -2928,6 +3111,30 @@ class BrowserEngine:
                         "lines": [],
                     }
                 continue
+
+            if isinstance(res, dict) and (isinstance(res.get("solveCaptchaStep"), dict) or isinstance(res.get("captchaSolverNeeded"), dict)):
+                cont = self._captcha_continuation(sess, res, cur_steps, tab_id=tab_id)
+                if cont is not None:
+                    next_idx = int(res.get("nextStepIndex") if res.get("nextStepIndex") is not None else len(cur_steps))
+                    step_offset += next_idx
+                    cur_steps, report_line = cont
+                    had_pre_steps = True
+                    acc_evals.append(report_line)
+                    if payload.get("skipSnapshot") and not cur_steps:
+                        return {
+                            "didNavigate": did_navigate,
+                            "url": str(getattr(sess._raw_page, "url", "") or sess.last_url or ""),
+                            "title": sess.last_title,
+                            "errors": acc_errors,
+                            "evalOutputs": acc_evals,
+                            "rawEvalValues": acc_raw_vals,
+                            "escalations": acc_escalations,
+                            "cursor": last_cursor,
+                            "canvases": [],
+                            "timings": {"execMs": round(acc_exec_ms, 2)},
+                            "lines": [],
+                        }
+                    continue
 
             if isinstance(res, dict) and res.get("navigated"):
                 next_idx = int(res.get("nextStepIndex") if res.get("nextStepIndex") is not None else len(cur_steps))
@@ -4347,6 +4554,11 @@ class BrowserEngine:
                 else:
                     pre_steps = active_steps[last_idx : b_idx + 1]
                     t_ip0 = time.perf_counter()
+                    captcha_overrides: dict[str, Any] = {}
+                    if req.get("defaultCaptchaHandoff") is not None:
+                        captcha_overrides["defaultCaptchaHandoff"] = bool(req.get("defaultCaptchaHandoff"))
+                    if req.get("captchaSolverAvailable") is not None:
+                        captcha_overrides["captchaSolverAvailable"] = bool(req.get("captchaSolverAvailable"))
                     res = self._eval_batch_handling_navigation(
                         sess,
                         {
@@ -4359,6 +4571,7 @@ class BrowserEngine:
                             "fullPage": full_page,
                             "settle": False,
                             "skipSnapshot": True,
+                            **captcha_overrides,
                         },
                         tab_id=tab_id,
                     )
@@ -4441,6 +4654,11 @@ class BrowserEngine:
                 navigated_in_batch = True
             post_steps = active_steps[last_idx:]
             t_ip0 = time.perf_counter()
+            captcha_overrides2: dict[str, Any] = {}
+            if req.get("defaultCaptchaHandoff") is not None:
+                captcha_overrides2["defaultCaptchaHandoff"] = bool(req.get("defaultCaptchaHandoff"))
+            if req.get("captchaSolverAvailable") is not None:
+                captcha_overrides2["captchaSolverAvailable"] = bool(req.get("captchaSolverAvailable"))
             res = self._eval_batch_handling_navigation(
                 sess,
                 {
@@ -4455,6 +4673,7 @@ class BrowserEngine:
                     "hadPreSteps": had_pre_on_current_page or bool(post_steps),
                     "expectedViewportWidth": sess.last_vw if sess._custom_viewport else None,
                     "intendedUrl": sess._intended_url,
+                    **captcha_overrides2,
                 },
                 tab_id=tab_id,
             )
@@ -4520,6 +4739,11 @@ class BrowserEngine:
                 _accum_in_page(res, js_pref_ms + nav_pref_ms + min(25.0, pref_rpc_ms * 0.1))
             else:
                 t_ip0 = time.perf_counter()
+                captcha_overrides3: dict[str, Any] = {}
+                if req.get("defaultCaptchaHandoff") is not None:
+                    captcha_overrides3["defaultCaptchaHandoff"] = bool(req.get("defaultCaptchaHandoff"))
+                if req.get("captchaSolverAvailable") is not None:
+                    captcha_overrides3["captchaSolverAvailable"] = bool(req.get("captchaSolverAvailable"))
                 res = self._eval_batch_handling_navigation(
                     sess,
                     {
@@ -4533,6 +4757,7 @@ class BrowserEngine:
                         "settle": req.get("settle", True),
                         "expectedViewportWidth": sess.last_vw if sess._custom_viewport else None,
                     "intendedUrl": sess._intended_url,
+                        **captcha_overrides3,
                     },
                     tab_id=tab_id,
                 )
@@ -4617,8 +4842,9 @@ class BrowserEngine:
                 cap_host = str(captcha_info.get("host") or "local-page")
                 cap_path = str(captcha_info.get("path") or "")
                 captcha_handoff_line = (
-                    f"! captcha_handoff: {cap_kind} at {cap_host}{cap_path}; tab pinned for same-session human solve. "
-                    "Do not click or refresh the challenge; resume with tab.waitForCaptchaClear(120000)."
+                    f"! captcha_handoff: {cap_kind} at {cap_host}{cap_path}; tab pinned for same-session solve. "
+                    "FMU already tried autonomous solving; do not refresh or replace the challenge. "
+                    "Finish it visibly in the pinned tab or resume with tab.solveCaptcha() / tab.waitForCaptchaClear(120000)."
                 )
 
         canvases_found = res.get("canvases") if isinstance(res.get("canvases"), list) else []

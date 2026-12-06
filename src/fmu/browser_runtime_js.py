@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.6.0"
+_FMU_RUNTIME_VERSION = "0.7.0"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.6.0";
+  const FMU_RUNTIME_VERSION = "0.7.0";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -2106,6 +2106,168 @@ IN_PAGE_RUNTIME_JS = r"""
     return cap.detected && cap.humanRequired ? cap : null;
   }
 
+  function captchaSolveFrames() {
+    const rows = [];
+    for (const f of Array.from(queryAllDeep("iframe", document))) {
+      if (!isVisible(f)) continue;
+      const rect = getEffectiveRect(f);
+      const w = Number(rect.width || 0);
+      const h = Number(rect.height || 0);
+      if (w < 60 || h < 30) continue;
+      const src = resolveIframeSrc(f);
+      const left = Number(rect.left ?? rect.x ?? 0);
+      const top = Number(rect.top ?? rect.y ?? 0);
+      rows.push({ src: src.toLowerCase(), rawSrc: src, x: left, y: top, w, h, cy: top + h / 2 });
+    }
+    return rows;
+  }
+
+  function captchaClickTarget(cap) {
+    if (!cap || !cap.detected || !cap.humanRequired) return null;
+    const kind = String(cap.kind || cap.provider || "");
+    if (String(cap.stage || "") === "challenge") return null;
+    const rows = captchaSolveFrames();
+    const challengeOpen = rows.some(r => (
+      (r.src.includes("recaptcha") && r.src.includes("/bframe") && r.w >= 200)
+      || (r.src.includes("hcaptcha.com") && r.h >= 160)
+    ));
+    if (challengeOpen) return null;
+    const pick = (pred) => {
+      const row = rows.find(r => pred(r) && r.w >= 140 && r.h >= 45);
+      if (!row) return null;
+      return { x: +(row.x + Math.min(30, row.w / 4)).toFixed(2), y: +row.cy.toFixed(2) };
+    };
+    if (kind === "recaptcha" || kind === "google_sorry_captcha") {
+      return pick(r => r.src.includes("recaptcha") && r.src.includes("/anchor") && !r.src.includes("size=invisible"));
+    }
+    if (kind === "hcaptcha") return pick(r => r.src.includes("hcaptcha.com"));
+    if (kind === "cloudflare_turnstile" || kind === "cloudflare_challenge") {
+      return pick(r => r.src.includes("challenges.cloudflare.com"));
+    }
+    return null;
+  }
+
+  function extractCaptchaSolveInfo(cap) {
+    const info = {
+      kind: String((cap && (cap.kind || cap.provider)) || ""),
+      pageurl: location.href,
+      sitekey: "",
+      action: "",
+      dataCallback: "",
+      enterprise: false
+    };
+    const rows = captchaSolveFrames();
+    const attrSitekey = (sel) => {
+      for (const el of Array.from(queryAllDeep(sel, document))) {
+        const k = cleanStr(el.getAttribute("data-sitekey") || "", 200);
+        if (k) return k;
+      }
+      return "";
+    };
+    const urlKey = (row, names) => {
+      try {
+        const u = new URL(row.rawSrc);
+        for (const n of names) {
+          const v = u.searchParams.get(n);
+          if (v) return v;
+        }
+      } catch (_) {}
+      return "";
+    };
+    if (info.kind === "recaptcha" || info.kind === "google_sorry_captcha") {
+      info.sitekey = attrSitekey(".g-recaptcha[data-sitekey]");
+      const row = rows.find(r => r.src.includes("recaptcha"));
+      if (!info.sitekey && row) info.sitekey = urlKey(row, ["k", "sitekey"]);
+      if (row) info.enterprise = row.rawSrc.includes("enterprise");
+      const cb = document.querySelector(".g-recaptcha[data-callback]");
+      if (cb) info.dataCallback = cleanStr(cb.getAttribute("data-callback"), 200);
+      const act = document.querySelector(".g-recaptcha[data-action]");
+      if (act) info.action = cleanStr(act.getAttribute("data-action"), 200);
+    } else if (info.kind === "hcaptcha") {
+      info.sitekey = attrSitekey(".h-captcha[data-sitekey]");
+      const row = rows.find(r => r.src.includes("hcaptcha.com"));
+      if (!info.sitekey && row) info.sitekey = urlKey(row, ["sitekey", "k"]);
+      const cb = document.querySelector(".h-captcha[data-callback]");
+      if (cb) info.dataCallback = cleanStr(cb.getAttribute("data-callback"), 200);
+    } else if (info.kind === "cloudflare_turnstile" || info.kind === "cloudflare_challenge") {
+      info.sitekey = attrSitekey(".cf-turnstile[data-sitekey]");
+      const cb = document.querySelector(".cf-turnstile[data-callback]");
+      if (cb) info.dataCallback = cleanStr(cb.getAttribute("data-callback"), 200);
+    }
+    return info;
+  }
+
+  function injectCaptchaToken(kind, token) {
+    const out = { fields: 0, callback: false };
+    if (!token) return out;
+    const kindNorm = String(kind || "recaptcha");
+    const names = kindNorm === "hcaptcha"
+      ? ["h-captcha-response", "g-recaptcha-response"]
+      : (kindNorm === "cloudflare_turnstile" || kindNorm === "cloudflare_challenge")
+        ? ["cf-turnstile-response"]
+        : kindNorm === "funcaptcha"
+          ? ["fc-token", "funcaptcha-response", "funcaptcha-token"]
+          : ["g-recaptcha-response"];
+    const wanted = names.map(n => n.toLowerCase());
+    for (const el of Array.from(queryAllDeep("textarea, input", document))) {
+      const sig = [el.getAttribute("name"), el.getAttribute("id"), el.getAttribute("class")].filter(Boolean).join(" ").toLowerCase();
+      if (!wanted.some(n => sig.includes(n))) continue;
+      try {
+        const proto = Object.getPrototypeOf(el);
+        const setter = proto && Object.getOwnPropertyDescriptor(proto, "value");
+        if (setter && setter.set) setter.set.call(el, token);
+        else el.value = token;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        out.fields++;
+      } catch (_) {}
+    }
+    const callNamed = (name) => {
+      const clean = cleanStr(name || "", 300);
+      if (!clean) return false;
+      try {
+        let fn = window[clean];
+        if (typeof fn !== "function" && clean.includes(".")) {
+          fn = clean.split(".").reduce((o, part) => (o && typeof o === "object" ? o[part] : undefined), window);
+        }
+        if (typeof fn === "function") {
+          fn(token);
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    };
+    for (const el of Array.from(queryAllDeep("[data-callback]", document))) {
+      if (callNamed(el.getAttribute("data-callback"))) out.callback = true;
+    }
+    if (kindNorm === "recaptcha" || kindNorm === "google_sorry_captcha" || kindNorm === "hcaptcha") {
+      try {
+        const cfg = window.___grecaptcha_cfg;
+        if (cfg && cfg.clients) {
+          const seen = new Set();
+          const visit = (obj, depth) => {
+            if (depth > 6 || !obj || typeof obj !== "object" || seen.has(obj)) return;
+            seen.add(obj);
+            for (const k of Object.keys(obj)) {
+              const v = obj[k];
+              if (k === "callback" || k === "success-callback") {
+                if (typeof v === "function") {
+                  try { v(token); out.callback = true; } catch (_) {}
+                } else if (typeof v === "string" && callNamed(v)) {
+                  out.callback = true;
+                }
+              } else if (v && typeof v === "object") {
+                visit(v, depth + 1);
+              }
+            }
+          };
+          for (const client of Object.values(cfg.clients)) visit(client, 0);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
   function detectBotChallenge(descLower = "", includeTurnstile = false) {
     if (
       descLower.includes("sorry")
@@ -2240,7 +2402,11 @@ IN_PAGE_RUNTIME_JS = r"""
     return parts.length > 0 ? ` [${parts.join(", ")}]` : "";
   }
 
-  async function waitForCondition(s, intendedUrl = "", defaultCaptchaHandoff = false) {
+  async function waitForCondition(s, intendedUrl = "", waitOpts = {}) {
+    if (typeof waitOpts === "boolean") waitOpts = { defaultHandoff: waitOpts };
+    const defaultCaptchaHandoff = Boolean(waitOpts.defaultHandoff);
+    const captchaSolverAvailable = Boolean(waitOpts.solverAvailable);
+    const canCaptchaClick = Boolean(waitOpts.canCdpClick);
     const rawTimeout = s.timeoutMs ?? (s.timeout != null ? (Number(s.timeout) > 0 && Number(s.timeout) <= 120 ? Number(s.timeout) * 1000 : Number(s.timeout)) : (s.ms ?? 5000));
     const timeoutMs = Math.max(0, Math.min(Number(rawTimeout), 120000));
     const requireVisible = String(s.state || "visible").toLowerCase() !== "attached";
@@ -2263,6 +2429,15 @@ IN_PAGE_RUNTIME_JS = r"""
     const rawCaptchaHandoffTimeout = s.captchaHandoffTimeoutMs ?? s.captcha_handoff_timeout_ms;
     const captchaHandoffTimeoutNum = Number(rawCaptchaHandoffTimeout ?? 120000);
     const captchaHandoffTimeoutMs = Math.max(0, Math.min(Number.isFinite(captchaHandoffTimeoutNum) ? captchaHandoffTimeoutNum : 120000, 120000));
+    const rawCaptchaSolve = s.captchaSolve !== undefined ? s.captchaSolve : s.captcha_solve;
+    const captchaSolveEnabled = rawCaptchaSolve === undefined || rawCaptchaSolve === null
+      ? Boolean(defaultCaptchaHandoff)
+      : !(rawCaptchaSolve === false || ["false", "0", "no", "off"].includes(String(rawCaptchaSolve).toLowerCase()));
+    const rawSolveGrace = s.captchaSolveGraceMs ?? s.captcha_solve_grace_ms;
+    const solveGraceNum = Number(rawSolveGrace ?? 8000);
+    const captchaSolveGraceMs = Math.max(1000, Math.min(Number.isFinite(solveGraceNum) ? solveGraceNum : 8000, 60000));
+    const rawSolverDone = s.captchaSolverDone !== undefined ? s.captchaSolverDone : s.captcha_solver_done;
+    const captchaSolverDone = rawSolverDone === true || ["true", "1", "yes", "on"].includes(String(rawSolverDone || "").toLowerCase());
 
     let textList = [];
     if (Array.isArray(s.anyText)) {
@@ -2442,11 +2617,13 @@ IN_PAGE_RUNTIME_JS = r"""
     let waitDeadline = t0 + timeoutMs;
     let captchaHandoffActive = false;
     let captchaHandoffDeadline = 0;
+    let captchaHandoffStartedAt = 0;
     const captchaBlocks = (cap) => Boolean(cap && cap.detected && cap.humanRequired);
     const beginCaptchaHandoff = () => {
       if (!autoCaptchaHandoff) return false;
       if (captchaHandoffActive) return true;
       captchaHandoffActive = true;
+      captchaHandoffStartedAt = performance.now();
       captchaHandoffDeadline = performance.now() + captchaHandoffTimeoutMs;
       return true;
     };
@@ -2455,12 +2632,31 @@ IN_PAGE_RUNTIME_JS = r"""
       const capNow = inspectCaptchaChallenge();
       if (!captchaBlocks(capNow)) {
         captchaHandoffActive = false;
+        captchaHandoffStartedAt = 0;
+        store.captchaClicks = 0;
+        store.captchaLastClickAt = 0;
         waitDeadline = performance.now() + timeoutMs;
       }
     };
+    const tryCaptchaClickTarget = (capNow) => {
+      if (!captchaSolveEnabled || !canCaptchaClick || !captchaBlocks(capNow)) return null;
+      const clicks = Number(store.captchaClicks || 0);
+      const sinceClick = performance.now() - Number(store.captchaLastClickAt || -1e9);
+      if (clicks >= 2 || (clicks >= 1 && sinceClick < 10000)) return null;
+      return captchaClickTarget(capNow);
+    };
+    const solverEscalationDue = () => Boolean(
+      captchaHandoffActive
+      && captchaSolveEnabled
+      && captchaSolverAvailable
+      && !captchaSolverDone
+      && captchaHandoffStartedAt > 0
+      && performance.now() - captchaHandoffStartedAt >= captchaSolveGraceMs
+    );
     const activeWaitDeadline = () => captchaHandoffActive ? captchaHandoffDeadline : waitDeadline;
     const descLower = desc.toLowerCase();
     if (await checkOnce()) {
+      store.captchaClicks = 0;
       return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2), evalOutput: lastEvalOutput, evalRaw: lastEvalRaw };
     }
     if (cspEscalation) {
@@ -2481,6 +2677,12 @@ IN_PAGE_RUNTIME_JS = r"""
     const initialChallenge = detectBotChallenge(descLower, autoCaptchaHandoff);
     if (initialChallenge) {
       const capNow = inspectCaptchaChallenge();
+      const clickTarget = tryCaptchaClickTarget(capNow);
+      if (clickTarget) {
+        store.captchaClicks = Number(store.captchaClicks || 0) + 1;
+        store.captchaLastClickAt = performance.now();
+        return { captchaClick: clickTarget, captcha: capNow.detected ? capNow : null, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
+      }
       if (!beginCaptchaHandoff()) {
         return { ok: false, botChallenge: initialChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
       }
@@ -2519,6 +2721,7 @@ IN_PAGE_RUNTIME_JS = r"""
       }
       lastCheckAt = performance.now();
       if (await checkOnce()) {
+        store.captchaClicks = 0;
         return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(2), evalOutput: lastEvalOutput, evalRaw: lastEvalRaw };
       }
       if (cspEscalation) {
@@ -2533,6 +2736,12 @@ IN_PAGE_RUNTIME_JS = r"""
         };
       }
       updateCaptchaHandoff();
+      if (solverEscalationDue()) {
+        const capDue = inspectCaptchaChallenge();
+        if (captchaBlocks(capDue)) {
+          return { ok: false, captchaSolverNeeded: capDue, captcha: capDue, elapsedMs: +(performance.now() - t0).toFixed(2), desc };
+        }
+      }
       const midFail = checkFailOn();
       if (midFail) {
         return { ok: false, failOnMatched: midFail, elapsedMs: +(performance.now() - t0).toFixed(2), desc, contextHint: summarizeWaitTimeoutContext() };
@@ -2541,6 +2750,12 @@ IN_PAGE_RUNTIME_JS = r"""
       const midChallenge = detectBotChallenge(descLower, autoCaptchaHandoff);
       if (midChallenge) {
         const capNow = inspectCaptchaChallenge();
+        const clickTarget = tryCaptchaClickTarget(capNow);
+        if (clickTarget) {
+          store.captchaClicks = Number(store.captchaClicks || 0) + 1;
+          store.captchaLastClickAt = performance.now();
+          return { captchaClick: clickTarget, captcha: capNow.detected ? capNow : null, elapsedMs: elapsedNow, desc };
+        }
         if (!beginCaptchaHandoff()) {
           return { ok: false, botChallenge: midChallenge, captcha: capNow.detected ? capNow : null, elapsedMs: elapsedNow, desc };
         }
@@ -2874,6 +3089,7 @@ IN_PAGE_RUNTIME_JS = r"""
     "press", "key", "wait", "sleep", "delay", "settle",
     "waitfor", "wait_for", "waituntil", "waitforcaptchaclear", "wait_for_captcha_clear",
     "captchastatus", "captcha_status", "detectcaptcha", "detect_captcha",
+    "solvecaptcha", "solve_captcha", "captchasolve",
     "text", "readtext", "readmain",
     "eval", "evaluate", "webmcp", "calltool",
     "goto", "navigate", "open", "close", "snapshot", "diff", "ocr",
@@ -3167,6 +3383,53 @@ IN_PAGE_RUNTIME_JS = r"""
       lines: []
     });
 
+    const makeCaptchaSolverReturn = (nextIdx, cap) => ({
+      captchaSolverNeeded: cap,
+      nextStepIndex: nextIdx,
+      url: location.href,
+      title: document.title,
+      errors,
+      evalOutputs,
+      rawEvalValues,
+      escalations,
+      cursor: st.cursor,
+      canvases: [],
+      captcha: captchaHandoffPayload(),
+      timings: {
+        execMs: +(performance.now() - tExecStart).toFixed(2),
+        settleMs: 0,
+        snapMs: 0,
+        totalInPageMs: +(performance.now() - tBatchStart).toFixed(2)
+      },
+      lines: []
+    });
+
+    const makeSolveCaptchaStepReturn = (nextIdx, cap, stepSpec) => ({
+      solveCaptchaStep: {
+        captcha: cap,
+        timeoutMs: Number(stepSpec.timeoutMs ?? stepSpec.timeout ?? 120000) || 120000,
+        useSolver: stepSpec.useSolver !== false && stepSpec.use_solver !== false,
+        optional: Boolean(stepSpec.optional)
+      },
+      nextStepIndex: nextIdx,
+      url: location.href,
+      title: document.title,
+      errors,
+      evalOutputs,
+      rawEvalValues,
+      escalations,
+      cursor: st.cursor,
+      canvases: [],
+      captcha: captchaHandoffPayload(),
+      timings: {
+        execMs: +(performance.now() - tExecStart).toFixed(2),
+        settleMs: 0,
+        snapMs: 0,
+        totalInPageMs: +(performance.now() - tBatchStart).toFixed(2)
+      },
+      lines: []
+    });
+
     const makeCdpInputReturn = (nextIdx, inputSpec) => ({
       cdpInput: inputSpec,
       nextStepIndex: nextIdx,
@@ -3267,9 +3530,28 @@ IN_PAGE_RUNTIME_JS = r"""
           if (req.returnRawEval) rawEvalValues.push(toCloneableEval(capRes));
           continue;
         }
+        if (op === "solvecaptcha" || op === "solve_captcha" || op === "captchasolve") {
+          const capNow = inspectCaptchaChallenge();
+          if (capNow.detected && capNow.humanRequired) {
+            return makeSolveCaptchaStepReturn(i + 1, capNow, s);
+          }
+          evalOutputs.push(`solveCaptcha: no blocking challenge (${capNow.detected ? "already solved" : "none detected"})`);
+          continue;
+        }
         if (op === "waitfor" || op === "wait_for" || op === "waituntil" || (op === "wait" && hasWaitCond)) {
-          const wRes = await waitForCondition(s, String(req.intendedUrl || ""), Boolean(req.defaultCaptchaHandoff));
+          const wRes = await waitForCondition(s, String(req.intendedUrl || ""), {
+            defaultHandoff: Boolean(req.defaultCaptchaHandoff),
+            solverAvailable: Boolean(req.captchaSolverAvailable),
+            canCdpClick: Boolean(req.cdpClick)
+          });
           if (wRes.navigating || store.navigating) return makeNavigatedEarlyReturn(i + 1);
+          if (wRes.captchaClick) {
+            store.mutationSeq++;
+            return makeCdpClickReturn(i, wRes.captchaClick.x, wRes.captchaClick.y);
+          }
+          if (wRes.captchaSolverNeeded) {
+            return makeCaptchaSolverReturn(i, wRes.captchaSolverNeeded);
+          }
           if (wRes.waitEvalCsp) {
             escalations.push({
               step: stepNum,
@@ -3293,7 +3575,7 @@ IN_PAGE_RUNTIME_JS = r"""
             if (!s.optional) {
               const elapsedTxt = wRes.elapsedMs !== undefined ? `${wRes.elapsedMs}ms` : `${wRes.timeoutMs}ms`;
               const capWhere = `${location.host || location.hostname || "local-page"}${location.pathname}`;
-              errors.push(`step ${stepNum} (waitFor): CAPTCHA human handoff required after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}; automation paused without clicking or refreshing the challenge. Solve it in the pinned tab and resume the same flow; if this tab is headless, reopen it with mode="chrome" while waiting for ${wRes.desc}`);
+              errors.push(`step ${stepNum} (waitFor): CAPTCHA human handoff required after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}; autonomous solving did not clear it and automation will not refresh or replace the challenge. Finish it in the pinned visible tab and resume the same flow; if this tab is headless, configure a solver service or reopen it with mode="chrome" while waiting for ${wRes.desc}`);
             }
             continue;
           }
@@ -3934,6 +4216,9 @@ IN_PAGE_RUNTIME_JS = r"""
     version: FMU_RUNTIME_VERSION,
     executeBatch,
     inspectCaptchaChallenge,
+    extractCaptchaSolveInfo,
+    injectCaptchaToken,
+    captchaClickTarget,
     collectSnapshot,
     collectCanvasImages,
     resolveEl,

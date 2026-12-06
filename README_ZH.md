@@ -95,21 +95,24 @@ uvx --from faster-mac-use fmu '{
 | **表单 / 登录 / 结账 / 验证码** | `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill)（`--with-autofill`） | **1 轮** `@uid` 匹配 + 零 FDA 短信/邮件验证码 |
 | **CAPTCHA / 反爬人机验证** | 可见 Chrome 中自动同标签页人工接管/恢复 | 识别 provider/stage；不点击、不注入 token、不换浏览器 |
 
-### CAPTCHA 感知等待与同标签页人工接管
+### CAPTCHA 自动求解与同标签页接管
 
-FMU 会在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、FunCaptcha/Arkose、GeeTest、Friendly Captcha、MTCaptcha、DataDome、AWS WAF 和常见 CAPTCHA 拦截页。验证阻塞流程时，FMU 不会点击/刷新挑战、不会注入第三方 solver token、也不会替换浏览器；它会把当前标签页固定为同会话人工接管，并返回结构化 provider/stage 信息。
+FMU 在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、FunCaptcha/Arkose、GeeTest、Friendly Captcha、MTCaptcha、DataDome、AWS WAF 和常见 CAPTCHA 拦截页，并能**就地自动求解 checkbox 阶段的 reCAPTCHA/hCaptcha/Turnstile**——与 browser-use 云端浏览器相同的页内求解模式，但运行在你本机真实 Chrome 中。checkbox 求解无需 solver API key，无需 agent 分支：普通 `waitFor` 即可自动完成。
 
-在可见 MV3/CDP Chrome 标签页中，普通 `waitFor` 默认具备 CAPTCHA 接管感知：挑战出现时，自动化不会点击或刷新，而是在 `captchaHandoffTimeoutMs`（默认 120000 ms）内等待用户在可见标签页中完成；完成后原条件会获得新的 timeout 并自动继续同一个流程。需要旧的立即失败行为时传 `captchaHandoff: false`。headless 会话默认仍立即失败；受控/会自动清除的 fixture 可显式传 `captchaHandoff: true`。
+可见 MV3/CDP Chrome 中出现验证码时，`waitFor` 自动执行：
+
+1. **软求解**：对 widget checkbox 派发可信 CDP 点击——在热身的真实 Chrome 配置下可直接通过大多数 checkbox 挑战；
+2. **Solver 服务**（可选）：若挑战在 `captchaSolveGraceMs`（默认 8000 ms）内未通过且已配置 solver key，自动提取 sitekey、向你自己的 CapSolver/2Captcha/Anti-Captcha/CapMonster 账户提交任务、把返回 token 注入同一页面并触发 provider 回调；
+3. **人工接管**（兜底）：否则在固定的同会话标签页内等待用户可见完成（默认 120000 ms），然后以新的 timeout 自动恢复原流程。
 
 ```javascript
-return await tab.waitFor({
-  selector: "#results",
-  timeoutMs: 10000,
-  captchaHandoffTimeoutMs: 120000,
-}).diff();
+// 显式原语（browser-use 风格）——按需执行完整流水线：
+await tab.solveCaptcha(120000);           // solved via checkbox-click | solver-service | human-handoff
 ```
 
-`waitForCaptchaClear()` 仍可用于显式分支，并会在挑战完成或 provider response 字段填充后立即返回。
+Solver 配置：`~/.fmu/captcha_solver.json` → `{"provider": "capsolver", "api_key": "..."}`，或环境变量（`FMU_CAPTCHA_SOLVER` + `CAPSOLVER_API_KEY` 等，`FMU_CAPTCHA_SOLVER_HOST` 支持兼容/自建端点）。solver 任务由你自己的第三方账户付费并作用于你的真实会话。
+
+控制项：step 级 `captchaSolve: false` 关闭自动求解，`captchaHandoff: false` 恢复立即失败，headless 默认立即失败（headless solver 流程请用显式 `solveCaptcha`）。`captchaStatus()` 与 `waitForCaptchaClear()` 仍可用于显式分支。FMU 不会刷新或替换挑战，也不会使用真实会话以外的浏览器。
 
 ### 高频站点无头化（`fmu headlessify` / `fmu site`）与 `fmu opencli`（171+ 站点）
 

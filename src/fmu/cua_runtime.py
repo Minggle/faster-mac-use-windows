@@ -880,6 +880,30 @@ class TabHandle:
     waitForCaptcha = waitForCaptchaClear
     wait_for_captcha = waitForCaptchaClear
 
+    def solveCaptcha(
+        self,
+        timeoutMs: int | float | dict[str, Any] | None = 120000,
+        **kwargs: Any,
+    ) -> TabHandle:
+        self._fresh = False
+        step: dict[str, Any] = {"op": "solveCaptcha"}
+        if isinstance(timeoutMs, dict):
+            kwargs = {**timeoutMs, **kwargs}
+        elif timeoutMs is not None:
+            step["timeoutMs"] = max(5000, int(round(float(timeoutMs))))
+        for k, v in kwargs.items():
+            if v is not None:
+                if k in ("timeout_ms",):
+                    step["timeoutMs"] = max(5000, int(round(float(v))))
+                elif k in ("use_solver",):
+                    step["useSolver"] = bool(v)
+                else:
+                    step[k] = v
+        self._pending_steps.append(step)
+        return self
+
+    solve_captcha = solveCaptcha
+
     def captchaStatus(self) -> dict[str, Any]:
         self._fresh = False
         sess_cur = self.runtime._agents.get(self.agent_id)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 (2026-12-06)
+
+### Added
+- **Autonomous in-page CAPTCHA solving, browser-use style**: ordinary `waitFor` in visible MV3/CDP Chrome now solves rendered checkbox-stage reCAPTCHA, hCaptcha, and Cloudflare Turnstile challenges autonomously where they stand — a trusted CDP click on the widget checkbox, in the same tab, with no agent branching — then resumes the original wait. Verified end-to-end in real Chrome against Google's official reCAPTCHA test keys: the wait detected the widget, clicked it, and resumed with `solved token length` and zero errors or human interaction.
+- **Optional solver-service integration for hard challenges**: when a challenge does not clear within `captchaSolveGraceMs` (default 8000 ms) and a solver API key is configured, FMU extracts the sitekey in-page, submits a task to the user's own solver service (CapSolver, 2Captcha, Anti-Captcha, or CapMonster — anti-captcha `createTask`/`getTaskResult` API), injects the returned token into the same page, fires provider callbacks (`data-callback`, `___grecaptcha_cfg` clients), and resumes. Configure via `~/.fmu/captcha_solver.json` (`{"provider": "capsolver", "api_key": "..."}`) or env (`FMU_CAPTCHA_SOLVER` + provider key env / `FMU_CAPTCHA_API_KEY`; `FMU_CAPTCHA_SOLVER_HOST` overrides the API host for compatible/self-hosted endpoints).
+- **Explicit `tab.solveCaptcha()` / `{op:"solveCaptcha"}` primitive**: runs the full pipeline on demand — trusted checkbox click, solver service when configured, then same-tab human handoff as the final fallback — and reports `solveCaptcha: solved via checkbox-click|solver-service|human-handoff in Nms`.
+- **Graceful degradation unchanged**: no solver key or unsolvable challenge → the v0.6.0 same-tab human handoff wait still applies; `captchaSolve: false` per-step opts out of autonomous solving; headless sessions remain fast-fail by default and can use explicit `solveCaptcha` or request-level `defaultCaptchaHandoff`/`captchaSolverAvailable` overrides for controlled testbeds.
+
 ## 0.6.0 (2026-12-05)
 
 ### Added
