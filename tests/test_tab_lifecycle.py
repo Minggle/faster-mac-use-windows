@@ -580,6 +580,184 @@ setInterval(() => {{}}, 1000);
                 else:
                     os.environ["FMU_CLOSED_TABS_LOG"] = prev_log
 
+    def test_mv3_close_agent_tabs_and_oncreated_protect_user_watching_tabs(self) -> None:
+        """closeAgentTabs/closeTab protect active/audible/pinned/userTouched/keep/playing-media tabs and onCreated avoids claiming user child tabs."""
+        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+        harness = f"""
+const state = {{
+  tabs: [
+    {{ id: 901, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Clean Agent Tab", url: "https://work.example.com/1", status: "complete" }},
+    {{ id: 902, windowId: 90, groupId: 9, active: true, pinned: false, audible: false, discarded: false, title: "Active Video", url: "https://video.example.com/active", status: "complete" }},
+    {{ id: 903, windowId: 90, groupId: 9, active: false, pinned: false, audible: true, discarded: false, title: "Audible Video", url: "https://video.example.com/audible", status: "complete" }},
+    {{ id: 904, windowId: 90, groupId: 9, active: false, pinned: true, audible: false, discarded: false, title: "Pinned Tab", url: "https://video.example.com/pinned", status: "complete" }},
+    {{ id: 905, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "User Touched Video", url: "https://video.example.com/touched", status: "complete" }},
+    {{ id: 906, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Kept Handoff", url: "https://video.example.com/kept", status: "complete" }},
+    {{ id: 907, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Muted Playing Video", url: "https://video.example.com/muted-playing", status: "complete" }},
+    {{ id: 908, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Reopened Tab", url: "https://video.example.com/reopened", status: "complete" }},
+    {{ id: 909, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Untouched Opener", url: "https://work.example.com/opener", status: "complete" }}
+  ],
+  groups: [{{ id: 9, windowId: 90, title: "Antigravity · test-sess", collapsed: false }}],
+  storage: {{}},
+  playingMediaTabIds: [907],
+  removedIds: [],
+  ungroupedIds: [],
+  bridgeEvents: [],
+  listeners: {{ onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }}
+}};
+globalThis.WebSocket = class {{
+  constructor() {{ this.readyState = 1; }}
+  send(msg) {{ state.bridgeEvents.push(JSON.parse(msg)); }}
+  close() {{}}
+}};
+globalThis.WebSocket.OPEN = 1;
+globalThis.WebSocket.CONNECTING = 0;
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => {{
+      const found = state.tabs.find(t => t.id === id);
+      if (!found) throw new Error("No tab with id: " + id);
+      return found;
+    }},
+    ungroup: async (tabIds) => {{
+      const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+      for (const tid of ids) {{
+        state.ungroupedIds.push(tid);
+        const f = state.tabs.find(t => t.id === tid);
+        if (f) f.groupId = -1;
+      }}
+    }},
+    remove: async (id) => {{
+      state.removedIds.push(id);
+      state.tabs = state.tabs.filter(t => t.id !== id);
+      for (const fn of state.listeners.onRemoved) fn(id);
+    }},
+    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
+    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
+    onActivated: {{ addListener: (fn) => state.listeners.onActivated.push(fn) }},
+    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
+  }},
+  tabGroups: {{
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups,
+    update: async (gid, opts) => Object.assign(state.groups[0], opts)
+  }},
+  windows: {{ getAll: async () => [{{ id: 90, focused: false }}] }},
+  scripting: {{
+    executeScript: async (opts) => {{
+      const tid = opts && opts.target ? opts.target.tabId : null;
+      return [{{ result: state.playingMediaTabIds.includes(tid) }}];
+    }}
+  }},
+  debugger: {{
+    attach: async () => ({{}}),
+    detach: async () => ({{}}),
+    sendCommand: async (target, method) => {{
+      if (method === "Page.close") {{
+        state.removedIds.push(target.tabId);
+        state.tabs = state.tabs.filter(t => t.id !== target.tabId);
+        for (const fn of state.listeners.onRemoved) fn(target.tabId);
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: () => {{}} }}
+  }}
+}};
+{bg_js}
+async function run() {{
+  const owner = "antigravity:123:456:test-sess";
+  await claimTab(901, owner, true, "antigravity1");
+  await claimTab(902, owner, true, "antigravity1");
+  await claimTab(903, owner, true, "antigravity1");
+  await claimTab(904, owner, true, "antigravity1");
+  await claimTab(905, owner, true, "antigravity1", {{ userTouched: true }});
+  await claimTab(906, owner, true, "antigravity1", {{ keep: true, keepReason: "handoff" }});
+  await claimTab(907, owner, true, "antigravity1");
+  await claimTab(908, "", false, "", {{ userTouched: true, keep: true, keepReason: "reopened" }});
+  await claimTab(909, owner, true, "antigravity1");
+
+  // Child A (910): foreground user click from untouched agent tab 909 (not in-flight) -> must NOT become opened:true
+  const childFg = {{ id: 910, windowId: 90, groupId: -1, openerTabId: 909, active: true, pinned: false, audible: false, discarded: false, title: "User Clicked Video", url: "https://video.example.com/child-fg", status: "complete" }};
+  state.tabs.push(childFg);
+  for (const fn of state.listeners.onCreated) fn(childFg);
+  for (const fn of state.listeners.onActivated) fn({{ tabId: 910, windowId: 90 }});
+
+  // Child B (911): Cmd+click background tab from userTouched tab 905 -> must NOT become opened:true
+  const childFromTouched = {{ id: 911, windowId: 90, groupId: -1, openerTabId: 905, active: false, pinned: false, audible: false, discarded: false, title: "Cmd+Click Video", url: "https://video.example.com/child-bg-touched", status: "complete" }};
+  state.tabs.push(childFromTouched);
+  for (const fn of state.listeners.onCreated) fn(childFromTouched);
+
+  // Child C (912): race where tab created active:false, then immediately activated before onCreated async finishes
+  const childRace = {{ id: 912, windowId: 90, groupId: 9, openerTabId: 909, active: false, pinned: false, audible: false, discarded: false, title: "Race Activated Video", url: "https://video.example.com/child-race", status: "complete" }};
+  state.tabs.push(childRace);
+  for (const fn of state.listeners.onCreated) fn(childRace);
+  for (const fn of state.listeners.onActivated) fn({{ tabId: 912, windowId: 90 }});
+
+  // Child D (913): true background popup from untouched agent tab 909 -> SHOULD be claimed & closed
+  const childPopup = {{ id: 913, windowId: 90, groupId: 9, openerTabId: 909, active: false, pinned: false, audible: false, discarded: false, title: "Ad Popup", url: "https://ads.example.com/pop", status: "complete" }};
+  state.tabs.push(childPopup);
+  for (const fn of state.listeners.onCreated) fn(childPopup);
+
+  // Let async onCreated/onActivated listeners settle, then simulate user switching away from 910 & 912
+  await new Promise(r => setTimeout(r, 40));
+  childFg.active = false;
+  childRace.active = false;
+
+  // 1. closeTab without force must protect audible (903), userTouched (905), and playing-media (907)
+  const ctAudible = await handleRpc({{ id: 1, method: "closeTab", params: {{ tabId: 903 }} }});
+  const ctTouched = await handleRpc({{ id: 2, method: "closeTab", params: {{ tabId: 905 }} }});
+  const ctMedia = await handleRpc({{ id: 3, method: "closeTab", params: {{ tabId: 907 }} }});
+
+  // 2. closeAgentTabs for owner closes ONLY clean background agent tabs (901, 909, 913)
+  const closeScoped = await handleRpc({{ id: 4, method: "closeAgentTabs", params: {{ owner, groupTitle: "Antigravity · test-sess" }} }});
+
+  // 3. closeAgentTabs(all: true) still protects 902..908, 910, 911, 912!
+  const closeAll = await handleRpc({{ id: 5, method: "closeAgentTabs", params: {{}} }});
+
+  // 4. closeTab with force: true still closes explicitly forced tab 907
+  const ctForce = await handleRpc({{ id: 6, method: "closeTab", params: {{ tabId: 907, force: true }} }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    ctAudible: ctAudible.result,
+    ctTouched: ctTouched.result,
+    ctMedia: ctMedia.result,
+    closeScoped: closeScoped.result,
+    closeAll: closeAll.result,
+    ctForce: ctForce.result,
+    removedIds: state.removedIds,
+    remainingTabIds: state.tabs.map(t => t.id),
+    reapedEvents: state.bridgeEvents.filter(e => e.type === "tabsReaped")
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+        self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
+        res_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+        res = json.loads(res_line.split("RESULT:", 1)[1])
+
+        self.assertFalse(res["ctAudible"]["closed"])
+        self.assertEqual(res["ctAudible"]["protectedReason"], "audible")
+        self.assertFalse(res["ctTouched"]["closed"])
+        self.assertEqual(res["ctTouched"]["protectedReason"], "user-touched")
+        self.assertFalse(res["ctMedia"]["closed"])
+        self.assertEqual(res["ctMedia"]["protectedReason"], "playing-media")
+
+        self.assertEqual(sorted(res["closeScoped"]["tabIds"]), [901, 909, 913])
+        self.assertEqual(res["closeScoped"]["closedCount"], 3)
+        self.assertEqual(len(res["closeScoped"]["closedTabs"]), 3)
+        self.assertTrue(all(c["reason"] == "close-agent-tabs" for c in res["closeScoped"]["closedTabs"]))
+        self.assertTrue(res["reapedEvents"], "closeAgentTabs should emit tabsReaped audit event")
+
+        self.assertEqual(res["closeAll"]["closedCount"], 0)
+        self.assertTrue(res["ctForce"]["closed"])
+        self.assertEqual(sorted(res["remainingTabIds"]), [902, 903, 904, 905, 906, 908, 910, 911, 912])
+
 
 if __name__ == "__main__":
     unittest.main()

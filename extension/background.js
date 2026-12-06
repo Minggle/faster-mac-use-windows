@@ -100,6 +100,7 @@ const activeAgentDownloadIds = new Set();
 const fetchEnabledTabs = new Set();
 const closingTabIds = new Set();
 const navigatingTabIds = new Set();
+const recentlyActivatedTabIds = new Set();
 const pendingBridgeAcks = new Map();
 let bridgeAckSeq = 0;
 let inFlightAgentDownloadActions = 0;
@@ -1196,13 +1197,16 @@ async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     ? String(m.keepReason || "")
     : (nextKeep ? String((prev && prev.keepReason) || "") : "");
   const nextEphemeral = m.ephemeral !== undefined ? Boolean(m.ephemeral) : Boolean(prev && prev.ephemeral);
+  const nextUserTouched = m.userTouched !== undefined
+    ? Boolean(m.userTouched)
+    : Boolean((prev && prev.userTouched) || recentlyActivatedTabIds.has(Number(tabId)));
   agentTabClaims.set(tabId, {
     owner: owner || (prev ? prev.owner : ""),
     opened: Boolean(opened || (prev && prev.opened)),
     agent: agent || (prev && prev.agent) || "",
     createdAt: (prev && Number(prev.createdAt) > 0) ? Number(prev.createdAt) : now,
     lastUsedAt: now,
-    userTouched: m.userTouched !== undefined ? Boolean(m.userTouched) : Boolean(prev && prev.userTouched),
+    userTouched: nextUserTouched,
     keep: nextKeep,
     keepReason: nextKeepReason,
     ephemeral: nextEphemeral,
@@ -1403,6 +1407,56 @@ async function checkTabDomSafeToClose(tabId, tabObj) {
   } catch (_) {
     return { safe: false, reason: "probe-failed" };
   }
+}
+
+async function checkTabHasPlayingMedia(tabId, tabObj) {
+  if (!tabObj || isDiscardedTab(tabObj)) return false;
+  const url = String(tabObj.url || tabObj.pendingUrl || "");
+  if (BLANK_OR_ERROR_URL_RE.test(url) || !isDebuggableTabUrl(url)) return false;
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+    return false;
+  }
+  try {
+    const results = await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: () => {
+          try {
+            for (const m of document.querySelectorAll("video, audio")) {
+              if (!m.paused && !m.ended && m.readyState >= 2) {
+                return true;
+              }
+            }
+            return false;
+          } catch (_) {
+            return false;
+          }
+        }
+      }),
+      400,
+      "playing media check timed out"
+    );
+    return Boolean(Array.isArray(results) && results[0] && results[0].result === true);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function getProtectedCloseReason(tabId, tabObj, claim) {
+  if (tabObj) {
+    if (tabObj.active) return "active-tab";
+    if (tabObj.pinned) return "pinned";
+    if (tabObj.audible) return "audible";
+  }
+  if (claim) {
+    if (claim.userTouched) return "user-touched";
+    if (claim.keep) return claim.keepReason ? `keep:${claim.keepReason}` : "keep";
+  }
+  if (tabObj && (await checkTabHasPlayingMedia(tabId, tabObj))) {
+    return "playing-media";
+  }
+  return "";
 }
 
 async function sweepAgentTabsImpl(opts = {}) {
@@ -1803,6 +1857,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
   initializedRuntimeTabs.delete(tabId);
   agentTabUrls.delete(Number(tabId));
   fmuGroupingUntil.delete(Number(tabId));
+  recentlyActivatedTabIds.delete(Number(tabId));
   clearTabNavGeneration(tabId);
   for (const [sid, tid] of Array.from(sessionTabs.entries())) {
     if (tid === tabId) sessionTabs.delete(sid);
@@ -1823,6 +1878,11 @@ if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.add
   chrome.tabs.onActivated.addListener(activeInfo => {
     if (!activeInfo || activeInfo.tabId === undefined) return;
     const tid = Number(activeInfo.tabId);
+    recentlyActivatedTabIds.add(tid);
+    if (recentlyActivatedTabIds.size > 512) {
+      const oldest = recentlyActivatedTabIds.values().next().value;
+      if (oldest !== undefined) recentlyActivatedTabIds.delete(oldest);
+    }
     void (async () => {
       await loadAgentTabClaims();
       const claim = agentTabClaims.get(tid);
@@ -1840,6 +1900,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
   chrome.tabs.onCreated.addListener(tab => {
     if (!tab || tab.id === undefined) return;
     removedTabIds.delete(tab.id);
+    const createdActive = Boolean(tab.active || recentlyActivatedTabIds.has(Number(tab.id)));
     const createdUrl = String(tab.pendingUrl || tab.url || "");
     void (async () => {
       await loadAgentTabClaims();
@@ -1851,6 +1912,13 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
         }
       }
       if (removedTabIds.has(tab.id) || agentTabClaims.has(tab.id)) return;
+      const inAgentGroup = await isAgentGroupId(tab.groupId);
+      if (openerClaim && openerClaim.userTouched) {
+        if (inAgentGroup && !removedTabIds.has(tab.id)) {
+          await claimTab(tab.id, "", false, "", { userTouched: true });
+        }
+        return;
+      }
       let inheritedOwner = "";
       let inheritedAgent = "";
       let shouldClaim = false;
@@ -1858,7 +1926,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
         inheritedOwner = openerClaim.owner || "";
         inheritedAgent = openerClaim.agent || "";
         shouldClaim = true;
-      } else if (await isAgentGroupId(tab.groupId)) {
+      } else if (inAgentGroup) {
         inheritedOwner = (openerClaim && openerClaim.owner) || "";
         inheritedAgent = (openerClaim && openerClaim.agent) || "";
         shouldClaim = true;
@@ -1871,8 +1939,15 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
         } catch (_) {}
       }
       if (shouldClaim && !removedTabIds.has(tab.id)) {
+        const userForeground = createdActive || recentlyActivatedTabIds.has(Number(tab.id));
+        if (userForeground && !isTabInFlight(tab.openerTabId)) {
+          if (inAgentGroup) {
+            await claimTab(tab.id, "", false, "", { userTouched: true });
+          }
+          return;
+        }
         if (createdUrl) rememberAgentTabUrl(tab.id, createdUrl);
-        await claimTab(tab.id, inheritedOwner, true, inheritedAgent);
+        await claimTab(tab.id, inheritedOwner, true, inheritedAgent, userForeground ? { userTouched: true } : null);
       }
     })();
   });
@@ -5656,10 +5731,18 @@ async function handleRpc(msg) {
       if (!canClose && !claim && tabObj) {
         canClose = await isAgentGroupId(tabObj.groupId);
       }
+      let protectedReason = "";
+      if (canClose && !force) {
+        protectedReason = await getProtectedCloseReason(targetId, tabObj, claim);
+        if (protectedReason) {
+          canClose = false;
+        }
+      }
       stopLiveScreencast(targetId);
       if (!canClose) {
         let ungrouped = false;
-        if (tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
+        const preserveClaim = Boolean(claim && (claim.opened || claim.userTouched || claim.keep));
+        if (!preserveClaim && tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
           try {
             markFmuGroupingTabs([targetId]);
             await chrome.tabs.ungroup([targetId]);
@@ -5673,12 +5756,22 @@ async function handleRpc(msg) {
         debuggerLastUsedAt.delete(targetId);
         verifiedRendererTabs.delete(targetId);
         initializedRuntimeTabs.delete(targetId);
-        await releaseTabClaims([targetId]);
+        if (!preserveClaim) {
+          await releaseTabClaims([targetId]);
+        }
         if (sessionId) sessionTabs.delete(sessionId);
         for (const [sid, tid] of sessionTabs) {
           if (tid === targetId) sessionTabs.delete(sid);
         }
-        return { id, result: { closed: false, keptUserTab: true, ungrouped } };
+        return {
+          id,
+          result: {
+            closed: false,
+            keptUserTab: true,
+            ungrouped,
+            ...(protectedReason ? { protectedReason } : {})
+          }
+        };
       }
       const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj);
       if (closed) {
@@ -5696,7 +5789,7 @@ async function handleRpc(msg) {
     }
     if (method === "closeAgentTabs") {
       clearPendingPreview();
-      const { owner = "", groupTitle = "", agent = "", keepTabIds = [], tabIds: explicitTabIds = null } = params;
+      const { owner = "", groupTitle = "", agent = "", keepTabIds = [], tabIds: explicitTabIds = null, force = false } = params;
       await loadAgentTabClaims();
       const keepSet = new Set(
         (Array.isArray(keepTabIds) ? keepTabIds : [])
@@ -5723,43 +5816,56 @@ async function handleRpc(msg) {
       );
       const ungroupIds = [];
       let liveTabIds = null;
+      const liveTabById = new Map();
+      const groupTitleById = new Map();
       if (chrome.tabs && typeof chrome.tabs.query === "function") {
         try {
           const allTabs = (await chrome.tabs.query({})) || [];
           liveTabIds = new Set(allTabs.filter(t => t && t.id !== undefined).map(t => t.id));
+          for (const t of allTabs) {
+            if (t && t.id !== undefined) liveTabById.set(t.id, t);
+          }
+          if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+            const allGroups = (await chrome.tabGroups.query({})) || [];
+            for (const g of allGroups) {
+              if (g && g.id !== undefined) groupTitleById.set(g.id, String(g.title || "").trim());
+            }
+            if (!agent) {
+              const allowSubgroups = Boolean(groupTitle && groupTitle.includes(" · "));
+              const matchingGroupIds = new Set();
+              for (const g of allGroups) {
+                const title = String((g && g.title) || "").trim();
+                if (!title) continue;
+                const matches = owner
+                  ? Boolean(groupTitle && (title === groupTitle || (allowSubgroups && title.startsWith(`${groupTitle} · `))))
+                  : AGENT_GROUP_TITLE_RE.test(title);
+                if (matches) matchingGroupIds.add(g.id);
+              }
+              if (matchingGroupIds.size > 0) {
+                for (const t of allTabs) {
+                  if (!t || t.id === undefined || !matchingGroupIds.has(t.groupId)) continue;
+                  const claim = agentTabClaims.get(t.id);
+                  if (!claim) {
+                    targetIds.add(t.id);
+                  } else if (!claim.opened) {
+                    if (claim.userTouched || claim.keep) {
+                      if (!owner || !claim.owner || claim.owner === owner) ungroupIds.push(t.id);
+                    } else if (!owner && !claim.owner) {
+                      targetIds.add(t.id);
+                    } else if (!owner || claim.owner === owner) {
+                      ungroupIds.push(t.id);
+                    }
+                  }
+                }
+              }
+            }
+          }
           if (agent) {
             for (const t of allTabs) {
               if (!t || t.id === undefined) continue;
               const claim = agentTabClaims.get(t.id);
               if (claim && !claim.opened && matchesAgent(claim.agent) && (!owner || !claim.owner || claim.owner === owner)) {
                 if (await isAgentGroupId(t.groupId)) ungroupIds.push(t.id);
-              }
-            }
-          } else if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
-            const allGroups = (await chrome.tabGroups.query({})) || [];
-            const allowSubgroups = Boolean(groupTitle && groupTitle.includes(" · "));
-            const matchingGroupIds = new Set();
-            for (const g of allGroups) {
-              const title = String((g && g.title) || "").trim();
-              if (!title) continue;
-              const matches = owner
-                ? Boolean(groupTitle && (title === groupTitle || (allowSubgroups && title.startsWith(`${groupTitle} · `))))
-                : AGENT_GROUP_TITLE_RE.test(title);
-              if (matches) matchingGroupIds.add(g.id);
-            }
-            if (matchingGroupIds.size > 0) {
-              for (const t of allTabs) {
-                if (!t || t.id === undefined || !matchingGroupIds.has(t.groupId)) continue;
-                const claim = agentTabClaims.get(t.id);
-                if (!claim) {
-                  targetIds.add(t.id);
-                } else if (!claim.opened) {
-                  if (!owner && !claim.owner) {
-                    targetIds.add(t.id);
-                  } else if (!owner || claim.owner === owner) {
-                    ungroupIds.push(t.id);
-                  }
-                }
               }
             }
           }
@@ -5774,20 +5880,54 @@ async function handleRpc(msg) {
       for (const tid of keepSet) {
         if (targetIds.delete(tid)) keptCount += 1;
       }
+      const protectedTabs = [];
+      if (!force) {
+        for (const tid of Array.from(targetIds)) {
+          let liveTab = liveTabById.get(tid) || null;
+          if (chrome.tabs && typeof chrome.tabs.get === "function") {
+            try { liveTab = await chrome.tabs.get(tid); } catch (_) {}
+          }
+          if (liveTab) liveTabById.set(tid, liveTab);
+          const freshClaim = agentTabClaims.get(tid) || null;
+          const protectedReason = await getProtectedCloseReason(tid, liveTab, freshClaim);
+          if (protectedReason) {
+            targetIds.delete(tid);
+            keptCount += 1;
+            protectedTabs.push({ tabId: tid, reason: protectedReason });
+          }
+        }
+      }
       const filteredUngroupIds = ungroupIds.filter(tid => !keepSet.has(tid) && (explicitSet === null || explicitSet.has(tid)));
       const tabIds = [...targetIds];
-      const removals = await Promise.allSettled(tabIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
+      const closedAt = Date.now();
+      const removals = await Promise.allSettled(tabIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid, liveTabById.get(tid) || null)));
       const closedIds = [];
+      const closedTabs = [];
       for (let i = 0; i < tabIds.length; i++) {
         const tid = tabIds[i];
         const ok = removals[i] && removals[i].status === "fulfilled" && Boolean(removals[i].value);
         if (ok) {
           closedIds.push(tid);
+          const snap = liveTabById.get(tid);
+          if (snap) {
+            closedTabs.push({
+              tabId: tid,
+              url: String(snap.url || snap.pendingUrl || ""),
+              title: String(snap.title || ""),
+              groupTitle: (snap.groupId !== undefined && snap.groupId >= 0) ? (groupTitleById.get(snap.groupId) || "") : "",
+              bucket: "B",
+              reason: "close-agent-tabs",
+              closedAt
+            });
+          }
           attachedDebuggers.delete(tid);
           debuggerLastUsedAt.delete(tid);
           verifiedRendererTabs.delete(tid);
           initializedRuntimeTabs.delete(tid);
         }
+      }
+      if (closedTabs.length > 0) {
+        pushBridgeEvent({ type: "tabsReaped", tabs: closedTabs });
       }
       let ungroupedCount = 0;
       if (filteredUngroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
@@ -5808,14 +5948,16 @@ async function handleRpc(msg) {
       for (const [sid, tid] of sessionTabs) {
         if (closedIdSet.has(tid)) sessionTabs.delete(sid);
       }
-      if (!owner && !agent && keepSet.size === 0 && explicitSet === null) sessionGroups.clear();
+      if (!owner && !agent && keepSet.size === 0 && explicitSet === null && protectedTabs.length === 0) sessionGroups.clear();
       return {
         id,
         result: {
           tabIds: closedIds,
           closedCount: closedIds.length,
           keptCount,
-          ungroupedCount
+          ungroupedCount,
+          protectedTabs,
+          closedTabs
         }
       };
     }

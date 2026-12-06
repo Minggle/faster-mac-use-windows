@@ -1906,6 +1906,9 @@ class BrowserEngine:
                 res = self._ext_bridge.call_rpc("closeAgentTabs", params, timeout=10.0)
                 closed_chrome_ids = {int(t) for t in res.get("tabIds") or []}
                 closed_chrome = int(res.get("closedCount") or 0)
+                closed_recs = res.get("closedTabs") or []
+                if isinstance(closed_recs, list) and closed_recs:
+                    self._record_closed_tabs(closed_recs)
         closed_pages = 0
         for tid, sess in list(self._tabs.items()):
             if sess.is_extension:
