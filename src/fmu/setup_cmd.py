@@ -357,9 +357,21 @@ def run_setup(
         help="Merge faster-mac-use (and agent-autofill with --with-autofill) into an explicit MCP JSON config file",
     )
     parser.add_argument("--use-installed-bin", action="store_true", help="Point MCP configs to installed binaries (`fmu mcp` / `agent-autofill-server`) instead of `uvx`")
+    parser.add_argument(
+        "--captcha-vision",
+        action="store_true",
+        help="Install free local reCAPTCHA image-grid solving (isolated ~/.fmu/captcha-vision venv, ~1.2 GB with YOLO models)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Show target paths without writing files")
     parser.add_argument("--home", type=Path, default=None, help="Override home directory (useful for testing)")
     args = parser.parse_args(argv)
+
+    if args.captcha_vision:
+        from .captcha_vision import install_captcha_vision
+
+        for line in install_captcha_vision(dry_run=args.dry_run):
+            print(("would run: " if args.dry_run else "ready: ") + line)
+        return 0
 
     home = (args.home or Path.home()).expanduser().resolve()
     targets_selected = any((args.antigravity, args.claude, args.codex, args.cursor, args.dsh, args.all))

@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.7.3"
+_FMU_RUNTIME_VERSION = "0.8.0"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.7.3";
+  const FMU_RUNTIME_VERSION = "0.8.0";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1961,7 +1961,7 @@ IN_PAGE_RUNTIME_JS = r"""
     }
     if (
       (title === "Just a moment..." || title === "Attention Required! | Cloudflare")
-      && document.querySelector("#challenge-running, #challenge-stage, .cf-turnstile, iframe[src*='challenges.cloudflare.com']")
+      && document.querySelector("#challenge-running, #challenge-stage, .cf-turnstile, iframe[src*='challenges.cloudflare.com'], [name='cf-turnstile-response'], [name='cf_challenge_response']")
     ) {
       return makeResult("cloudflare_challenge", "cloudflare", "interstitial", { interstitial: true });
     }
@@ -2020,8 +2020,9 @@ IN_PAGE_RUNTIME_JS = r"""
     }
 
     const turnstileFrame = frameRows.find(row => challengeSized(row) && row.src.includes("challenges.cloudflare.com"));
-    const turnstileHost = widgetVisible(".cf-turnstile[data-sitekey]")
-      && (document.querySelector("[name='cf-turnstile-response']") || document.querySelector("script[src*='turnstile']"));
+    const turnstileResp = document.querySelector("[name='cf-turnstile-response'], input[id^='cf-chl-widget'][id$='_response']");
+    const turnstileHost = (widgetVisible(".cf-turnstile[data-sitekey]") && (turnstileResp || document.querySelector("script[src*='turnstile']")))
+      || (turnstileResp && turnstileHostClickTarget());
     if (turnstileFrame || turnstileHost) {
       return makeResult("cloudflare_turnstile", "cloudflare", "widget", {
         solved: responseSolved(["cf-turnstile-response"]),
@@ -2149,10 +2150,35 @@ IN_PAGE_RUNTIME_JS = r"""
     }
     if (kind === "hcaptcha") return pick(r => r.src.includes("hcaptcha.com"));
     if (kind === "cloudflare_turnstile" || kind === "cloudflare_challenge") {
-      return pick(r => r.src.includes("challenges.cloudflare.com"));
+      return pick(r => r.src.includes("challenges.cloudflare.com")) || turnstileHostClickTarget();
     }
     return null;
   }
+
+  // Cloudflare renders the Turnstile iframe inside a closed shadow root, so it
+  // is invisible to iframe queries. Its light-DOM host still has the widget's
+  // geometry: the checkbox sits ~28px from the widget's left edge, vertically
+  // centered in the 65px widget.
+  function turnstileHostClickTarget() {
+    const starts = Array.from(document.querySelectorAll("[name='cf-turnstile-response'], [name='cf_challenge_response'], input[id^='cf-chl-widget'][id$='_response']")).map(el => el.parentElement);
+    starts.push(...Array.from(document.querySelectorAll(".cf-turnstile")));
+    let best = null;
+    for (let host of starts) {
+      for (let depth = 0; host && host !== document.body && depth < 4; depth++, host = host.parentElement) {
+        const r = getEffectiveRect(host);
+        if (r.width < 150 || r.height < 50 || !isVisible(host)) continue;
+        if (!best || Math.abs(r.width - 300) < Math.abs(best.r.width - 300)) best = { host, r };
+        break;
+      }
+    }
+    if (!best) return null;
+    const { host, r } = best;
+    const cs = getComputedStyle(host);
+    const centered = r.width > 320 && (cs.textAlign === "center" || cs.justifyContent === "center");
+    const left = r.left + (centered ? (r.width - 300) / 2 : 0);
+    return { x: +(left + 28).toFixed(2), y: +(r.top + Math.min(r.height, 65) / 2).toFixed(2) };
+  }
+
 
   function extractCaptchaSolveInfo(cap) {
     const info = {

@@ -102,8 +102,9 @@ FMU 在页面内识别 reCAPTCHA、hCaptcha、Cloudflare challenge/Turnstile、F
 可见 MV3/CDP Chrome 中出现验证码时，`waitFor` 自动执行：
 
 1. **软求解**：对 widget checkbox 派发可信 CDP 点击——在热身的真实 Chrome 配置下可直接通过大多数 checkbox 挑战；
-2. **Solver 服务**（可选）：若挑战在 `captchaSolveGraceMs`（默认 8000 ms）内未通过且已配置 solver key，自动提取 sitekey、向你自己的 CapSolver/2Captcha/Anti-Captcha/CapMonster 账户提交任务、把返回 token 注入同一页面并触发 provider 回调；
-3. **人工接管**（兜底）：否则在固定的同会话标签页内等待用户可见完成（默认 120000 ms），然后以新的 timeout 自动恢复原流程。
+2. **本地视觉**（可选，免费）：针对 reCAPTCHA 图片网格，FMU 读取挑战 frame，并点击由 [vision-ai-recaptcha-solver](https://github.com/DannyLuna17/VisionAIRecaptchaSolver) 的 YOLO 模型选出的格子；模型运行在隔离的 `~/.fmu/captcha-vision` venv 中。通过 `fmu setup --captcha-vision` 启用（约 1.2 GB，无需 API key）；
+3. **Solver 服务**（可选）：若挑战在 `captchaSolveGraceMs`（默认 8000 ms）内未通过且已配置 solver key，自动提取 sitekey、向你自己的 CapSolver/2Captcha/Anti-Captcha/CapMonster 账户提交任务、把返回 token 注入同一页面并触发 provider 回调；
+4. **人工接管**（兜底）：否则在固定的同会话标签页内等待用户可见完成（默认 120000 ms），然后以新的 timeout 自动恢复原流程。
 
 ```javascript
 // 显式原语（browser-use 风格）——按需执行完整流水线：

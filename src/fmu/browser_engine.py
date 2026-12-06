@@ -2666,11 +2666,11 @@ class BrowserEngine:
     def _dispatch_cdp_mouse_click(self, sess: BrowserTabSession, x: float, y: float) -> None:
         dispatch_cdp_mouse_click(sess, x, y)
 
-    def _dispatch_captcha_click(self, sess: BrowserTabSession, x: float, y: float) -> None:
+    def _dispatch_captcha_click(self, sess: BrowserTabSession, x: float, y: float, *, warmth: bool = True) -> None:
         if sess.is_extension:
             tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
             if tid > 0:
-                self._ext_bridge.call_rpc("humanizedClick", {"tabId": tid, "x": x, "y": y}, timeout=15.0)
+                self._ext_bridge.call_rpc("humanizedClick", {"tabId": tid, "x": x, "y": y, "warmth": warmth}, timeout=15.0)
                 return
             dispatch_cdp_humanized_click(sess, x, y)
             return
@@ -2719,10 +2719,36 @@ class BrowserEngine:
     def _captcha_solver_available(self) -> bool:
         try:
             from .captcha_solver import solver_configured
+            from .captcha_vision import vision_available
 
-            return bool(solver_configured())
+            return bool(solver_configured() or vision_available())
         except Exception:
             return False
+
+    def _captcha_vision_solve(self, sess: BrowserTabSession, cap: dict[str, Any], deadline: float) -> dict[str, Any]:
+        from .captcha_vision import solve_recaptcha_grid
+
+        tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
+
+        def read_frame() -> dict[str, Any]:
+            st = self._ext_bridge.call_rpc("recaptchaFrame", {"tabId": tid}, timeout=10.0)
+            return st if isinstance(st, dict) else {}
+
+        if not read_frame().get("imageselect"):
+            click_t = self._captcha_eval(sess, "cap => window.__fmu.captchaClickTarget(cap)", cap)
+            if isinstance(click_t, dict) and click_t.get("x") is not None:
+                self._dispatch_captcha_click(sess, float(click_t["x"]), float(click_t["y"]))
+            end = time.monotonic() + 5.0
+            while time.monotonic() < end and not read_frame().get("imageselect"):
+                if not self._captcha_blocked(sess)[0]:
+                    return {"solved": True, "rounds": [], "detail": "checkbox cleared"}
+                time.sleep(0.4)
+        return solve_recaptcha_grid(
+            read_frame,
+            lambda x, y: self._dispatch_captcha_click(sess, x, y, warmth=False),
+            lambda: not self._captcha_blocked(sess)[0],
+            deadline,
+        )
 
     def _captcha_eval(self, sess: BrowserTabSession, script: str, arg: Any = None) -> Any:
         try:
@@ -2752,7 +2778,7 @@ class BrowserEngine:
         human handoff as the final fallback. Returns a structured result."""
         t0 = time.monotonic()
         timeout_ms = float(spec.get("timeoutMs") or 120000)
-        deadline = t0 + max(5.0, min(timeout_ms, 120000.0)) / 1000.0
+        deadline = t0 + max(5.0, min(timeout_ms, 180000.0)) / 1000.0
         use_solver = bool(spec.get("useSolver", True))
         out: dict[str, Any] = {"solved": False, "method": "", "ms": 0.0, "detail": ""}
 
@@ -2788,6 +2814,31 @@ class BrowserEngine:
                 except Exception as click_exc:
                     out["detail"] = f"click error: {str(click_exc)[:180]}"
 
+
+        if (
+            blocked
+            and use_solver
+            and sess.is_extension
+            and str(cap_now.get("kind") or "") == "recaptcha"
+            and time.monotonic() < deadline - 10
+        ):
+            from .captcha_vision import vision_available
+
+            if vision_available():
+                try:
+                    vis = self._captcha_vision_solve(sess, cap_now, deadline - 5)
+                except Exception as vis_exc:
+                    vis = {"solved": False, "detail": f"vision error: {str(vis_exc)[:160]}"}
+                if vis.get("solved"):
+                    out.update(
+                        solved=True,
+                        method="local-vision",
+                        ms=round((time.monotonic() - t0) * 1000, 1),
+                        detail=",".join(vis.get("rounds") or []),
+                    )
+                    return out
+                out["detail"] = str(vis.get("detail") or "local vision did not clear the challenge")
+                blocked, cap_now = self._captcha_blocked(sess)
 
         if blocked and use_solver and time.monotonic() < deadline - 10:
             try:
@@ -2875,7 +2926,7 @@ class BrowserEngine:
         if solve_step is not None:
             pipe = self._captcha_pipeline(sess, solve_step, tab_id=tab_id, soft_click=True, human_fallback=True)
         else:
-            spec = {"captcha": needed, "timeoutMs": 100000, "useSolver": True}
+            spec = {"captcha": needed, "timeoutMs": 170000, "useSolver": True}
             pipe = self._captcha_pipeline(sess, spec, tab_id=tab_id, soft_click=False, human_fallback=False)
             if rem_steps and isinstance(rem_steps[0], dict):
                 rem_steps[0] = {**rem_steps[0], "captchaSolverDone": True}

@@ -107,7 +107,7 @@ Pairing **`faster-mac-use`** (the engine) with **[`browser-routing`](.agents/ski
 | **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`90.5 ms` p50** (field) |
 | **Native macOS apps & `<canvas>`** | `fmu` Swift `AXObserver` daemon + Apple Silicon `Vision.framework` OCR | **`<1 ms`** dirty diff, `0` vision tokens |
 | **Forms, logins, checkout & 2FA** | `fmu` `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) (`--with-autofill`) | **1-turn** `@uid` match + zero-FDA SMS/email OTP |
-| **CAPTCHA / anti-bot gates** | Automatic same-tab human handoff/resume in visible Chrome | Provider-aware detection; no clicking, token injection, or browser replacement |
+| **CAPTCHA / anti-bot gates** | Autonomous in-page solving in visible Chrome, same-tab human handoff as fallback | Turnstile/Cloudflare checkbox clicks, free local reCAPTCHA image-grid solving, optional solver service |
 
 ### Agent Hands + Vault: 1-Turn Autofill & Zero-FDA 2FA (`--with-autofill`)
 
@@ -148,8 +148,9 @@ return await tab.waitFor({
 When a challenge appears in visible MV3/CDP Chrome, `waitFor` autonomously:
 
 1. **Soft-solves**: fires a trusted CDP click on the widget checkbox (reCAPTCHA/hCaptcha/Turnstile) — in a warm real-Chrome profile this passes most rendered checkbox challenges outright;
-2. **Solver service** (optional): if the challenge survives `captchaSolveGraceMs` (default 8000 ms) and a solver key is configured, extracts the sitekey, submits a task to your own CapSolver/2Captcha/Anti-Captcha/CapMonster account, injects the returned token into the same page, and fires provider callbacks;
-3. **Human handoff** (fallback): otherwise waits up to `captchaHandoffTimeoutMs` (default 120000 ms) for visible completion in the pinned same-session tab, then resumes with a fresh timeout.
+2. **Local vision** (optional, free): for reCAPTCHA image grids, FMU reads the challenge frame and clicks the tiles chosen by [vision-ai-recaptcha-solver](https://github.com/DannyLuna17/VisionAIRecaptchaSolver)'s YOLO models, which run in an isolated `~/.fmu/captcha-vision` venv. Enable with `fmu setup --captcha-vision` (~1.2 GB; no API key);
+3. **Solver service** (optional): if the challenge survives `captchaSolveGraceMs` (default 8000 ms) and a solver key is configured, extracts the sitekey, submits a task to your own CapSolver/2Captcha/Anti-Captcha/CapMonster account, injects the returned token into the same page, and fires provider callbacks;
+4. **Human handoff** (fallback): otherwise waits up to `captchaHandoffTimeoutMs` (default 120000 ms) for visible completion in the pinned same-session tab, then resumes with a fresh timeout.
 
 ```javascript
 // Explicit primitive, browser-use style — full pipeline on demand:

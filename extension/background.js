@@ -6352,7 +6352,7 @@ async function handleRpc(msg) {
         throw new Error("humanizedClick requires a valid numeric 'tabId'");
       }
       debuggerLastUsedAt.set(tabId, Date.now());
-      await dispatchHumanizedClick(tabId, Number(params.x), Number(params.y));
+      await dispatchHumanizedClick(tabId, Number(params.x), Number(params.y), { warmth: params.warmth !== false });
       return { id, result: { ok: true } };
     }
     if (method === "recaptchaFrame") {
@@ -6523,7 +6523,7 @@ async function dispatchHumanizedClick(tabId, x, y, opts) {
   }
   fmuLastMousePos.set(tabId, { x: tx, y: ty });
   // hover dwell over the checkbox like a real hand settling (300-700ms)
-  await new Promise(r => setTimeout(r, 280 + Math.random() * 420));
+  await new Promise(r => setTimeout(r, warmth ? 280 + Math.random() * 420 : 70 + Math.random() * 150));
   if (Math.random() < 0.6) {
     await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: tx + (Math.random() * 1.6 - 0.8), y: ty + (Math.random() * 1.6 - 0.8), button: "none" });
     await new Promise(r => setTimeout(r, 30 + Math.random() * 80));
@@ -6546,7 +6546,7 @@ function connectRelay() {
     ws.onopen = async () => {
       isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.7.3";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.8.0";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}

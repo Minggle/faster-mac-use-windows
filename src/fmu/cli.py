@@ -95,6 +95,13 @@ def _step_wait_ms(st_item: dict[str, Any]) -> float:
     return 0.0
 
 
+# waitFor can escalate into the autonomous CAPTCHA pipeline (click, local
+# vision, solver service, then same-tab handoff), which outlives the step's own
+# timeout; the CLI must keep listening for the daemon's answer.
+_CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve_captcha", "waitforcaptchaclear"}
+_CAPTCHA_PIPELINE_ALLOWANCE_S = 300.0
+
+
 def _estimate_request_wait_s(req: dict[str, Any]) -> float:
     extra_s = 0.0
     steps = req.get("steps")
@@ -102,6 +109,13 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
         for st_item in steps:
             if isinstance(st_item, dict):
                 extra_s += _step_wait_ms(st_item) / 1000.0
+        if any(
+            isinstance(st, dict)
+            and str(st.get("op") or st.get("action") or "").lower() in _CAPTCHA_SOLVE_OPS
+            and st.get("captchaHandoff") is not False
+            for st in steps
+        ):
+            extra_s += _CAPTCHA_PIPELINE_ALLOWANCE_S
     code_str = str(req.get("code") or "")
     if code_str:
         for m in _CODE_WAIT_MS_RE.finditer(code_str):
@@ -276,7 +290,7 @@ def execute_via_daemon(
 
     payload = (json.dumps(req) + "\n").encode("utf-8")
     extra_wait_s = _estimate_request_wait_s(req)
-    max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 else 180.0
+    max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 or extra_wait_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S else 180.0
     timeout_budget_s = min(max_budget_s, max(45.0, 25.0 + extra_wait_s))
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connected_to_daemon = False

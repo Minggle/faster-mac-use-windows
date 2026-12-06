@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.0 (2026-12-06)
+
+Real-website CAPTCHA solving, measured with the new `benchmarks/run_captcha_realsite_benchmark.py` (public real-scored demo pages, production daemon + MV3 extension, real Chrome).
+
+### Added
+- **Free local reCAPTCHA image-grid solving** (`fmu setup --captcha-vision`). FMU reads the cross-origin challenge bframe through the extension (`recaptchaFrame` RPC) and clicks the tiles chosen by [vision-ai-recaptcha-solver](https://github.com/DannyLuna17/VisionAIRecaptchaSolver)'s YOLO models, which run unchanged in an isolated `~/.fmu/captcha-vision` venv worker. It slots into the autonomous pipeline after the checkbox click and before the optional paid solver service. No API key; FMU itself stays dependency-free.
+- Real-site benchmark: 12 public reCAPTCHA / Turnstile / Cloudflare-challenge / hCaptcha pages, reporting solve rate, method mix, latency and agent-output tokens.
+
+### Fixed
+- **Turnstile clicks never fired**: Cloudflare renders the widget iframe inside a closed shadow root, so the click target was always null. The checkbox is now targeted from the light-DOM host geometry (picking the real 300px widget host among multiple response fields).
+- **Cloudflare managed challenge ("Just a moment…" / "Performing security verification") not detected** when only the response field is in the light DOM; same for script-rendered Turnstile widgets without `.cf-turnstile[data-sitekey]`. New fixtures `turnstile_closed_shadow` and `cloudflare_interstitial_managed` (controlled corpus 31/31, 0 FP/FN).
+- CLI no longer times out while the daemon is still solving: requests whose `waitFor`/`solveCaptcha` can escalate into the CAPTCHA pipeline get a 300s listening allowance.
+- Tile/verify clicks skip the checkbox warm-up wander and use a shorter dwell.
+
+### Results (real sites, 2 trials each)
+- Turnstile / Cloudflare challenge: **10/10, median 4.9s** (all `checkbox-click`; was 2/6 before the closed-shadow fix).
+- reCAPTCHA v2 image challenges: **5/10 via local vision** under a reputation-degraded profile after hours of repeated automated solves (8/10 on the first, fresh-reputation run; 0/10 before). reCAPTCHA scales the number of rounds with session reputation, so results depend heavily on profile/IP history.
+- hCaptcha: 0/4 locally (no maintained local model); configure a solver service or use same-tab handoff.
+
 ## 0.7.3 (2026-12-06)
 
 ### Fixed — real-world detection accuracy (found by running FMU against live solver-vendor demo sites)
