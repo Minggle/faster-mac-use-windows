@@ -19,3 +19,5 @@ Pull requests back to this repository are welcome.
 - Run `python3 tests/test_fmu.py` directly (`tests/` has no `__init__.py`).
 - After editing `src/fmu/` or `extension/`, sync to `/Users/lfan/Project/agent/scripts/fmu/`, reload the MV3 extension (`./bin/fmu '{"reloadExtension": true}'`) and daemon (`./bin/fmu --shutdown`), and confirm `cua.getBridgeStatus()` reports `connected=true`.
 - Field latency/token telemetry: `./bin/fmu --perf 7` (`~/.fmu/logs/perf-*.jsonl`).
+- CAPTCHA regression gates: `python3 benchmarks/run_captcha_benchmark.py --strict` (check the exit code, not just the printed accuracy); real-site solve rate: `python3 benchmarks/run_captcha_realsite_benchmark.py --trials 2 [--only turnstile,recaptcha]` (needs the daemon + MV3 bridge; repeated reCAPTCHA runs degrade profile reputation, so space them out).
+- Free local reCAPTCHA image solving lives in an isolated venv: `fmu setup --captcha-vision` (worker: `src/fmu/captcha_vision_worker.py`, round log: `~/.fmu/logs/captcha-vision-rounds.jsonl`).
