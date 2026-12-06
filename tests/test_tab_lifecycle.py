@@ -758,6 +758,211 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
         self.assertTrue(res["ctForce"]["closed"])
         self.assertEqual(sorted(res["remainingTabIds"]), [902, 903, 904, 905, 906, 908, 910, 911, 912])
 
+    def test_mv3_custom_group_persistence_forced_menubar_close_and_focus_guards(self) -> None:
+        """Persisted custom group titles survive claim loss; force:true closes protected agent tabs while keeping user tabs; in-flight popups & file choosers do not steal focus."""
+        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+        harness = f"""
+const localStore = {{}};
+const state = {{
+  tabs: [
+    {{ id: 1001, windowId: 100, groupId: -1, active: true, pinned: false, audible: false, discarded: false, title: "User Tab", url: "https://user.example.com/", status: "complete" }},
+    {{ id: 1002, windowId: 100, groupId: 20, active: false, pinned: false, audible: false, discarded: true, title: "Custom Group Orphan", url: "https://book.cathaypacific.com/", status: "complete" }},
+    {{ id: 1003, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "Kept Custom Tab", url: "https://www.1point3acres.com/next/daily-question", status: "complete" }},
+    {{ id: 1004, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "User Reopened Tab", url: "https://user.example.com/reopened", status: "complete" }},
+    {{ id: 1005, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "Agent Opener Tab", url: "https://app.example.com/oauth", status: "complete" }}
+  ],
+  groups: [
+    {{ id: 20, windowId: 100, title: "rf-cx-1796539545614", collapsed: false }},
+    {{ id: 21, windowId: 100, title: "1point3acres", collapsed: false }}
+  ],
+  removedIds: [],
+  movedCalls: [],
+  updatedCalls: [],
+  groupedCalls: [],
+  cdpCommands: [],
+  listeners: {{ onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }}
+}};
+globalThis.WebSocket = class {{
+  constructor() {{ this.readyState = 1; }}
+  send() {{}}
+  close() {{}}
+}};
+globalThis.WebSocket.OPEN = 1;
+globalThis.WebSocket.CONNECTING = 0;
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{
+    local: {{
+      async get(k) {{ return {{ [k]: localStore[k] }}; }},
+      async set(o) {{ Object.assign(localStore, o); }}
+    }},
+    session: {{
+      async get() {{ return {{}}; }},
+      async set() {{}}
+    }}
+  }},
+  tabs: {{
+    query: async (q = {{}}) => state.tabs.filter(t => (q.windowId === undefined || t.windowId === q.windowId) && (q.active === undefined || t.active === q.active)),
+    get: async (id) => {{
+      const found = state.tabs.find(t => t.id === id);
+      if (!found) throw new Error("No tab with id: " + id);
+      return found;
+    }},
+    update: async (id, opts) => {{
+      state.updatedCalls.push({{ id, opts }});
+      const found = state.tabs.find(t => t.id === id);
+      if (found && opts.active) {{
+        for (const t of state.tabs) if (t.windowId === found.windowId) t.active = (t.id === id);
+        for (const fn of state.listeners.onActivated) fn({{ tabId: id, windowId: found.windowId }});
+      }}
+      return found;
+    }},
+    move: async (id, opts) => {{
+      state.movedCalls.push({{ id, opts }});
+      const found = state.tabs.find(t => t.id === id);
+      if (found && opts.windowId !== undefined) found.windowId = opts.windowId;
+      return found;
+    }},
+    group: async (opts) => {{
+      state.groupedCalls.push(opts);
+      const gid = opts.groupId !== undefined ? opts.groupId : 21;
+      for (const tid of opts.tabIds || []) {{
+        const f = state.tabs.find(t => t.id === tid);
+        if (f) f.groupId = gid;
+      }}
+      return gid;
+    }},
+    ungroup: async (tabIds) => {{
+      for (const tid of Array.isArray(tabIds) ? tabIds : [tabIds]) {{
+        const f = state.tabs.find(t => t.id === tid);
+        if (f) f.groupId = -1;
+      }}
+    }},
+    remove: async (id) => {{
+      state.removedIds.push(id);
+      state.tabs = state.tabs.filter(t => t.id !== id);
+      for (const fn of state.listeners.onRemoved) fn(id);
+    }},
+    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
+    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
+    onActivated: {{ addListener: (fn) => state.listeners.onActivated.push(fn) }},
+    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
+  }},
+  tabGroups: {{
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups,
+    update: async (gid, opts) => {{
+      const g = state.groups.find(x => x.id === gid);
+      if (g) Object.assign(g, opts);
+      return g;
+    }}
+  }},
+  windows: {{
+    getAll: async () => [{{ id: 100, focused: true }}],
+    update: async () => ({{}})
+  }},
+  scripting: {{ executeScript: async () => [{{ result: false }}] }},
+  debugger: {{
+    attach: async () => ({{}}),
+    detach: async () => ({{}}),
+    sendCommand: async (target, method, params) => {{
+      state.cdpCommands.push({{ tabId: target.tabId, method, params }});
+      if (method === "Page.close") {{
+        state.removedIds.push(target.tabId);
+        state.tabs = state.tabs.filter(t => t.id !== target.tabId);
+        for (const fn of state.listeners.onRemoved) fn(target.tabId);
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: () => {{}} }}
+  }}
+}};
+{bg_js}
+async function run() {{
+  // 1. Remember custom group titles in persistent chrome.storage.local (even if tab 1002 has no claim)
+  await rememberAgentGroupTitle("rf-cx-1796539545614");
+  await rememberAgentGroupTitle("1point3acres");
+  await claimTab(1003, "antigravity:1:2:1point3acres", true, "antigravity18", {{ keep: true, keepReason: "Daily question follow-up" }});
+  await claimTab(1004, "", false, "", {{ userTouched: true, keep: true, keepReason: "reopened" }});
+  await claimTab(1005, "antigravity:1:2:1point3acres", true, "antigravity18");
+
+  // 2. Simulate in-flight agent action on 1005 spawning a foreground same-window tab (1006) and a separate popup window tab (1007)
+  agentActionRestoreTab.set(100, 1001);
+  inFlightRpcCounts.set(1005, 1);
+  const tabSameWin = {{ id: 1006, windowId: 100, groupId: -1, openerTabId: 1005, active: true, pinned: false, audible: false, discarded: false, title: "Target Blank", url: "https://target.example.com/blank", status: "complete" }};
+  state.tabs.push(tabSameWin);
+  for (const fn of state.listeners.onCreated) fn(tabSameWin);
+  for (const fn of state.listeners.onActivated) fn({{ tabId: 1006, windowId: 100 }});
+
+  const tabPopupWin = {{ id: 1007, windowId: 200, groupId: -1, openerTabId: 1005, active: true, pinned: false, audible: false, discarded: false, title: "OAuth Popup", url: "https://accounts.google.com/o/oauth2", status: "complete" }};
+  state.tabs.push(tabPopupWin);
+  for (const fn of state.listeners.onCreated) fn(tabPopupWin);
+  await new Promise(r => setTimeout(r, 40));
+  inFlightRpcCounts.delete(1005);
+
+  const activeAfterPopups = state.tabs.find(t => t.windowId === 100 && t.active)?.id;
+  const claim1006 = agentTabClaims.get(1006);
+  const claim1007 = agentTabClaims.get(1007);
+  const customGroupRecognized = await isAgentGroupId(20);
+
+  // 3. Forced menu-bar closeAgentTabs closes custom-group orphan (1002), kept agent tab (1003), opener (1005), and agent popups (1006, 1007), while keeping user tab (1001) and reopened user tab (1004)
+  const forcedClose = await handleRpc({{ id: 10, method: "closeAgentTabs", params: {{ force: true }} }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    storedGroupTitles: localStore[AGENT_GROUP_TITLES_KEY],
+    customGroupRecognized,
+    activeAfterPopups,
+    claim1006Touched: Boolean(claim1006 && claim1006.userTouched),
+    claim1007Touched: Boolean(claim1007 && claim1007.userTouched),
+    movedIds: state.movedCalls.map(m => m.id),
+    forcedClosedIds: forcedClose.result.tabIds,
+    remainingTabIds: state.tabs.map(t => t.id)
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+        self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
+        res_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+        res = json.loads(res_line.split("RESULT:", 1)[1])
+
+        self.assertIn("rf-cx-1796539545614", res["storedGroupTitles"])
+        self.assertTrue(res["customGroupRecognized"])
+        self.assertEqual(res["activeAfterPopups"], 1001)
+        self.assertFalse(res["claim1006Touched"])
+        self.assertFalse(res["claim1007Touched"])
+        self.assertIn(1007, res["movedIds"])
+        self.assertEqual(sorted(res["forcedClosedIds"]), [1002, 1003, 1005, 1006, 1007])
+        self.assertEqual(sorted(res["remainingTabIds"]), [1001, 1004])
+
+    def test_close_agent_tabs_forwards_force_flag(self) -> None:
+        """Runtime closeAgentTabs forwards force=True to the MV3 extension RPC."""
+        rt = FasterMacUseRuntime()
+        calls: list[tuple[str, dict[str, Any]]] = []
+        try:
+            class _StubBridge:
+                def ensure_preferred_port(self) -> None:
+                    pass
+                def is_connected(self) -> bool:
+                    return True
+                def wait_connected(self, timeout: float = 2.0) -> bool:
+                    return True
+                def call_rpc(self, method: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+                    calls.append((method, dict(params)))
+                    return {"tabIds": [501], "closedCount": 1, "closedTabs": []}
+                def shutdown(self) -> None:
+                    pass
+
+            rt.browser._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
+            out = rt.execute({"closeAgentTabs": True, "all": True, "force": True})
+            self.assertIn("chrome=1", out)
+            self.assertEqual(calls, [("closeAgentTabs", {"force": True})])
+        finally:
+            rt.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

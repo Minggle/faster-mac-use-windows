@@ -2351,6 +2351,13 @@ final class ContinuityHIDSession {
             CGAssociateMouseAndMouseCursorPosition(1)
         }
         if let prevPid = prevFrontmostPid {
+            if let prevApp = NSRunningApplication(processIdentifier: prevPid), !prevApp.isTerminated {
+                if #available(macOS 14.0, *) {
+                    _ = prevApp.activate(options: .activateAllWindows)
+                } else {
+                    _ = prevApp.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                }
+            }
             let axPrev = AXUIElementCreateApplication(prevPid)
             _ = AXUIElementSetAttributeValue(axPrev, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         }
@@ -5011,7 +5018,7 @@ final class MenuBarController: NSObject {
     @objc private func menuCloseSessionTabsClicked(_ sender: NSMenuItem) {
         guard let owner = sender.representedObject as? String else { return }
         let rtSock = self.runtimeSocketPath
-        let payload = String(data: try! JSONSerialization.data(withJSONObject: ["closeAgentTabs": true, "owner": owner]), encoding: .utf8)!
+        let payload = String(data: try! JSONSerialization.data(withJSONObject: ["closeAgentTabs": true, "owner": owner, "force": true]), encoding: .utf8)!
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: payload)
         }
@@ -5034,7 +5041,7 @@ final class MenuBarController: NSObject {
     @objc private func menuCloseAgentTabsClicked() {
         let rtSock = self.runtimeSocketPath
         DispatchQueue.global(qos: .userInteractive).async {
-            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"closeAgentTabs\":true,\"all\":true}")
+            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"closeAgentTabs\":true,\"all\":true,\"force\":true}")
         }
     }
 

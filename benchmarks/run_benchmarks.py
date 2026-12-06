@@ -1610,6 +1610,7 @@ def print_summary_table(all_results: list[CompetitorResult]) -> str:
 
 
 def main() -> None:
+    calc_was_running = subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True, check=False).returncode == 0
     server = BenchWebServer().start()
     try:
         print(f"Running live & protocol-exact benchmarks against {server.base_url} ...")
@@ -1634,6 +1635,8 @@ def main() -> None:
         print(f"Saved Markdown report to {md_path}")
     finally:
         server.stop()
+        if not calc_was_running:
+            subprocess.run(["pkill", "-x", "Calculator"], capture_output=True, check=False)
 
 
 if __name__ == "__main__":

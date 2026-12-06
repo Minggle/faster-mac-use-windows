@@ -2568,6 +2568,7 @@ class CuaNamespace:
             keep_tab_ids=keep_tabs or None,
             only_chrome_ids=only_chrome,
             only_tab_ids=only_tabs,
+            force=bool(opts.get("force")),
         )
         self.runtime._prune_closed_tab_handles()
         return out
@@ -4968,6 +4969,7 @@ class FasterMacUseRuntime:
                 req.get("closeAgentTabs") if isinstance(req.get("closeAgentTabs"), dict) else {}
             )
             eff_all = bool(req.get("all") or spec.get("all"))
+            eff_force = bool(req.get("force") or spec.get("force"))
             eff_owner = req.get("owner") or spec.get("owner")
             eff_agent_tag_raw = req.get("agentTag") or spec.get("agentTag")
             eff_keep = req.get("keep") if req.get("keep") is not None else spec.get("keep")
@@ -5008,6 +5010,7 @@ class FasterMacUseRuntime:
                 keep_tab_ids=keep_tabs or None,
                 only_chrome_ids=only_chrome,
                 only_tab_ids=only_tabs,
+                force=eff_force,
             )
             self._prune_closed_tab_handles()
             return out

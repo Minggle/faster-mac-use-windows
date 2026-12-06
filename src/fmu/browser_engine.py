@@ -1842,6 +1842,7 @@ class BrowserEngine:
         keep_tab_ids: set[str] | None = None,
         only_chrome_ids: set[int] | None = None,
         only_tab_ids: set[str] | None = None,
+        force: bool = False,
     ) -> str:
         return self._run_sync(
             lambda: self._close_agent_tabs_inner(
@@ -1851,6 +1852,7 @@ class BrowserEngine:
                 keep_tab_ids=keep_tab_ids,
                 only_chrome_ids=only_chrome_ids,
                 only_tab_ids=only_tab_ids,
+                force=force,
             )
         )
 
@@ -1863,6 +1865,7 @@ class BrowserEngine:
         keep_tab_ids: set[str] | None = None,
         only_chrome_ids: set[int] | None = None,
         only_tab_ids: set[str] | None = None,
+        force: bool = False,
     ) -> str:
         self._cancel_pending_preview()
         eff_keep_tabs = set(keep_tab_ids or set())
@@ -1905,6 +1908,8 @@ class BrowserEngine:
                     params["keepTabIds"] = sorted(eff_keep_chrome)
                 if eff_only_chrome is not None:
                     params["tabIds"] = sorted(eff_only_chrome)
+                if force:
+                    params["force"] = True
                 res = self._ext_bridge.call_rpc("closeAgentTabs", params, timeout=10.0)
                 closed_chrome_ids = {int(t) for t in res.get("tabIds") or []}
                 closed_chrome = int(res.get("closedCount") or 0)
