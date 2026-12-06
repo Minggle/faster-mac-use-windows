@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.3 (2026-12-06)
+
+### Fixed — real-world detection accuracy (found by running FMU against live solver-vendor demo sites)
+- **False positive: solver-vendor branding.** `img[src*='captcha']` matched logo/icon SVGs such as `twocaptcha-logo-*.svg`, so every page on sites like 2captcha.com false-detected a generic CAPTCHA widget and pinned handoff tabs. Image matches now skip `.svg` sources and logo/icon/brand/flag asset paths. Regression fixture `solver_vendor_branding` added.
+- **False negative: lazy/unrendered Turnstile widgets.** Turnstile detection required the `challenges.cloudflare.com` iframe, but real widgets render on a delay — `.cf-turnstile[data-sitekey]` + script/response-field now suffice (matching the existing funcaptcha/friendly/mtcaptcha DOM fallbacks). The empty-placeholder negative control still passes because it has neither script nor response field.
+- Generic captcha-control matching no longer fires on provider response fields (`g-recaptcha-response`, `h-captcha-response`, `cf-turnstile-response`) — those are evidence of a provider widget handled by provider detection.
+
 ## 0.7.2 (2026-12-06)
 
 ### Improved

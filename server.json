@@ -3,7 +3,7 @@
   "name": "io.github.lifan-builds/faster-mac-use",
   "title": "Faster Mac Use (fmu)",
   "description": "Background-first, multi-cursor Chrome and native macOS computer-use engine for AI agents.",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "websiteUrl": "https://clifan.com/faster-mac-use/",
   "repository": {
     "url": "https://github.com/lifan-builds/faster-mac-use",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "faster-mac-use",
-      "version": "0.7.2",
+      "version": "0.7.3",
       "runtimeHint": "uvx",
       "runtimeArguments": [
         {

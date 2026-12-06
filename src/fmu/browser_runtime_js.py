@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.7.2"
+_FMU_RUNTIME_VERSION = "0.7.3"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.7.2";
+  const FMU_RUNTIME_VERSION = "0.7.3";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -2020,10 +2020,12 @@ IN_PAGE_RUNTIME_JS = r"""
     }
 
     const turnstileFrame = frameRows.find(row => challengeSized(row) && row.src.includes("challenges.cloudflare.com"));
-    if (turnstileFrame) {
+    const turnstileHost = widgetVisible(".cf-turnstile[data-sitekey]")
+      && (document.querySelector("[name='cf-turnstile-response']") || document.querySelector("script[src*='turnstile']"));
+    if (turnstileFrame || turnstileHost) {
       return makeResult("cloudflare_turnstile", "cloudflare", "widget", {
         solved: responseSolved(["cf-turnstile-response"]),
-        widget: "iframe"
+        widget: turnstileFrame ? "iframe" : "dom"
       });
     }
 
@@ -2089,10 +2091,15 @@ IN_PAGE_RUNTIME_JS = r"""
 
     let captchaControlVisible = false;
     for (const el of Array.from(queryAllDeep("input[name*='captcha' i], input[id*='captcha' i], textarea[name*='captcha' i], img[src*='captcha' i], img[alt*='captcha' i]", document))) {
-      if (isVisible(el)) {
-        captchaControlVisible = true;
-        break;
+      if (!isVisible(el)) continue;
+      const nm = String(el.getAttribute("name") || el.id || "").toLowerCase();
+      if (/^(g-recaptcha|h-captcha|cf-turnstile)-response/.test(nm)) continue;
+      if (el.tagName === "IMG") {
+        const src = String(el.getAttribute("src") || el.src || "").toLowerCase();
+        if (/\.svg(\?|#|$)/.test(src) || /logo|icon|brand|flag/.test(src)) continue;
       }
+      captchaControlVisible = true;
+      break;
     }
     if (captchaControlVisible) {
       return makeResult("captcha_widget", "generic", "widget", { widget: "dom" });

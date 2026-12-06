@@ -96,6 +96,7 @@ FIXTURES: list[Fixture] = [
     Fixture("hidden_recaptcha_container", shell('<div class="g-recaptcha" style="display:none"></div>'), False),
     Fixture("empty_recaptcha_container", shell('<div class="g-recaptcha" data-sitekey="fixture" style="width:304px;height:78px"></div>'), False, note="unrendered placeholder is not yet a blocking widget"),
     Fixture("empty_turnstile_container", shell('<div class="cf-turnstile" data-sitekey="fixture" style="width:300px;height:65px"></div>'), False),
+    Fixture("solver_vendor_branding", shell('<img src="https://2captcha.com/dist/web/assets/twocaptcha-logo-X.svg" alt="2captcha" style="width:120px;height:32px"><img src="/assets/python-Y.svg" style="width:24px;height:24px">'), False),
     Fixture("empty_mtcaptcha_container", shell('<div class="mtcaptcha" data-sitekey="fixture" style="width:300px;height:80px"></div>'), False),
     Fixture("small_recaptcha_badge", shell(frame("https://www.google.com/recaptcha/api2/anchor?k=fixture&size=compact", 80, 40)), False, note="small badge/invisible affordance must not pause automation"),
     Fixture("heavy_dom_negative", shell(''.join(f'<div class="row"><input name="field_{i}"><span>ordinary form row {i}</span></div>' for i in range(250))), False, note="large DOM negative control"),
