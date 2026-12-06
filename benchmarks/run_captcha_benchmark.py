@@ -280,7 +280,7 @@ setTimeout(() => {{
         "ordinary_wait_fastfail": {
             "wall_ms": round(block_wall_ms, 2),
             "output_tokens": tok(block_out),
-            "success": "CAPTCHA human handoff required" in block_out and block_wall_ms < 1500,
+            "success": "CAPTCHA still unsolved" in block_out and block_wall_ms < 1500,
         },
         "no_captcha_control": {
             "wall_ms": round(no_cap_wall_ms, 2),
