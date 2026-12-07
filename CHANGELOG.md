@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2 (2026-12-07)
+
+### Improved
+- **CLI daemon wait budget scales with explicit `range(...)` loops and `time.sleep(...)`:** multi-step polling scripts using `for ... in range(N)` or `time.sleep(...)` now scale their CLI wait budget up to 40x (capped at 155s) instead of timing out prematurely at the naive 4x/8x loop multiplier.
+- **Browser-routing skill guidance for Safari and native WebViews:** documents `fullPage: true` for `AXWebArea` controls, `steps` with `target` labels, and `op: "set"` on `popupbutton` (`<select>`) controls.
+- **OSS legal hardening and CI enforcement:** added `NOTICE`, `TRADEMARKS.md`, `Dockerfile`, MIT license boundary for the `browser-routing` skill (`LICENSE` + `license: MIT` frontmatter), `scripts/check_legal.py` in CI, CodeRabbit configuration, and the `verify-faster-mac-use` verification skill and feature map.
+
 ## 0.9.1 (2026-12-06)
 
 Found by reviewing recent real agent sessions (JAL Mileage Bank enrollment, British Airways, EVA Air, Wego) rather than demo pages.

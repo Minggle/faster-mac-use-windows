@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Faster Mac Use (fmu) MCP engine and browser-routing skill for background Chrome and native macOS automation.",
-    "version": "0.9.1"
+    "version": "0.9.2"
   },
   "plugins": [
     {
       "name": "faster-mac-use",
       "source": "./",
-      "version": "0.9.1",
+      "version": "0.9.2",
       "description": "Background-first Chrome and native macOS computer-use engine bundled with the browser-routing skill. Replaces slow built-in browser subagents with 49-145ms background execution, 0px cursor drift, and 5-lane tool routing.",
       "author": {
         "name": "lifan-builds",
