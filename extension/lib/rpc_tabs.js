@@ -1,0 +1,1068 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+import {
+  sessionGroups,
+  sessionTabs,
+  attachedDebuggers,
+  debuggerLastUsedAt,
+  verifiedRendererTabs,
+  initializedRuntimeTabs,
+  agentTabClaims,
+  navigatingTabIds,
+  extState,
+  bumpTabNavGeneration,
+  pushBridgeEvent,
+  markFmuGroupingTabs,
+  getHostname,
+  hasUrlScheme,
+  normalizeNavUrl,
+  isDebuggableTabUrl,
+  withTimeout,
+  isDiscardedTab
+} from "./state.js";
+import { waitForTabLoad, ensureDebuggerAndFocusEmulation } from "./debugger.js";
+import { stopLiveScreencast, startLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
+import {
+  loadAgentTabClaims,
+  saveAgentTabClaims,
+  isAgentGroupTitle,
+  isAgentGroupId,
+  claimTab,
+  bindSessionTab,
+  foreignTabIds,
+  releaseTabClaims,
+  mergeCleanupPolicy,
+  getProtectedCloseReason,
+  findRecyclableBlankTab,
+  findGroupWindowId,
+  ensureAgentGroup,
+  closeChromeTabIgnoringBeforeUnload
+} from "./tab_claims.js";
+import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
+
+export async function handleCreateBrowserTab(id, params, runSubRpc) {
+  clearPendingPreview();
+  const {
+    url = "about:blank",
+    sessionName = "Agent",
+    sessionId = "default",
+    color = "blue",
+    window: windowFilter,
+    windowId: explicitWindowId,
+    chromeTabId: explicitChromeTabId,
+    reuseExisting = false,
+    reattach = false,
+    navigateIfReused = false,
+    timeoutMs = 10000,
+    owner = "",
+    agent = "",
+    ephemeral = undefined,
+    keep = undefined,
+    keepReason = undefined,
+    handoff = false,
+    recycle = true,
+    cleanupPolicy = null
+  } = params;
+  if (cleanupPolicy && typeof cleanupPolicy === "object") {
+    extState.lastCleanupPolicy = mergeCleanupPolicy(cleanupPolicy);
+  }
+  const claimMeta = {};
+  if (handoff) {
+    claimMeta.keep = true;
+    claimMeta.keepReason = String(keepReason || "handoff");
+  } else if (keep !== undefined) {
+    claimMeta.keep = Boolean(keep);
+    if (keepReason !== undefined) claimMeta.keepReason = String(keepReason || "");
+  }
+  if (ephemeral !== undefined) {
+    claimMeta.ephemeral = Boolean(ephemeral);
+  }
+  const hasClaimMeta = Object.keys(claimMeta).length > 0;
+
+  const finalizeCreateTabResult = async (baseRes) => {
+    if (params.batchReq && baseRes && baseRes.tabId !== undefined) {
+      const subResp = await runSubRpc({
+        id,
+        method: "executeBatch",
+        params: {
+          tabId: baseRes.tabId,
+          runtimeJs: params.runtimeJs,
+          runtimeVersion: params.runtimeVersion,
+          batchReq: params.batchReq
+        }
+      });
+      if (subResp && subResp.error) {
+        return { id, result: { ...baseRes, batchError: String(subResp.error.message || subResp.error) } };
+      }
+      if (subResp && subResp.result) {
+        return {
+          id,
+          result: {
+            ...baseRes,
+            url: subResp.result.url || baseRes.url,
+            title: subResp.result.title || baseRes.title,
+            batchResult: subResp.result
+          }
+        };
+      }
+    }
+    if (params.skipPreview !== true && baseRes && baseRes.tabId !== undefined) {
+      scheduleAsyncPreviewPush(baseRes.tabId);
+    }
+    return { id, result: baseRes };
+  };
+
+  const foreign = await foreignTabIds(owner);
+  if (explicitChromeTabId !== undefined && explicitChromeTabId !== null) {
+    const targetCid = Number(explicitChromeTabId);
+    let directTab = null;
+    if (chrome.tabs && typeof chrome.tabs.get === "function") {
+      try { directTab = await chrome.tabs.get(targetCid); } catch (_) {}
+    }
+    if (!directTab && chrome.tabs && typeof chrome.tabs.query === "function") {
+      const queried = (await chrome.tabs.query({})) || [];
+      directTab = queried.find(t => t.id === targetCid && !foreign.has(t.id)) || null;
+    }
+    if (!directTab || directTab.id === undefined) {
+      throw new Error(`No Chrome tab found with tabId=${targetCid}`);
+    }
+    const prevGroupId = directTab.groupId;
+    const groupId = params.assignGroup === false
+      ? directTab.groupId
+      : await ensureAgentGroup(directTab.id, sessionName, color, directTab.windowId);
+    await bindSessionTab(sessionId, directTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+    if (params.focusEmulation !== false) {
+      try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (_) {}
+    }
+    return await finalizeCreateTabResult({
+      tabId: directTab.id,
+      windowId: directTab.windowId,
+      groupId,
+      sessionName,
+      reused: true,
+      url: directTab.url || directTab.pendingUrl || "about:blank",
+      title: directTab.title || ""
+    });
+  }
+
+  const allTabs = ((chrome.tabs && typeof chrome.tabs.query === "function")
+    ? (await chrome.tabs.query({})) || []
+    : []).filter(t => !foreign.has(t.id));
+  const wf = String(windowFilter || "").trim().toLowerCase();
+  let filterMatchedWindowId = undefined;
+
+  if (reattach && (!url || url === "about:blank")) {
+    let reattachedTab = null;
+    if (sessionTabs.has(sessionId)) {
+      const savedId = sessionTabs.get(sessionId);
+      const cand = allTabs.find(t => t.id === savedId) || null;
+      if (cand && !isDiscardedTab(cand)) {
+        reattachedTab = cand;
+      } else if (!cand && chrome.tabs && typeof chrome.tabs.get === "function") {
+        try {
+          const fetched = await chrome.tabs.get(savedId);
+          if (fetched && !isDiscardedTab(fetched)) reattachedTab = fetched;
+        } catch (_) {}
+      }
+    }
+    if (!reattachedTab || String(reattachedTab.url || "") === "about:blank") {
+      const { groupId: existingGid } = await findGroupWindowId(sessionName, explicitWindowId);
+      if (existingGid !== undefined) {
+        const groupTabs = allTabs.filter(t => t.groupId === existingGid && !isDiscardedTab(t));
+        const nonBlank = groupTabs.filter(t => {
+          const u = String(t.url || t.pendingUrl || "");
+          return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
+        });
+        if (nonBlank.length > 0) {
+          reattachedTab = nonBlank[nonBlank.length - 1];
+        } else if (!reattachedTab && groupTabs.length > 0) {
+          reattachedTab = groupTabs[groupTabs.length - 1];
+        }
+      }
+    }
+    if (reattachedTab && reattachedTab.id !== undefined) {
+      const prevGroupId = reattachedTab.groupId;
+      const groupId = await ensureAgentGroup(reattachedTab.id, sessionName, color, reattachedTab.windowId);
+      await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+      if (params.focusEmulation !== false) {
+        try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (_) {}
+      }
+      return await finalizeCreateTabResult({
+        tabId: reattachedTab.id,
+        windowId: reattachedTab.windowId,
+        groupId,
+        sessionName,
+        reused: true,
+        reattached: true,
+        url: reattachedTab.url || reattachedTab.pendingUrl || "about:blank",
+        title: reattachedTab.title || ""
+      });
+    }
+  }
+
+  if (wf) {
+    const wfTabs = allTabs.filter(t => {
+      if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
+      const tUrl = String(t.url || t.pendingUrl || "").toLowerCase();
+      const tTitle = String(t.title || "").toLowerCase();
+      return tTitle.includes(wf) || tUrl.includes(wf);
+    });
+    if (wfTabs.length > 0) {
+      filterMatchedWindowId = wfTabs[0].windowId;
+      if (reuseExisting) {
+        const liveWfTabs = wfTabs.filter(t => !isDiscardedTab(t));
+        const urlStr = String(url || "").trim();
+        const urlLower = urlStr.toLowerCase();
+        const exactUrlMatch = (urlStr && urlStr !== "about:blank")
+          ? liveWfTabs.find(t => {
+              const tu = String(t.url || t.pendingUrl || "");
+              return tu.startsWith(urlStr) || tu.toLowerCase().includes(urlLower);
+            })
+          : null;
+        const match = exactUrlMatch || liveWfTabs[0];
+        if (match && match.id !== undefined) {
+          const prevGroupId = match.groupId;
+          const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
+          await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+          const curMatchUrl = String(match.url || match.pendingUrl || "");
+          const alreadyMatchesUrl = !urlStr
+            || urlStr === "about:blank"
+            || !hasUrlScheme(urlStr)
+            || curMatchUrl === urlStr
+            || curMatchUrl.startsWith(urlStr)
+            || curMatchUrl.toLowerCase().includes(urlLower)
+            || (getHostname(curMatchUrl) && getHostname(curMatchUrl) === getHostname(urlStr) && !navigateIfReused);
+          let finalReusedUrl = curMatchUrl || urlStr;
+          let finalReusedTitle = match.title || "";
+          if (navigateIfReused || (!alreadyMatchesUrl && hasUrlScheme(urlStr))) {
+            const targetNavUrl = normalizeNavUrl(urlStr);
+            initializedRuntimeTabs.delete(match.id);
+            await chrome.tabs.update(match.id, { url: targetNavUrl, active: false });
+            await waitForTabLoad(match.id, timeoutMs, targetNavUrl, curMatchUrl);
+            finalReusedUrl = targetNavUrl;
+            if (chrome.tabs && typeof chrome.tabs.get === "function") {
+              try {
+                const rt = await chrome.tabs.get(match.id);
+                if (rt) {
+                  finalReusedUrl = rt.url || rt.pendingUrl || finalReusedUrl;
+                  finalReusedTitle = rt.title || finalReusedTitle;
+                }
+              } catch (_) {}
+            }
+          }
+          if (params.focusEmulation !== false) {
+            try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
+          }
+          return await finalizeCreateTabResult({
+            tabId: match.id,
+            windowId: match.windowId,
+            groupId,
+            sessionName,
+            reused: true,
+            url: finalReusedUrl,
+            title: finalReusedTitle
+          });
+        }
+      }
+    }
+  } else if (reuseExisting && url && url !== "about:blank") {
+    const urlLower = String(url).toLowerCase();
+    const wantHost = getHostname(url);
+    const match = allTabs.find(t => {
+      if (isDiscardedTab(t)) return false;
+      if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
+      const tUrl = String(t.url || t.pendingUrl || "");
+      if (tUrl.startsWith(url) || tUrl.toLowerCase().includes(urlLower)) return true;
+      if (!hasUrlScheme(url) && wantHost && getHostname(tUrl) === wantHost) return true;
+      return false;
+    });
+    if (match && match.id !== undefined) {
+      const prevGroupId = match.groupId;
+      const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
+      await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+      if (params.focusEmulation !== false) {
+        try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
+      }
+      return await finalizeCreateTabResult({
+        tabId: match.id,
+        windowId: match.windowId,
+        groupId,
+        sessionName,
+        reused: true,
+        url: match.url || match.pendingUrl || normalizeNavUrl(url),
+        title: match.title || ""
+      });
+    }
+  } else if (reuseExisting && (!url || url === "about:blank")) {
+    const { groupId: existingGid } = await findGroupWindowId(sessionName, explicitWindowId);
+    if (existingGid !== undefined) {
+      const groupTabs = allTabs.filter(t => t.groupId === existingGid && !isDiscardedTab(t));
+      const nonBlank = groupTabs.filter(t => {
+        const u = String(t.url || t.pendingUrl || "");
+        return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
+      });
+      const match = nonBlank.length > 0
+        ? nonBlank[nonBlank.length - 1]
+        : (groupTabs.length > 0 ? groupTabs[groupTabs.length - 1] : null);
+      if (match && match.id !== undefined) {
+        const prevGroupId = match.groupId;
+        const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
+        await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+        if (params.focusEmulation !== false) {
+          try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
+        }
+        return await finalizeCreateTabResult({
+          tabId: match.id,
+          windowId: match.windowId,
+          groupId,
+          sessionName,
+          reused: true,
+          url: match.url || match.pendingUrl || "about:blank",
+          title: match.title || ""
+        });
+      }
+    }
+  }
+
+  let targetWindowId = explicitWindowId !== undefined ? explicitWindowId : filterMatchedWindowId;
+  if (targetWindowId === undefined) {
+    const { windowId: groupWinId } = await findGroupWindowId(sessionName);
+    if (groupWinId !== undefined) {
+      targetWindowId = groupWinId;
+    }
+  }
+  if (targetWindowId === undefined && url && url !== "about:blank") {
+    const wantHost = getHostname(url);
+    if (wantHost) {
+      const sameHostTab = allTabs.find(t => getHostname(t.url || t.pendingUrl) === wantHost);
+      if (sameHostTab && sameHostTab.windowId !== undefined) {
+        targetWindowId = sameHostTab.windowId;
+      }
+    }
+  }
+  if (targetWindowId === undefined && chrome.windows && typeof chrome.windows.getAll === "function") {
+    try {
+      const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+      if (Array.isArray(wins) && wins.length > 0) {
+        const bgWin = wins.find(w => !w.focused) || wins[0];
+        if (bgWin && bgWin.id !== undefined) {
+          targetWindowId = bgWin.id;
+        }
+      }
+    } catch (_) {}
+  }
+
+  const navUrl = (url && url !== "about:blank" && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(String(url)))
+    ? `https://${url}`
+    : url;
+  const createOpts = { url: navUrl, active: false };
+  if (targetWindowId !== undefined) {
+    createOpts.windowId = targetWindowId;
+  }
+  const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
+  if (trackDownloadAction) beginAgentDownloadAction(null, navUrl);
+  try {
+    let tab = null;
+    let recycled = false;
+    if (recycle !== false && navUrl && navUrl !== "about:blank") {
+      const blankCand = await findRecyclableBlankTab(owner, sessionName, targetWindowId);
+      if (blankCand && blankCand.id !== undefined) {
+        try {
+          initializedRuntimeTabs.delete(blankCand.id);
+          bumpTabNavGeneration(blankCand.id);
+          await chrome.tabs.update(blankCand.id, { url: navUrl, active: false });
+          tab = blankCand;
+          recycled = true;
+        } catch (_) {
+          tab = null;
+        }
+      }
+    }
+    if (!tab) {
+      try {
+        tab = await chrome.tabs.create(createOpts);
+      } catch (err) {
+        if (String(err && err.message || err).includes("No current window") && chrome.windows && typeof chrome.windows.create === "function") {
+          const win = await chrome.windows.create({ url: navUrl, focused: false });
+          tab = (win && Array.isArray(win.tabs) && win.tabs[0])
+            ? win.tabs[0]
+            : await chrome.tabs.create({ url: navUrl, active: false, windowId: win.id });
+        } else {
+          throw err;
+        }
+      }
+    }
+    rememberAgentTabUrl(tab.id, tab.pendingUrl || tab.url || navUrl);
+    await claimTab(tab.id, owner, true, agent, hasClaimMeta ? claimMeta : null);
+    const effectiveWinId = tab.windowId !== undefined ? tab.windowId : targetWindowId;
+    const groupId = await ensureAgentGroup(tab.id, sessionName, color, effectiveWinId);
+    await bindSessionTab(sessionId, tab.id, owner, undefined, agent, hasClaimMeta ? claimMeta : null);
+    if (params.focusEmulation !== false && params.skipPreview !== true) {
+      startLiveScreencast(tab.id);
+    }
+    if (navUrl && navUrl !== "about:blank") {
+      await waitForTabLoad(tab.id, timeoutMs, navUrl);
+    }
+    if (params.focusEmulation !== false) {
+      try { await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 2500, "debugger attach timed out"); } catch (_) {}
+    }
+    let finalUrl = tab.pendingUrl || tab.url || url;
+    let finalTitle = tab.title || "";
+    if (chrome.tabs && typeof chrome.tabs.get === "function") {
+      try {
+        const refreshedTab = await chrome.tabs.get(tab.id);
+        if (refreshedTab) {
+          finalUrl = refreshedTab.url || refreshedTab.pendingUrl || finalUrl;
+          finalTitle = refreshedTab.title || finalTitle;
+        }
+      } catch (_) {}
+    }
+    rememberAgentTabUrl(tab.id, finalUrl);
+    stopLiveScreencast(tab.id);
+    return await finalizeCreateTabResult({
+      tabId: tab.id,
+      windowId: effectiveWinId,
+      groupId,
+      sessionName,
+      ...(recycled ? { recycled: true } : {}),
+      url: finalUrl,
+      title: finalTitle
+    });
+  } finally {
+    if (trackDownloadAction) endAgentDownloadAction();
+  }
+}
+
+export async function handleNavigate(id, params) {
+  clearPendingPreview();
+  const { tabId, url, timeoutMs = 10000, skipPreview = false } = params;
+  const navUrl = normalizeNavUrl(url);
+  initializedRuntimeTabs.delete(tabId);
+  bumpTabNavGeneration(tabId);
+  const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
+  if (trackDownloadAction) beginAgentDownloadAction(tabId, navUrl);
+  navigatingTabIds.add(tabId);
+  try {
+    let prevUrl = "";
+    let prevTab = null;
+    if (chrome.tabs && typeof chrome.tabs.get === "function") {
+      try {
+        prevTab = await chrome.tabs.get(tabId);
+        if (prevTab) prevUrl = String(prevTab.url || "");
+      } catch (_) {}
+    }
+    if (
+      prevTab
+      && !isDiscardedTab(prevTab)
+      && isDebuggableTabUrl(prevUrl)
+      && chrome.debugger
+      && typeof chrome.debugger.sendCommand === "function"
+    ) {
+      try {
+        await withTimeout(ensureDebuggerAndFocusEmulation(tabId), 1500, "debugger attach timed out");
+        try {
+          await withTimeout(
+            chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }),
+            300,
+            "dialog dismiss timed out"
+          );
+        } catch (_) {}
+      } catch (_) {}
+    }
+    if (!skipPreview) {
+      startLiveScreencast(tabId);
+    }
+    await chrome.tabs.update(tabId, { url: navUrl, active: false });
+    if (navUrl && navUrl !== "about:blank") {
+      await waitForTabLoad(tabId, timeoutMs, navUrl, prevUrl);
+    }
+    await ensureDebuggerAndFocusEmulation(tabId);
+    let finalUrl = navUrl;
+    let tabTitle = "";
+    if (chrome.tabs && typeof chrome.tabs.get === "function") {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (t) {
+          if (t.url || t.pendingUrl) finalUrl = t.url || t.pendingUrl;
+          if (t.title) tabTitle = t.title;
+        }
+      } catch (_) {}
+    }
+    rememberAgentTabUrl(tabId, finalUrl);
+    stopLiveScreencast(tabId);
+    if (!skipPreview) {
+      scheduleAsyncPreviewPush(tabId);
+    }
+    return { id, result: { tabId, url: finalUrl, title: tabTitle } };
+  } finally {
+    navigatingTabIds.delete(tabId);
+    if (trackDownloadAction) endAgentDownloadAction();
+  }
+}
+
+export async function handleListTabs(id, params) {
+  const {
+    query: rawQuery = "",
+    urlPattern = "",
+    window: windowFilter = "",
+    windowId: explicitWindowId,
+    sessionName = "",
+    includeInternal = false
+  } = params;
+  const allTabs = (chrome.tabs && typeof chrome.tabs.query === "function")
+    ? (await chrome.tabs.query({})) || []
+    : [];
+  const groupTitleById = new Map();
+  if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+    try {
+      const groups = (await chrome.tabGroups.query({})) || [];
+      for (const g of groups) {
+        if (g && g.id !== undefined) groupTitleById.set(g.id, String(g.title || ""));
+      }
+    } catch (_) {}
+  }
+  const q = String(rawQuery || urlPattern || windowFilter || "").trim().toLowerCase();
+  const sn = String(sessionName || "").trim();
+  const outTabs = [];
+  for (const t of allTabs) {
+    if (!t || t.id === undefined) continue;
+    if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) continue;
+    const u = String(t.url || t.pendingUrl || "");
+    const title = String(t.title || "");
+    if (!includeInternal && (u.startsWith("chrome://") || u.startsWith("devtools://") || u.startsWith("chrome-extension://"))) {
+      continue;
+    }
+    const gTitle = (t.groupId !== undefined && t.groupId >= 0) ? (groupTitleById.get(t.groupId) || "") : "";
+    if (sn && gTitle !== sn) continue;
+    if (q && !u.toLowerCase().includes(q) && !title.toLowerCase().includes(q) && !gTitle.toLowerCase().includes(q) && String(t.id) !== q) {
+      continue;
+    }
+    outTabs.push({
+      tabId: t.id,
+      windowId: t.windowId,
+      groupId: t.groupId !== undefined ? t.groupId : -1,
+      groupTitle: gTitle,
+      active: Boolean(t.active),
+      discarded: isDiscardedTab(t),
+      status: String(t.status || ""),
+      url: u,
+      title
+    });
+  }
+  return { id, result: { tabs: outTabs } };
+}
+
+export async function handleGetTab(id, params) {
+  const {
+    sessionId = "default",
+    urlPattern,
+    query: queryFilter,
+    window: windowFilter,
+    windowId: explicitWindowId,
+    sessionName,
+    tabId,
+    chromeTabId,
+    allowMissing = false,
+    owner = "",
+    agent = ""
+  } = params;
+  const foreign = await foreignTabIds(owner);
+  const allTabs = ((chrome.tabs && typeof chrome.tabs.query === "function")
+    ? (await chrome.tabs.query({})) || []
+    : []).filter(t => !foreign.has(t.id));
+  const explicitId = chromeTabId !== undefined ? Number(chromeTabId) : (tabId !== undefined ? Number(tabId) : undefined);
+  let match = null;
+  if (explicitId !== undefined && !Number.isNaN(explicitId)) {
+    match = allTabs.find(t => t.id === explicitId) || null;
+    if (!match && chrome.tabs && typeof chrome.tabs.get === "function") {
+      try { match = await chrome.tabs.get(explicitId); } catch (_) {}
+    }
+  }
+  const pat = String(urlPattern || queryFilter || windowFilter || "").trim().toLowerCase();
+  if (!match && !pat && explicitWindowId === undefined && !sessionName && sessionTabs.has(sessionId)) {
+    const savedId = sessionTabs.get(sessionId);
+    const cand = allTabs.find(t => t.id === savedId) || null;
+    if (cand && String(cand.url || cand.pendingUrl || "") !== "about:blank") {
+      match = cand;
+    }
+  }
+  if (!match && sessionName) {
+    const { groupId: gid } = await findGroupWindowId(sessionName, explicitWindowId);
+    if (gid !== undefined) {
+      const gTabs = allTabs.filter(t => t.groupId === gid && (explicitWindowId === undefined || t.windowId === explicitWindowId));
+      const filtered = pat
+        ? gTabs.filter(t => String(t.url || t.pendingUrl || "").toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat))
+        : gTabs.filter(t => {
+            const u = String(t.url || t.pendingUrl || "");
+            return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
+          });
+      if (filtered.length > 0) {
+        const liveFiltered = filtered.filter(t => !isDiscardedTab(t));
+        const pool = liveFiltered.length > 0 ? liveFiltered : filtered;
+        match = pool[pool.length - 1];
+      }
+    }
+  }
+  if (!match) {
+    const candidates = allTabs.filter(t => {
+      if (!t || t.id === undefined) return false;
+      if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
+      const u = String(t.url || t.pendingUrl || "");
+      if (u.startsWith("chrome://") || u.startsWith("devtools://") || u.startsWith("chrome-extension://") || u.startsWith("chrome-error://")) {
+        return false;
+      }
+      if (!pat) return u !== "" && u !== "about:blank";
+      return u.toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat);
+    });
+    if (candidates.length > 0) {
+      const liveCandidates = candidates.filter(t => !isDiscardedTab(t));
+      const pool = liveCandidates.length > 0 ? liveCandidates : candidates;
+      match = pool.find(t => t.active) || pool[pool.length - 1];
+    }
+  }
+  if (!match) {
+    if (allowMissing) return { id, result: { found: false } };
+    throw new Error(`No matching Chrome tab found for '${urlPattern || queryFilter || windowFilter || sessionName || sessionId}'`);
+  }
+  await bindSessionTab(sessionId, match.id, owner, match.groupId, agent);
+  rememberAgentTabUrl(match.id, match.url || match.pendingUrl || "");
+  if (params.assignGroup === true && sessionName) {
+    try { await ensureAgentGroup(match.id, sessionName, params.color || "blue", match.windowId); } catch (_) {}
+  }
+  const isDiscardedMatch = isDiscardedTab(match);
+  if (params.focusEmulation !== false && !isDiscardedMatch) {
+    try {
+      await withTimeout(
+        ensureDebuggerAndFocusEmulation(match.id),
+        3000,
+        `Tab ${match.id} debugger attach timed out`
+      );
+    } catch (_) {}
+  }
+  return {
+    id,
+    result: {
+      found: true,
+      reused: true,
+      tabId: match.id,
+      windowId: match.windowId,
+      groupId: match.groupId,
+      discarded: isDiscardedMatch,
+      url: match.url || match.pendingUrl || "",
+      title: match.title || ""
+    }
+  };
+}
+
+export async function handleGetTabInfo(id, params) {
+  const tid = Number(params && (params.tabId !== undefined ? params.tabId : params.chromeTabId));
+  if (!tid || Number.isNaN(tid)) {
+    throw new Error("getTabInfo requires numeric tabId");
+  }
+  if (!chrome.tabs || typeof chrome.tabs.get !== "function") {
+    return { id, result: { found: false } };
+  }
+  try {
+    const t = await chrome.tabs.get(tid);
+    if (!t) return { id, result: { found: false } };
+    const committedUrl = String(t.url || "");
+    const liveUrl = (committedUrl && committedUrl !== "about:blank")
+      ? committedUrl
+      : String(t.pendingUrl || committedUrl || "");
+    return {
+      id,
+      result: {
+        found: true,
+        tabId: t.id,
+        windowId: t.windowId,
+        groupId: t.groupId,
+        status: String(t.status || ""),
+        discarded: isDiscardedTab(t),
+        url: liveUrl,
+        pendingUrl: String(t.pendingUrl || ""),
+        title: String(t.title || "")
+      }
+    };
+  } catch (_) {
+    return { id, result: { found: false } };
+  }
+}
+
+export async function handleCloseTab(id, params) {
+  clearPendingPreview();
+  const { tabId, sessionId, force = false } = params;
+  const targetId = tabId || (sessionId ? sessionTabs.get(sessionId) : undefined);
+  if (!targetId) {
+    if (sessionId) sessionTabs.delete(sessionId);
+    return { id, result: { closed: false } };
+  }
+  await loadAgentTabClaims();
+  const claim = agentTabClaims.get(targetId);
+  let tabObj = null;
+  if (chrome.tabs && typeof chrome.tabs.get === "function") {
+    try { tabObj = await chrome.tabs.get(targetId); } catch (_) {}
+  }
+  let canClose = Boolean(force) || Boolean(claim && claim.opened);
+  if (!canClose && !claim && tabObj) {
+    canClose = await isAgentGroupId(tabObj.groupId);
+  }
+  let protectedReason = "";
+  if (canClose && !force) {
+    protectedReason = await getProtectedCloseReason(targetId, tabObj, claim);
+    if (protectedReason) {
+      canClose = false;
+    }
+  }
+  stopLiveScreencast(targetId);
+  if (!canClose) {
+    let ungrouped = false;
+    const preserveClaim = Boolean(claim && (claim.opened || claim.userTouched || claim.keep));
+    if (!preserveClaim && tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
+      try {
+        markFmuGroupingTabs([targetId]);
+        await chrome.tabs.ungroup([targetId]);
+        ungrouped = true;
+      } catch (_) {}
+    }
+    if (attachedDebuggers.has(targetId) && chrome.debugger && typeof chrome.debugger.detach === "function") {
+      try { await chrome.debugger.detach({ tabId: targetId }); } catch (_) {}
+    }
+    attachedDebuggers.delete(targetId);
+    debuggerLastUsedAt.delete(targetId);
+    verifiedRendererTabs.delete(targetId);
+    initializedRuntimeTabs.delete(targetId);
+    if (!preserveClaim) {
+      await releaseTabClaims([targetId]);
+    }
+    if (sessionId) sessionTabs.delete(sessionId);
+    for (const [sid, tid] of sessionTabs) {
+      if (tid === targetId) sessionTabs.delete(sid);
+    }
+    return {
+      id,
+      result: {
+        closed: false,
+        keptUserTab: true,
+        ungrouped,
+        ...(protectedReason ? { protectedReason } : {})
+      }
+    };
+  }
+  const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj);
+  if (closed) {
+    attachedDebuggers.delete(targetId);
+    debuggerLastUsedAt.delete(targetId);
+    verifiedRendererTabs.delete(targetId);
+    initializedRuntimeTabs.delete(targetId);
+    await releaseTabClaims([targetId]);
+    if (sessionId) sessionTabs.delete(sessionId);
+    for (const [sid, tid] of sessionTabs) {
+      if (tid === targetId) sessionTabs.delete(sid);
+    }
+  }
+  return { id, result: { closed } };
+}
+
+export async function handleCloseAgentTabs(id, params) {
+  clearPendingPreview();
+  const { owner = "", groupTitle = "", agent = "", keepTabIds = [], tabIds: explicitTabIds = null, force = false } = params;
+  await loadAgentTabClaims();
+  const keepSet = new Set(
+    (Array.isArray(keepTabIds) ? keepTabIds : [])
+      .map(v => Number(v))
+      .filter(v => !Number.isNaN(v))
+  );
+  const explicitSet = Array.isArray(explicitTabIds)
+    ? new Set(explicitTabIds.map(v => Number(v)).filter(v => !Number.isNaN(v)))
+    : null;
+  const matchesAgent = (claimAgent) => Boolean(
+    agent && claimAgent && (claimAgent === agent || claimAgent.startsWith(`${agent}.`))
+  );
+  const targetIds = new Set(
+    [...agentTabClaims]
+      .filter(([, c]) => {
+        if (!c.opened) return false;
+        if (agent) {
+          if (!matchesAgent(c.agent)) return false;
+          return !owner || !c.owner || c.owner === owner;
+        }
+        return !owner || c.owner === owner;
+      })
+      .map(([tabId]) => tabId)
+  );
+  const ungroupIds = [];
+  let liveTabIds = null;
+  const liveTabById = new Map();
+  const groupTitleById = new Map();
+  if (chrome.tabs && typeof chrome.tabs.query === "function") {
+    try {
+      const allTabs = (await chrome.tabs.query({})) || [];
+      liveTabIds = new Set(allTabs.filter(t => t && t.id !== undefined).map(t => t.id));
+      for (const t of allTabs) {
+        if (t && t.id !== undefined) liveTabById.set(t.id, t);
+      }
+      if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+        const allGroups = (await chrome.tabGroups.query({})) || [];
+        for (const g of allGroups) {
+          if (g && g.id !== undefined) groupTitleById.set(g.id, String(g.title || "").trim());
+        }
+        if (!agent) {
+          const allowSubgroups = Boolean(groupTitle && groupTitle.includes(" · "));
+          const matchingGroupIds = new Set();
+          for (const g of allGroups) {
+            const title = String((g && g.title) || "").trim();
+            if (!title) continue;
+            const matches = owner
+              ? Boolean(groupTitle && (title === groupTitle || (allowSubgroups && title.startsWith(`${groupTitle} · `))))
+              : isAgentGroupTitle(title);
+            if (matches) matchingGroupIds.add(g.id);
+          }
+          if (matchingGroupIds.size > 0) {
+            for (const t of allTabs) {
+              if (!t || t.id === undefined || !matchingGroupIds.has(t.groupId)) continue;
+              const claim = agentTabClaims.get(t.id);
+              if (!claim) {
+                targetIds.add(t.id);
+              } else if (!claim.opened) {
+                if (claim.userTouched || claim.keep) {
+                  if (!owner || !claim.owner || claim.owner === owner) ungroupIds.push(t.id);
+                } else if (!owner && !claim.owner) {
+                  targetIds.add(t.id);
+                } else if (!owner || claim.owner === owner) {
+                  ungroupIds.push(t.id);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (agent) {
+        for (const t of allTabs) {
+          if (!t || t.id === undefined) continue;
+          const claim = agentTabClaims.get(t.id);
+          if (claim && !claim.opened && matchesAgent(claim.agent) && (!owner || !claim.owner || claim.owner === owner)) {
+            if (await isAgentGroupId(t.groupId)) ungroupIds.push(t.id);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  if (explicitSet !== null) {
+    for (const tid of Array.from(targetIds)) {
+      if (!explicitSet.has(tid)) targetIds.delete(tid);
+    }
+  }
+  let keptCount = 0;
+  for (const tid of keepSet) {
+    if (targetIds.delete(tid)) keptCount += 1;
+  }
+  const protectedTabs = [];
+  if (!force) {
+    for (const tid of Array.from(targetIds)) {
+      let liveTab = liveTabById.get(tid) || null;
+      if (chrome.tabs && typeof chrome.tabs.get === "function") {
+        try { liveTab = await chrome.tabs.get(tid); } catch (_) {}
+      }
+      if (liveTab) liveTabById.set(tid, liveTab);
+      const freshClaim = agentTabClaims.get(tid) || null;
+      const protectedReason = await getProtectedCloseReason(tid, liveTab, freshClaim);
+      if (protectedReason) {
+        targetIds.delete(tid);
+        keptCount += 1;
+        protectedTabs.push({ tabId: tid, reason: protectedReason });
+      }
+    }
+  }
+  const filteredUngroupIds = ungroupIds.filter(tid => !keepSet.has(tid) && (explicitSet === null || explicitSet.has(tid)));
+  const tabIds = [...targetIds];
+  const closedAt = Date.now();
+  const removals = await Promise.allSettled(tabIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid, liveTabById.get(tid) || null)));
+  const closedIds = [];
+  const closedTabs = [];
+  for (let i = 0; i < tabIds.length; i++) {
+    const tid = tabIds[i];
+    const ok = removals[i] && removals[i].status === "fulfilled" && Boolean(removals[i].value);
+    if (ok) {
+      closedIds.push(tid);
+      const snap = liveTabById.get(tid);
+      if (snap) {
+        closedTabs.push({
+          tabId: tid,
+          url: String(snap.url || snap.pendingUrl || ""),
+          title: String(snap.title || ""),
+          groupTitle: (snap.groupId !== undefined && snap.groupId >= 0) ? (groupTitleById.get(snap.groupId) || "") : "",
+          bucket: "B",
+          reason: "close-agent-tabs",
+          closedAt
+        });
+      }
+      attachedDebuggers.delete(tid);
+      debuggerLastUsedAt.delete(tid);
+      verifiedRendererTabs.delete(tid);
+      initializedRuntimeTabs.delete(tid);
+    }
+  }
+  if (closedTabs.length > 0) {
+    pushBridgeEvent({ type: "tabsReaped", tabs: closedTabs });
+  }
+  let ungroupedCount = 0;
+  if (filteredUngroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
+    try {
+      markFmuGroupingTabs(filteredUngroupIds);
+      await chrome.tabs.ungroup(filteredUngroupIds);
+      ungroupedCount = filteredUngroupIds.length;
+    } catch (_) {}
+  }
+  const closedIdSet = new Set(closedIds);
+  const pruneIds = [...closedIds];
+  if (liveTabIds) {
+    for (const tid of agentTabClaims.keys()) {
+      if (!liveTabIds.has(tid)) pruneIds.push(tid);
+    }
+  }
+  await releaseTabClaims(pruneIds);
+  for (const [sid, tid] of sessionTabs) {
+    if (closedIdSet.has(tid)) sessionTabs.delete(sid);
+  }
+  if (!owner && !agent && keepSet.size === 0 && explicitSet === null && protectedTabs.length === 0) sessionGroups.clear();
+  return {
+    id,
+    result: {
+      tabIds: closedIds,
+      closedCount: closedIds.length,
+      keptCount,
+      ungroupedCount,
+      protectedTabs,
+      closedTabs
+    }
+  };
+}
+
+export async function handleRetireOwner(id, params) {
+  const { owner, titles = [] } = params;
+  await loadAgentTabClaims();
+  const owned = [...agentTabClaims].filter(([, c]) => c.owner === owner);
+  const blankIds = [];
+  const deadIds = [];
+  const ungroupIds = [];
+  for (const [tid, claim] of owned) {
+    try {
+      const t = await chrome.tabs.get(tid);
+      if (claim.opened) {
+        const u = String(t.url || t.pendingUrl || "");
+        if (!u || u === "about:blank" || u.startsWith("chrome://newtab")) blankIds.push(tid);
+      } else if (await isAgentGroupId(t.groupId)) {
+        ungroupIds.push(tid);
+      }
+    } catch (_) {
+      deadIds.push(tid);
+    }
+  }
+  await Promise.allSettled(blankIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
+  if (ungroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
+    try {
+      markFmuGroupingTabs(ungroupIds);
+      await chrome.tabs.ungroup(ungroupIds);
+    } catch (_) {}
+  }
+  const dropIds = new Set([...blankIds, ...deadIds]);
+  let changed = false;
+  for (const [tid, claim] of owned) {
+    if (dropIds.has(tid) || !claim.opened) {
+      changed = agentTabClaims.delete(tid) || changed;
+    } else {
+      agentTabClaims.set(tid, { ...normalizeClaimRecord(claim), owner: "", opened: true, agent: claim.agent || "" });
+      changed = true;
+    }
+  }
+  if (changed) await saveAgentTabClaims();
+  let collapsed = 0;
+  for (const title of titles) {
+    for (const g of await chrome.tabGroups.query({ title })) {
+      try {
+        await chrome.tabGroups.update(g.id, { collapsed: true });
+        collapsed += 1;
+      } catch (_) {}
+    }
+    sessionGroups.delete(title);
+  }
+  return { id, result: { closedCount: blankIds.length, collapsed } };
+}
+
+export async function handleSetCleanupPolicy(id, params) {
+  if (params && params.policy && typeof params.policy === "object") {
+    extState.lastCleanupPolicy = mergeCleanupPolicy(params.policy);
+  } else if (params && typeof params === "object") {
+    extState.lastCleanupPolicy = mergeCleanupPolicy(params);
+  }
+  if (params && params.ownerActivity && typeof params.ownerActivity === "object") {
+    extState.lastOwnerActivityMs = new Map(
+      Object.entries(params.ownerActivity).map(([k, v]) => [String(k), Number(v) || 0])
+    );
+  }
+  return { id, result: { ok: true, policy: extState.lastCleanupPolicy } };
+}
+
+export async function handleSetTabKeep(id, params) {
+  const targetId = Number(params.tabId);
+  if (!Number.isFinite(targetId) || targetId <= 0) {
+    throw new Error("setTabKeep requires a valid numeric 'tabId'");
+  }
+  await loadAgentTabClaims();
+  const prev = agentTabClaims.get(targetId);
+  const nextKeep = params.keep !== undefined ? Boolean(params.keep) : true;
+  const nextReason = nextKeep ? String(params.reason || params.keepReason || (prev && prev.keepReason) || "handoff") : "";
+  const nextEphemeral = params.ephemeral !== undefined ? Boolean(params.ephemeral) : (nextKeep ? false : Boolean(prev && prev.ephemeral));
+  if (prev) {
+    prev.keep = nextKeep;
+    prev.keepReason = nextReason;
+    prev.ephemeral = nextEphemeral;
+    prev.lastUsedAt = Date.now();
+    await saveAgentTabClaims();
+  } else {
+    await claimTab(targetId, String(params.owner || ""), false, "", {
+      keep: nextKeep,
+      keepReason: nextReason,
+      ephemeral: nextEphemeral
+    });
+  }
+  return { id, result: { ok: true, tabId: targetId, keep: nextKeep, keepReason: nextReason, ephemeral: nextEphemeral } };
+}
+
+export async function handleReopenTab(id, params) {
+  const rawUrl = String(params.url || "").trim();
+  if (!rawUrl) {
+    throw new Error("reopenTab requires a non-empty 'url'");
+  }
+  const navUrl = normalizeNavUrl(rawUrl);
+  const active = params.active !== false;
+  const tab = await chrome.tabs.create({ url: navUrl, active });
+  if (tab && tab.id !== undefined) {
+    await claimTab(tab.id, "", false, "", { userTouched: true, keep: true, keepReason: "reopened" });
+  }
+  return {
+    id,
+    result: {
+      ok: true,
+      tabId: tab ? tab.id : null,
+      windowId: tab ? tab.windowId : null,
+      url: (tab && (tab.pendingUrl || tab.url)) || navUrl
+    }
+  };
+}
+
+export async function handleCloseTabGroup(id, params) {
+  const { sessionName = "Agent" } = params;
+  const groups = await chrome.tabGroups.query({ title: sessionName });
+  let closedCount = 0;
+  for (const g of groups) {
+    const tabs = await chrome.tabs.query({ groupId: g.id });
+    const ids = tabs.map(t => t.id).filter(Boolean);
+    if (ids.length) {
+      const results = await Promise.allSettled(ids.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
+      closedCount += results.filter(r => r.status === "fulfilled" && Boolean(r.value)).length;
+    }
+  }
+  sessionGroups.delete(sessionName);
+  return { id, result: { closedCount } };
+}

@@ -31,6 +31,10 @@ os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-adversarial.sock")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import run_bg_json, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
 
@@ -234,8 +238,6 @@ class TestAdversarialRedirectsAndStrictCsp(unittest.TestCase):
         """MV3 getTabInfo prefers pendingUrl over url='about:blank' before commit."""
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
         target_url = "https://shop.example.com/target?mv3=1#pending"
 
         harness = f"""
@@ -309,10 +311,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(["node", "-e", harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        node_proc = spawn_bg_node(harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             info = bridge.call_rpc("getTabInfo", {"tabId": 810}, timeout=3.0)
@@ -324,15 +324,7 @@ setInterval(() => {{}}, 1000);
             live_u = rt.execute({"code": "t = cua.getTab(chromeTabId=810)\nt.url()"})
             self.assertEqual(live_u, target_url)
         finally:
-            node_proc.terminate()
-            try:
-                node_proc.wait(timeout=2.0)
-            except Exception:
-                node_proc.kill()
-            if node_proc.stdout:
-                node_proc.stdout.close()
-            if node_proc.stderr:
-                node_proc.stderr.close()
+            stop_bg_node(node_proc)
             rt.shutdown()
 
     def test_a2_strict_csp_variants_including_trusted_types_and_host_cache(self) -> None:
@@ -650,23 +642,7 @@ class TestAdversarialReplTranspiler(unittest.TestCase):
 
 class TestAdversarialOopifAndDiscardedTabs(unittest.TestCase):
     def _run_mv3_node_harness(self, harness_body: str) -> dict[str, Any]:
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        # Strip auto-connect WebSocket loop so unit assertions run synchronously in Node
-        bg_js_unit = bg_js.replace("connectRelay();", "// connectRelay disabled for unit harness")
-        script = f"""
-{harness_body}
-{bg_js_unit}
-runScenario().then(res => {{
-  process.stdout.write(JSON.stringify(res));
-  process.exit(0);
-}}).catch(err => {{
-  process.stderr.write(String(err && err.stack || err));
-  process.exit(1);
-}});
-"""
-        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=15)
-        self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
-        return json.loads(proc.stdout)
+        return run_bg_json(harness_body, "return await runScenario();", timeout=15)
 
     def test_c1_mv3_sibling_oopif_disambiguation_and_readonly_shadow_offscreen(self) -> None:
         harness = r"""

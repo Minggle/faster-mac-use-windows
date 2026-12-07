@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import extension_js_files  # noqa: E402
 
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS  # noqa: E402
 from fmu.cdp_relay import (  # noqa: E402
@@ -302,12 +306,13 @@ class TestJsSyntaxAndWebMcp2026(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
-        proc_bg = subprocess.run(
-            [node, "--check", str(ROOT / "extension" / "background.js")],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(proc_bg.returncode, 0, f"background.js syntax error: {proc_bg.stderr}")
+        for js_path in extension_js_files():
+            proc_bg = subprocess.run(
+                [node, "--check", str(js_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_bg.returncode, 0, f"{js_path.name} syntax error: {proc_bg.stderr}")
 
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
             f.write(IN_PAGE_RUNTIME_JS)

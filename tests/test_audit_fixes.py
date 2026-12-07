@@ -23,35 +23,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-BG_JS_PATH = ROOT / "extension" / "background.js"
+from _bg_harness import BG_JS_PATH, run_bg_json
 
 
 def _run_bg_node_script(preamble: str, body: str) -> dict[str, Any]:
-    bg_js = BG_JS_PATH.read_text(encoding="utf-8")
-    script = f"""
-{preamble}
-{bg_js}
-(async () => {{
-{body}
-}})().then((res) => {{
-  process.stdout.write(JSON.stringify(res));
-  process.exit(0);
-}}).catch((err) => {{
-  process.stderr.write(String((err && err.stack) || err));
-  process.exit(1);
-}});
-"""
-    proc = subprocess.run(
-        ["node", "-e", script],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"Node script failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    return run_bg_json(preamble, body, timeout=20)
 
 
 class TestAuditFixes167BackgroundJs(unittest.TestCase):
@@ -244,14 +223,14 @@ global.chrome = {
 };
 """
         body = r"""
-ws = { readyState: 1, send: (d) => wsSent.push(JSON.parse(d)) };
+extState.ws = { readyState: 1, send: (d) => wsSent.push(JSON.parse(d)) };
 
 // 1. Failing attach on tab 302 must stop orphaned active screencast on tab 301
 await startLiveScreencast(301);
 failAttachTab = 302;
 await startLiveScreencast(302);
 failAttachTab = null;
-const afterFailActive = activeScreencastTabId;
+const afterFailActive = extState.activeScreencastTabId;
 const stopped301 = cmds.some(c => c.tabId === 301 && c.method === "Page.stopScreencast");
 
 // 2. stopLiveScreencast(401) must NOT cancel pending startLiveScreencast(402)
@@ -262,7 +241,7 @@ const p402 = startLiveScreencast(402);
 const pStop401 = stopLiveScreencast(401);
 deferredAttach[402].resolve();
 await Promise.all([p402, pStop401]);
-const afterSwitchActive = activeScreencastTabId;
+const afterSwitchActive = extState.activeScreencastTabId;
 
 // 3. Overlapping async preview for tab 501 superseded by tab 502 must not send stale 501 frame
 wsSent.length = 0;
@@ -861,7 +840,7 @@ global.chrome = {
 };
 """
         body = r"""
-ws = { readyState: WebSocket.OPEN, send() {} };
+extState.ws = { readyState: WebSocket.OPEN, send() {} };
 agentTabClaims.set(42, { owner: "agent:1", opened: true, agent: "a1" });
 handleFetchRequestPaused(42, {
   requestId: "req-huge",
@@ -875,7 +854,7 @@ handleFetchRequestPaused(42, {
 await new Promise(r => setTimeout(r, 30));
 return {
   methods: cmds.map(c => c.method),
-  downloadUiSuppressed,
+  downloadUiSuppressed: extState.downloadUiSuppressed,
   uiCalls
 };
 """
@@ -921,7 +900,7 @@ global.chrome = {
 };
 """
         body = r"""
-ws = {
+extState.ws = {
   readyState: WebSocket.OPEN,
   send(raw) {
     const msg = JSON.parse(raw);
@@ -930,7 +909,7 @@ ws = {
   }
 };
 agentTabClaims.set(42, { owner: "agent:1", opened: true, agent: "a1" });
-downloadUiHoldUntil = 0;
+extState.downloadUiHoldUntil = 0;
 handleFetchRequestPaused(42, {
   requestId: "req-err1",
   responseStatusCode: 200,
@@ -938,7 +917,7 @@ handleFetchRequestPaused(42, {
   responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="a.csv"' }]
 });
 await new Promise(r => setTimeout(r, 40));
-const suppressedAfterBodyErr = downloadUiSuppressed;
+const suppressedAfterBodyErr = extState.downloadUiSuppressed;
 
 failBody = false;
 handleFetchRequestPaused(42, {
@@ -948,7 +927,7 @@ handleFetchRequestPaused(42, {
   responseHeaders: [{ name: "Content-Disposition", value: 'attachment; filename="b.csv"' }]
 });
 await new Promise(r => setTimeout(r, 40));
-const suppressedAfterBridgeErr = downloadUiSuppressed;
+const suppressedAfterBridgeErr = extState.downloadUiSuppressed;
 return {
   suppressedAfterBodyErr,
   suppressedAfterBridgeErr,
@@ -974,9 +953,9 @@ global.chrome = {
 };
 """
         body = r"""
-ws = { readyState: WebSocket.OPEN, send() {} };
-downloadUiHoldUntil = 0;
-inFlightAgentDownloadActions = 0;
+extState.ws = { readyState: WebSocket.OPEN, send() {} };
+extState.downloadUiHoldUntil = 0;
+extState.inFlightAgentDownloadActions = 0;
 const params = {
   requestId: "req-manual",
   responseStatusCode: 200,
@@ -988,7 +967,7 @@ agentTabClaims.set(998, { owner: "agent:1", opened: false, agent: "a1" });
 const attachedIdle = isDownloadDocumentResponse(998, params);
 agentTabClaims.set(997, { owner: "agent:1", opened: true, agent: "a1" });
 const openedIdle = isDownloadDocumentResponse(997, params);
-downloadUiHoldUntil = Date.now() + 5000;
+extState.downloadUiHoldUntil = Date.now() + 5000;
 const unclaimedActiveWindow = isDownloadDocumentResponse(999, params);
 return { unclaimedIdle, attachedIdle, openedIdle, unclaimedActiveWindow };
 """
@@ -1081,7 +1060,7 @@ fakeWindow.__fmuReleaseBlob("blob:https://app.test/1");
 const revokedAfterRelease = revoked.slice();
 
 // 2. Test streamBlobUrlFromTabToBridge caches blob on first read & fetches only ONCE across slices
-ws = {
+extState.ws = {
   readyState: WebSocket.OPEN,
   send(raw) {
     const msg = JSON.parse(raw);
@@ -1133,7 +1112,7 @@ const encodedBody = encodeURIComponent(origB64.slice(0, 4) + "\r\n " + origB64.s
 const decodedB64 = decodeDataUrlToBase64("data:application/octet-stream;base64," + encodedBody);
 
 // streamBase64ToBridge strips whitespace before slicing on 4-char boundaries
-ws = {
+extState.ws = {
   readyState: WebSocket.OPEN,
   send(raw) {
     const msg = JSON.parse(raw);

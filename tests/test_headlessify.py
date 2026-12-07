@@ -20,6 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import spawn_bg_node  # noqa: E402
 
 from fmu.browser_engine import ExtensionWebSocketBridge
 from fmu.headlessify import (
@@ -659,16 +663,7 @@ class TestMv3HeadlessifyExtension(unittest.TestCase):
         self._tmp.cleanup()
 
     def _spawn_mv3_node(self, harness_js: str) -> subprocess.Popen[str]:
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{self.bridge.port}/ext"
-        )
-        script = f"{harness_js}\n{bg_js}\nsetInterval(() => {{}}, 1000);\n"
-        proc = subprocess.Popen(
-            ["node", "-e", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        proc = spawn_bg_node(harness_js, relay_port=self.bridge.port)
         self.assertTrue(self.bridge.wait_connected(timeout=4.0), "Node MV3 mock failed to connect")
         return proc
 

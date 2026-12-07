@@ -52,4 +52,5 @@ fmu = [
   "manifest.json",
   "background.js",
   "content.js",
+  "lib/*.js",
 ]

@@ -20,6 +20,10 @@ os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-suite.sock")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "benchmarks"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import EXT_LIB_DIR, run_bg_json, run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu.browser_engine import _build_inline_files_payload  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
@@ -1035,8 +1039,6 @@ class TestFasterMacUse(unittest.TestCase):
 
         # 4. Run real extension/background.js in Node against ExtensionWebSocketBridge to verify multi-window & upload
         port = self.rt.browser.bridge_port
-        bg_js_path = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js_path.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext")
 
         node_harness = f"""
 const state = {{
@@ -1160,16 +1162,8 @@ globalThis.chrome = {{
     onStartup: {{ addListener: () => {{}} }},
   }},
 }};
-
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", node_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(node_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             st_conn = self.rt.execute({"code": "return await cua.getBridgeStatus();"})
@@ -1320,8 +1314,6 @@ setInterval(() => {{}}, 1000);
         #    (c) TabHandle.url and TabHandle.title on MV3 extension tabs
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        bg_js_path = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js_path.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext")
 
         node_harness = f"""
 const state = {{
@@ -1411,16 +1403,8 @@ globalThis.chrome = {{
     onStartup: {{ addListener: () => {{}} }},
   }},
 }};
-
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", node_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(node_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             mv3_out = self.rt.execute(
@@ -2173,11 +2157,6 @@ setInterval(() => {{}}, 1000);
 
         # Also verify MV3 extension background.js handles CDP `-32000 Inspected target navigated or closed` cleanly
         bridge = self.rt.browser.ensure_bridge()
-        bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js_src.replace(
-            'ws://127.0.0.1:19222/ext',
-            f'ws://127.0.0.1:{bridge.port}/ext',
-        )
         mv3_nav_harness = f"""
 const navState = {{
   url: "https://shop.example.com/checkout",
@@ -2263,15 +2242,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_nav_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_nav_harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             mv3_nav_out = self.rt.execute(
@@ -2520,10 +2492,8 @@ setInterval(() => {{}}, 1000);
         # 7. Real MV3 background.js harness: cua.listTabs(), getTab(chromeTabId), bare-domain reuseExisting preservation,
         #    bare-domain navigation normalization, and 1-time runtimeJs caching across multiple batches!
         bridge = self.rt.browser.ensure_bridge()
-        bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
         mv3_tabs_harness = f"""
-const fs = require("fs");
+const fs = await import("node:fs");
 const state = {{
   tabs: [
     {{ id: 501, windowId: 88, groupId: 15, active: true, title: "Hertz Vehicle Selection", url: "https://www.hertz.com/us/en/book/vehicles", status: "complete" }},
@@ -2667,15 +2637,8 @@ global.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_tabs_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_tabs_harness, relay_port=bridge.port)
         try:
             from fmu import __version__
 
@@ -2858,6 +2821,9 @@ setInterval(() => {{}}, 1000);
             def poll(self) -> None:
                 return None
 
+            def wait(self) -> int:
+                return 0
+
         def _fake_popen(_cmd: list[str], **kwargs: Any) -> _FakeProc:
             captured.append(kwargs.get("env"))
             return _FakeProc()
@@ -2892,51 +2858,47 @@ setInterval(() => {{}}, 1000);
     def test_csp_host_persistence_idle_debugger_detach_and_cold_reconnect_grace(self) -> None:
         from fmu.browser_engine import BrowserEngine
 
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
         # 1. Verify strictCspHosts persistence & idle debugger detach directly in Node against background.js
-        node_script = f"""
+        preamble = r"""
 const detached = [];
-const stored = {{ fmuStrictCspHosts: ["x.com"] }};
-global.WebSocket = class {{ static OPEN = 1; constructor() {{ this.readyState = 3; }} close() {{}} }};
-global.chrome = {{
-  storage: {{
-    local: {{
-      async get(k) {{ return {{ [k]: stored[k] }}; }},
-      async set(o) {{ Object.assign(stored, o); }},
-    }},
-  }},
-  tabs: {{
-    onRemoved: {{ addListener() {{}} }},
-    onCreated: {{ addListener() {{}} }},
-    onUpdated: {{ addListener() {{}} }},
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    sendCommand: async () => ({{}}),
-    detach: async (t) => {{ detached.push(t.tabId); }},
-    onDetach: {{ addListener() {{}} }},
-  }},
-  alarms: {{ create() {{}}, onAlarm: {{ addListener() {{}} }} }},
-  runtime: {{ onStartup: {{ addListener() {{}} }}, onInstalled: {{ addListener() {{}} }} }},
-}};
-{bg_js}
-(async () => {{
-  await loadStrictCspHosts();
-  if (!strictCspHosts.has("x.com")) throw new Error("failed to hydrate persisted CSP host");
-  await rememberStrictCspHost("github.com");
-  if (!Array.isArray(stored.fmuStrictCspHosts) || !stored.fmuStrictCspHosts.includes("github.com")) {{
-    throw new Error("failed to persist new CSP host");
-  }}
-  await ensureDebuggerAndFocusEmulation(101);
-  await ensureDebuggerAndFocusEmulation(102);
-  debuggerLastUsedAt.set(101, Date.now() - IDLE_DEBUGGER_DETACH_MS - 1000);
-  const count = await detachIdleDebuggers(Date.now(), IDLE_DEBUGGER_DETACH_MS);
-  console.log(JSON.stringify({{ count, detached, attached: Array.from(attachedDebuggers), hosts: stored.fmuStrictCspHosts }}));
-  process.exit(0);
-}})().catch(err => {{ console.error(err); process.exit(1); }});
+const stored = { fmuStrictCspHosts: ["x.com"] };
+global.WebSocket = class { static OPEN = 1; constructor() { this.readyState = 3; } close() {} };
+global.chrome = {
+  storage: {
+    local: {
+      async get(k) { return { [k]: stored[k] }; },
+      async set(o) { Object.assign(stored, o); },
+    },
+  },
+  tabs: {
+    onRemoved: { addListener() {} },
+    onCreated: { addListener() {} },
+    onUpdated: { addListener() {} },
+  },
+  debugger: {
+    attach: async () => ({}),
+    sendCommand: async () => ({}),
+    detach: async (t) => { detached.push(t.tabId); },
+    onDetach: { addListener() {} },
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
+};
 """
-        out = subprocess.check_output(["node", "-e", node_script], text=True)
-        res = json.loads(out.strip().splitlines()[-1])
+        body = r"""
+await loadStrictCspHosts();
+if (!strictCspHosts.has("x.com")) throw new Error("failed to hydrate persisted CSP host");
+await rememberStrictCspHost("github.com");
+if (!Array.isArray(stored.fmuStrictCspHosts) || !stored.fmuStrictCspHosts.includes("github.com")) {
+  throw new Error("failed to persist new CSP host");
+}
+await ensureDebuggerAndFocusEmulation(101);
+await ensureDebuggerAndFocusEmulation(102);
+debuggerLastUsedAt.set(101, Date.now() - IDLE_DEBUGGER_DETACH_MS - 1000);
+const count = await detachIdleDebuggers(Date.now(), IDLE_DEBUGGER_DETACH_MS);
+return { count, detached, attached: Array.from(attachedDebuggers), hosts: stored.fmuStrictCspHosts };
+"""
+        res = run_bg_json(preamble, body)
         self.assertEqual(res["count"], 1)
         self.assertEqual(res["detached"], [101])
         self.assertEqual(res["attached"], [102])
@@ -3532,9 +3494,6 @@ app.run()
                 # 3. Real MV3 background.js harness: parallel concurrency, DOMContentLoaded fast-return, inline upload fallback, & strict-CSP host cache
                 self.rt.execute({"reset": True})
                 port = self.rt.browser.bridge_port
-                bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-                    "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext"
-                )
                 real_upload_file = tmp_path / "boarding_pass.txt"
                 real_upload_file.write_text("BOARDING_PASS_PAYLOAD_OK", encoding="utf-8")
 
@@ -3637,16 +3596,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-
-{bg_js_src}
-setInterval(() => {{}}, 1000);
 """
-                node_proc = subprocess.Popen(
-                    ["node", "-e", mv3_harness],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                node_proc = spawn_bg_node(mv3_harness, relay_port=port)
                 try:
                     self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
 
@@ -4300,9 +4251,6 @@ window.onDone = (t) => { document.getElementById('out').textContent = 'SOLVER_RE
 
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext"
-        )
         mv3_click_harness = f"""
 const mouseEvents = [];
 const tabObj = {{ id: 801, windowId: 800, groupId: -1, title: "Daily Quiz", url: "https://www.1point3acres.com/next/daily-question", status: "complete", active: false }};
@@ -4382,15 +4330,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_src}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_click_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_click_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             mv3_out = self.rt.execute(
@@ -4684,9 +4625,6 @@ setInterval(() => {{}}, 1000);
         # 2. Mock MV3 extension background.js cdpInput + scripting probe + safe error redaction
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext"
-        )
         secret_sample = "4242424242424242"
         mv3_oopif_harness = f"""
 const cdpLog = [];
@@ -4812,15 +4750,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_src}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_oopif_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_oopif_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             ok_mv3 = self.rt.execute(
@@ -4871,9 +4802,6 @@ setInterval(() => {{}}, 1000);
         # 4. MV3 identical-origin sibling OOPIF disambiguation + viewport scroll/re-measure + discarded tab fast-fail
         self.rt.execute({"reset": True})
         port2 = self.rt.browser.bridge_port
-        bg_js_src2 = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port2}/ext"
-        )
         mv3_sibling_harness = f"""
 const siblingCalls = [];
 const mousePoints = [];
@@ -5013,15 +4941,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_src2}
-setInterval(() => {{}}, 1000);
 """
-        node_proc2 = subprocess.Popen(
-            ["node", "-e", mv3_sibling_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc2 = spawn_bg_node(mv3_sibling_harness, relay_port=port2)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             sib_out = self.rt.execute(
@@ -5070,9 +4991,6 @@ setInterval(() => {{}}, 1000);
 
         self.rt.execute({"reset": True})
         bridge = self.rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
-        )
         self_ext_id = "fmuextensionbridge00000000000001"
         mv3_mgmt_harness = f"""
 const state = {{
@@ -5174,15 +5092,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ id: "{self_ext_id}", onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_mgmt_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_mgmt_harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
 
@@ -5777,8 +5688,6 @@ class TestReplTabErgonomics(unittest.TestCase):
 
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
 
         harness = f"""
 const state = {{
@@ -5904,10 +5813,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(["node", "-e", harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        node_proc = spawn_bg_node(harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             start = proc_info(os.getpid()).start
@@ -6070,8 +5977,6 @@ setInterval(() => {{}}, 1000);
         # 1. MV3 extension bridge: C1S affiliate interstitial redirecting client-side to ebay.com without an fmu batch in between
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
         c1s_interstitial = "https://capitaloneshopping.com/s/ebay.com/coupon?aff=tok123"
         ebay_landed = "https://www.ebay.com/?mkevt=1&mkcid=1&campid=5338&customid=c1strip"
         ebay_search = "https://www.ebay.com/sch/i.html?_ssn=adidas_official&_nkw=evo+sl"
@@ -6178,10 +6083,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(["node", "-e", mv3_redirect_harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        node_proc = spawn_bg_node(mv3_redirect_harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             init_u = rt.execute({"code": "t = cua.getTab(chromeTabId=701)\nt.url()"})
@@ -6412,8 +6315,11 @@ setInterval(() => {{}}, 1000);
         self.assertIn("manifest.json", ext_data)
         self.assertIn("background.js", ext_data)
         self.assertIn("content.js", ext_data)
+        self.assertIn("lib/*.js", ext_data)
         self.assertTrue((ROOT / "extension" / "manifest.json").is_file())
         self.assertTrue((ROOT / "extension" / "background.js").is_file())
+        for mod_name in ("state.js", "downloads.js", "cdp_input.js", "tab_claims.js"):
+            self.assertTrue((EXT_LIB_DIR / mod_name).is_file())
 
         readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("chrome://extensions", readme_text)
@@ -6504,8 +6410,6 @@ setInterval(() => {{}}, 1000);
                     rt.shutdown()
 
     def test_mv3_iframe_probe_only_text_nav_fence_screencast_serialization_and_tab_cleanup(self) -> None:
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_unit = bg_js.replace("connectRelay();", "// connectRelay disabled for unit harness")
         harness = r"""
 const events = {
   scriptCalls: [],
@@ -6672,15 +6576,15 @@ async function runScenario() {
   deferredAttach[201].resolve();
   await pA;
   out.screencast_reverse = {
-    activeTab: activeScreencastTabId,
+    activeTab: extState.activeScreencastTabId,
     cmds: events.screencastCmds.slice()
   };
 
   // 3b. Wrong-tab Page.screencastFrame is acked but NOT forwarded to ws
-  ws = { readyState: 1, send: (data) => events.wsSent.push(JSON.parse(data)) };
+  extState.ws = { readyState: 1, send: (data) => events.wsSent.push(JSON.parse(data)) };
   events.screencastCmds.length = 0;
   events.wsSent.length = 0;
-  lastScreencastPushAt = 0;
+  extState.lastScreencastPushAt = 0;
   for (const fn of listeners.onEvent) {
     fn({ tabId: 201 }, "Page.screencastFrame", { sessionId: 7, data: "WRONG_TAB_JPEG", metadata: { deviceWidth: 100, deviceHeight: 100 } });
     fn({ tabId: 202 }, "Page.screencastFrame", { sessionId: 8, data: "RIGHT_TAB_JPEG", metadata: { deviceWidth: 100, deviceHeight: 100 } });
@@ -6700,7 +6604,7 @@ async function runScenario() {
   globalThis.__deferStartScreencast[203].resolve();
   await Promise.all([pC, pStop]);
   out.screencast_stop_inflight = {
-    activeTab: activeScreencastTabId,
+    activeTab: extState.activeScreencastTabId,
     cmds: events.screencastCmds.slice()
   };
 
@@ -6709,16 +6613,16 @@ async function runScenario() {
   sessionTabs.set("sess-b", 902);
   pendingNetRequests.set("901:r1", { method: "GET", url: "https://a.test", type: "Fetch" });
   pendingNetRequests.set("902:r1", { method: "GET", url: "https://b.test", type: "Fetch" });
-  activeScreencastTabId = 901;
-  desiredScreencastTabId = 901;
+  extState.activeScreencastTabId = 901;
+  extState.desiredScreencastTabId = 901;
   for (const fn of listeners.onRemoved) await fn(901);
-  await screencastTransitionChain;
+  await extState.screencastTransitionChain;
   out.tab_removed_purge = {
     hasSessA: sessionTabs.has("sess-a"),
     hasSessB: sessionTabs.has("sess-b"),
     hasNet901: pendingNetRequests.has("901:r1"),
     hasNet902: pendingNetRequests.has("902:r1"),
-    activeScreencastTabId
+    activeScreencastTabId: extState.activeScreencastTabId
   };
 
   return out;
@@ -6731,12 +6635,7 @@ runScenario().then(res => {
   process.exit(1);
 });
 """
-        proc = subprocess.run(
-            ["node", "-e", harness + "\n" + bg_js_unit + "\n" + runner],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        proc = run_bg_node(harness, runner, timeout=15)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
         res = json.loads(proc.stdout)
 
@@ -6878,15 +6777,12 @@ runScenario().then(res => {
 
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
-        )
         prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
         node_proc = None
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                harness = f"""
+                preamble = f"""
 const state = {{
   tabs: [
     {{ id: 701, windowId: 77, groupId: 70, active: false, title: "Broker", url: "https://broker.example.com/positions", status: "complete", discarded: false }}
@@ -6956,9 +6852,10 @@ globalThis.chrome = {{
     onChanged: {{ addListener: (fn) => state.listeners.onChanged.push(fn) }}
   }}
 }};
-{bg_js}
+"""
+                body = f"""
 async function run() {{
-  for (let i = 0; i < 60 && (!ws || ws.readyState !== WebSocket.OPEN); i++) {{
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
     await new Promise(r => setTimeout(r, 25));
   }}
   rememberAgentTabUrl(701, "https://broker.example.com/positions");
@@ -7021,7 +6918,7 @@ async function run() {{
 
   // 5. Ending action + idle restore re-enables Chrome download UI
   endAgentDownloadAction(0);
-  downloadUiHoldUntil = 0;
+  extState.downloadUiHoldUntil = 0;
   restoreDownloadUiIfIdle();
 
   console.log("RESULT:" + JSON.stringify({{
@@ -7034,12 +6931,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-                node_proc = subprocess.run(
-                    ["node", "-e", harness],
-                    capture_output=True,
-                    text=True,
-                    timeout=15.0,
-                )
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
                 res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
                 res = json.loads(res_line.split("RESULT:", 1)[1])
@@ -7067,8 +6959,7 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
             rt.shutdown()
 
     def test_mv3_close_tab_and_navigate_bypass_beforeunload_confirmation(self) -> None:
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        harness = f"""
+        preamble = f"""
 const state = {{
   tabs: [
     {{ id: 801, windowId: 80, groupId: 8, active: false, title: "Dirty Form", url: "https://app.example.com/form", status: "complete", discarded: false }},
@@ -7141,7 +7032,8 @@ globalThis.chrome = {{
     onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
   }}
 }};
-{bg_js}
+"""
+        body = f"""
 async function run() {{
   await claimTab(801, "owner1", true, "a1");
   await claimTab(802, "owner1", true, "a1");
@@ -7183,7 +7075,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-        node_proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+        node_proc = run_bg_node(preamble, body, timeout=15.0)
         self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
         res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
         res = json.loads(res_line.split("RESULT:", 1)[1])
@@ -7201,14 +7093,11 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
     def test_mv3_hardened_downloads_cold_wake_cdn_popup_and_iframe_blob(self) -> None:
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
-        )
         prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                harness = f"""
+                preamble = f"""
 const state = {{
   tabs: [
     {{ id: 901, windowId: 90, groupId: 9, active: false, title: "Flow", url: "https://flow.google.com/project/1", status: "complete", discarded: false }}
@@ -7280,9 +7169,10 @@ globalThis.chrome = {{
     onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
   }}
 }};
-{bg_js}
+"""
+                body = f"""
 async function run() {{
-  for (let i = 0; i < 60 && (!ws || ws.readyState !== WebSocket.OPEN); i++) {{
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
     await new Promise(r => setTimeout(r, 25));
   }}
   const runDet = (item) => new Promise((resolve) => {{
@@ -7354,7 +7244,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-                node_proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
                 res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
                 res = json.loads(res_line.split("RESULT:", 1)[1])
@@ -7376,14 +7266,11 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
     def test_mv3_cdp_fetch_post_attachment_and_chunked_streaming_downloads(self) -> None:
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
-        )
         prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                harness = f"""
+                preamble = f"""
 const state = {{
   tabs: [
     {{ id: 951, windowId: 95, groupId: 9, active: false, title: "Agent Tab", url: "https://broker.example.com/export", status: "complete", discarded: false }},
@@ -7463,9 +7350,10 @@ globalThis.chrome = {{
     onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
   }}
 }};
-{bg_js}
+"""
+                body = f"""
 async function run() {{
-  for (let i = 0; i < 60 && (!ws || ws.readyState !== WebSocket.OPEN); i++) {{
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
     await new Promise(r => setTimeout(r, 25));
   }}
   await claimTab(951, "o1", true, "a1");
@@ -7533,7 +7421,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-                node_proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20.0)
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=20.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
                 res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
                 res = json.loads(res_line.split("RESULT:", 1)[1])
@@ -7771,14 +7659,9 @@ class TestRelease0511Fixes(unittest.TestCase):
         self.assertEqual(py_cmd_a["key"], "a")
         self.assertEqual(py_cmd_a["commands"], ["selectAll"])
 
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        marker = "function parseCdpKeySpec(rawKey)"
-        start = bg_js.index("const CDP_SPECIAL_KEYS =")
-        end = bg_js.index("function makeTargetChangedError(", bg_js.index(marker))
-        snippet = bg_js[start:end]
+        cdp_input_uri = json.dumps((EXT_LIB_DIR / "cdp_input.js").as_uri())
         node_script = (
-            snippet
-            + "\n"
+            f"import {{ parseCdpKeySpec }} from {cdp_input_uri};\n"
             + "const out = {\n"
             + "  shiftA: parseCdpKeySpec('Shift+a'),\n"
             + "  upperA: parseCdpKeySpec('A'),\n"
@@ -7788,7 +7671,7 @@ class TestRelease0511Fixes(unittest.TestCase):
             + "};\n"
             + "process.stdout.write(JSON.stringify(out));\n"
         )
-        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        proc = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, check=True)
         js_res = json.loads(proc.stdout)
         self.assertEqual(js_res["shiftA"]["key"], "A")
         self.assertEqual(js_res["shiftA"]["text"], "A")

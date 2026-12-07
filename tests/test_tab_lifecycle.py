@@ -19,6 +19,10 @@ os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-tab-lifecycle.sock")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu.browser_session import BrowserTabSession  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
@@ -192,8 +196,6 @@ class TabLifecycleTests(unittest.TestCase):
             node_proc: subprocess.Popen[str] | None = None
             try:
                 bridge = rt.browser.ensure_bridge()
-                bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-                bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
 
                 harness = f"""
 const state = {{
@@ -394,10 +396,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-                node_proc = subprocess.Popen(["node", "-e", harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                node_proc = spawn_bg_node(harness, relay_port=bridge.port)
                 self.assertTrue(bridge.wait_connected(timeout=3.0))
 
                 start = proc_info(os.getpid()).start
@@ -564,16 +564,7 @@ setInterval(() => {{}}, 1000);
                 self.assertTrue(reopened["ok"])
                 self.assertTrue(str(reopened["url"]).startswith("https://"))
             finally:
-                if node_proc is not None:
-                    node_proc.terminate()
-                    try:
-                        node_proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        node_proc.kill()
-                    if node_proc.stdout:
-                        node_proc.stdout.close()
-                    if node_proc.stderr:
-                        node_proc.stderr.close()
+                stop_bg_node(node_proc, timeout=3.0)
                 rt.shutdown()
                 if prev_log is None:
                     os.environ.pop("FMU_CLOSED_TABS_LOG", None)
@@ -582,8 +573,7 @@ setInterval(() => {{}}, 1000);
 
     def test_mv3_close_agent_tabs_and_oncreated_protect_user_watching_tabs(self) -> None:
         """closeAgentTabs/closeTab protect active/audible/pinned/userTouched/keep/playing-media tabs and onCreated avoids claiming user child tabs."""
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        harness = f"""
+        preamble = f"""
 const state = {{
   tabs: [
     {{ id: 901, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Clean Agent Tab", url: "https://work.example.com/1", status: "complete" }},
@@ -667,7 +657,8 @@ globalThis.chrome = {{
     onEvent: {{ addListener: () => {{}} }}
   }}
 }};
-{bg_js}
+"""
+        body = f"""
 async function run() {{
   const owner = "antigravity:123:456:test-sess";
   await claimTab(901, owner, true, "antigravity1");
@@ -736,7 +727,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+        proc = run_bg_node(preamble, body, timeout=15.0)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
         res_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
         res = json.loads(res_line.split("RESULT:", 1)[1])
@@ -760,8 +751,7 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
 
     def test_mv3_custom_group_persistence_forced_menubar_close_and_focus_guards(self) -> None:
         """Persisted custom group titles survive claim loss; force:true closes protected agent tabs while keeping user tabs; in-flight popups & file choosers do not steal focus."""
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        harness = f"""
+        preamble = f"""
 const localStore = {{}};
 const state = {{
   tabs: [
@@ -879,7 +869,8 @@ globalThis.chrome = {{
     onEvent: {{ addListener: () => {{}} }}
   }}
 }};
-{bg_js}
+"""
+        body = f"""
 async function run() {{
   // 1. Remember custom group titles in persistent chrome.storage.local (even if tab 1002 has no claim)
   await rememberAgentGroupTitle("rf-cx-1796539545614");
@@ -924,7 +915,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-        proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15.0)
+        proc = run_bg_node(preamble, body, timeout=15.0)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
         res_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
         res = json.loads(res_line.split("RESULT:", 1)[1])

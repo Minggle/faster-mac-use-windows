@@ -26,6 +26,10 @@ os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-upload-nav.sock")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu import browser_engine as be  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
@@ -335,30 +339,13 @@ class TestMv3UploadPlumbingAndLargeStream(unittest.TestCase):
         self._log_tmp.cleanup()
 
     def _spawn_mv3_node(self, harness_js: str) -> subprocess.Popen[str]:
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{self.bridge.port}/ext"
-        )
-        script = f"{harness_js}\n{bg_js}\nsetInterval(() => {{}}, 1000);\n"
-        proc = subprocess.Popen(
-            ["node", "-e", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        proc = spawn_bg_node(harness_js, relay_port=self.bridge.port)
         self.assertTrue(self.bridge.wait_connected(timeout=4.0), "Node MV3 mock failed to connect")
         return proc
 
     @staticmethod
     def _stop_proc(proc: subprocess.Popen[str]) -> None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2.0)
-        except Exception:
-            proc.kill()
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
+        stop_bg_node(proc)
 
     def test_303_mv3_never_falls_back_to_unrelated_file_input_selector(self) -> None:
         harness = """
@@ -920,38 +907,37 @@ globalThis._counter = 0;
         self.assertTrue(any(e.get("reason") == "wait_eval_csp" and e.get("change") is True for e in out["cspEscs"]), out["cspEscs"])
 
     def test_mv3_on_demand_fetch_and_wait_eval_csp_polling(self) -> None:
-        bg_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        js = f"""
+        preamble = r"""
 const cdpMethods = [];
 let pollStep = 0;
-globalThis.WebSocket = class {{
+globalThis.WebSocket = class {
   static OPEN = 1;
   static CONNECTING = 0;
-  constructor() {{ this.readyState = 1; }}
-  send() {{}}
-  close() {{}}
-}};
-globalThis.chrome = {{
-  tabs: {{
-    get: async (id) => ({{ id, windowId: 1, groupId: -1, status: "complete", url: "https://colab.research.google.com/drive/1" }}),
+  constructor() { this.readyState = 1; }
+  send() {}
+  close() {}
+};
+globalThis.chrome = {
+  tabs: {
+    get: async (id) => ({ id, windowId: 1, groupId: -1, status: "complete", url: "https://colab.research.google.com/drive/1" }),
     query: async () => [],
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{ query: async () => [], update: async () => ({{}}) }},
-  windows: {{ getAll: async () => [{{ id: 1, focused: false, type: "normal" }}] }},
-  downloads: {{ setUiOptions: async () => ({{}}), onCreated: {{ addListener: () => {{}} }}, onDeterminingFilename: {{ addListener: () => {{}} }}, onChanged: {{ addListener: () => {{}} }} }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (_t, method, params) => {{
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async () => ({}) },
+  windows: { getAll: async () => [{ id: 1, focused: false, type: "normal" }] },
+  downloads: { setUiOptions: async () => ({}), onCreated: { addListener: () => {} }, onDeterminingFilename: { addListener: () => {} }, onChanged: { addListener: () => {} } },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_t, method, params) => {
       cdpMethods.push(method);
-      if (method === "Runtime.evaluate") {{
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr === "1") return {{ result: {{ value: 1 }} }};
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
-          return {{
-            result: {{
-              value: {{
+        if (expr === "1") return { result: { value: 1 } };
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
+          return {
+            result: {
+              value: {
                 url: "https://colab.research.google.com/drive/1",
                 title: "Colab",
                 crc: "1111",
@@ -960,31 +946,32 @@ globalThis.chrome = {{
                 errors: [],
                 evalOutputs: [],
                 rawEvalValues: [],
-                escalations: [{{ step: 1, reason: "wait_eval_csp", code: "return window._log;", change: true, timeoutMs: 2000, intervalMs: 50, desc: "js change" }}],
+                escalations: [{ step: 1, reason: "wait_eval_csp", code: "return window._log;", change: true, timeoutMs: 2000, intervalMs: 50, desc: "js change" }],
                 lines: [],
-                timings: {{ execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }}
-              }}
-            }}
-          }};
-        }}
-        if (expr.includes("__fmuRun")) {{
+                timings: { execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }
+              }
+            }
+          };
+        }
+        if (expr.includes("__fmuRun")) {
           pollStep += 1;
           const v = pollStep >= 3 ? "epoch-2-done" : "epoch-1";
-          return {{ result: {{ value: {{ __fmuEvalBox: true, hasValue: true, text: v, raw: v }} }} }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ getManifest: () => ({{ version: "0.5.13" }}), onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
-{bg_src}
-(async () => {{
-  ws = new WebSocket();
+          return { result: { value: { __fmuEvalBox: true, hasValue: true, text: v, raw: v } } };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { getManifest: () => ({ version: "0.5.13" }), onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
+"""
+        body = r"""
+(async () => {
+  extState.ws = new WebSocket();
   await ensureDebuggerAndFocusEmulation(801);
   const fetchAfterIdleAttach = cdpMethods.includes("Fetch.enable");
   beginAgentDownloadAction(801, "https://colab.research.google.com/drive/1");
@@ -994,27 +981,27 @@ globalThis.chrome = {{
   await new Promise(r => setTimeout(r, 20));
   const fetchDisabledAfterIdle = cdpMethods.includes("Fetch.disable");
 
-  const rpcRes = await handleRpc({{
+  const rpcRes = await handleRpc({
     id: 1,
     method: "executeBatch",
-    params: {{
+    params: {
       tabId: 801,
       runtimeVersion: "0.5.13",
-      batchReq: {{ steps: [{{ op: "waitFor", changeJs: "return window._log;", timeoutMs: 2000, intervalMs: 50 }}], skipSnapshot: true }}
-    }}
-  }});
-  console.log("OUT:" + JSON.stringify({{
+      batchReq: { steps: [{ op: "waitFor", changeJs: "return window._log;", timeoutMs: 2000, intervalMs: 50 }], skipSnapshot: true }
+    }
+  });
+  console.log("OUT:" + JSON.stringify({
     fetchAfterIdleAttach,
     fetchDuringAction,
     fetchDisabledAfterIdle,
     evalOutputs: rpcRes.result.evalOutputs,
     errors: rpcRes.result.errors,
     pollStep,
-  }}));
+  }));
   process.exit(0);
-}})().catch(e => {{ console.error(e); process.exit(1); }});
+})().catch(e => { console.error(e); process.exit(1); });
 """
-        proc = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=15, check=True)
+        proc = run_bg_node(preamble, body, timeout=15, check=True)
         line = [ln for ln in proc.stdout.splitlines() if ln.startswith("OUT:")][-1]
         out = json.loads(line[4:])
         self.assertFalse(out["fetchAfterIdleAttach"])

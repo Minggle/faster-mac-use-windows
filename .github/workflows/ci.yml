@@ -40,7 +40,8 @@ jobs:
       - name: Check MV3 extension syntax and manifest
         run: |
           node --check extension/background.js
-          python3 -c "import json; m = json.load(open('extension/manifest.json')); assert m['manifest_version'] == 3"
+          for f in extension/lib/*.js; do node --check "$f"; done
+          python3 -c "import json; m = json.load(open('extension/manifest.json')); assert m['manifest_version'] == 3 and m['background']['type'] == 'module'"
 
       - name: Compile Swift native helper
         run: |
