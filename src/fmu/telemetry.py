@@ -522,7 +522,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         )
     if esc_counts.get("bot_challenge", 0) > 0:
         recommendations.append(
-            f"{esc_counts['bot_challenge']} CAPTCHA/bot challenges required human handoff — visible-Chrome waitFor already soft-solves checkbox challenges autonomously; for recurring hard challenges configure a solver service (~/.fmu/captcha_solver.json) or use tab.solveCaptcha(), keeping the same tab open instead of refreshing or replacing the browser."
+            f"{esc_counts['bot_challenge']} CAPTCHA/bot challenges were detected — visible-Chrome waitFor and Submit clicks already solve them in place; when one still blocks, run tab.solveCaptcha() and answer image grids with tab.captchaTiles() before asking the user, keeping the same tab open instead of refreshing or replacing the browser."
         )
     if eval_truncations > 0:
         recommendations.append(

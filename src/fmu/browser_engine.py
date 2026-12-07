@@ -3017,6 +3017,16 @@ class BrowserEngine:
         if tiles_step is not None:
             line, solved = self._captcha_agent_tiles(sess, tiles_step)
             return (rem_steps if solved else []), line
+        if solve_step is not None and solve_step.get("preClick"):
+            pipe = self._captcha_pipeline(sess, solve_step, tab_id=tab_id, soft_click=True, human_fallback=True)
+            line = self._captcha_pipeline_eval_line(pipe)
+            if pipe.get("agentVision"):
+                return [], f"{line} Then repeat your click."
+            if not pipe.get("solved"):
+                return [], f"ERROR {line} — did not click Submit past the unsolved CAPTCHA"
+            if rem_steps and isinstance(rem_steps[0], dict):
+                rem_steps[0] = {**rem_steps[0], "captchaPreSolved": True}
+            return rem_steps, line.replace("solveCaptcha:", "solveCaptcha (before submit):", 1)
         if solve_step is not None:
             pipe = self._captcha_pipeline(sess, solve_step, tab_id=tab_id, soft_click=True, human_fallback=True)
         else:
@@ -5053,7 +5063,7 @@ class BrowserEngine:
                 cap_path = str(captcha_info.get("path") or "")
                 captcha_handoff_line = (
                     f"! captcha_handoff: {cap_kind} at {cap_host}{cap_path}; tab pinned for same-session solving — do not refresh, replace, or close it. "
-                    "Stay autonomous: retry tab.solveCaptcha({timeoutMs:60000}) in this tab (solver-service tasks take 15-40s once configured). "
+                    "Stay autonomous: run tab.solveCaptcha({timeoutMs:60000}) in this tab; reCAPTCHA grids come back as a screenshot to answer with tab.captchaTiles. "
                     "Only if that fails, the user may finish it visibly in the pinned tab; resume with tab.waitForCaptchaClear(120000)."
                 )
 

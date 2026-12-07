@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "0.9.0"
+_FMU_RUNTIME_VERSION = "0.9.1"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "0.9.0";
+  const FMU_RUNTIME_VERSION = "0.9.1";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -2130,6 +2130,16 @@ IN_PAGE_RUNTIME_JS = r"""
     return rows;
   }
 
+  function isSubmitLikeEl(el) {
+    const btn = el && el.closest ? (el.closest("button, input[type='submit'], input[type='image'], [role='button'], a") || el) : el;
+    if (!btn) return false;
+    const tag = tagOf(btn);
+    const type = String(btn.getAttribute && btn.getAttribute("type") || "").toLowerCase();
+    if ((tag === "input" && (type === "submit" || type === "image")) || (tag === "button" && (type === "submit" || (!type && btn.form)))) return true;
+    const label = cleanStr(`${btn.innerText || ""} ${btn.value || ""} ${btn.getAttribute && (btn.getAttribute("aria-label") || "") || ""}`, 80).toLowerCase();
+    return /\b(submit|sign ?in|log ?in|sign ?up|register|enrol+|continue|next|confirm|send|verify|search|book|pay|place order)\b|送信|登録|確認|提交|登录|注册/.test(label);
+  }
+
   function captchaClickTarget(cap) {
     if (!cap || !cap.detected || !cap.humanRequired) return null;
     const kind = String(cap.kind || cap.provider || "");
@@ -3632,7 +3642,7 @@ IN_PAGE_RUNTIME_JS = r"""
             if (!s.optional) {
               const elapsedTxt = wRes.elapsedMs !== undefined ? `${wRes.elapsedMs}ms` : `${wRes.timeoutMs}ms`;
               const capWhere = `${location.host || location.hostname || "local-page"}${location.pathname}`;
-              errors.push(`step ${stepNum} (waitFor): CAPTCHA still unsolved after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}. Stay autonomous before involving the user: retry tab.solveCaptcha({timeoutMs:60000}) in the same pinned tab (checkbox clicks can miss; solver-service tasks take 15-40s once configured in ~/.fmu/captcha_solver.json or CAPSOLVER_API_KEY). Never refresh, replace, or move the challenge tab. Last resort only: ask the user to finish it visibly in the pinned tab, then resume with tab.waitForCaptchaClear(120000). If this tab is headless, configure a solver service or reopen with mode="chrome" while waiting for ${wRes.desc}`);
+              errors.push(`step ${stepNum} (waitFor): CAPTCHA still unsolved after ${elapsedTxt} — ${wRes.botChallenge} at ${capWhere}. Stay autonomous before involving the user: run tab.solveCaptcha({timeoutMs:60000}) in the same pinned tab (checkbox clicks can miss; reCAPTCHA grids come back as a screenshot to answer with tab.captchaTiles). Never refresh, replace, or move the challenge tab. Last resort only: ask the user to finish it visibly in the pinned tab, then resume with tab.waitForCaptchaClear(120000). If this tab is headless, configure a solver service or reopen with mode="chrome" while waiting for ${wRes.desc}`);
             }
             continue;
           }
@@ -3808,6 +3818,17 @@ IN_PAGE_RUNTIME_JS = r"""
         const scrollEl = (window.getComputedStyle(el).display === "contents" && el.firstElementChild) ? el.firstElementChild : el;
         scrollEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         updateAgentCursor(st, el, op);
+
+        if (op === "click" && req.defaultCaptchaHandoff && !s.captchaPreSolved && s.captchaSolve !== false && isSubmitLikeEl(el)) {
+          // Submitting past an unsolved CAPTCHA only earns "please check the box"; solve it
+          // in place first, then re-run this click while the token is still fresh.
+          const capPre = inspectCaptchaChallenge();
+          if (capPre.detected && capPre.humanRequired && ["recaptcha", "hcaptcha", "cloudflare_turnstile"].includes(String(capPre.kind || ""))) {
+            const pre = makeSolveCaptchaStepReturn(i, capPre, { timeoutMs: s.captchaTimeoutMs || 120000 });
+            pre.solveCaptchaStep.preClick = true;
+            return pre;
+          }
+        }
 
         if (op === "move") {
           continue;

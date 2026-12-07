@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1 (2026-12-06)
+
+Found by reviewing recent real agent sessions (JAL Mileage Bank enrollment, British Airways, EVA Air, Wego) rather than demo pages.
+
+### Fixed
+- **Submit clicks now solve the CAPTCHA first.** In the JAL session the agent filled each form and asked the user to tick reCAPTCHA, using only `click` and fixed `wait` steps, so FMU's solve pipeline never ran; one token also expired between the user's tick and the agent's Submit ("Please check the box"). A Submit/Sign-in/Continue/Confirm click (or a form submit button) on a page with an unsolved reCAPTCHA, hCaptcha or Turnstile now solves it in place first (checkbox click, local vision, then the agent-vision grid handoff), then clicks while the token is fresh. If it stays unsolved, FMU withholds the click with an explicit error instead of submitting blank. Opt out per click with `captchaSolve:false`. Verified live: a plain `click Submit` on a real-scored reCAPTCHA page solved via local vision and the server received the token.
+- **Agent guidance no longer leads agents to hand CAPTCHAs back to the user.** When asked to use FMU's solver, the JAL session's agent replied that it could not solve reCAPTCHA with any tool. The browser-routing skill, the Antigravity plugin rule, the waitFor error and the `--perf` advice now state that FMU solves CAPTCHAs in the user's own browser on their behalf, list `solveCaptcha` → `captchaTiles` before involving the user, and drop the paid-solver pitch (the solver-service client stays available as an unused opt-in).
+- The CLI keeps listening while a `click` runs the pre-submit solve.
+
 ## 0.9.0 (2026-12-06)
 
 ### Added
