@@ -674,6 +674,16 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
         # Loops without browser nav/wait calls do not inflate the wait budget
         self.assertEqual(cli._estimate_request_wait_s({"code": "for x in [1, 2, 3]: print(x)"}), 0.0)
 
+        # Literal range(N) and range(start, stop) bounds scale above the naive 4x multiplier
+        poll_25 = "for i in range(25):\n    tab.wait(2000)\n"
+        self.assertAlmostEqual(cli._estimate_request_wait_s({"code": poll_25}), 50.0, places=3)
+
+        poll_slice = "for step in range(4, 14):\n    gtab.wait(6000)\n"
+        self.assertAlmostEqual(cli._estimate_request_wait_s({"code": poll_slice}), 60.0, places=3)
+
+        sleep_loop = "for i in range(10):\n    time.sleep(3)\n"
+        self.assertAlmostEqual(cli._estimate_request_wait_s({"code": sleep_loop}), 30.0, places=3)
+
     def test_170_guard_samples_final_focus_for_sub_100ms_runs(self) -> None:
         from fmu import guard as guard_mod
 

@@ -25,7 +25,11 @@ _CODE_WAIT_MS_RE = re.compile(
 )
 _CODE_WAIT_CALL_RE = re.compile(r"\b(?:waitFor|wait_for|waitUntil)\s*\(")
 _CODE_GOTO_CALL_RE = re.compile(r"\b(?:goto|navigate)\s*\(")
+_CODE_SLEEP_S_RE = re.compile(r"\btime\.sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)")
 _CODE_LOOP_RE = re.compile(r"\b(?:for|while)\b")
+_CODE_RANGE_RE = re.compile(
+    r"\brange\s*\(\s*(-?\d+)(?:\s*,\s*(-?\d+)(?:\s*,\s*(-?\d+))?)?\s*\)"
+)
 _CODE_UPLOAD_HINT_RE = re.compile(r"\b(?:upload|setInputFiles|set_input_files)\b")
 _QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[A-Za-z0-9._/@+\- ]+)["']""")
 
@@ -105,6 +109,21 @@ _CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve
 _CAPTCHA_PIPELINE_ALLOWANCE_S = 300.0
 
 
+def _estimate_code_loop_multiplier(code_str: str, loop_count: int) -> float:
+    base = 8.0 if loop_count >= 2 else 4.0
+    max_range_iters = 0
+    for m in _CODE_RANGE_RE.finditer(code_str):
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) is not None else None
+        step = int(m.group(3)) if m.group(3) is not None else 1
+        if step == 0:
+            continue
+        iters = len(range(a)) if b is None else len(range(a, b, step))
+        if iters > max_range_iters:
+            max_range_iters = iters
+    return min(40.0, max(base, float(max_range_iters)))
+
+
 def _estimate_request_wait_s(req: dict[str, Any]) -> float:
     extra_s = 0.0
     steps = req.get("steps")
@@ -128,6 +147,8 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
             if raw_ms:
                 explicit_wait_matches += 1
                 code_wait_s += min(30.0, float(raw_ms) / 1000.0)
+        for m in _CODE_SLEEP_S_RE.finditer(code_str):
+            code_wait_s += min(30.0, float(m.group(1)))
         wait_calls = len(_CODE_WAIT_CALL_RE.findall(code_str))
         if wait_calls > explicit_wait_matches:
             code_wait_s += (wait_calls - explicit_wait_matches) * 8.0
@@ -136,10 +157,8 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
             code_wait_s += goto_calls * 5.0
         if code_wait_s > 0.0:
             loop_count = len(_CODE_LOOP_RE.findall(code_str))
-            if loop_count >= 2:
-                code_wait_s *= 8.0
-            elif loop_count == 1:
-                code_wait_s *= 4.0
+            if loop_count >= 1:
+                code_wait_s *= _estimate_code_loop_multiplier(code_str, loop_count)
             extra_s += min(155.0, code_wait_s)
     upload_bytes = _estimate_upload_bytes(req)
     if upload_bytes > 0:
