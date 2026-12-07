@@ -32,11 +32,15 @@ class TestFasterMacUse(unittest.TestCase):
     rt: FasterMacUseRuntime
     _log_tmp: tempfile.TemporaryDirectory[str]
     _port_guard: Any = None
+    _calculator_was_running: bool = False
 
     @classmethod
     def setUpClass(cls) -> None:
         import socket
 
+        cls._calculator_was_running = (
+            subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True, check=False).returncode == 0
+        )
         cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-test-logs-")
         os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
         os.environ["FMU_CLOSED_TABS_LOG"] = str(Path(cls._log_tmp.name) / "closed_tabs.jsonl")
@@ -58,6 +62,8 @@ class TestFasterMacUse(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.rt.shutdown()
         cls.server.stop()
+        if not cls._calculator_was_running:
+            subprocess.run(["pkill", "-x", "Calculator"], capture_output=True, check=False)
         if cls._port_guard is not None:
             try:
                 cls._port_guard.close()

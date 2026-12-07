@@ -167,7 +167,7 @@ def _is_fmu_git_repo(root: Path) -> bool:
             parsed = tomllib.loads(raw_text)
             proj = parsed.get("project") if isinstance(parsed, dict) else None
             return isinstance(proj, dict) and str(proj.get("name") or "").strip() == "faster-mac-use"
-        except Exception:
+        except tomllib.TOMLDecodeError:
             return False
     in_project = False
     for line in raw_text.splitlines():

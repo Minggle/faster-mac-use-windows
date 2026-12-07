@@ -968,7 +968,7 @@ class TabHandle:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
                     return parsed
-            except Exception:
+            except json.JSONDecodeError:
                 pass
         return {"detected": False}
 
@@ -4821,12 +4821,9 @@ class FasterMacUseRuntime:
                 if m_u:
                     url_hint = m_u.group(0)
             if url_hint:
-                try:
-                    from fmu.headlessify import record_project_host
+                from fmu.headlessify import record_project_host
 
-                    record_project_host(ident.project, ident.project_path, url_hint)
-                except Exception:
-                    pass
+                record_project_host(ident.project, ident.project_path, url_hint)
         prev_ctx = set_telemetry_context(project=ident.project)
         try:
             return self.execute(self._scope_request(req, client.short_id))
@@ -5302,7 +5299,7 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 continue
             try:
                 runtime.run_maintenance_sweep()
-            except Exception:
+            except (ConnectionError, TimeoutError, RuntimeError):
                 pass
 
     threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()

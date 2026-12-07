@@ -347,7 +347,7 @@ class FmuCdpRelayServer:
                     continue
                 try:
                     msg = json.loads(data.decode("utf-8", errors="replace"))
-                except Exception:
+                except json.JSONDecodeError:
                     continue
                 if not isinstance(msg, dict):
                     continue
@@ -362,10 +362,7 @@ class FmuCdpRelayServer:
         finally:
             client_closed.set()
             if registered_tab is not None:
-                try:
-                    self._bridge.unsubscribe_cdp_events(registered_tab, on_cdp_event)
-                except Exception:
-                    pass
+                self._bridge.unsubscribe_cdp_events(registered_tab, on_cdp_event)
             with self._clients_lock:
                 self._clients.discard(conn)
             try:
@@ -399,12 +396,12 @@ class FmuCdpRelayServer:
             if subscribed:
                 try:
                     self._bridge.call_rpc("cdpUnsubscribe", {"tabId": tid}, timeout=3.0, check_stopped=False)
-                except Exception:
+                except (ConnectionError, TimeoutError, RuntimeError):
                     pass
             if created and not self._keep_tab:
                 try:
                     self._bridge.call_rpc("closeTab", {"tabId": tid, "force": True}, timeout=5.0, check_stopped=False)
-                except Exception:
+                except (ConnectionError, TimeoutError, RuntimeError):
                     pass
 
 

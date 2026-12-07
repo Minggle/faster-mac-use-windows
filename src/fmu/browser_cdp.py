@@ -93,7 +93,7 @@ def _same_origin_and_path(u1: str | None, u2: str | None) -> bool:
             and p1.netloc.lower() == p2.netloc.lower()
             and (p1.path.rstrip("/") or "/") == (p2.path.rstrip("/") or "/")
         )
-    except Exception:
+    except ValueError:
         return False
 
 
@@ -304,7 +304,7 @@ def _write_web_preview_b64(b64_data: str | None) -> str | None:
             tmp_path.write_bytes(raw)
             os.replace(tmp_path, final_path)
             return str(final_path)
-    except Exception:
+    except (ValueError, OSError):
         return None
 
 

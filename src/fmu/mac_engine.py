@@ -46,7 +46,7 @@ def reap_process_in_background(
     def _reaper() -> None:
         try:
             proc.wait()
-        except Exception:
+        except OSError:
             pass
 
     t = threading.Thread(target=_reaper, name=name, daemon=True)

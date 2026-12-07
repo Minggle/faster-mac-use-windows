@@ -2355,5 +2355,5 @@ class AutoHeadlessifier:
             hint = self._queue.get()
             try:
                 self.process_hint_sync(hint)
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 continue

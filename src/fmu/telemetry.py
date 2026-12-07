@@ -636,6 +636,6 @@ def build_perf_report(days: int = 7, fmt: str = "markdown", log_dir: Path | None
             summary["headlessify_candidates"] = suggest_headlessify_candidates(
                 days=days, min_sessions=3, min_calls=15, limit=5, log_dir=log_dir
             )
-        except Exception:
+        except OSError:
             pass
     return format_perf_report(summary, fmt=fmt)

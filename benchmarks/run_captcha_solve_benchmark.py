@@ -25,6 +25,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -96,8 +97,6 @@ def fmu(payload: dict[str, Any], timeout: float = 60.0) -> str:
     """Drive the production daemon surface — the MV3 extension bridge in real
     visible Chrome. In-process mode=chrome silently falls back to headless when
     user Chrome has no CDP debug port, which is not the production surface."""
-    import subprocess
-
     proc = subprocess.run(
         [str(FMU_BIN), json.dumps(payload)],
         capture_output=True,
@@ -148,7 +147,7 @@ def run_trial(rt: Any, url: str, wait_text: str, timeout_ms: int, agent: str, tr
     finally:
         try:
             fmu({"closeAgentTabs": {"all": True}, "agent": "solvebench"}, timeout=15.0)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 
@@ -222,7 +221,7 @@ def scenario_demo(rt: Any, trials: int) -> dict[str, Any]:
         finally:
             try:
                 fmu({"closeAgentTabs": {"all": True}, "agent": "solvebench"}, timeout=15.0)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
         time.sleep(2.0)  # polite spacing on a public demo endpoint
     return summarize("demo_real_scoring", rows)

@@ -132,7 +132,7 @@ def extract_eval_json(out: str) -> tuple[dict[str, Any], str]:
         data = json.loads(line)
         if isinstance(data, dict):
             return data, line
-    except Exception:
+    except json.JSONDecodeError:
         pass
     return {"detected": False, "kind": "", "solved": False}, line
 

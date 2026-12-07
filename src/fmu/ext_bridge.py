@@ -445,7 +445,7 @@ class ExtensionWebSocketBridge:
                 if opcode == 0x1:  # Text
                     try:
                         msg = json.loads(data.decode("utf-8", errors="replace"))
-                    except Exception:
+                    except json.JSONDecodeError:
                         continue
                     if not isinstance(msg, dict):
                         continue
@@ -477,7 +477,7 @@ class ExtensionWebSocketBridge:
                             for cb in listeners:
                                 try:
                                     cb(cdp_method, ev_params)
-                                except Exception:
+                                except OSError:
                                     pass
                         continue
                     if msg_type and self.on_event is not None:
@@ -534,7 +534,7 @@ class ExtensionWebSocketBridge:
                     cand = Path(default_dir).expanduser()
                     if cand.is_dir():
                         return cand
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             pass
         fallback = Path.home() / "Downloads"
         fallback.mkdir(parents=True, exist_ok=True)
@@ -602,7 +602,7 @@ class ExtensionWebSocketBridge:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
-        except Exception:
+        except OSError:
             pass
 
     @staticmethod
@@ -662,7 +662,7 @@ class ExtensionWebSocketBridge:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
-        except Exception:
+        except OSError:
             pass
 
     def _handle_save_agent_download_chunk(self, conn: socket.socket, msg: dict[str, Any]) -> None:
@@ -688,7 +688,7 @@ class ExtensionWebSocketBridge:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
-        except Exception:
+        except OSError:
             pass
 
     def _handle_save_agent_download_end(self, conn: socket.socket, msg: dict[str, Any]) -> None:
@@ -758,7 +758,7 @@ class ExtensionWebSocketBridge:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
-        except Exception:
+        except OSError:
             pass
 
     def call_rpc(
@@ -1038,7 +1038,7 @@ class _ExtensionPageAdapter:
                     timeout=5.0,
                     check_stopped=False,
                 )
-            except Exception:
+            except (ConnectionError, TimeoutError, RuntimeError):
                 pass
             raise
 

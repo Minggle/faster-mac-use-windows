@@ -234,10 +234,7 @@ class BrowserEngine:
                         self._last_tab_steps.pop(tid_k, None)
                         removed_any = True
             if removed_any and self._on_tabs_pruned is not None:
-                try:
-                    self._on_tabs_pruned()
-                except Exception:
-                    pass
+                self._on_tabs_pruned()
             return
         if mtype == "tabUserTouched":
             raw_tid = msg.get("tabId")
@@ -272,10 +269,7 @@ class BrowserEngine:
                                 self._last_tab_steps.pop(tid_k, None)
                                 removed_any = True
                 if removed_any and self._on_tabs_pruned is not None:
-                    try:
-                        self._on_tabs_pruned()
-                    except Exception:
-                        pass
+                    self._on_tabs_pruned()
             return
         if mtype == "jsonEndpointHint":
             u = str(msg.get("url") or "")
@@ -439,7 +433,7 @@ class BrowserEngine:
             return False
         try:
             host = (urlparse(raw).hostname or "").lower()
-        except Exception:
+        except ValueError:
             return False
         if not host or host in ("localhost", "127.0.0.1", "::1", "example.com", "www.example.com"):
             return False
@@ -751,18 +745,12 @@ class BrowserEngine:
         return self._agent_colors[agent_id]
 
     def _is_browser_alive(self) -> bool:
-        try:
-            return self._raw_browser is not None and bool(self._raw_browser.is_connected())
-        except Exception:
-            return False
+        return self._raw_browser is not None and bool(self._raw_browser.is_connected())
 
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
-        try:
-            if sess.is_extension:
-                return self._ext_bridge.is_connected() and not bool(sess._raw_page.is_closed())
-            return self._is_browser_alive() and not bool(sess._raw_page.is_closed())
-        except Exception:
-            return False
+        if sess.is_extension:
+            return self._ext_bridge.is_connected() and not bool(sess._raw_page.is_closed())
+        return self._is_browser_alive() and not bool(sess._raw_page.is_closed())
 
     def _evict_dead_browser(self) -> None:
         self._tabs = {k: v for k, v in self._tabs.items() if v.is_extension and self._is_session_alive(v)}
@@ -1230,7 +1218,7 @@ class BrowserEngine:
                 finally:
                     try:
                         browser_cdp.detach()
-                    except Exception:
+                    except _PlaywrightError:
                         pass
             else:
                 page = self._context.new_page()
@@ -2286,10 +2274,7 @@ class BrowserEngine:
             browser_closed = True
 
         if not dry_run and reaped and self._on_tabs_pruned is not None:
-            try:
-                self._on_tabs_pruned()
-            except Exception:
-                pass
+            self._on_tabs_pruned()
 
         return {
             "reapedCount": len(reaped),
@@ -2389,10 +2374,7 @@ class BrowserEngine:
                                         self._tab_last_urls.pop(tid_k, None)
                                         self._tab_last_titles.pop(tid_k, None)
                             if self._on_tabs_pruned is not None:
-                                try:
-                                    self._on_tabs_pruned()
-                                except Exception:
-                                    pass
+                                self._on_tabs_pruned()
             except _BROWSER_OPS_ERRORS:
                 chrome_res = None
 
@@ -2596,7 +2578,7 @@ class BrowserEngine:
                             matched_val = val
                             matched_str = val_str
                             break
-                    except Exception:
+                    except (RuntimeError, OSError, ValueError, _PlaywrightError):
                         pass
                     rem = deadline - time.monotonic()
                     if rem <= 0:
@@ -2717,13 +2699,10 @@ class BrowserEngine:
         dispatch_cdp_input(sess, spec)
 
     def _captcha_solver_available(self, agent_vision: bool = False) -> bool:
-        try:
-            from .captcha_solver import solver_configured
-            from .captcha_vision import vision_available
+        from .captcha_solver import solver_configured
+        from .captcha_vision import vision_available
 
-            return bool(agent_vision or solver_configured() or vision_available())
-        except Exception:
-            return False
+        return bool(agent_vision or solver_configured() or vision_available())
 
     def _recaptcha_frame(self, sess: BrowserTabSession) -> dict[str, Any]:
         tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
@@ -3871,7 +3850,7 @@ class BrowserEngine:
                     res = self._ext_bridge.call_rpc("stopNetworkCapture", {"tabId": int(chrome_tid)}, timeout=10.0)
                     if isinstance(res, dict) and isinstance(res.get("records"), list):
                         ext_records = res["records"]
-                except Exception:
+                except (ConnectionError, TimeoutError, RuntimeError):
                     pass
         with sess._net_capture_lock:
             sess._net_capture_active = False
@@ -5179,7 +5158,7 @@ class BrowserEngine:
                 caller_client, _ = self.clients.lookup(agent_id)
                 caller_proj_path = caller_client.ident.project_path if caller_client is not None else None
                 skill_suggest_line = maybe_skill_suggestion_notice(sess.last_url, project_path=caller_proj_path)
-            except Exception:
+            except OSError:
                 pass
         if (agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs"):
             header += "\n# api: click(uid|text), fill(uid,val), select(uid,val), move(uid|text), press(key), waitFor(text|sel), waitForCaptchaClear(), captchaStatus(), wait(ms), text(sel?), eval(code), fetch(url,opts?), screenshot(path?,fullPage?), setViewport(w,h), layoutAudit(widths?), errors(), callTool(name,args), saveMacro(name,steps), diff(), snapshot(full=True)"

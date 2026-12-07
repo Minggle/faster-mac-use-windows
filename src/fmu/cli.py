@@ -410,7 +410,7 @@ def serve_mcp(bin_path: Path | None = None) -> None:
                         args=(upd if upd.update_available else None,),
                         daemon=True,
                     ).start()
-            except Exception:
+            except (OSError, ValueError):
                 pass
             resp = {
                 "jsonrpc": "2.0",
@@ -628,7 +628,7 @@ def _maybe_print_tty_update_notice(bg_thread: threading.Thread | None = None) ->
             )
             sys.stderr.flush()
             mark_update_notified(upd.latest_version)
-    except Exception:
+    except (OSError, ValueError):
         return
 
 
