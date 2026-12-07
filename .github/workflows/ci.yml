@@ -37,6 +37,9 @@ jobs:
       - name: Install Playwright Chromium
         run: playwright install chromium
 
+      - name: Check legal, SPDX headers, and version parity
+        run: python3 scripts/check_legal.py
+
       - name: Check MV3 extension syntax and manifest
         run: |
           node --check extension/background.js

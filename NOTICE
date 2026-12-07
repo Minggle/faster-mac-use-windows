@@ -1,0 +1,31 @@
+Faster Mac Use (fmu)
+Copyright (C) 2026 lifan-builds and contributors
+https://github.com/lifan-builds/faster-mac-use
+
+This repository contains:
+
+1. Core Engine, CLI, Warm Daemon, MCP Server, Native macOS Accessibility
+   Helper, Chrome MV3 Extension, and Scripts
+   (src/fmu/, extension/, bin/, scripts/, tests/, benchmarks/):
+   Licensed under the GNU Affero General Public License, Version 3 only
+   (SPDX-License-Identifier: AGPL-3.0-only), with Section 7 attribution and
+   non-endorsement terms specified in ATTRIBUTION.md.
+
+   REQUIRED ATTRIBUTION NOTICE (AGPL-3.0 Section 7(b)):
+   "Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)"
+
+   NETWORK COPYLEFT NOTICE (AGPL-3.0 Section 13):
+   If you modify or host this software to allow users to interact with it
+   remotely over a computer network (including via a hosted website, Remote MCP
+   endpoint, cloud browser runner, or SaaS API), you must prominently offer all
+   users the Complete Corresponding Source under AGPL-3.0-only and retain all
+   legal and attribution notices.
+
+2. Agent Skill Specification
+   (src/fmu/bundle/skills/browser-routing/, .agents/skills/browser-routing/):
+   Licensed under the MIT License (see LICENSE in each skill directory).
+
+3. Trademarks:
+   "Faster Mac Use", "faster-mac-use", "fmu", "lifan-builds", and the Faster
+   Mac Use logo are trademarks of lifan-builds (see TRADEMARKS.md). No license
+   in this repository grants trademark rights.

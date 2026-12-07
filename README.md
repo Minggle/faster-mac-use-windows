@@ -319,7 +319,7 @@ Thanks to the [LINUX DO](https://linux.do) open-source developer community for d
 
 ## License
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/faster-mac-use/blob/main/ATTRIBUTION.md). Copies and modified versions must keep this credit in their README and `--version` or About output, mark their changes, and may not use the Faster Mac Use name:
+Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/faster-mac-use/blob/main/ATTRIBUTION.md), summary notices in [NOTICE](https://github.com/lifan-builds/faster-mac-use/blob/main/NOTICE), and trademark rules in [TRADEMARKS.md](https://github.com/lifan-builds/faster-mac-use/blob/main/TRADEMARKS.md). Under AGPL-3.0 Section 13, anyone modifying or hosting this software for remote network interaction (including Remote MCP endpoints or cloud browser services) must prominently offer users the Complete Corresponding Source under `AGPL-3.0-only`. The standalone `browser-routing` skill documentation (`src/fmu/bundle/skills/browser-routing/` and `.agents/skills/browser-routing/`) is separately licensed under `MIT`. Copies and modified versions must keep this credit in their README and `--version`, About, or MCP `serverInfo` output, mark their changes, and may not use the `Faster Mac Use`, `faster-mac-use`, `fmu`, or `lifan-builds` marks without written permission:
 
 > Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)
 

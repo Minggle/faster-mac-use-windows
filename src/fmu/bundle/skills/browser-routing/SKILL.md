@@ -1,6 +1,7 @@
 ---
 name: browser-routing
 description: Route web research, video transcripts, background browser interaction, logged-in Chrome sessions, and native macOS apps to the fastest surface using faster-mac-use (fmu) instead of slow built-in browser subagents or screenshot loops.
+license: MIT
 ---
 
 # Browser routing

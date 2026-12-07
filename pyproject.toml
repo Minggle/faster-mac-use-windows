@@ -8,7 +8,7 @@ version = "0.9.1"
 description = "Background-first, multi-cursor browser and native macOS computer-use engine for AI agents"
 readme = "README.md"
 license = "AGPL-3.0-only"
-license-files = ["LICENSE", "ATTRIBUTION.md"]
+license-files = ["LICENSE", "ATTRIBUTION.md", "TRADEMARKS.md", "NOTICE"]
 requires-python = ">=3.10"
 authors = [{ name = "lifan-builds" }]
 keywords = ["mcp", "computer-use", "macos", "accessibility", "browser-automation", "cua", "ai-agents", "webmcp"]
@@ -44,6 +44,7 @@ fmu = "src/fmu"
 fmu = [
   "native/*.swift",
   "bundle/skills/browser-routing/*.md",
+  "bundle/skills/browser-routing/LICENSE",
   "bundle/antigravity/*",
   "bundle/antigravity/rules/*",
   "bundle/antigravity/assets/*",
