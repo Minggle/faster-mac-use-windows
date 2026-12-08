@@ -954,6 +954,297 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
         finally:
             rt.shutdown()
 
+    def test_mv3_auto_mute_audio_policy(self) -> None:
+        """MV3 auto-mutes audible background agent tabs by default, respects audio opt-out, user tabs, active/touched tabs, manual unmute, and setTabMuted."""
+        preamble = """
+const state = {
+  nextId: 1110,
+  nextGroupId: 50,
+  tabs: [
+    { id: 1103, windowId: 90, groupId: -1, active: false, pinned: false, audible: false, mutedInfo: { muted: false }, discarded: false, title: "User Music", url: "https://music.example.com/", status: "complete" },
+    { id: 1104, windowId: 90, groupId: 50, active: true, pinned: false, audible: false, mutedInfo: { muted: false }, discarded: false, title: "Active Agent Tab", url: "https://video.example.com/active", status: "complete" },
+    { id: 1105, windowId: 90, groupId: 50, active: false, pinned: false, audible: false, mutedInfo: { muted: false }, discarded: false, title: "Touched Agent Tab", url: "https://video.example.com/touched", status: "complete" },
+    { id: 1106, windowId: 90, groupId: 50, active: false, pinned: false, audible: false, mutedInfo: { muted: false }, discarded: false, title: "Unclaimed Agent Group Tab", url: "https://video.example.com/orphan", status: "complete" }
+  ],
+  groups: [{ id: 50, windowId: 90, title: "Agent", collapsed: false }],
+  storage: {},
+  muteUpdates: [],
+  bridgeEvents: [],
+  listeners: { onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }
+};
+globalThis.WebSocket = class {
+  constructor() { this.readyState = 1; }
+  send(msg) { state.bridgeEvents.push(JSON.parse(msg)); }
+  close() {}
+};
+globalThis.WebSocket.OPEN = 1;
+globalThis.WebSocket.CONNECTING = 0;
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: {
+    session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } },
+    local: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } }
+  },
+  tabs: {
+    query: async (q) => state.tabs.filter(t => (!q || q.groupId === undefined || t.groupId === q.groupId)),
+    get: async (id) => {
+      const f = state.tabs.find(t => t.id === id);
+      if (!f) throw new Error("No tab: " + id);
+      return f;
+    },
+    create: async (opts) => {
+      const id = state.nextId++;
+      const nt = {
+        id,
+        windowId: opts.windowId || 90,
+        groupId: -1,
+        active: Boolean(opts.active),
+        pinned: false,
+        audible: false,
+        mutedInfo: { muted: false },
+        discarded: false,
+        title: String(opts.url || ""),
+        url: String(opts.url || "about:blank"),
+        status: "complete"
+      };
+      state.tabs.push(nt);
+      for (const fn of state.listeners.onCreated) fn(nt);
+      return nt;
+    },
+    update: async (id, opts) => {
+      const f = state.tabs.find(t => t.id === id);
+      if (!f) throw new Error("No tab: " + id);
+      if (opts && opts.url !== undefined) f.url = opts.url;
+      if (opts && opts.muted !== undefined) {
+        state.muteUpdates.push({ id, muted: Boolean(opts.muted) });
+        f.mutedInfo = { muted: Boolean(opts.muted), reason: "extension", extensionId: "fmu-test-ext" };
+        for (const fn of state.listeners.onUpdated) fn(id, { mutedInfo: f.mutedInfo }, f);
+      }
+      return f;
+    },
+    group: async (opts) => {
+      const gid = (opts && opts.groupId !== undefined) ? opts.groupId : 50;
+      const ids = Array.isArray(opts && opts.tabIds) ? opts.tabIds : [opts.tabIds];
+      for (const tid of ids) {
+        const f = state.tabs.find(t => t.id === tid);
+        if (f) f.groupId = gid;
+      }
+      return gid;
+    },
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onUpdated: { addListener: (fn) => state.listeners.onUpdated.push(fn) },
+    onActivated: { addListener: (fn) => state.listeners.onActivated.push(fn) },
+    onRemoved: { addListener: (fn) => state.listeners.onRemoved.push(fn) }
+  },
+  tabGroups: {
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async (q) => state.groups.filter(g => (!q || q.title === undefined || g.title === q.title)),
+    update: async (gid, opts) => Object.assign(state.groups[0], opts)
+  },
+  windows: { getAll: async () => [{ id: 90, focused: false }] },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async () => ({}),
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} }
+  }
+};
+"""
+        body = """
+async function run() {
+  await claimTab(1104, "owner1", true, "agent1");
+  await claimTab(1105, "owner1", true, "agent1", { userTouched: true });
+
+  // 1. Default agent-opened silent tab is NOT pre-muted
+  const c1 = await handleRpc({
+    id: 1,
+    method: "createBrowserTab",
+    params: { url: "https://video.example.com/auto", sessionName: "Agent", owner: "owner1", focusEmulation: false, skipPreview: true }
+  });
+  const tAutoId = c1.result.tabId;
+  const mutedBeforeAudio = state.muteUpdates.length;
+
+  // 2. When it starts playing audio, FMU auto-mutes it
+  const tAuto = state.tabs.find(t => t.id === tAutoId);
+  tAuto.audible = true;
+  for (const fn of state.listeners.onUpdated) fn(tAutoId, { audible: true }, tAuto);
+  await new Promise(r => setTimeout(r, 30));
+  const autoMutedNow = Boolean(tAuto.mutedInfo && tAuto.mutedInfo.muted);
+  const autoClaimAfterMute = Object.assign({}, agentTabClaims.get(tAutoId));
+
+  // 3. User manually unmutes -> FMU marks allowAudio=true and does NOT re-mute on subsequent audible events
+  tAuto.mutedInfo = { muted: false, reason: "user" };
+  for (const fn of state.listeners.onUpdated) fn(tAutoId, { mutedInfo: tAuto.mutedInfo }, tAuto);
+  await new Promise(r => setTimeout(r, 30));
+  for (const fn of state.listeners.onUpdated) fn(tAutoId, { audible: true }, tAuto);
+  await new Promise(r => setTimeout(r, 30));
+  const stayedUnmutedAfterUser = Boolean(tAuto.mutedInfo && !tAuto.mutedInfo.muted);
+
+  // 4. Tab opened with allowAudio: true is NOT auto-muted when audible
+  const c2 = await handleRpc({
+    id: 2,
+    method: "createBrowserTab",
+    params: { url: "https://video.example.com/needed", sessionName: "Agent", owner: "owner1", allowAudio: true, focusEmulation: false, skipPreview: true }
+  });
+  const tAllowId = c2.result.tabId;
+  const tAllow = state.tabs.find(t => t.id === tAllowId);
+  tAllow.audible = true;
+  for (const fn of state.listeners.onUpdated) fn(tAllowId, { audible: true }, tAllow);
+  await new Promise(r => setTimeout(r, 30));
+  const allowTabMuted = Boolean(tAllow.mutedInfo && tAllow.mutedInfo.muted);
+
+  // 5. User tab (1103), active agent tab (1104), and userTouched tab (1105) must NOT be auto-muted;
+  //    unclaimed background tab in Agent group (1106) SHOULD be auto-muted
+  for (const tid of [1103, 1104, 1105, 1106]) {
+    const tab = state.tabs.find(t => t.id === tid);
+    tab.audible = true;
+    for (const fn of state.listeners.onUpdated) fn(tid, { audible: true }, tab);
+  }
+  await new Promise(r => setTimeout(r, 30));
+
+  // 6. Explicit setTabMuted toggles mute/unmute and updates allowAudio
+  const mOn = await handleRpc({ id: 3, method: "setTabMuted", params: { tabId: tAllowId, muted: true } });
+  const mOff = await handleRpc({ id: 4, method: "setTabMuted", params: { tabId: tAllowId, muted: false } });
+  for (const fn of state.listeners.onUpdated) fn(tAllowId, { audible: true }, tAllow);
+  await new Promise(r => setTimeout(r, 30));
+
+  const listed = await handleRpc({ id: 5, method: "listTabs", params: {} });
+  const info1106 = await handleRpc({ id: 6, method: "getTabInfo", params: { tabId: 1106 } });
+
+  console.log("RESULT:" + JSON.stringify({
+    mutedBeforeAudio,
+    autoMutedNow,
+    autoClaimAfterMute,
+    stayedUnmutedAfterUser,
+    allowTabMuted,
+    muted1103: Boolean(state.tabs.find(t => t.id === 1103).mutedInfo.muted),
+    muted1104: Boolean(state.tabs.find(t => t.id === 1104).mutedInfo.muted),
+    muted1105: Boolean(state.tabs.find(t => t.id === 1105).mutedInfo.muted),
+    muted1106: Boolean(state.tabs.find(t => t.id === 1106).mutedInfo.muted),
+    mOn: mOn.result,
+    mOff: mOff.result,
+    allowFinalMuted: Boolean(tAllow.mutedInfo.muted),
+    listed1106: listed.result.tabs.find(t => t.tabId === 1106),
+    info1106: info1106.result,
+    autoMuteEvents: state.bridgeEvents.filter(e => e.type === "tabAutoMuted").map(e => e.tabId),
+    userUnmuteEvents: state.bridgeEvents.filter(e => e.type === "tabUserUnmuted").map(e => e.tabId)
+  }));
+  process.exit(0);
+}
+run().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = run_bg_node(preamble, body, timeout=15.0)
+        self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
+        res_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+        res = json.loads(res_line.split("RESULT:", 1)[1])
+
+        self.assertEqual(res["mutedBeforeAudio"], 0)
+        self.assertTrue(res["autoMutedNow"])
+        self.assertTrue(res["autoClaimAfterMute"]["autoMuted"])
+        self.assertFalse(res["autoClaimAfterMute"]["allowAudio"])
+        self.assertTrue(res["stayedUnmutedAfterUser"])
+        self.assertFalse(res["allowTabMuted"])
+        self.assertFalse(res["muted1103"])
+        self.assertFalse(res["muted1104"])
+        self.assertFalse(res["muted1105"])
+        self.assertTrue(res["muted1106"])
+        self.assertTrue(res["mOn"]["muted"])
+        self.assertFalse(res["mOn"]["allowAudio"])
+        self.assertFalse(res["mOff"]["muted"])
+        self.assertTrue(res["mOff"]["allowAudio"])
+        self.assertFalse(res["allowFinalMuted"])
+        self.assertTrue(res["listed1106"]["audible"])
+        self.assertTrue(res["listed1106"]["muted"])
+        self.assertTrue(res["info1106"]["audible"])
+        self.assertTrue(res["info1106"]["muted"])
+        self.assertIn(1106, res["autoMuteEvents"])
+        self.assertEqual(len(res["userUnmuteEvents"]), 1)
+
+    def test_runtime_audio_option_and_mute_unmute_controls(self) -> None:
+        """createBrowserTab audio option, tab.mute()/unmute(), and listTabs audio tags wire cleanly to MV3 RPCs."""
+        rt = FasterMacUseRuntime()
+        calls: list[tuple[str, dict[str, Any]]] = []
+        try:
+            class _StubBridge:
+                port = 19222
+                preferred_port = 19222
+                port_fallback_reason = None
+
+                def ensure_preferred_port(self) -> None:
+                    pass
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def wait_connected(self, timeout: float = 2.0) -> bool:
+                    return True
+
+                def needs_runtime_js(self, **kwargs: Any) -> bool:
+                    return False
+
+                def call_rpc(
+                    self,
+                    method: str,
+                    params: dict[str, Any],
+                    timeout: float = 10.0,
+                    check_stopped: bool = True,
+                ) -> dict[str, Any]:
+                    calls.append((method, dict(params)))
+                    if method == "createBrowserTab":
+                        return {
+                            "tabId": 777,
+                            "windowId": 90,
+                            "groupId": 1,
+                            "url": params.get("url") or "https://example.com/",
+                            "title": "Video Page",
+                            "batchResult": {
+                                "url": params.get("url") or "https://example.com/",
+                                "title": "Video Page",
+                                "lines": [],
+                                "warnings": [],
+                            },
+                        }
+                    if method == "setTabMuted":
+                        return {
+                            "ok": True,
+                            "tabId": params["tabId"],
+                            "muted": bool(params["muted"]),
+                            "allowAudio": not bool(params["muted"]),
+                        }
+                    if method == "listTabs":
+                        return {
+                            "tabs": [
+                                {"tabId": 777, "windowId": 90, "groupTitle": "Agent", "active": False, "audible": True, "muted": True, "title": "Muted Tab", "url": "https://video.example.com/1"},
+                                {"tabId": 778, "windowId": 90, "groupTitle": "Agent", "active": False, "audible": True, "muted": False, "title": "Audible Tab", "url": "https://video.example.com/2"},
+                            ]
+                        }
+                    return {"ok": True}
+
+                def shutdown(self) -> None:
+                    pass
+
+            rt.browser._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
+            rt.execute({
+                "code": (
+                    'const tab = cua.createBrowserTab("chrome", "https://video.example.com/1", { audio: true });\n'
+                    "tab.mute();\n"
+                    "tab.unmute();\n"
+                )
+            })
+            create_calls = [p for m, p in calls if m == "createBrowserTab"]
+            self.assertEqual(len(create_calls), 1)
+            self.assertTrue(create_calls[0].get("allowAudio"))
+            mute_calls = [p for m, p in calls if m == "setTabMuted"]
+            self.assertEqual(mute_calls, [{"tabId": 777, "muted": True}, {"tabId": 777, "muted": False}])
+
+            tab_list = rt.browser.list_tabs()
+            self.assertIn("[muted]", tab_list)
+            self.assertIn("[audible]", tab_list)
+        finally:
+            rt.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

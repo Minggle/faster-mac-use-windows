@@ -26,6 +26,7 @@ import { stopLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } fro
 import { dispatchCdpInput, dispatchHumanizedClick } from "./cdp_input.js";
 import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
+import { maybeAutoMuteTab } from "./tab_claims.js";
 
 export async function handleExecuteBatch(id, params) {
   clearPendingPreview();
@@ -45,6 +46,9 @@ export async function handleExecuteBatch(id, params) {
   let curTabUrl = "";
   const curTab = await getLiveTabOrThrow(tabId);
   if (curTab) {
+    if (curTab.audible) {
+      void maybeAutoMuteTab(tabId, curTab);
+    }
     if (!curTab.active && curTab.windowId !== undefined && chrome.tabs && typeof chrome.tabs.query === "function") {
       try {
         const activeTabs = await chrome.tabs.query({ windowId: curTab.windowId, active: true });

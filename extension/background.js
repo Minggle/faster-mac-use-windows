@@ -65,6 +65,7 @@ import {
   claimTab,
   touchAgentTab,
   releaseTabClaims,
+  maybeAutoMuteTab,
   sweepAgentTabs
 } from "./lib/tab_claims.js";
 import {
@@ -93,6 +94,7 @@ import {
   handleRetireOwner,
   handleSetCleanupPolicy,
   handleSetTabKeep,
+  handleSetTabMuted,
   handleReopenTab,
   handleCloseTabGroup
 } from "./lib/rpc_tabs.js";
@@ -230,6 +232,9 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
           inheritedAgent,
           openerInFlight ? { userTouched: false } : (userForeground ? { userTouched: true } : null)
         );
+        if (tab.audible) {
+          void maybeAutoMuteTab(tab.id, tab);
+        }
         if (openerInFlight && openerTab && !openerTab.active && !removedTabIds.has(tab.id)) {
           const openerWinId = openerTab.windowId;
           const restoreId = agentActionRestoreTab.get(openerWinId) || lastActiveTabByWindow.get(openerWinId);
@@ -337,13 +342,33 @@ if (chrome.debugger && chrome.debugger.onDetach) {
 }
 
 if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo && changeInfo.url && (agentTabClaims.has(tabId) || agentTabUrls.has(Number(tabId)))) {
       rememberAgentTabUrl(tabId, changeInfo.url);
     }
     if (changeInfo && (changeInfo.status === "loading" || changeInfo.url)) {
       initializedRuntimeTabs.delete(tabId);
       bumpTabNavGeneration(tabId);
+    }
+    if (changeInfo && changeInfo.mutedInfo && changeInfo.mutedInfo.muted === false && changeInfo.mutedInfo.reason === "user") {
+      void (async () => {
+        await loadAgentTabClaims();
+        const claim = agentTabClaims.get(tabId);
+        if (claim) {
+          if (!claim.allowAudio || claim.autoMuted) {
+            claim.allowAudio = true;
+            claim.autoMuted = false;
+            await saveAgentTabClaims();
+            pushBridgeEvent({ type: "tabUserUnmuted", tabId });
+          }
+        } else if (tab && (await isAgentGroupId(tab.groupId))) {
+          await claimTab(tabId, "", true, "", { allowAudio: true, autoMuted: false });
+          pushBridgeEvent({ type: "tabUserUnmuted", tabId });
+        }
+      })();
+    }
+    if (changeInfo && changeInfo.audible === true) {
+      void maybeAutoMuteTab(tabId, tab || null);
     }
     if (changeInfo && changeInfo.pinned === true) {
       const claim = agentTabClaims.get(tabId);
@@ -570,6 +595,7 @@ const PASSIVE_RPC_METHODS = new Set([
   "listTabs",
   "sweepTabs",
   "setTabKeep",
+  "setTabMuted",
   "setCleanupPolicy",
   "reopenTab",
   "closeTab",
@@ -716,6 +742,9 @@ async function handleRpc(msg) {
     if (method === "evaluate") {
       const { tabId, expression, arg, runtimeInit, awaitPromise = true } = params;
       const curTab = await getLiveTabOrThrow(tabId);
+      if (curTab && curTab.audible) {
+        void maybeAutoMuteTab(tabId, curTab);
+      }
       const curTabUrl = curTab ? String(curTab.url || curTab.pendingUrl || "") : "";
       rememberAgentTabUrl(tabId, curTabUrl);
       await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
@@ -776,6 +805,9 @@ async function handleRpc(msg) {
     }
     if (method === "setTabKeep") {
       return await handleSetTabKeep(id, params);
+    }
+    if (method === "setTabMuted") {
+      return await handleSetTabMuted(id, params);
     }
     if (method === "reopenTab") {
       return await handleReopenTab(id, params);

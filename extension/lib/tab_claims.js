@@ -51,6 +51,8 @@ export function normalizeClaimRecord(raw, now = Date.now()) {
     keep: Boolean(base.keep),
     keepReason: String(base.keepReason || ""),
     ephemeral: Boolean(base.ephemeral),
+    allowAudio: Boolean(base.allowAudio),
+    autoMuted: Boolean(base.autoMuted),
     parkedAt: Number(base.parkedAt) > 0 ? Number(base.parkedAt) : 0
   };
 }
@@ -131,6 +133,8 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     ? String(m.keepReason || "")
     : (nextKeep ? String((prev && prev.keepReason) || "") : "");
   const nextEphemeral = m.ephemeral !== undefined ? Boolean(m.ephemeral) : Boolean(prev && prev.ephemeral);
+  const nextAllowAudio = m.allowAudio !== undefined ? Boolean(m.allowAudio) : Boolean(prev && prev.allowAudio);
+  const nextAutoMuted = m.autoMuted !== undefined ? Boolean(m.autoMuted) : Boolean(prev && prev.autoMuted);
   const nextUserTouched = m.userTouched !== undefined
     ? Boolean(m.userTouched)
     : Boolean((prev && prev.userTouched) || recentlyActivatedTabIds.has(Number(tabId)));
@@ -144,6 +148,8 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     keep: nextKeep,
     keepReason: nextKeepReason,
     ephemeral: nextEphemeral,
+    allowAudio: nextAllowAudio,
+    autoMuted: nextAutoMuted,
     parkedAt: 0
   });
   lastClaimTouchSavedAt.set(Number(tabId), now);
@@ -187,6 +193,43 @@ export async function releaseTabClaims(tabIds) {
     changed = agentTabClaims.delete(tabId) || changed;
   }
   if (changed) await saveAgentTabClaims();
+}
+
+export async function maybeAutoMuteTab(tabId, tabObj = null) {
+  const tid = Number(tabId);
+  if (!Number.isFinite(tid) || tid <= 0 || removedTabIds.has(tid) || closingTabIds.has(tid)) {
+    return false;
+  }
+  if (!chrome.tabs || typeof chrome.tabs.update !== "function") {
+    return false;
+  }
+  let tab = tabObj;
+  if (!tab && typeof chrome.tabs.get === "function") {
+    try { tab = await chrome.tabs.get(tid); } catch (_) { return false; }
+  }
+  if (!tab || !tab.audible) return false;
+  if (tab.mutedInfo && tab.mutedInfo.muted === true) return false;
+  if (tab.active) return false;
+  await loadAgentTabClaims();
+  if (removedTabIds.has(tid) || closingTabIds.has(tid)) return false;
+  const claim = agentTabClaims.get(tid);
+  if (claim) {
+    if (!claim.opened || claim.userTouched || claim.allowAudio) return false;
+  } else {
+    if (!(await isAgentGroupId(tab.groupId))) return false;
+  }
+  try {
+    await chrome.tabs.update(tid, { muted: true });
+    const fresh = agentTabClaims.get(tid);
+    if (fresh) {
+      fresh.autoMuted = true;
+      void saveAgentTabClaims();
+    }
+    pushBridgeEvent({ type: "tabAutoMuted", tabId: tid, url: String(tab.url || tab.pendingUrl || "") });
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 export function mergeCleanupPolicy(override = null) {
@@ -685,6 +728,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
       active: Boolean(item.tab.active),
       pinned: Boolean(item.tab.pinned),
       audible: Boolean(item.tab.audible),
+      muted: Boolean(item.tab.mutedInfo && item.tab.mutedInfo.muted),
       discarded: Boolean(item.discarded),
       url: String(item.tab.url || item.tab.pendingUrl || ""),
       title: String(item.tab.title || ""),
@@ -697,6 +741,8 @@ export async function sweepAgentTabsImpl(opts = {}) {
       keep: Boolean(item.claim && item.claim.keep),
       keepReason: String((item.claim && item.claim.keepReason) || ""),
       ephemeral: Boolean(item.claim && item.claim.ephemeral),
+      allowAudio: Boolean(item.claim && item.claim.allowAudio),
+      autoMuted: Boolean(item.claim && item.claim.autoMuted),
       action: item.action
     }))
   };

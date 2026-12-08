@@ -252,6 +252,19 @@ class BrowserEngine:
                         if not s_v.keep_reason:
                             s_v.keep_reason = reason
             return
+        if mtype == "tabUserUnmuted":
+            raw_tid = msg.get("tabId")
+            if raw_tid is None:
+                return
+            try:
+                chrome_tid = int(raw_tid)
+            except (TypeError, ValueError):
+                return
+            with self._state_lock:
+                for s_v in list(self._tabs.values()):
+                    if s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) == chrome_tid:
+                        s_v.allow_audio = True
+            return
         if mtype == "tabsReaped":
             tabs = msg.get("tabs")
             if isinstance(tabs, list) and tabs:
@@ -836,6 +849,7 @@ class BrowserEngine:
                 "--disable-backgrounding-occluded-windows",
                 "--disable-renderer-backgrounding",
                 "--silent-debugger-extension-api",
+                "--mute-audio",
             ],
         }
         if Path(chrome_bin).is_file():
@@ -1018,6 +1032,7 @@ class BrowserEngine:
         keep: bool = False,
         keep_reason: str = "",
         recycle: bool = True,
+        allow_audio: bool | None = None,
     ) -> BrowserTabSession:
         self._cancel_pending_preview()
         with self._state_lock:
@@ -1075,6 +1090,10 @@ class BrowserEngine:
                     sess.keep_reason = keep_reason or sess.keep_reason or "handoff"
                 if ephemeral:
                     sess.ephemeral = True
+                if allow_audio is True and not sess.allow_audio:
+                    self._set_tab_muted_inner(tid, muted=False)
+                elif allow_audio is not None:
+                    sess.allow_audio = bool(allow_audio)
                 return sess
             self._tabs.pop(tid, None)
 
@@ -1105,6 +1124,8 @@ class BrowserEngine:
                     rpc_params["keep"] = True
                     if keep_reason:
                         rpc_params["keepReason"] = str(keep_reason)
+                if allow_audio is not None:
+                    rpc_params["allowAudio"] = bool(allow_audio)
                 if window:
                     rpc_params["window"] = str(window)
                 if window_id is not None:
@@ -1190,6 +1211,7 @@ class BrowserEngine:
                 sess.ephemeral = bool(ephemeral)
                 sess.keep = bool(keep)
                 sess.keep_reason = str(keep_reason or ("handoff" if keep else ""))
+                sess.allow_audio = bool(allow_audio) if allow_audio is not None else False
                 sess_holder.append(sess)
                 with self._state_lock:
                     if tab_id:
@@ -1609,6 +1631,10 @@ class BrowserEngine:
                                 parts.append(f"group={json.dumps(g_title, ensure_ascii=False)}")
                             if t.get("active"):
                                 parts.append("[active]")
+                            if t.get("muted"):
+                                parts.append("[muted]")
+                            elif t.get("audible"):
+                                parts.append("[audible]")
                             t_title = str(t.get("title") or "").replace("\n", " ").strip()
                             if len(t_title) > 90:
                                 t_title = t_title[:87] + "..."
@@ -2239,6 +2265,44 @@ class BrowserEngine:
             "keep": sess.keep,
             "keepReason": sess.keep_reason,
             "ephemeral": sess.ephemeral,
+        }
+
+    def set_tab_muted(
+        self,
+        tab_id: str,
+        *,
+        muted: bool = True,
+    ) -> dict[str, Any]:
+        return self._run_sync(lambda: self._set_tab_muted_inner(tab_id, muted=muted))
+
+    def _set_tab_muted_inner(
+        self,
+        tab_id: str,
+        *,
+        muted: bool = True,
+    ) -> dict[str, Any]:
+        sess = self._tabs.get(tab_id)
+        if sess is None:
+            raise RuntimeError(f"Tab '{tab_id}' not found")
+        sess.allow_audio = not bool(muted)
+        sess.touch()
+        effective_muted = bool(muted)
+        if sess.is_extension and self._ext_bridge_inst is not None and self._ext_bridge.is_connected():
+            ctid = getattr(sess._raw_page, "chrome_tab_id", None)
+            if ctid is not None:
+                res = self._ext_bridge.call_rpc(
+                    "setTabMuted",
+                    {"tabId": int(ctid), "muted": bool(muted)},
+                    timeout=4.0,
+                    check_stopped=False,
+                )
+                if isinstance(res, dict) and "muted" in res:
+                    effective_muted = bool(res["muted"])
+        return {
+            "ok": True,
+            "tabId": tab_id,
+            "muted": effective_muted,
+            "allowAudio": sess.allow_audio,
         }
 
     def _reap_headless_tabs_inner(
@@ -4437,6 +4501,15 @@ class BrowserEngine:
             eff_keep_reason = str(req.get("keepReason") or req.get("keep_reason") or ("handoff" if eff_handoff else ""))
             eff_ephemeral = bool(req.get("ephemeral"))
             eff_recycle = req.get("recycle") is not False
+            eff_allow_audio: bool | None = None
+            if req.get("allowAudio") is not None:
+                eff_allow_audio = bool(req.get("allowAudio"))
+            elif req.get("allow_audio") is not None:
+                eff_allow_audio = bool(req.get("allow_audio"))
+            elif req.get("audio") is not None:
+                eff_allow_audio = bool(req.get("audio"))
+            elif req.get("mute") is not None:
+                eff_allow_audio = not bool(req.get("mute"))
             sess = self._create_tab_inner(
                 url=restore_url,
                 mode=mode,
@@ -4455,6 +4528,7 @@ class BrowserEngine:
                 keep=eff_keep,
                 keep_reason=eff_keep_reason,
                 recycle=eff_recycle,
+                allow_audio=eff_allow_audio,
             )
         else:
             sess = self._tabs[tab_id]

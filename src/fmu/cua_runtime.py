@@ -564,6 +564,7 @@ class TabHandle:
         keep: bool = False,
         keep_reason: str = "",
         recycle: bool = True,
+        allow_audio: bool | None = None,
         *,
         defer_init: bool = False,
     ) -> None:
@@ -581,6 +582,7 @@ class TabHandle:
         self.keep_flag = keep
         self.keep_reason = keep_reason
         self.recycle = recycle
+        self.allow_audio = allow_audio
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
         self._force_ocr: bool = False
@@ -609,6 +611,8 @@ class TabHandle:
                 init_req["keepReason"] = keep_reason
         if not recycle:
             init_req["recycle"] = False
+        if allow_audio is not None:
+            init_req["allowAudio"] = bool(allow_audio)
         self._init_req = init_req
         if defer_init:
             self._uninitialized = True
@@ -1482,6 +1486,18 @@ class TabHandle:
         self.runtime.browser.set_tab_keep(self.tab_id, keep=False, reason="", ephemeral=ephemeral)
         return self
 
+    def mute(self) -> TabHandle:
+        self._ensure_initialized()
+        self.allow_audio = False
+        self.runtime.browser.set_tab_muted(self.tab_id, muted=True)
+        return self
+
+    def unmute(self) -> TabHandle:
+        self._ensure_initialized()
+        self.allow_audio = True
+        self.runtime.browser.set_tab_muted(self.tab_id, muted=False)
+        return self
+
     def close(self, options: dict[str, Any] | bool | None = None, *, force: bool = False) -> str:
         self._fresh = False
         self._pending_steps.clear()
@@ -1558,6 +1574,8 @@ class TabHandle:
                     payload["keepReason"] = self.keep_reason
             if not self.recycle:
                 payload["recycle"] = False
+            if self.allow_audio is not None:
+                payload["allowAudio"] = bool(self.allow_audio)
         if self.window:
             payload["window"] = self.window
         if self.window_id is not None:
@@ -1798,6 +1816,15 @@ class CuaNamespace:
         ephemeral_opt = bool(opts.get("ephemeral"))
         recycle_raw = opts.get("recycle")
         recycle_opt = True if recycle_raw is None else bool(recycle_raw)
+        allow_audio_opt: bool | None = None
+        if opts.get("allowAudio") is not None:
+            allow_audio_opt = bool(opts.get("allowAudio"))
+        elif opts.get("allow_audio") is not None:
+            allow_audio_opt = bool(opts.get("allow_audio"))
+        elif opts.get("audio") is not None:
+            allow_audio_opt = bool(opts.get("audio"))
+        elif opts.get("mute") is not None:
+            allow_audio_opt = not bool(opts.get("mute"))
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -1814,6 +1841,7 @@ class CuaNamespace:
             keep=keep_opt,
             keep_reason=keep_reason_opt,
             recycle=recycle_opt,
+            allow_audio=allow_audio_opt,
             defer_init=defer_init,
         )
         self.handles[tab_id] = h
@@ -5391,6 +5419,7 @@ MCP_TOOL_SCHEMA = {
             "closedTabs": {"type": ["boolean", "object"], "description": "List recently auto-reaped agent tabs"},
             "handoff": {"type": "boolean", "description": "Mark tab as human handoff (never auto-closed)"},
             "ephemeral": {"type": "boolean", "description": "Mark tab as short-TTL ephemeral lookup"},
+            "audio": {"type": "boolean", "description": "Allow tab audio (agent tabs auto-mute when audible by default)"},
             "keep": {"type": "array", "items": {"type": ["integer", "string"]}},
             "tabs": {"type": "array", "items": {"type": ["integer", "string"]}},
             "parallel": {"type": "array", "items": {"type": "object"}, "description": "Concurrent multi-cursor requests"},

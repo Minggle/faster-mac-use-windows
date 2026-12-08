@@ -31,6 +31,7 @@ import {
   bindSessionTab,
   foreignTabIds,
   releaseTabClaims,
+  maybeAutoMuteTab,
   mergeCleanupPolicy,
   getProtectedCloseReason,
   findRecyclableBlankTab,
@@ -61,6 +62,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     keepReason = undefined,
     handoff = false,
     recycle = true,
+    allowAudio = undefined,
+    audio = undefined,
+    mute = undefined,
     cleanupPolicy = null
   } = params;
   if (cleanupPolicy && typeof cleanupPolicy === "object") {
@@ -77,7 +81,33 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
   if (ephemeral !== undefined) {
     claimMeta.ephemeral = Boolean(ephemeral);
   }
+  let explicitAllowAudio = undefined;
+  if (allowAudio !== undefined) explicitAllowAudio = Boolean(allowAudio);
+  else if (audio !== undefined) explicitAllowAudio = Boolean(audio);
+  else if (mute !== undefined) explicitAllowAudio = !Boolean(mute);
+  if (explicitAllowAudio !== undefined) {
+    claimMeta.allowAudio = explicitAllowAudio;
+    if (explicitAllowAudio) claimMeta.autoMuted = false;
+  }
   const hasClaimMeta = Object.keys(claimMeta).length > 0;
+
+  const applyCreateAudioPolicy = async (targetTabId, liveTabObj) => {
+    if (explicitAllowAudio === true) {
+      if (liveTabObj && liveTabObj.mutedInfo && liveTabObj.mutedInfo.muted === true && chrome.tabs && typeof chrome.tabs.update === "function") {
+        try { await chrome.tabs.update(targetTabId, { muted: false }); } catch (_) {}
+      }
+      return;
+    }
+    if (mute === true) {
+      if ((!liveTabObj || !(liveTabObj.mutedInfo && liveTabObj.mutedInfo.muted === true)) && chrome.tabs && typeof chrome.tabs.update === "function") {
+        try { await chrome.tabs.update(targetTabId, { muted: true }); } catch (_) {}
+      }
+      return;
+    }
+    if (liveTabObj && liveTabObj.audible) {
+      await maybeAutoMuteTab(targetTabId, liveTabObj);
+    }
+  };
 
   const finalizeCreateTabResult = async (baseRes) => {
     if (params.batchReq && baseRes && baseRes.tabId !== undefined) {
@@ -131,6 +161,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       ? directTab.groupId
       : await ensureAgentGroup(directTab.id, sessionName, color, directTab.windowId);
     await bindSessionTab(sessionId, directTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+    await applyCreateAudioPolicy(directTab.id, directTab);
     if (params.focusEmulation !== false) {
       try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (_) {}
     }
@@ -184,6 +215,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       const prevGroupId = reattachedTab.groupId;
       const groupId = await ensureAgentGroup(reattachedTab.id, sessionName, color, reattachedTab.windowId);
       await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+      await applyCreateAudioPolicy(reattachedTab.id, reattachedTab);
       if (params.focusEmulation !== false) {
         try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (_) {}
       }
@@ -234,6 +266,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
             || (getHostname(curMatchUrl) && getHostname(curMatchUrl) === getHostname(urlStr) && !navigateIfReused);
           let finalReusedUrl = curMatchUrl || urlStr;
           let finalReusedTitle = match.title || "";
+          let latestMatchTab = match;
           if (navigateIfReused || (!alreadyMatchesUrl && hasUrlScheme(urlStr))) {
             const targetNavUrl = normalizeNavUrl(urlStr);
             initializedRuntimeTabs.delete(match.id);
@@ -244,12 +277,14 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
               try {
                 const rt = await chrome.tabs.get(match.id);
                 if (rt) {
+                  latestMatchTab = rt;
                   finalReusedUrl = rt.url || rt.pendingUrl || finalReusedUrl;
                   finalReusedTitle = rt.title || finalReusedTitle;
                 }
               } catch (_) {}
             }
           }
+          await applyCreateAudioPolicy(match.id, latestMatchTab);
           if (params.focusEmulation !== false) {
             try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
           }
@@ -280,6 +315,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       const prevGroupId = match.groupId;
       const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
       await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+      await applyCreateAudioPolicy(match.id, match);
       if (params.focusEmulation !== false) {
         try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
       }
@@ -308,6 +344,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
         const prevGroupId = match.groupId;
         const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
         await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+        await applyCreateAudioPolicy(match.id, match);
         if (params.focusEmulation !== false) {
           try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
         }
@@ -393,10 +430,13 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       }
     }
     rememberAgentTabUrl(tab.id, tab.pendingUrl || tab.url || navUrl);
-    await claimTab(tab.id, owner, true, agent, hasClaimMeta ? claimMeta : null);
+    const effectiveCreateMeta = recycled && explicitAllowAudio === undefined
+      ? { ...claimMeta, allowAudio: false, autoMuted: false }
+      : (hasClaimMeta ? claimMeta : null);
+    await claimTab(tab.id, owner, true, agent, effectiveCreateMeta);
     const effectiveWinId = tab.windowId !== undefined ? tab.windowId : targetWindowId;
     const groupId = await ensureAgentGroup(tab.id, sessionName, color, effectiveWinId);
-    await bindSessionTab(sessionId, tab.id, owner, undefined, agent, hasClaimMeta ? claimMeta : null);
+    await bindSessionTab(sessionId, tab.id, owner, undefined, agent, effectiveCreateMeta);
     if (params.focusEmulation !== false && params.skipPreview !== true) {
       startLiveScreencast(tab.id);
     }
@@ -408,15 +448,18 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     }
     let finalUrl = tab.pendingUrl || tab.url || url;
     let finalTitle = tab.title || "";
+    let latestTab = tab;
     if (chrome.tabs && typeof chrome.tabs.get === "function") {
       try {
         const refreshedTab = await chrome.tabs.get(tab.id);
         if (refreshedTab) {
+          latestTab = refreshedTab;
           finalUrl = refreshedTab.url || refreshedTab.pendingUrl || finalUrl;
           finalTitle = refreshedTab.title || finalTitle;
         }
       } catch (_) {}
     }
+    await applyCreateAudioPolicy(tab.id, latestTab);
     rememberAgentTabUrl(tab.id, finalUrl);
     stopLiveScreencast(tab.id);
     return await finalizeCreateTabResult({
@@ -485,6 +528,7 @@ export async function handleNavigate(id, params) {
         if (t) {
           if (t.url || t.pendingUrl) finalUrl = t.url || t.pendingUrl;
           if (t.title) tabTitle = t.title;
+          if (t.audible) await maybeAutoMuteTab(tabId, t);
         }
       } catch (_) {}
     }
@@ -543,6 +587,8 @@ export async function handleListTabs(id, params) {
       groupId: t.groupId !== undefined ? t.groupId : -1,
       groupTitle: gTitle,
       active: Boolean(t.active),
+      audible: Boolean(t.audible),
+      muted: Boolean(t.mutedInfo && t.mutedInfo.muted),
       discarded: isDiscardedTab(t),
       status: String(t.status || ""),
       url: u,
@@ -625,6 +671,9 @@ export async function handleGetTab(id, params) {
     throw new Error(`No matching Chrome tab found for '${urlPattern || queryFilter || windowFilter || sessionName || sessionId}'`);
   }
   await bindSessionTab(sessionId, match.id, owner, match.groupId, agent);
+  if (match.audible) {
+    await maybeAutoMuteTab(match.id, match);
+  }
   rememberAgentTabUrl(match.id, match.url || match.pendingUrl || "");
   if (params.assignGroup === true && sessionName) {
     try { await ensureAgentGroup(match.id, sessionName, params.color || "blue", match.windowId); } catch (_) {}
@@ -677,6 +726,8 @@ export async function handleGetTabInfo(id, params) {
         windowId: t.windowId,
         groupId: t.groupId,
         status: String(t.status || ""),
+        audible: Boolean(t.audible),
+        muted: Boolean(t.mutedInfo && t.mutedInfo.muted),
         discarded: isDiscardedTab(t),
         url: liveUrl,
         pendingUrl: String(t.pendingUrl || ""),
@@ -1027,6 +1078,44 @@ export async function handleSetTabKeep(id, params) {
     });
   }
   return { id, result: { ok: true, tabId: targetId, keep: nextKeep, keepReason: nextReason, ephemeral: nextEphemeral } };
+}
+
+export async function handleSetTabMuted(id, params) {
+  const targetId = Number(params.tabId);
+  if (!Number.isFinite(targetId) || targetId <= 0) {
+    throw new Error("setTabMuted requires a valid numeric 'tabId'");
+  }
+  const nextMuted = params.muted !== undefined ? Boolean(params.muted) : true;
+  if (!chrome.tabs || typeof chrome.tabs.update !== "function") {
+    throw new Error("chrome.tabs.update API unavailable");
+  }
+  const updated = await chrome.tabs.update(targetId, { muted: nextMuted });
+  await loadAgentTabClaims();
+  const prev = agentTabClaims.get(targetId);
+  const nextAllowAudio = !nextMuted;
+  if (prev) {
+    prev.allowAudio = nextAllowAudio;
+    prev.autoMuted = false;
+    prev.lastUsedAt = Date.now();
+    await saveAgentTabClaims();
+  } else if (nextAllowAudio) {
+    await claimTab(targetId, String(params.owner || ""), false, "", {
+      allowAudio: true,
+      autoMuted: false
+    });
+  }
+  const effectiveMuted = (updated && updated.mutedInfo && typeof updated.mutedInfo.muted === "boolean")
+    ? updated.mutedInfo.muted
+    : nextMuted;
+  return {
+    id,
+    result: {
+      ok: true,
+      tabId: targetId,
+      muted: Boolean(effectiveMuted),
+      allowAudio: nextAllowAudio
+    }
+  };
 }
 
 export async function handleReopenTab(id, params) {

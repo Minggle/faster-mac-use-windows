@@ -101,6 +101,7 @@ class BrowserTabSession:
         self.ephemeral: bool = False
         self.keep: bool = False
         self.keep_reason: str = ""
+        self.allow_audio: bool = False
         self._exec_lock = threading.RLock()
         self.documented = False
         self._documented_agents: set[str] = set()
