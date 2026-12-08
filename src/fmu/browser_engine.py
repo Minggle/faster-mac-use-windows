@@ -745,14 +745,31 @@ class BrowserEngine:
         return self._agent_colors[agent_id]
 
     def _is_browser_alive(self) -> bool:
-        return self._raw_browser is not None and bool(self._raw_browser.is_connected())
+        if self._raw_browser is None:
+            return False
+        if self._worker_tid and threading.get_ident() != self._worker_tid:
+            return bool(
+                self._run_sync(
+                    lambda: self._raw_browser is not None and bool(self._raw_browser.is_connected())
+                )
+            )
+        return bool(self._raw_browser.is_connected())
 
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
         if sess.is_extension:
             return self._ext_bridge.is_connected() and not bool(sess._raw_page.is_closed())
+        if self._worker_tid and threading.get_ident() != self._worker_tid:
+            return bool(
+                self._run_sync(
+                    lambda: self._is_browser_alive() and not bool(sess._raw_page.is_closed())
+                )
+            )
         return self._is_browser_alive() and not bool(sess._raw_page.is_closed())
 
     def _evict_dead_browser(self) -> None:
+        if self._worker_tid and threading.get_ident() != self._worker_tid:
+            self._run_sync(self._evict_dead_browser)
+            return
         self._tabs = {k: v for k, v in self._tabs.items() if v.is_extension and self._is_session_alive(v)}
         self._context = None
         try:
@@ -4062,6 +4079,7 @@ class BrowserEngine:
                     }
                 )
                 raise
+            pw_dead = self._raw_browser is not None and not self._is_browser_alive()
             if any(
                 tok in msg
                 for tok in (
@@ -4077,10 +4095,10 @@ class BrowserEngine:
                     "Extension WebSocket disconnected",
                     "No MV3 extension connected",
                 )
-            ) or not self._is_browser_alive():
+            ) or pw_dead:
                 tab_id = req.get("session") or req.get("tab") or "t1"
                 self._tabs.pop(tab_id, None)
-                if not self._is_browser_alive():
+                if pw_dead:
                     self._evict_dead_browser()
                 return self._execute_batch_inner(req)
             record_perf_event(
@@ -4312,7 +4330,10 @@ class BrowserEngine:
         finally:
             cur_sess = self._tabs.get(tab_id)
             if cur_sess is not None and not cur_sess.is_extension:
-                cur_sess.stop_playwright_screencast()
+                if self._worker_tid and threading.get_ident() != self._worker_tid:
+                    self._run_sync(cur_sess.stop_playwright_screencast)
+                else:
+                    cur_sess.stop_playwright_screencast()
             notify_menubar_status("done", **done_payload)
 
     def _execute_batch_core(
@@ -4368,7 +4389,10 @@ class BrowserEngine:
             old_sess = self._tabs.pop(tab_id, None)
             if old_sess is not None and not old_sess.is_extension:
                 try:
-                    old_sess._raw_page.close()
+                    if self._worker_tid and threading.get_ident() != self._worker_tid:
+                        self._run_sync(old_sess._raw_page.close)
+                    else:
+                        old_sess._raw_page.close()
                 except _BROWSER_OPS_ERRORS:
                     pass
             active_for_pipe = [s for s in steps if (s.get("op") or s.get("action")) != "close"]
@@ -4434,43 +4458,55 @@ class BrowserEngine:
             )
         else:
             sess = self._tabs[tab_id]
-            sess.start_playwright_screencast()
-            if (
-                url
-                and url != sess._raw_page.url
-                and not (reuse_existing and _url_matches_target(sess._raw_page.url, url))
-            ):
-                norm_u = _normalize_nav_url(url)
-                if norm_u != sess._raw_page.url:
-                    sess._intended_url = norm_u
-                    sess._raw_page.goto(norm_u, wait_until="domcontentloaded", timeout=15000)
-                    sess.last_url = str(getattr(sess._raw_page, "url", "") or norm_u)
-                    self._tab_last_urls[tab_id] = sess.last_url
-                    sess._focus_emulated = False
-                    sess._runtime_ensured = False
-                    sess._ocr_checked = False
-                    sess._ocr_populated = False
-                    sess.documented = False
-                    sess._documented_agents.clear()
-                    sess._last_eval_outputs.clear()
-                    self._last_tab_steps.pop(tab_id, None)
 
-        sess._exec_lock.acquire()
-        try:
-            return self._execute_batch_session(
-                sess=sess,
-                req=req,
-                t0=t0,
-                agent_id=agent_id,
-                tab_id=tab_id,
-                mode=mode,
-                require_ext=require_ext,
-                steps=steps,
-                mb_op=mb_op,
-                done_payload=done_payload,
-            )
-        finally:
-            sess._exec_lock.release()
+            def _prepare_existing_session() -> None:
+                sess.start_playwright_screencast()
+                if (
+                    url
+                    and url != sess._raw_page.url
+                    and not (reuse_existing and _url_matches_target(sess._raw_page.url, url))
+                ):
+                    norm_u = _normalize_nav_url(url)
+                    if norm_u != sess._raw_page.url:
+                        sess._intended_url = norm_u
+                        sess._raw_page.goto(norm_u, wait_until="domcontentloaded", timeout=15000)
+                        sess.last_url = str(getattr(sess._raw_page, "url", "") or norm_u)
+                        self._tab_last_urls[tab_id] = sess.last_url
+                        sess._focus_emulated = False
+                        sess._runtime_ensured = False
+                        sess._ocr_checked = False
+                        sess._ocr_populated = False
+                        sess.documented = False
+                        sess._documented_agents.clear()
+                        sess._last_eval_outputs.clear()
+                        self._last_tab_steps.pop(tab_id, None)
+
+            if not sess.is_extension and self._worker_tid and threading.get_ident() != self._worker_tid:
+                self._run_sync(_prepare_existing_session)
+            else:
+                _prepare_existing_session()
+
+        def _run_batch_locked() -> str:
+            sess._exec_lock.acquire()
+            try:
+                return self._execute_batch_session(
+                    sess=sess,
+                    req=req,
+                    t0=t0,
+                    agent_id=agent_id,
+                    tab_id=tab_id,
+                    mode=mode,
+                    require_ext=require_ext,
+                    steps=steps,
+                    mb_op=mb_op,
+                    done_payload=done_payload,
+                )
+            finally:
+                sess._exec_lock.release()
+
+        if not sess.is_extension and self._worker_tid and threading.get_ident() != self._worker_tid:
+            return self._run_sync(_run_batch_locked)
+        return _run_batch_locked()
 
     def _execute_batch_session(
         self,

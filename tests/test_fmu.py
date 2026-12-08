@@ -5399,6 +5399,81 @@ class TestTraceBoundsLive(unittest.TestCase):
 
 
 class TestReplTabErgonomics(unittest.TestCase):
+    def test_direct_mv3_error_and_pw_fallback_marshal_to_worker_thread(self) -> None:
+        import threading
+        from fmu.browser_engine import BrowserEngine
+
+        be = BrowserEngine()
+        be2 = BrowserEngine()
+        try:
+            worker_tid = be._run_sync(threading.get_ident)
+            self.assertNotEqual(worker_tid, threading.get_ident())
+
+            seen_tids: list[int] = []
+
+            class StrictWorkerBrowser:
+                def is_connected(self) -> bool:
+                    tid = threading.get_ident()
+                    seen_tids.append(tid)
+                    if tid != worker_tid:
+                        raise RuntimeError("Cannot switch to a different thread")
+                    return True
+
+            be._raw_browser = StrictWorkerBrowser()
+            calls = 0
+
+            def fail_mv3(_req: dict) -> str:
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("No Chrome tab found with tabId=563994161")
+
+            be._execute_batch_inner = fail_mv3  # type: ignore[method-assign]
+            with self.assertRaisesRegex(RuntimeError, "No Chrome tab found with tabId=563994161"):
+                be._execute_batch_with_retry({"session": "t1", "mode": "chrome", "chromeTabId": 563994161})
+            self.assertEqual(calls, 1)
+            self.assertTrue(seen_tids and all(t == worker_tid for t in seen_tids))
+
+            worker_tid2 = be2._run_sync(threading.get_ident)
+            session_tids: list[tuple[str, int]] = []
+
+            class FakePwSession:
+                is_extension = False
+                last_preview_path = None
+                last_vw = None
+                last_vh = None
+                _exec_lock = threading.RLock()
+
+                def stop_playwright_screencast(self) -> None:
+                    tid = threading.get_ident()
+                    session_tids.append(("stop_screencast", tid))
+                    if tid != worker_tid2:
+                        raise RuntimeError("Cannot switch to a different thread")
+
+            fake_sess = FakePwSession()
+
+            def fake_create_tab(**_kwargs: object) -> FakePwSession:
+                be2._tabs["t_fb"] = fake_sess  # type: ignore[assignment]
+                return fake_sess
+
+            def fake_exec_session(**_kwargs: object) -> str:
+                tid = threading.get_ident()
+                session_tids.append(("exec_session", tid))
+                if tid != worker_tid2:
+                    raise RuntimeError("Cannot switch to a different thread")
+                return "# ok"
+
+            be2._create_tab_inner = fake_create_tab  # type: ignore[method-assign]
+            be2._execute_batch_session = fake_exec_session  # type: ignore[method-assign]
+            out = be2._execute_batch_inner({"session": "t_fb", "mode": "chrome", "steps": [{"op": "snapshot"}]})
+            self.assertEqual(out, "# ok")
+            self.assertEqual(
+                session_tids,
+                [("exec_session", worker_tid2), ("stop_screencast", worker_tid2)],
+            )
+        finally:
+            be.shutdown()
+            be2.shutdown()
+
     def _make_mock_runtime(self) -> FasterMacUseRuntime:
         rt = FasterMacUseRuntime.__new__(FasterMacUseRuntime)
         import threading
