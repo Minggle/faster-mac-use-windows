@@ -951,8 +951,33 @@ function connectRelay() {
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
         }
+        let profileId = "";
+        if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+          try {
+            const stored = await chrome.storage.local.get(["fmuProfileId"]);
+            profileId = stored && typeof stored.fmuProfileId === "string" ? stored.fmuProfileId.trim() : "";
+            if (!profileId) {
+              profileId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+                ? crypto.randomUUID()
+                : `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+              if (typeof chrome.storage.local.set === "function") {
+                await chrome.storage.local.set({ fmuProfileId: profileId });
+              }
+            }
+          } catch (_) {}
+        }
+        let windowIds = [];
+        if (chrome.windows && typeof chrome.windows.getAll === "function") {
+          try {
+            const wins = (await chrome.windows.getAll({})) || [];
+            windowIds = wins.filter(w => w && typeof w.id === "number").map(w => w.id);
+          } catch (_) {}
+        }
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-          extState.ws.send(JSON.stringify({ type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess }));
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess };
+          if (profileId) helloMsg.profileId = profileId;
+          if (windowIds.length > 0) helloMsg.windowIds = windowIds;
+          extState.ws.send(JSON.stringify(helloMsg));
           if (isAgentDownloadWindowActive()) {
             for (const tid of Array.from(attachedDebuggers)) {
               void enableFetchDownloadInterception(tid);

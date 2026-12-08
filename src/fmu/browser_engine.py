@@ -1127,16 +1127,15 @@ class BrowserEngine:
                     b_req.setdefault("captchaSolverAvailable", self._captcha_solver_available(agent_vision=True))
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
-                    if self._ext_bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
+                    if self._ext_bridge.needs_runtime_js(
+                        tab_id=chrome_tab_id, window_id=window_id, runtime_version=_FMU_RUNTIME_VERSION
+                    ):
                         rpc_params["runtimeJs"] = IN_PAGE_RUNTIME_JS
                     create_timeout = max(24.0, step_wait_s + 20.0)
                 t_create_rpc0 = time.perf_counter()
                 ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=create_timeout)
                 create_rpc_ms = (time.perf_counter() - t_create_rpc0) * 1000.0
-                if "batchResult" in ext_res:
-                    self._ext_bridge._sent_runtime_version = _FMU_RUNTIME_VERSION
-                elif isinstance(ext_res.get("batchError"), str) and "No runtimeJs available" in ext_res["batchError"]:
-                    self._ext_bridge._sent_runtime_version = ""
+                if isinstance(ext_res.get("batchError"), str) and "No runtimeJs available" in ext_res["batchError"]:
                     ext_res.pop("batchError", None)
                 ext_chrome_tid = int(ext_res.get("tabId", chrome_tab_id or 1))
                 chrome_win_id = ext_res.get("windowId")
@@ -1637,13 +1636,18 @@ class BrowserEngine:
         *,
         enabled: bool | None = None,
         ext_type: str | None = None,
+        window_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
         bridge = self._require_ext_bridge()
-        ext_res = bridge.call_rpc("listExtensions", {}, timeout=4.0, check_stopped=False)
+        rpc_params: dict[str, Any] = {}
+        if window_id is not None:
+            rpc_params["windowId"] = int(window_id)
+        ext_res = bridge.call_rpc("listExtensions", rpc_params, timeout=4.0, check_stopped=False)
         raw_items = ext_res.get("extensions") if isinstance(ext_res, dict) else None
         if not isinstance(raw_items, list):
             raise RuntimeError(f"Unexpected listExtensions response from MV3 bridge: {ext_res!r}")
         self_id = str(ext_res.get("selfId") or "")
+        multi_profile = bool(ext_res.get("multiProfile"))
         if self_id:
             self._ext_self_id = self_id
         q_low = str(query or "").strip().lower()
@@ -1652,13 +1656,18 @@ class BrowserEngine:
         for ext in raw_items:
             if not isinstance(ext, dict):
                 continue
-            item = {
+            item: dict[str, Any] = {
                 "id": str(ext.get("id") or ""),
                 "name": str(ext.get("name") or ""),
                 "enabled": bool(ext.get("enabled")),
                 "type": str(ext.get("type") or ""),
                 "version": str(ext.get("version") or ""),
             }
+            if multi_profile:
+                if ext.get("windowId") is not None:
+                    item["windowId"] = int(ext["windowId"])
+                if ext.get("clientId"):
+                    item["_clientId"] = str(ext["clientId"])
             if enabled is not None and item["enabled"] is not bool(enabled):
                 continue
             if type_low and item["type"].lower() != type_low:
@@ -1671,7 +1680,7 @@ class BrowserEngine:
             ):
                 continue
             items.append(item)
-        items.sort(key=lambda item: (item["name"].lower(), item["id"]))
+        items.sort(key=lambda item: (item["name"].lower(), item["id"], int(item.get("windowId") or 0)))
         return items, self_id
 
     def list_extensions(
@@ -1680,10 +1689,13 @@ class BrowserEngine:
         *,
         enabled: bool | None = None,
         ext_type: str | None = None,
+        window_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """List installed Chrome extensions via the MV3 bridge's management permission."""
-        items, _self_id = self._list_extensions_raw(query=query, enabled=enabled, ext_type=ext_type)
-        return items
+        items, _self_id = self._list_extensions_raw(
+            query=query, enabled=enabled, ext_type=ext_type, window_id=window_id
+        )
+        return [{k: v for k, v in item.items() if k != "_clientId"} for item in items]
 
     @staticmethod
     def _resolve_extension_target(items: list[dict[str, Any]], needle: str) -> dict[str, Any]:
@@ -1699,17 +1711,32 @@ class BrowserEngine:
             if len(hits) == 1:
                 return hits[0]
             if len(hits) > 1:
+                same_id = len({e["id"] for e in hits}) == 1
                 choices = ", ".join(
-                    f'{json.dumps(e["name"], ensure_ascii=False)} (id={e["id"]})' for e in hits[:8]
+                    f'{json.dumps(e["name"], ensure_ascii=False)} (id={e["id"]}'
+                    + (f', window={e["windowId"]}' if e.get("windowId") is not None else "")
+                    + ")"
+                    for e in hits[:8]
+                )
+                hint = (
+                    "pass windowId to select a profile"
+                    if same_id
+                    else "pass the exact extension ID (and windowId if multiple profiles are connected) instead"
                 )
                 raise RuntimeError(
-                    f"Multiple Chrome extensions match {needle!r}: {choices}; pass the exact extension ID instead"
+                    f"Multiple Chrome extensions match {needle!r}: {choices}; {hint}"
                 )
         raise RuntimeError(
             f"No Chrome extension found matching {needle!r}; call cua.listExtensions() to see installed extensions"
         )
 
-    def set_extension_enabled(self, id_or_name: str, enabled: bool) -> dict[str, Any]:
+    def set_extension_enabled(
+        self,
+        id_or_name: str,
+        enabled: bool,
+        *,
+        window_id: int | None = None,
+    ) -> dict[str, Any]:
         """Enable or disable a Chrome extension by unique name or ID, refusing to disable the bridge itself."""
         if not isinstance(enabled, bool):
             raise ValueError("setExtensionEnabled requires a boolean 'enabled' argument")
@@ -1717,7 +1744,19 @@ class BrowserEngine:
         if not needle:
             raise ValueError("setExtensionEnabled requires a non-empty extension id or name")
 
-        items, self_id = self._list_extensions_raw()
+        items, self_id = self._list_extensions_raw(window_id=window_id)
+        if not enabled and self_id:
+            # Always enforce self-disable refusal even when the bridge extension is installed in multiple profiles
+            low = needle.lower()
+            self_hits = [
+                e for e in items
+                if e["id"] == self_id and (e["id"].lower() == low or low in e["name"].lower())
+            ]
+            if self_hits and all(e["id"] == self_id for e in items if e["id"].lower() == low or low in e["name"].lower()):
+                t0 = self_hits[0]
+                raise RuntimeError(
+                    f"Refusing to disable the active Faster Mac Use bridge extension ({t0['name'] or self_id}, id={self_id})"
+                )
         target = self._resolve_extension_target(items, needle)
         if not enabled and self_id and target["id"] == self_id:
             raise RuntimeError(
@@ -1725,31 +1764,52 @@ class BrowserEngine:
             )
 
         bridge = self._require_ext_bridge()
-        res = bridge.call_rpc(
-            "setExtensionEnabled",
-            {"id": target["id"], "name": target["name"], "enabled": enabled},
-            timeout=5.0,
-        )
+        rpc_params: dict[str, Any] = {"id": target["id"], "name": target["name"], "enabled": enabled}
+        if window_id is not None:
+            rpc_params["windowId"] = int(window_id)
+        target_client_id = str(target.get("_clientId") or "") or None
+        if target_client_id is not None:
+            res = bridge.call_rpc(
+                "setExtensionEnabled",
+                rpc_params,
+                timeout=5.0,
+                client_id=target_client_id,
+            )
+        else:
+            res = bridge.call_rpc(
+                "setExtensionEnabled",
+                rpc_params,
+                timeout=5.0,
+            )
         if not isinstance(res, dict):
             raise RuntimeError(f"Unexpected setExtensionEnabled response from MV3 bridge: {res!r}")
-        return {
+        out: dict[str, Any] = {
             "id": str(res.get("id") or target["id"]),
             "name": str(res.get("name") or target["name"]),
             "enabled": bool(res.get("enabled")) if "enabled" in res else enabled,
             "type": str(res.get("type") or target["type"]),
             "version": str(res.get("version") or target["version"]),
         }
+        if target.get("windowId") is not None:
+            out["windowId"] = int(target["windowId"])
+        elif window_id is not None:
+            out["windowId"] = int(window_id)
+        return out
 
     @staticmethod
     def _format_extensions_text(items: list[dict[str, Any]], *, self_id: str = "") -> str:
         lines = [f'# extensions count={len(items)} bridge="mv3"']
         for ext in items:
-            parts = [
-                f'@ext id={ext["id"]}',
-                f'enabled={"true" if ext["enabled"] else "false"}',
-                f'type={ext["type"] or "extension"}',
-                f'version={json.dumps(ext["version"], ensure_ascii=False)}',
-            ]
+            parts = [f'@ext id={ext["id"]}']
+            if ext.get("windowId") is not None:
+                parts.append(f'window={ext["windowId"]}')
+            parts.extend(
+                [
+                    f'enabled={"true" if ext["enabled"] else "false"}',
+                    f'type={ext["type"] or "extension"}',
+                    f'version={json.dumps(ext["version"], ensure_ascii=False)}',
+                ]
+            )
             if self_id and ext["id"] == self_id:
                 parts.append("[self]")
             parts.append(json.dumps(ext["name"], ensure_ascii=False))
@@ -1758,12 +1818,16 @@ class BrowserEngine:
 
     @staticmethod
     def _format_extension_state_text(ext: dict[str, Any], *, self_id: str = "") -> str:
-        parts = [
-            f'# extension id={ext["id"]}',
-            f'enabled={"true" if ext["enabled"] else "false"}',
-            f'type={ext["type"] or "extension"}',
-            f'version={json.dumps(ext["version"], ensure_ascii=False)}',
-        ]
+        parts = [f'# extension id={ext["id"]}']
+        if ext.get("windowId") is not None:
+            parts.append(f'window={ext["windowId"]}')
+        parts.extend(
+            [
+                f'enabled={"true" if ext["enabled"] else "false"}',
+                f'type={ext["type"] or "extension"}',
+                f'version={json.dumps(ext["version"], ensure_ascii=False)}',
+            ]
+        )
         if self_id and ext["id"] == self_id:
             parts.append("[self]")
         parts.append(json.dumps(ext["name"], ensure_ascii=False))
@@ -4049,10 +4113,12 @@ class BrowserEngine:
                 if cli_info.get("allowFileSchemeAccess") is not None
                 else ""
             )
+            cc = int(st.get("clientCount") or 0)
+            clients_str = f" clients={cc}" if cc > 1 else ""
             return (
                 f'# fmu-web bridge connected={str(st["connected"]).lower()} '
                 f'port={st["port"]} preferredPort={st["preferredPort"]} '
-                f'ws="{st["wsUrl"]}"{ver}{fa}{fb}'
+                f'ws="{st["wsUrl"]}"{clients_str}{ver}{fa}{fb}'
             )
 
         if req.get("reloadExtension"):
@@ -4067,19 +4133,28 @@ class BrowserEngine:
                 en_filter = bool(en_raw) if isinstance(en_raw, bool) else None
                 t_raw = le_spec.get("type") or le_spec.get("extType")
                 fmt = str(le_spec.get("format") or req.get("format") or "text").lower()
+                raw_wid = (
+                    le_spec.get("windowId")
+                    if le_spec.get("windowId") is not None
+                    else (le_spec.get("window_id") if le_spec.get("window_id") is not None else req.get("windowId"))
+                )
             else:
                 q_val = le_spec if isinstance(le_spec, str) else str(req.get("query") or "")
                 en_filter = None
                 t_raw = None
                 fmt = str(req.get("format") or "text").lower()
+                raw_wid = req.get("windowId") if req.get("windowId") is not None else req.get("window_id")
+            wid_filter = int(raw_wid) if raw_wid is not None else None
             items, self_id = self._list_extensions_raw(
                 query=q_val,
                 enabled=en_filter,
                 ext_type=str(t_raw) if t_raw else None,
+                window_id=wid_filter,
             )
+            public_items = [{k: v for k, v in item.items() if k != "_clientId"} for item in items]
             if fmt == "json":
-                return json.dumps(items, ensure_ascii=False)
-            return self._format_extensions_text(items, self_id=self_id)
+                return json.dumps(public_items, ensure_ascii=False)
+            return self._format_extensions_text(public_items, self_id=self_id)
 
         if req.get("setExtensionEnabled") or isinstance(req.get("setExtensionEnabled"), dict):
             se_spec = req["setExtensionEnabled"]
@@ -4094,7 +4169,15 @@ class BrowserEngine:
                 or se_spec.get("extension")
                 or ""
             )
-            updated = self.set_extension_enabled(str(target_key), se_spec.get("enabled"))  # type: ignore[arg-type]
+            raw_wid = (
+                se_spec.get("windowId")
+                if se_spec.get("windowId") is not None
+                else (se_spec.get("window_id") if se_spec.get("window_id") is not None else req.get("windowId"))
+            )
+            wid_filter = int(raw_wid) if raw_wid is not None else None
+            updated = self.set_extension_enabled(
+                str(target_key), se_spec.get("enabled"), window_id=wid_filter  # type: ignore[arg-type]
+            )
             if str(se_spec.get("format") or req.get("format") or "text").lower() == "json":
                 return json.dumps(updated, ensure_ascii=False)
             return self._format_extension_state_text(updated, self_id=getattr(self, "_ext_self_id", ""))

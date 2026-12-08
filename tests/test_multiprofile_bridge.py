@@ -1,0 +1,709 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Tests for multi-profile MV3 WebSocket bridge multiplexing and per-profile routing."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import threading
+import time
+import unittest
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+TESTS_DIR = ROOT / "tests"
+for p in (SRC, TESTS_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from _bg_harness import spawn_bg_node, stop_bg_node  # noqa: E402
+from fmu.browser_engine import BrowserEngine  # noqa: E402
+from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
+from fmu.ext_bridge import ExtensionWebSocketBridge  # noqa: E402
+
+
+def _send_masked_frame(sock: socket.socket, fin: int, opcode: int, payload: bytes) -> None:
+    mask = b"\x37\xfa\x21\x3d"
+    hdr = bytearray([(0x80 if fin else 0) | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n <= 65535:
+        hdr.append(0x80 | 126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack("!Q", n))
+    hdr.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(hdr) + masked)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_server_text(sock: socket.socket) -> str:
+    while True:
+        hdr = _recv_exact(sock, 2)
+        opcode = hdr[0] & 0x0F
+        ln = hdr[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        elif ln == 127:
+            ln = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+        data = _recv_exact(sock, ln) if ln else b""
+        if opcode == 0x8:
+            raise ConnectionError("close frame")
+        if opcode == 0x9:
+            _send_masked_frame(sock, 1, 0xA, data)
+            continue
+        if opcode == 0x1:
+            return data.decode("utf-8")
+
+
+class _MockMv3ProfileClient:
+    """In-process RFC 6455 mock Chrome profile MV3 extension client."""
+
+    def __init__(
+        self,
+        port: int,
+        *,
+        name: str,
+        window_id: int,
+        tabs: list[dict[str, Any]],
+        extensions: list[dict[str, Any]] | None = None,
+        self_id: str = "nhacnonhgmkanllaelalfcgokogcbokj",
+        profile_id: str = "",
+        allow_file_access: bool = True,
+        send_window_ids_in_hello: bool = False,
+    ) -> None:
+        self.port = port
+        self.name = name
+        self.window_id = window_id
+        self.tabs: list[dict[str, Any]] = [dict(t) for t in tabs]
+        self.extensions: list[dict[str, Any]] = [dict(e) for e in (extensions or [])]
+        self.self_id = self_id
+        self.profile_id = profile_id
+        self.allow_file_access = allow_file_access
+        self.send_window_ids_in_hello = send_window_ids_in_hello
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.next_tab_id = max([int(t["tabId"]) for t in self.tabs], default=window_id + 10) + 1
+        self.sock: socket.socket | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.closed = threading.Event()
+        self.delay_methods: dict[str, float] = {}
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect(("127.0.0.1", self.port))
+        ws_key = base64.b64encode(f"fmu-mp-{self.name}-{time.time_ns()}".encode("utf-8")[:16]).decode("ascii")
+        sock.sendall(
+            (
+                f"GET /ext HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        hs = sock.recv(1024).decode("latin1")
+        expected = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected not in hs:
+            raise AssertionError(f"Bad WS handshake: {hs!r}")
+        hello: dict[str, Any] = {
+            "type": "hello",
+            "client": "fmu-mv3-extension",
+            "version": "0.9.2",
+            "allowFileSchemeAccess": self.allow_file_access,
+        }
+        if self.profile_id:
+            hello["profileId"] = self.profile_id
+        if self.send_window_ids_in_hello:
+            hello["windowIds"] = [self.window_id]
+        _send_masked_frame(sock, 1, 0x1, json.dumps(hello).encode("utf-8"))
+        self.sock = sock
+        self._thread = threading.Thread(target=self._loop, name=f"mock-{self.name}", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _loop(self) -> None:
+        assert self.sock is not None
+        try:
+            while not self._stop.is_set():
+                raw = _recv_server_text(self.sock)
+                msg = json.loads(raw)
+                req_id = msg.get("id")
+                method = str(msg.get("method") or "")
+                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                self.calls.append((method, params))
+                delay = self.delay_methods.get(method, 0.0)
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    res = self._dispatch(method, params)
+                    resp = {"id": req_id, "result": res}
+                except Exception as exc:
+                    resp = {"id": req_id, "error": str(exc)}
+                _send_masked_frame(self.sock, 1, 0x1, json.dumps(resp).encode("utf-8"))
+        except Exception:
+            pass
+        finally:
+            self.closed.set()
+
+    def _find_tab(self, tid: int) -> dict[str, Any] | None:
+        for t in self.tabs:
+            if int(t["tabId"]) == int(tid):
+                return t
+        return None
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "listTabs":
+            wid = params.get("windowId")
+            q = str(params.get("query") or params.get("window") or "").strip().lower()
+            out = []
+            for t in self.tabs:
+                if wid is not None and int(t["windowId"]) != int(wid):
+                    continue
+                if q and q not in str(t.get("url", "")).lower() and q not in str(t.get("title", "")).lower():
+                    continue
+                out.append(dict(t))
+            return {"tabs": out}
+        if method == "getTab":
+            explicit = params.get("chromeTabId") if params.get("chromeTabId") is not None else params.get("tabId")
+            if explicit is not None:
+                t = self._find_tab(int(explicit))
+                if t is None:
+                    if params.get("allowMissing"):
+                        return {"found": False}
+                    raise RuntimeError(f"No tab with id {explicit} in {self.name}")
+                return {"found": True, **t}
+            wid = params.get("windowId")
+            pat = str(params.get("urlPattern") or params.get("query") or params.get("window") or "").strip().lower()
+            for t in self.tabs:
+                if wid is not None and int(t["windowId"]) != int(wid):
+                    continue
+                if pat and pat not in str(t.get("url", "")).lower() and pat not in str(t.get("title", "")).lower():
+                    continue
+                return {"found": True, **t}
+            if params.get("allowMissing"):
+                return {"found": False}
+            raise RuntimeError(f"No matching tab in {self.name}")
+        if method == "getTabInfo":
+            t = self._find_tab(int(params["tabId"]))
+            if t is None:
+                return {"found": False}
+            return {"found": True, **t}
+        if method == "evaluate":
+            t = self._find_tab(int(params["tabId"]))
+            if t is None:
+                raise RuntimeError(f"No tab with id {params['tabId']} in {self.name}")
+            return {"profile": self.name, "tabId": t["tabId"], "title": t["title"], "expr": params.get("expression")}
+        if method == "executeBatch":
+            t = self._find_tab(int(params["tabId"]))
+            if t is None:
+                raise RuntimeError(f"No tab with id {params['tabId']} in {self.name}")
+            return {
+                "ok": True,
+                "profile": self.name,
+                "tabId": t["tabId"],
+                "hadRuntimeJs": "runtimeJs" in params,
+                "url": t["url"],
+                "title": t["title"],
+            }
+        if method == "createBrowserTab":
+            url = str(params.get("url") or "about:blank")
+            new_tid = self.next_tab_id
+            self.next_tab_id += 1
+            rec = {
+                "tabId": new_tid,
+                "windowId": self.window_id,
+                "groupId": -1,
+                "groupTitle": str(params.get("sessionName") or "Agent"),
+                "active": False,
+                "discarded": False,
+                "status": "complete",
+                "url": url,
+                "title": f"{self.name}:{url}",
+            }
+            self.tabs.append(rec)
+            return rec
+        if method == "closeTab":
+            tid = int(params["tabId"])
+            before = len(self.tabs)
+            self.tabs = [t for t in self.tabs if int(t["tabId"]) != tid]
+            return {"closed": len(self.tabs) < before}
+        if method == "listExtensions":
+            return {"extensions": [dict(e) for e in self.extensions], "selfId": self.self_id}
+        if method == "setExtensionEnabled":
+            eid = str(params.get("id") or "")
+            enabled = bool(params.get("enabled"))
+            if not enabled and eid == self.self_id:
+                raise RuntimeError(f"Refusing to disable the active Faster Mac Use bridge extension ({self.self_id})")
+            for e in self.extensions:
+                if e["id"] == eid:
+                    e["enabled"] = enabled
+                    return dict(e)
+            raise RuntimeError(f"Extension {eid} not found in {self.name}")
+        if method == "reloadExtension":
+            return {"reloading": True, "profile": self.name}
+        if method == "ping":
+            return {"pong": True, "attachedTabs": [t["tabId"] for t in self.tabs], "allowFileSchemeAccess": self.allow_file_access}
+        raise RuntimeError(f"Unknown method {method}")
+
+
+class TestMultiProfileBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bridge = ExtensionWebSocketBridge(preferred_port=0)
+        self.clients: list[_MockMv3ProfileClient] = []
+
+    def tearDown(self) -> None:
+        for c in self.clients:
+            c.close()
+        self.bridge.shutdown()
+
+    def _make_two_profiles(self) -> tuple[_MockMv3ProfileClient, _MockMv3ProfileClient]:
+        default_prof = _MockMv3ProfileClient(
+            self.bridge.port,
+            name="Default",
+            window_id=563991005,
+            profile_id="prof-default",
+            allow_file_access=True,
+            send_window_ids_in_hello=True,
+            tabs=[
+                {
+                    "tabId": 101,
+                    "windowId": 563991005,
+                    "groupId": -1,
+                    "groupTitle": "",
+                    "active": True,
+                    "discarded": False,
+                    "status": "complete",
+                    "url": "https://github.com/lifan-builds",
+                    "title": "GitHub Default",
+                },
+                {
+                    "tabId": 102,
+                    "windowId": 563991005,
+                    "groupId": -1,
+                    "groupTitle": "",
+                    "active": False,
+                    "discarded": False,
+                    "status": "complete",
+                    "url": "https://mail.google.com/",
+                    "title": "Gmail Default",
+                },
+            ],
+            extensions=[
+                {"id": "nhacnonhgmkanllaelalfcgokogcbokj", "name": "Faster Mac Use — Agent Bridge", "enabled": True, "type": "extension", "version": "0.9.2"},
+                {"id": "offerlove00000000000000000000000", "name": "Offer.love", "enabled": True, "type": "extension", "version": "1.0.0"},
+                {"id": "sharedext00000000000000000000000", "name": "Shared Helper", "enabled": True, "type": "extension", "version": "2.0.0"},
+            ],
+        )
+        profile5 = _MockMv3ProfileClient(
+            self.bridge.port,
+            name="Profile 5",
+            window_id=563994152,
+            profile_id="prof-5",
+            allow_file_access=False,
+            send_window_ids_in_hello=True,
+            tabs=[
+                {
+                    "tabId": 201,
+                    "windowId": 563994152,
+                    "groupId": -1,
+                    "groupTitle": "",
+                    "active": True,
+                    "discarded": False,
+                    "status": "complete",
+                    "url": "https://x.com/settings/profile",
+                    "title": "Home / X",
+                },
+                {
+                    "tabId": 202,
+                    "windowId": 563994152,
+                    "groupId": -1,
+                    "groupTitle": "",
+                    "active": False,
+                    "discarded": False,
+                    "status": "complete",
+                    "url": "https://app.unifans.io/pagesetting/profile",
+                    "title": "Page Setting - UniFans",
+                },
+            ],
+            extensions=[
+                {"id": "nhacnonhgmkanllaelalfcgokogcbokj", "name": "Faster Mac Use — Agent Bridge", "enabled": True, "type": "extension", "version": "0.9.2"},
+                {"id": "rabbywallet000000000000000000000", "name": "Rabby Wallet", "enabled": True, "type": "extension", "version": "0.93.0"},
+                {"id": "sharedext00000000000000000000000", "name": "Shared Helper", "enabled": True, "type": "extension", "version": "2.0.0"},
+            ],
+        )
+        self.clients.extend([default_prof, profile5])
+        default_prof.connect()
+        profile5.connect()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if self.bridge.connected_client_count() == 2:
+                st = self.bridge.get_status()
+                if all(c.get("profileId") for c in st.get("clients", [])):
+                    break
+            time.sleep(0.02)
+        self.assertEqual(self.bridge.connected_client_count(), 2)
+        return default_prof, profile5
+
+    def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
+        default_prof, profile5 = self._make_two_profiles()
+
+        # Both remain connected (neither evicted the other)
+        time.sleep(0.05)
+        self.assertFalse(default_prof.closed.is_set())
+        self.assertFalse(profile5.closed.is_set())
+        st = self.bridge.get_status()
+        self.assertTrue(st["connected"])
+        self.assertEqual(st["clientCount"], 2)
+        self.assertEqual(len(st["clients"]), 2)
+
+        # listTabs merges tabs from both profiles
+        listed = self.bridge.call_rpc("listTabs", {}, timeout=3.0)
+        tab_ids = [t["tabId"] for t in listed["tabs"]]
+        win_ids = {t["windowId"] for t in listed["tabs"]}
+        self.assertEqual(tab_ids, [101, 102, 201, 202])
+        self.assertEqual(win_ids, {563991005, 563994152})
+
+        # Tab-targeted evaluate routes strictly to the owning profile
+        default_prof.calls.clear()
+        profile5.calls.clear()
+        res_a = self.bridge.call_rpc("evaluate", {"tabId": 101, "expression": "document.title"}, timeout=3.0)
+        res_b = self.bridge.call_rpc("evaluate", {"tabId": 202, "expression": "document.title"}, timeout=3.0)
+        self.assertEqual(res_a["profile"], "Default")
+        self.assertEqual(res_a["title"], "GitHub Default")
+        self.assertEqual(res_b["profile"], "Profile 5")
+        self.assertEqual(res_b["title"], "Page Setting - UniFans")
+        self.assertEqual([m for m, _ in default_prof.calls], ["evaluate"])
+        self.assertEqual([m for m, _ in profile5.calls], ["evaluate"])
+
+        # Per-tab allowFileSchemeAccess reflects each owning profile
+        self.assertTrue(self.bridge.allow_file_scheme_access_for_tab(101))
+        self.assertFalse(self.bridge.allow_file_scheme_access_for_tab(202))
+
+    def test_refresh_on_miss_and_per_client_runtime_js(self) -> None:
+        default_prof, profile5 = self._make_two_profiles()
+
+        # Dynamically add a newly opened tab in Profile 5 AFTER initial connect (never listed yet)
+        profile5.tabs.append(
+            {
+                "tabId": 299,
+                "windowId": 563994152,
+                "groupId": -1,
+                "groupTitle": "",
+                "active": False,
+                "discarded": False,
+                "status": "complete",
+                "url": "https://www.pixiv.net/users/123",
+                "title": "Pixiv User",
+            }
+        )
+        res = self.bridge.call_rpc("evaluate", {"tabId": 299, "expression": "document.title"}, timeout=3.0)
+        self.assertEqual(res["profile"], "Profile 5")
+        self.assertEqual(res["title"], "Pixiv User")
+
+        # Per-client runtimeJs injection: first executeBatch on each profile sends runtimeJs; second omits it
+        b1 = self.bridge.call_rpc("executeBatch", {"tabId": 101, "runtimeVersion": "v-test"}, timeout=3.0)
+        b2 = self.bridge.call_rpc("executeBatch", {"tabId": 299, "runtimeVersion": "v-test"}, timeout=3.0)
+        b1_again = self.bridge.call_rpc("executeBatch", {"tabId": 101, "runtimeVersion": "v-test"}, timeout=3.0)
+        b2_again = self.bridge.call_rpc("executeBatch", {"tabId": 299, "runtimeVersion": "v-test"}, timeout=3.0)
+        self.assertTrue(b1["hadRuntimeJs"])
+        self.assertTrue(b2["hadRuntimeJs"])
+        self.assertFalse(b1_again["hadRuntimeJs"])
+        self.assertFalse(b2_again["hadRuntimeJs"])
+
+    def test_create_tab_window_routing_and_get_tab_search(self) -> None:
+        default_prof, profile5 = self._make_two_profiles()
+
+        # createBrowserTab with explicit windowId routes strictly to that profile
+        created_p5 = self.bridge.call_rpc(
+            "createBrowserTab",
+            {"url": "https://www.pixiv.net/", "windowId": 563994152},
+            timeout=3.0,
+        )
+        self.assertEqual(created_p5["windowId"], 563994152)
+        self.assertEqual(created_p5["title"], "Profile 5:https://www.pixiv.net/")
+
+        # Immediately evaluate the newly created tab (must route directly without miss)
+        default_prof.calls.clear()
+        ev_new = self.bridge.call_rpc("evaluate", {"tabId": created_p5["tabId"], "expression": "1+1"}, timeout=3.0)
+        self.assertEqual(ev_new["profile"], "Profile 5")
+        self.assertEqual(default_prof.calls, [])
+
+        # Unknown windowId must fail rather than opening in the wrong profile
+        with self.assertRaises(RuntimeError) as ctx:
+            self.bridge.call_rpc("createBrowserTab", {"url": "https://example.com", "windowId": 999999}, timeout=3.0)
+        self.assertIn("999999", str(ctx.exception))
+
+        # getTab by urlPattern finds Profile 5's UniFans tab seamlessly
+        found = self.bridge.call_rpc("getTab", {"urlPattern": "unifans.io"}, timeout=3.0)
+        self.assertTrue(found["found"])
+        self.assertEqual(found["tabId"], 202)
+        self.assertEqual(found["windowId"], 563994152)
+
+    def test_extensions_routing_and_disambiguation(self) -> None:
+        default_prof, profile5 = self._make_two_profiles()
+        eng = BrowserEngine()
+        eng._ext_bridge_inst = self.bridge
+        try:
+            # Unfiltered listExtensions merges both profiles with windowId metadata
+            all_exts = eng.list_extensions()
+            names = [e["name"] for e in all_exts]
+            self.assertIn("Offer.love", names)
+            self.assertIn("Rabby Wallet", names)
+            self.assertEqual(names.count("Shared Helper"), 2)
+
+            # Filtered by windowId returns only Profile 5's extensions
+            p5_exts = eng.list_extensions(window_id=563994152)
+            self.assertEqual({e["name"] for e in p5_exts}, {"Faster Mac Use — Agent Bridge", "Rabby Wallet", "Shared Helper"})
+
+            # Unique extension in Profile 5 toggles without passing windowId
+            toggled = eng.set_extension_enabled("Rabby Wallet", False)
+            self.assertFalse(toggled["enabled"])
+            self.assertEqual(toggled["windowId"], 563994152)
+            self.assertFalse(next(e for e in profile5.extensions if e["name"] == "Rabby Wallet")["enabled"])
+
+            # Shared extension installed in BOTH profiles without windowId refuses ambiguously
+            with self.assertRaises(RuntimeError) as amb:
+                eng.set_extension_enabled("Shared Helper", False)
+            self.assertIn("windowId", str(amb.exception))
+
+            # Passing windowId toggles ONLY Profile 5's Shared Helper, leaving Default untouched!
+            eng.set_extension_enabled("Shared Helper", False, window_id=563994152)
+            self.assertTrue(next(e for e in default_prof.extensions if e["name"] == "Shared Helper")["enabled"])
+            self.assertFalse(next(e for e in profile5.extensions if e["name"] == "Shared Helper")["enabled"])
+
+            # Bridge self-disable refusal still triggers across multiple profiles
+            with self.assertRaises(RuntimeError) as self_err:
+                eng.set_extension_enabled("Faster Mac Use", False)
+            self.assertIn("Refusing to disable", str(self_err.exception))
+        finally:
+            eng._ext_bridge_inst = None
+            eng.shutdown()
+
+    def test_disconnect_isolation_and_same_profile_dedup(self) -> None:
+        default_prof, profile5 = self._make_two_profiles()
+        self.bridge.call_rpc("listTabs", {}, timeout=3.0)
+
+        # Start an in-flight slow RPC on Default, then disconnect Default while Profile 5 stays live
+        default_prof.delay_methods["evaluate"] = 1.5
+        err_box: list[Exception] = []
+
+        def _call_default() -> None:
+            try:
+                self.bridge.call_rpc("evaluate", {"tabId": 101, "expression": "1"}, timeout=4.0)
+            except Exception as exc:
+                err_box.append(exc)
+
+        t = threading.Thread(target=_call_default, daemon=True)
+        t.start()
+        time.sleep(0.08)
+        default_prof.close()
+        t.join(timeout=2.0)
+
+        self.assertTrue(err_box)
+        self.assertIn("disconnected", str(err_box[0]).lower())
+        # Profile 5 is completely unaffected!
+        self.assertEqual(self.bridge.connected_client_count(), 1)
+        res_p5 = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
+        self.assertEqual(res_p5["profile"], "Profile 5")
+
+        # Same profileId reconnect replaces only the stale duplicate socket for prof-5
+        profile5_reconn = _MockMv3ProfileClient(
+            self.bridge.port,
+            name="Profile 5 Reconn",
+            window_id=563994152,
+            profile_id="prof-5",
+            send_window_ids_in_hello=True,
+            tabs=profile5.tabs,
+        )
+        self.clients.append(profile5_reconn)
+        profile5_reconn.connect()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not profile5.closed.is_set():
+            time.sleep(0.02)
+        self.assertTrue(profile5.closed.is_set())
+        self.assertEqual(self.bridge.connected_client_count(), 1)
+        res_reconn = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
+        self.assertEqual(res_reconn["profile"], "Profile 5 Reconn")
+
+    def test_two_real_background_js_nodes_end_to_end(self) -> None:
+        def _preamble(profile_name: str, win_id: int, tab_id: int, url: str, title: str, extra_ext: str) -> str:
+            return f"""
+const __store = {{}};
+const __tabs = [{{ id: {tab_id}, windowId: {win_id}, groupId: -1, active: true, status: "complete", url: {json.dumps(url)}, title: {json.dumps(title)} }}];
+const __exts = [
+  {{ id: "nhacnonhgmkanllaelalfcgokogcbokj", name: "Faster Mac Use — Agent Bridge", enabled: true, type: "extension", version: "0.9.2" }},
+  {{ id: "{extra_ext.lower().replace(' ', '')}0000000000000000000000", name: {json.dumps(extra_ext)}, enabled: true, type: "extension", version: "1.0.0" }}
+];
+globalThis.chrome = {{
+  storage: {{
+    local: {{
+      get: async (keys) => {{
+        const out = {{}};
+        for (const k of (Array.isArray(keys) ? keys : [keys])) if (k in __store) out[k] = __store[k];
+        return out;
+      }},
+      set: async (obj) => {{ Object.assign(__store, obj); }}
+    }}
+  }},
+  windows: {{
+    getAll: async () => [{{ id: {win_id}, focused: false, type: "normal" }}]
+  }},
+  tabs: {{
+    query: async () => __tabs.map(t => ({{ ...t }})),
+    get: async (tid) => {{
+      const found = __tabs.find(t => t.id === Number(tid));
+      if (!found) throw new Error("No tab with id: " + tid);
+      return {{ ...found }};
+    }},
+    onRemoved: {{ addListener: () => {{}} }},
+    onActivated: {{ addListener: () => {{}} }},
+    onCreated: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+  }},
+  tabGroups: {{ query: async () => [] }},
+  debugger: {{
+    attach: async () => {{}},
+    detach: async () => {{}},
+    sendCommand: async (target, method, params) => {{
+      if (method === "Runtime.evaluate") {{
+        const expr = String((params && params.expression) || "");
+        if (expr.includes("FMU_RUNTIME_VERSION")) return {{ result: {{ value: true }} }};
+        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+          const tab = __tabs.find(t => t.id === target.tabId);
+          const val = {json.dumps(f"{profile_name}:{title}")};
+          return {{
+            result: {{
+              value: {{
+                url: tab ? tab.url : "about:blank",
+                title: tab ? tab.title : "",
+                crc: "12345678",
+                seq: 1,
+                count: 1,
+                errors: [],
+                evalOutputs: [val],
+                rawEvalValues: [val],
+                escalations: [],
+                timings: {{ execMs: 1, settleMs: 0, snapMs: 1, totalInPageMs: 2 }},
+                lines: ['@u1 text "Ready"'],
+              }}
+            }}
+          }};
+        }}
+        return {{ result: {{ value: {json.dumps(f"{profile_name}:{title}")} }} }};
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: () => {{}} }},
+  }},
+  management: {{
+    getAll: async () => __exts.map(e => ({{ ...e }})),
+    get: async (id) => {{
+      const e = __exts.find(x => x.id === id);
+      if (!e) throw new Error("Not found");
+      return {{ ...e }};
+    }},
+    setEnabled: async (id, enabled) => {{
+      const e = __exts.find(x => x.id === id);
+      if (e) e.enabled = Boolean(enabled);
+    }}
+  }},
+  extension: {{ isAllowedFileSchemeAccess: async () => true }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  runtime: {{
+    id: "nhacnonhgmkanllaelalfcgokogcbokj",
+    getManifest: () => ({{ version: "0.9.2" }}),
+    onInstalled: {{ addListener: () => {{}} }},
+    onStartup: {{ addListener: () => {{}} }},
+  }},
+}};
+"""
+
+        rt = FasterMacUseRuntime()
+        rt.browser._ext_bridge_inst = self.bridge
+        p1 = spawn_bg_node(
+            _preamble("Default", 563991005, 501, "https://example.com/default", "Default Tab", "DefaultHelper"),
+            relay_port=self.bridge.port,
+        )
+        p2 = spawn_bg_node(
+            _preamble("Profile5", 563994152, 601, "https://example.com/p5", "Profile5 Tab", "Profile5Helper"),
+            relay_port=self.bridge.port,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if self.bridge.connected_client_count() == 2:
+                    st = self.bridge.get_status()
+                    if all(c.get("profileId") for c in st.get("clients", [])):
+                        break
+                time.sleep(0.03)
+            self.assertEqual(self.bridge.connected_client_count(), 2)
+
+            st_text = rt.execute({"bridgeStatus": True})
+            self.assertIn("connected=true", st_text)
+            self.assertIn("clients=2", st_text)
+
+            listed = rt.execute({"listTabs": True})
+            self.assertIn('bridge="mv3"', listed)
+            self.assertIn("id=501", listed)
+            self.assertIn("window=563991005", listed)
+            self.assertIn("id=601", listed)
+            self.assertIn("window=563994152", listed)
+
+            out = rt.execute(
+                {
+                    "code": (
+                        "const t1 = await cua.getTab(501);\n"
+                        "const t2 = await cua.getTab(601);\n"
+                        'const v1 = await t1.evalValue("document.title");\n'
+                        'const v2 = await t2.evalValue("document.title");\n'
+                        "return JSON.stringify({v1, v2});"
+                    )
+                }
+            )
+            data = json.loads(out)
+            self.assertEqual(data["v1"], "Default:Default Tab")
+            self.assertEqual(data["v2"], "Profile5:Profile5 Tab")
+        finally:
+            stop_bg_node(p1)
+            stop_bg_node(p2)
+            rt.browser._ext_bridge_inst = None
+            rt.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

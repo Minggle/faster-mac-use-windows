@@ -81,8 +81,47 @@ def _call_is_user_stopped() -> bool:
     return bool(is_user_stopped())
 
 
+class _BridgeClient:
+    """One connected MV3 Chrome extension WebSocket client (one Chrome profile)."""
+
+    def __init__(self, client_id: str, sock: socket.socket) -> None:
+        self.client_id = client_id
+        self.sock = sock
+        self.send_lock = threading.Lock()
+        self.hello_event = threading.Event()
+        self.hello_info: dict[str, Any] = {}
+        self.profile_id: str = ""
+        self.sent_runtime_version: str = ""
+        self.closed = False
+
+
+_TAB_TARGETED_METHODS = frozenset(
+    {
+        "navigate",
+        "goto",
+        "evaluate",
+        "executeBatch",
+        "setInputFiles",
+        "uploadFilesStream",
+        "uploadFileChunk",
+        "capturePreview",
+        "captureClip",
+        "setTabKeep",
+        "startNetworkCapture",
+        "stopNetworkCapture",
+        "getCapturedNetwork",
+        "cdpSubscribe",
+        "cdpUnsubscribe",
+        "humanizedClick",
+        "recaptchaFrame",
+        "cdp",
+        "getTabInfo",
+    }
+)
+
+
 class ExtensionWebSocketBridge:
-    """RFC 6455 localhost WebSocket server for the outbound MV3 extension bridge (0 Chrome 144 modal popups)."""
+    """RFC 6455 localhost WebSocket server for outbound MV3 extension bridges (multi-profile, 0 Chrome 144 modal popups)."""
 
     def __init__(
         self,
@@ -96,21 +135,22 @@ class ExtensionWebSocketBridge:
         self.port_fallback_reason: str | None = None
         self.on_event = on_event
         self._srv_sock: socket.socket | None = None
-        self._client_sock: socket.socket | None = None
+        self._clients: dict[str, _BridgeClient] = {}
+        self._next_client_seq = 1
         self._client_lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        self._route_lock = threading.Lock()
+        self._tab_to_client: dict[int, str] = {}
+        self._window_to_client: dict[int, str] = {}
+        self._fallback_send_lock = threading.Lock()
         self._ready_event = threading.Event()
-        self._hello_event = threading.Event()
-        self._hello_info: dict[str, Any] = {}
         self.recent_downloads: list[dict[str, Any]] = []
         self._downloads_lock = threading.Lock()
         self._download_transfers: dict[str, dict[str, Any]] = {}
         self._upload_tokens_lock = threading.Lock()
         self._upload_tokens: dict[str, dict[str, Any]] = {}
         self._next_transfer_id = 1
-        self._sent_runtime_version: str = ""
         self._next_req_id = 1
-        self._pending: dict[int, tuple[threading.Event, list[Any]]] = {}
+        self._pending: dict[int, tuple[threading.Event, list[Any], str]] = {}
         self._pending_lock = threading.Lock()
         self._cdp_listeners: dict[int, list[Callable[[str, dict[str, Any]], None]]] = {}
         self._cdp_listeners_lock = threading.Lock()
@@ -165,24 +205,61 @@ class ExtensionWebSocketBridge:
 
     def is_connected(self) -> bool:
         with self._client_lock:
-            return self._client_sock is not None and self._ready_event.is_set()
+            return bool(self._clients) and self._ready_event.is_set()
+
+    def connected_client_count(self) -> int:
+        with self._client_lock:
+            return len(self._clients)
+
+    def _snapshot_clients(self) -> list[_BridgeClient]:
+        with self._client_lock:
+            return list(self._clients.values())
+
+    def _get_client(self, client_id: str | None) -> _BridgeClient | None:
+        if not client_id:
+            return None
+        with self._client_lock:
+            return self._clients.get(client_id)
 
     def wait_connected(self, timeout: float = 2.0) -> bool:
         self.ensure_preferred_port()
         return self._ready_event.wait(timeout=timeout) and self.is_connected()
 
+    def _window_ids_by_client(self) -> dict[str, list[int]]:
+        by_cid: dict[str, list[int]] = {}
+        with self._route_lock:
+            for wid, cid in self._window_to_client.items():
+                by_cid.setdefault(cid, []).append(wid)
+        for wids in by_cid.values():
+            wids.sort()
+        return by_cid
+
     def get_status(self) -> dict[str, Any]:
         self.ensure_preferred_port()
-        connected = self.is_connected()
-        if connected and not self._hello_info:
-            self._hello_event.wait(timeout=0.15)
+        clients = self._snapshot_clients()
+        connected = bool(clients) and self._ready_event.is_set()
+        for c in clients:
+            if not c.hello_info:
+                c.hello_event.wait(timeout=0.15)
+        wids_by_cid = self._window_ids_by_client()
+        clients_info = [
+            {
+                "clientId": c.client_id,
+                **dict(c.hello_info),
+                "windowIds": wids_by_cid.get(c.client_id, []),
+            }
+            for c in clients
+        ]
+        primary_hello = dict(clients[0].hello_info) if clients else {}
         return {
             "connected": connected,
             "port": self.port,
             "preferredPort": self.preferred_port,
             "wsUrl": f"ws://127.0.0.1:{self.preferred_port}/ext",
             "portFallbackReason": self.port_fallback_reason,
-            "client": dict(self._hello_info),
+            "client": primary_hello,
+            "clientCount": len(clients),
+            "clients": clients_info,
         }
 
     def _accept_loop(self) -> None:
@@ -252,7 +329,9 @@ class ExtensionWebSocketBridge:
             raw_payload = self._unmask_ws_payload(raw_payload, mask_key)
         return fin, opcode, raw_payload
 
-    def _read_ws_message(self, sock: socket.socket) -> tuple[int, bytes]:
+    def _read_ws_message(
+        self, sock: socket.socket, *, send_lock: threading.Lock | None = None
+    ) -> tuple[int, bytes]:
         msg_opcode: int | None = None
         fragments: list[bytes] = []
         total_len = 0
@@ -262,7 +341,7 @@ class ExtensionWebSocketBridge:
                 if opcode == 0x8:
                     return 0x8, b""
                 if opcode == 0x9:
-                    self._send_ws_frame(sock, payload, opcode=0xA)
+                    self._send_ws_frame(sock, payload, opcode=0xA, send_lock=send_lock)
                 continue
             if opcode in (0x1, 0x2):
                 if fin and not fragments:
@@ -286,7 +365,14 @@ class ExtensionWebSocketBridge:
                 if fin:
                     return (msg_opcode if msg_opcode is not None else 0x1), b"".join(fragments)
 
-    def _send_ws_frame(self, sock: socket.socket, payload: bytes, opcode: int = 0x1) -> None:
+    def _send_ws_frame(
+        self,
+        sock: socket.socket,
+        payload: bytes,
+        opcode: int = 0x1,
+        *,
+        send_lock: threading.Lock | None = None,
+    ) -> None:
         header = bytearray([0x80 | (opcode & 0x0F)])
         n = len(payload)
         if n < 126:
@@ -297,13 +383,80 @@ class ExtensionWebSocketBridge:
         else:
             header.append(127)
             header.extend(struct.pack("!Q", n))
-        with self._send_lock:
+        lock = send_lock if send_lock is not None else self._fallback_send_lock
+        with lock:
             sock.sendall(bytes(header) + payload)
 
     @property
+    def _sent_runtime_version(self) -> str:
+        clients = self._snapshot_clients()
+        if not clients:
+            return ""
+        first = clients[0].sent_runtime_version
+        if not first:
+            return ""
+        if all(c.sent_runtime_version == first for c in clients):
+            return first
+        return ""
+
+    @_sent_runtime_version.setter
+    def _sent_runtime_version(self, value: str) -> None:
+        val = str(value or "")
+        for c in self._snapshot_clients():
+            c.sent_runtime_version = val
+
+    def needs_runtime_js(
+        self,
+        *,
+        tab_id: int | None = None,
+        window_id: int | None = None,
+        runtime_version: str = _FMU_RUNTIME_VERSION,
+    ) -> bool:
+        target: _BridgeClient | None = None
+        if tab_id is not None:
+            with self._route_lock:
+                cid = self._tab_to_client.get(int(tab_id))
+            target = self._get_client(cid)
+        if target is None and window_id is not None:
+            with self._route_lock:
+                cid = self._window_to_client.get(int(window_id))
+            target = self._get_client(cid)
+        if target is None:
+            clients = self._snapshot_clients()
+            if len(clients) == 1:
+                target = clients[0]
+            else:
+                return True
+        return target.sent_runtime_version != str(runtime_version)
+
+    def invalidate_runtime_js(self, *, tab_id: int | None = None) -> None:
+        if tab_id is not None:
+            with self._route_lock:
+                cid = self._tab_to_client.get(int(tab_id))
+            target = self._get_client(cid)
+            if target is not None:
+                target.sent_runtime_version = ""
+                return
+        self._sent_runtime_version = ""
+
+    @property
     def allow_file_scheme_access(self) -> bool | None:
-        val = self._hello_info.get("allowFileSchemeAccess")
-        return val if isinstance(val, bool) else None
+        clients = self._snapshot_clients()
+        for c in clients:
+            val = c.hello_info.get("allowFileSchemeAccess")
+            if isinstance(val, bool):
+                return val
+        return None
+
+    def allow_file_scheme_access_for_tab(self, tab_id: int | None) -> bool | None:
+        if tab_id is not None:
+            with self._route_lock:
+                cid = self._tab_to_client.get(int(tab_id))
+            client = self._get_client(cid)
+            if client is not None:
+                val = client.hello_info.get("allowFileSchemeAccess")
+                return val if isinstance(val, bool) else None
+        return self.allow_file_scheme_access
 
     def register_upload_stream(self, path: Path, mime: str, ttl_s: float = 300.0) -> tuple[str, str]:
         now = time.monotonic()
@@ -390,7 +543,58 @@ class ExtensionWebSocketBridge:
             except OSError:
                 pass
 
+    def _record_routes(self, client_id: str, *, tab_id: Any = None, window_id: Any = None) -> None:
+        tid_i: int | None = None
+        wid_i: int | None = None
+        if tab_id is not None and not isinstance(tab_id, bool):
+            try:
+                tid_i = int(tab_id)
+            except (TypeError, ValueError):
+                tid_i = None
+        if window_id is not None and not isinstance(window_id, bool):
+            try:
+                wid_i = int(window_id)
+            except (TypeError, ValueError):
+                wid_i = None
+        if tid_i is None and wid_i is None:
+            return
+        with self._route_lock:
+            if tid_i is not None:
+                self._tab_to_client[tid_i] = client_id
+            if wid_i is not None:
+                self._window_to_client[wid_i] = client_id
+
+    def _record_tabs_routes(self, client_id: str, tabs: list[Any]) -> None:
+        with self._route_lock:
+            for t in tabs:
+                if not isinstance(t, dict):
+                    continue
+                raw_tid = t.get("tabId")
+                if raw_tid is not None and not isinstance(raw_tid, bool):
+                    try:
+                        self._tab_to_client[int(raw_tid)] = client_id
+                    except (TypeError, ValueError):
+                        pass
+                raw_wid = t.get("windowId")
+                if raw_wid is not None and not isinstance(raw_wid, bool):
+                    try:
+                        self._window_to_client[int(raw_wid)] = client_id
+                    except (TypeError, ValueError):
+                        pass
+
+    def _drop_tab_route(self, tab_id: Any, *, only_client_id: str | None = None) -> None:
+        if tab_id is None or isinstance(tab_id, bool):
+            return
+        try:
+            tid_i = int(tab_id)
+        except (TypeError, ValueError):
+            return
+        with self._route_lock:
+            if only_client_id is None or self._tab_to_client.get(tid_i) == only_client_id:
+                self._tab_to_client.pop(tid_i, None)
+
     def _handle_client(self, conn: socket.socket) -> None:
+        client: _BridgeClient | None = None
         try:
             conn.settimeout(10.0)
             req_bytes = b""
@@ -427,19 +631,14 @@ class ExtensionWebSocketBridge:
             conn.settimeout(None)
 
             with self._client_lock:
-                if self._client_sock is not None:
-                    try:
-                        self._client_sock.close()
-                    except OSError:
-                        pass
-                self._client_sock = conn
-                self._sent_runtime_version = ""
-                self._hello_info = {}
-                self._hello_event.clear()
+                client_id = f"c{self._next_client_seq}"
+                self._next_client_seq += 1
+                client = _BridgeClient(client_id, conn)
+                self._clients[client_id] = client
                 self._ready_event.set()
 
             while not self._stopped:
-                opcode, data = self._read_ws_message(conn)
+                opcode, data = self._read_ws_message(conn, send_lock=client.send_lock)
                 if opcode == 0x8:  # Close
                     break
                 if opcode == 0x1:  # Text
@@ -451,21 +650,45 @@ class ExtensionWebSocketBridge:
                         continue
                     msg_type = msg.get("type")
                     if msg_type == "hello":
-                        self._hello_info = msg
-                        self._hello_event.set()
+                        client.hello_info = msg
+                        prof_id = str(msg.get("profileId") or "").strip()
+                        stale_dups: list[_BridgeClient] = []
+                        if prof_id:
+                            with self._client_lock:
+                                client.profile_id = prof_id
+                                for other_id, other in list(self._clients.items()):
+                                    if other is not client and other.profile_id == prof_id:
+                                        stale_dups.append(other)
+                                        self._clients.pop(other_id, None)
+                        raw_wids = msg.get("windowIds")
+                        if isinstance(raw_wids, list):
+                            with self._route_lock:
+                                for raw_w in raw_wids:
+                                    if raw_w is not None and not isinstance(raw_w, bool):
+                                        try:
+                                            self._window_to_client[int(raw_w)] = client.client_id
+                                        except (TypeError, ValueError):
+                                            pass
+                        for dup in stale_dups:
+                            dup.closed = True
+                            try:
+                                dup.sock.close()
+                            except OSError:
+                                pass
+                        client.hello_event.set()
                         self._ready_event.set()
                         continue
                     if msg_type == "saveAgentDownload":
-                        self._handle_save_agent_download(conn, msg)
+                        self._handle_save_agent_download(conn, msg, send_lock=client.send_lock)
                         continue
                     if msg_type == "saveAgentDownloadStart":
-                        self._handle_save_agent_download_start(conn, msg)
+                        self._handle_save_agent_download_start(conn, msg, send_lock=client.send_lock)
                         continue
                     if msg_type == "saveAgentDownloadChunk":
-                        self._handle_save_agent_download_chunk(conn, msg)
+                        self._handle_save_agent_download_chunk(conn, msg, send_lock=client.send_lock)
                         continue
                     if msg_type == "saveAgentDownloadEnd":
-                        self._handle_save_agent_download_end(conn, msg)
+                        self._handle_save_agent_download_end(conn, msg, send_lock=client.send_lock)
                         continue
                     if msg_type == "cdpEvent":
                         tid_raw = msg.get("tabId")
@@ -480,6 +703,12 @@ class ExtensionWebSocketBridge:
                                 except OSError:
                                     pass
                         continue
+                    if msg_type == "tabRemoved":
+                        self._drop_tab_route(msg.get("tabId"), only_client_id=client.client_id)
+                    elif msg_type == "tabsReaped" and isinstance(msg.get("tabs"), list):
+                        for t_rec in msg["tabs"]:
+                            if isinstance(t_rec, dict):
+                                self._drop_tab_route(t_rec.get("tabId"), only_client_id=client.client_id)
                     if msg_type and self.on_event is not None:
                         try:
                             self.on_event(msg)
@@ -491,7 +720,7 @@ class ExtensionWebSocketBridge:
                         with self._pending_lock:
                             waiter = self._pending.pop(int(req_id), None)
                         if waiter is not None:
-                            ev, box = waiter
+                            ev, box, _target_cid = waiter
                             box.append(msg.get("result"))
                             box.append(msg.get("error"))
                             ev.set()
@@ -499,20 +728,28 @@ class ExtensionWebSocketBridge:
             pass
         finally:
             self._cleanup_abandoned_download_transfers(conn)
-            was_active_ws = False
-            with self._client_lock:
-                if self._client_sock is conn:
-                    was_active_ws = True
-                    self._client_sock = None
-                    self._sent_runtime_version = ""
-                    self._ready_event.clear()
-            if was_active_ws:
+            if client is not None:
+                cid = client.client_id
+                client.closed = True
+                with self._client_lock:
+                    if self._clients.get(cid) is client:
+                        self._clients.pop(cid, None)
+                    if not self._clients:
+                        self._ready_event.clear()
+                with self._route_lock:
+                    stale_tabs = [tid for tid, owner in self._tab_to_client.items() if owner == cid]
+                    for tid in stale_tabs:
+                        self._tab_to_client.pop(tid, None)
+                    stale_wins = [wid for wid, owner in self._window_to_client.items() if owner == cid]
+                    for wid in stale_wins:
+                        self._window_to_client.pop(wid, None)
                 with self._pending_lock:
-                    for _, (ev, box) in list(self._pending.items()):
-                        if not box:
-                            box.extend([None, "Extension WebSocket disconnected"])
-                        ev.set()
-                self._pending.clear()
+                    for req_k, (ev, box, target_cid) in list(self._pending.items()):
+                        if target_cid == cid:
+                            if not box:
+                                box.extend([None, "Extension WebSocket disconnected"])
+                            ev.set()
+                            self._pending.pop(req_k, None)
             try:
                 conn.close()
             except OSError:
@@ -548,7 +785,9 @@ class ExtensionWebSocketBridge:
             return "download"
         return base
 
-    def _handle_save_agent_download(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+    def _handle_save_agent_download(
+        self, conn: socket.socket, msg: dict[str, Any], *, send_lock: threading.Lock | None = None
+    ) -> None:
         req_id = msg.get("reqId")
         max_bytes = 50 * 1024 * 1024
         ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
@@ -601,7 +840,7 @@ class ExtensionWebSocketBridge:
         except Exception as exc:
             ack["error"] = str(exc)
         try:
-            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
         except OSError:
             pass
 
@@ -633,7 +872,9 @@ class ExtensionWebSocketBridge:
                 except OSError:
                     pass
 
-    def _handle_save_agent_download_start(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+    def _handle_save_agent_download_start(
+        self, conn: socket.socket, msg: dict[str, Any], *, send_lock: threading.Lock | None = None
+    ) -> None:
         req_id = msg.get("reqId")
         ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
         try:
@@ -661,11 +902,13 @@ class ExtensionWebSocketBridge:
         except Exception as exc:
             ack["error"] = str(exc)
         try:
-            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
         except OSError:
             pass
 
-    def _handle_save_agent_download_chunk(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+    def _handle_save_agent_download_chunk(
+        self, conn: socket.socket, msg: dict[str, Any], *, send_lock: threading.Lock | None = None
+    ) -> None:
         req_id = msg.get("reqId")
         ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
         tid = str(msg.get("transferId") or "")
@@ -687,11 +930,13 @@ class ExtensionWebSocketBridge:
         except Exception as exc:
             ack["error"] = str(exc)
         try:
-            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
         except OSError:
             pass
 
-    def _handle_save_agent_download_end(self, conn: socket.socket, msg: dict[str, Any]) -> None:
+    def _handle_save_agent_download_end(
+        self, conn: socket.socket, msg: dict[str, Any], *, send_lock: threading.Lock | None = None
+    ) -> None:
         req_id = msg.get("reqId")
         ack: dict[str, Any] = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": False}
         tid = str(msg.get("transferId") or "")
@@ -757,31 +1002,47 @@ class ExtensionWebSocketBridge:
                     pass
             ack["error"] = str(exc)
         try:
-            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1)
+            self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
         except OSError:
             pass
 
-    def call_rpc(
+    @staticmethod
+    def _as_int_or_none(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _call_rpc_on_client(
         self,
+        client: _BridgeClient,
         method: str,
         params: dict[str, Any] | None = None,
         timeout: float = 10.0,
         *,
         check_stopped: bool = True,
     ) -> Any:
-        with self._client_lock:
-            sock = self._client_sock
-        if sock is None:
-            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
+        if client.closed:
+            raise ConnectionError("Extension WebSocket disconnected")
+        send_params = dict(params) if params else {}
+        rt_ver = str(send_params.get("runtimeVersion") or "")
+        wants_rt = (
+            bool(rt_ver)
+            and (method == "executeBatch" or (method == "createBrowserTab" and isinstance(send_params.get("batchReq"), dict)))
+        )
+        if wants_rt and client.sent_runtime_version != rt_ver and "runtimeJs" not in send_params:
+            send_params["runtimeJs"] = IN_PAGE_RUNTIME_JS
         with self._pending_lock:
             req_id = self._next_req_id
             self._next_req_id += 1
             ev = threading.Event()
             box: list[Any] = []
-            self._pending[req_id] = (ev, box)
-        payload = json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8")
+            self._pending[req_id] = (ev, box, client.client_id)
+        payload = json.dumps({"id": req_id, "method": method, "params": send_params}).encode("utf-8")
         try:
-            self._send_ws_frame(sock, payload, opcode=0x1)
+            self._send_ws_frame(client.sock, payload, opcode=0x1, send_lock=client.send_lock)
         except Exception as exc:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
@@ -800,8 +1061,630 @@ class ExtensionWebSocketBridge:
             if ev.wait(timeout=min(0.05, rem)):
                 break
         if len(box) >= 2 and box[1]:
-            raise RuntimeError(str(box[1]))
-        return box[0] if box else None
+            err_str = str(box[1])
+            if wants_rt and "No runtimeJs available" in err_str:
+                client.sent_runtime_version = ""
+            raise RuntimeError(err_str)
+        res = box[0] if box else None
+        if wants_rt:
+            if method == "executeBatch":
+                client.sent_runtime_version = rt_ver
+            elif isinstance(res, dict):
+                if "batchResult" in res:
+                    client.sent_runtime_version = rt_ver
+                elif isinstance(res.get("batchError"), str) and "No runtimeJs available" in res["batchError"]:
+                    client.sent_runtime_version = ""
+        return res
+
+    def _record_result_routes(self, client_id: str, method: str, res: Any) -> None:
+        if not isinstance(res, dict):
+            return
+        if method in ("listTabs", "sweepTabs") and isinstance(res.get("tabs"), list):
+            self._record_tabs_routes(client_id, res["tabs"])
+        if method == "sweepTabs" and isinstance(res.get("reapedTabs"), list):
+            for rec in res["reapedTabs"]:
+                if isinstance(rec, dict):
+                    self._drop_tab_route(rec.get("tabId"), only_client_id=client_id)
+        if method in ("createBrowserTab", "getTab", "getTabInfo", "reopenTab"):
+            if res.get("found") is False:
+                return
+            self._record_routes(client_id, tab_id=res.get("tabId"), window_id=res.get("windowId"))
+        if method == "closeAgentTabs" and isinstance(res.get("tabIds"), list):
+            for tid in res["tabIds"]:
+                self._drop_tab_route(tid, only_client_id=client_id)
+
+    def _fan_out_clients(
+        self,
+        clients: list[_BridgeClient],
+        method: str,
+        params: dict[str, Any] | None,
+        timeout: float,
+        *,
+        check_stopped: bool = True,
+    ) -> list[tuple[_BridgeClient, Any, Exception | None]]:
+        if len(clients) == 1:
+            c = clients[0]
+            try:
+                return [(c, self._call_rpc_on_client(c, method, params, timeout, check_stopped=check_stopped), None)]
+            except Exception as exc:
+                return [(c, None, exc)]
+        results: list[tuple[_BridgeClient, Any, Exception | None] | None] = [None] * len(clients)
+
+        def _worker(idx: int, c: _BridgeClient) -> None:
+            try:
+                val = self._call_rpc_on_client(c, method, params, timeout, check_stopped=check_stopped)
+                results[idx] = (c, val, None)
+            except Exception as exc:
+                results[idx] = (c, None, exc)
+
+        threads: list[threading.Thread] = []
+        for idx, c in enumerate(clients):
+            t = threading.Thread(target=_worker, args=(idx, c), name=f"fmu-rpc-{c.client_id}", daemon=True)
+            t.start()
+            threads.append(t)
+        deadline = time.monotonic() + timeout + 0.5
+        for t in threads:
+            rem = max(0.05, deadline - time.monotonic())
+            t.join(timeout=rem)
+        out: list[tuple[_BridgeClient, Any, Exception | None]] = []
+        for idx, c in enumerate(clients):
+            item = results[idx]
+            if item is None:
+                out.append((c, None, TimeoutError(f"Extension bridge RPC '{method}' timed out after {timeout}s")))
+            else:
+                out.append(item)
+        return out
+
+    def _refresh_routes(
+        self,
+        timeout: float = 3.0,
+        *,
+        check_stopped: bool = False,
+    ) -> list[tuple[_BridgeClient, dict[str, Any]]]:
+        clients = self._snapshot_clients()
+        if not clients:
+            return []
+        discovered: list[tuple[_BridgeClient, dict[str, Any]]] = []
+        for client, res, err in self._fan_out_clients(
+            clients, "listTabs", {"includeInternal": True}, min(timeout, 3.0), check_stopped=check_stopped
+        ):
+            if err is not None or not isinstance(res, dict):
+                continue
+            tabs = res.get("tabs")
+            if isinstance(tabs, list):
+                self._record_tabs_routes(client.client_id, tabs)
+                for t in tabs:
+                    if isinstance(t, dict):
+                        discovered.append((client, t))
+        return discovered
+
+    def _resolve_client_for_tab(
+        self,
+        tab_id: int,
+        *,
+        timeout: float = 3.0,
+        check_stopped: bool = False,
+    ) -> _BridgeClient | None:
+        with self._route_lock:
+            cid = self._tab_to_client.get(tab_id)
+        client = self._get_client(cid)
+        if client is not None:
+            return client
+        self._refresh_routes(timeout=timeout, check_stopped=check_stopped)
+        with self._route_lock:
+            cid = self._tab_to_client.get(tab_id)
+        return self._get_client(cid)
+
+    def _resolve_client_for_window(
+        self,
+        window_id: int,
+        *,
+        timeout: float = 3.0,
+        check_stopped: bool = False,
+    ) -> _BridgeClient | None:
+        with self._route_lock:
+            cid = self._window_to_client.get(window_id)
+        client = self._get_client(cid)
+        if client is not None:
+            return client
+        self._refresh_routes(timeout=timeout, check_stopped=check_stopped)
+        with self._route_lock:
+            cid = self._window_to_client.get(window_id)
+        return self._get_client(cid)
+
+    @staticmethod
+    def _hostname_from_url(url: str) -> str:
+        raw = str(url or "").strip()
+        if not raw or raw == "about:blank":
+            return ""
+        if "://" not in raw:
+            raw = "https://" + raw
+        try:
+            from urllib.parse import urlparse
+
+            return (urlparse(raw).hostname or "").lower()
+        except Exception:
+            return ""
+
+    def _pick_client_for_create_tab(
+        self,
+        clients: list[_BridgeClient],
+        params: dict[str, Any],
+        *,
+        timeout: float,
+        check_stopped: bool,
+    ) -> _BridgeClient:
+        explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
+        if explicit_tid is not None:
+            found = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if found is not None:
+                return found
+            raise RuntimeError(f"No Chrome tab found with tabId={explicit_tid}")
+
+        explicit_wid = self._as_int_or_none(params.get("windowId"))
+        if explicit_wid is not None:
+            found = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if found is not None:
+                return found
+            raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+
+        wf = str(params.get("window") or "").strip().lower()
+        reuse = bool(params.get("reuseExisting"))
+        reattach = bool(params.get("reattach"))
+        url = str(params.get("url") or "").strip()
+        session_name = str(params.get("sessionName") or "").strip()
+
+        if wf or reuse or reattach:
+            discovered = self._refresh_routes(timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if wf:
+                for client, t in discovered:
+                    tu = str(t.get("url") or "").lower()
+                    tt = str(t.get("title") or "").lower()
+                    if wf in tu or wf in tt:
+                        return client
+            if reuse and url and url != "about:blank":
+                url_low = url.lower()
+                want_host = self._hostname_from_url(url)
+                has_scheme = "://" in url
+                for client, t in discovered:
+                    if t.get("discarded"):
+                        continue
+                    tu = str(t.get("url") or "")
+                    if tu.startswith(url) or url_low in tu.lower():
+                        return client
+                    if not has_scheme and want_host and self._hostname_from_url(tu) == want_host:
+                        return client
+            if (reattach or reuse) and session_name:
+                for client, t in discovered:
+                    if str(t.get("groupTitle") or "") == session_name and not t.get("discarded"):
+                        return client
+        return clients[0]
+
+    def call_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+        *,
+        check_stopped: bool = True,
+        client_id: str | None = None,
+    ) -> Any:
+        p = dict(params) if params else {}
+        if client_id is not None:
+            target = self._get_client(client_id)
+            if target is None:
+                raise ConnectionError(f"MV3 extension client '{client_id}' is not connected")
+            res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+            self._record_result_routes(target.client_id, method, res)
+            return res
+
+        clients = self._snapshot_clients()
+        if not clients:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
+
+        # Single-client fast path: zero overhead and full backward compatibility
+        if len(clients) == 1:
+            c0 = clients[0]
+            res = self._call_rpc_on_client(c0, method, p, timeout, check_stopped=check_stopped)
+            self._record_result_routes(c0.client_id, method, res)
+            if method == "closeTab" and isinstance(res, dict) and res.get("closed"):
+                self._drop_tab_route(p.get("tabId"), only_client_id=c0.client_id)
+            return res
+
+        # --- Multi-client routing ---
+        if method == "listTabs":
+            merged_tabs: list[dict[str, Any]] = []
+            seen_tids: set[int] = set()
+            first_err: Exception | None = None
+            any_ok = False
+            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict) and isinstance(res.get("tabs"), list):
+                    any_ok = True
+                    self._record_tabs_routes(c.client_id, res["tabs"])
+                    for t in res["tabs"]:
+                        if not isinstance(t, dict):
+                            continue
+                        tid_i = self._as_int_or_none(t.get("tabId"))
+                        if tid_i is not None:
+                            if tid_i in seen_tids:
+                                continue
+                            seen_tids.add(tid_i)
+                        merged_tabs.append(t)
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {"tabs": merged_tabs}
+
+        if method in _TAB_TARGETED_METHODS:
+            raw_tid = p.get("tabId") if p.get("tabId") is not None else p.get("chromeTabId")
+            tid_i = self._as_int_or_none(raw_tid)
+            if tid_i is not None:
+                target = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    if method == "getTabInfo":
+                        return {"found": False}
+                    target = clients[0]
+                res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+                self._record_result_routes(target.client_id, method, res)
+                return res
+            res = self._call_rpc_on_client(clients[0], method, p, timeout, check_stopped=check_stopped)
+            self._record_result_routes(clients[0].client_id, method, res)
+            return res
+
+        if method == "closeTab":
+            tid_i = self._as_int_or_none(p.get("tabId"))
+            if tid_i is not None:
+                target = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    return {"closed": False}
+                res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+                if isinstance(res, dict) and res.get("closed"):
+                    self._drop_tab_route(tid_i, only_client_id=target.client_id)
+                return res
+            last_res: Any = {"closed": False}
+            for c in clients:
+                try:
+                    res = self._call_rpc_on_client(c, method, p, timeout, check_stopped=check_stopped)
+                    last_res = res
+                    if isinstance(res, dict) and (res.get("closed") or res.get("keptUserTab")):
+                        return res
+                except Exception:
+                    continue
+            return last_res
+
+        if method == "stopScreencast":
+            tid_i = self._as_int_or_none(p.get("tabId"))
+            if tid_i is not None:
+                target = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 2.0), check_stopped=check_stopped)
+                if target is not None:
+                    return self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+            self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped)
+            return {"stopped": True}
+
+        if method == "getTab":
+            explicit_tid = self._as_int_or_none(
+                p.get("chromeTabId") if p.get("chromeTabId") is not None else p.get("tabId")
+            )
+            if explicit_tid is not None:
+                target = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    if p.get("allowMissing"):
+                        return {"found": False}
+                    target = clients[0]
+                res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+                self._record_result_routes(target.client_id, method, res)
+                return res
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_wid is not None:
+                target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    if p.get("allowMissing"):
+                        return {"found": False}
+                    target = clients[0]
+                res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+                self._record_result_routes(target.client_id, method, res)
+                return res
+            probe_params = {**p, "allowMissing": True}
+            first_err = None
+            for c in clients:
+                try:
+                    res = self._call_rpc_on_client(c, method, probe_params, timeout, check_stopped=check_stopped)
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
+                    continue
+                if isinstance(res, dict) and res.get("found"):
+                    self._record_result_routes(c.client_id, method, res)
+                    return res
+            if p.get("allowMissing"):
+                return {"found": False}
+            if first_err is not None:
+                raise first_err
+            needle = p.get("urlPattern") or p.get("query") or p.get("window") or p.get("sessionName") or p.get("sessionId") or ""
+            raise RuntimeError(f"No matching Chrome tab found for '{needle}'")
+
+        if method == "createBrowserTab":
+            target = self._pick_client_for_create_tab(clients, p, timeout=timeout, check_stopped=check_stopped)
+            res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+            self._record_result_routes(target.client_id, method, res)
+            return res
+
+        if method == "listExtensions":
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_wid is not None:
+                target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+                clean_p = {k: v for k, v in p.items() if k != "windowId"}
+                return self._call_rpc_on_client(target, method, clean_p, timeout, check_stopped=check_stopped)
+            wids_by_cid = self._window_ids_by_client()
+            if any(not wids_by_cid.get(c.client_id) for c in clients):
+                self._refresh_routes(timeout=min(timeout, 2.0), check_stopped=check_stopped)
+                wids_by_cid = self._window_ids_by_client()
+            merged_exts: list[dict[str, Any]] = []
+            self_id = ""
+            first_err = None
+            any_ok = False
+            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict) and isinstance(res.get("extensions"), list):
+                    any_ok = True
+                    if not self_id and res.get("selfId"):
+                        self_id = str(res["selfId"])
+                    c_wids = wids_by_cid.get(c.client_id, [])
+                    c_wid = c_wids[0] if c_wids else None
+                    for ext in res["extensions"]:
+                        if not isinstance(ext, dict):
+                            continue
+                        stamped = dict(ext)
+                        stamped["clientId"] = c.client_id
+                        if c_wid is not None:
+                            stamped["windowId"] = c_wid
+                        merged_exts.append(stamped)
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {"extensions": merged_exts, "selfId": self_id, "multiProfile": True}
+
+        if method == "setExtensionEnabled":
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            clean_p = {k: v for k, v in p.items() if k != "windowId"}
+            if explicit_wid is not None:
+                target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+                return self._call_rpc_on_client(target, method, clean_p, timeout, check_stopped=check_stopped)
+            target_id = str(clean_p.get("id") or clean_p.get("extensionId") or "").strip()
+            if target_id:
+                owners: list[tuple[_BridgeClient, str]] = []
+                for c, res, err in self._fan_out_clients(clients, "listExtensions", {}, min(timeout, 3.0), check_stopped=check_stopped):
+                    if err is not None or not isinstance(res, dict):
+                        continue
+                    self_id = str(res.get("selfId") or "")
+                    if target_id == self_id and clean_p.get("enabled") is False:
+                        return self._call_rpc_on_client(c, method, clean_p, timeout, check_stopped=check_stopped)
+                    for ext in res.get("extensions") or []:
+                        if isinstance(ext, dict) and str(ext.get("id") or "") == target_id:
+                            owners.append((c, self_id))
+                            break
+                if len(owners) == 1:
+                    return self._call_rpc_on_client(owners[0][0], method, clean_p, timeout, check_stopped=check_stopped)
+                if len(owners) > 1:
+                    wids_by_cid = self._window_ids_by_client()
+                    win_desc = ", ".join(
+                        f"window={wids_by_cid[c.client_id][0]}" if wids_by_cid.get(c.client_id) else c.client_id
+                        for c, _ in owners
+                    )
+                    raise RuntimeError(
+                        f"Extension '{target_id}' is installed in multiple connected Chrome profiles ({win_desc}); pass windowId to select one"
+                    )
+            return self._call_rpc_on_client(clients[0], method, clean_p, timeout, check_stopped=check_stopped)
+
+        if method == "reloadExtension":
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_wid is not None:
+                target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+                return self._call_rpc_on_client(target, method, {}, timeout, check_stopped=check_stopped)
+            ok_count = 0
+            first_err = None
+            for _c, _res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is None:
+                    ok_count += 1
+                elif first_err is None:
+                    first_err = err
+            if ok_count == 0 and first_err is not None:
+                raise first_err
+            return {"reloading": True, "clients": ok_count}
+
+        if method == "closeAgentTabs":
+            tab_ids: list[int] = []
+            closed_count = 0
+            kept_count = 0
+            ungrouped_count = 0
+            protected_tabs: list[Any] = []
+            closed_tabs: list[Any] = []
+            first_err = None
+            any_ok = False
+            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict):
+                    any_ok = True
+                    self._record_result_routes(c.client_id, method, res)
+                    tab_ids.extend(res.get("tabIds") or [])
+                    closed_count += int(res.get("closedCount") or 0)
+                    kept_count += int(res.get("keptCount") or 0)
+                    ungrouped_count += int(res.get("ungroupedCount") or 0)
+                    protected_tabs.extend(res.get("protectedTabs") or [])
+                    closed_tabs.extend(res.get("closedTabs") or [])
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {
+                "tabIds": tab_ids,
+                "closedCount": closed_count,
+                "keptCount": kept_count,
+                "ungroupedCount": ungrouped_count,
+                "protectedTabs": protected_tabs,
+                "closedTabs": closed_tabs,
+            }
+
+        if method == "retireOwner":
+            closed_count = 0
+            collapsed = 0
+            first_err = None
+            any_ok = False
+            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict):
+                    any_ok = True
+                    closed_count += int(res.get("closedCount") or 0)
+                    collapsed += int(res.get("collapsed") or 0)
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {"closedCount": closed_count, "collapsed": collapsed}
+
+        if method == "sweepTabs":
+            merged_counts: dict[str, int] = {}
+            parked_ids: list[Any] = []
+            collapsed_ids: list[Any] = []
+            reaped_tabs: list[Any] = []
+            all_tabs: list[Any] = []
+            base_meta: dict[str, Any] = {}
+            first_err = None
+            any_ok = False
+            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict):
+                    any_ok = True
+                    self._record_result_routes(c.client_id, method, res)
+                    if not base_meta:
+                        base_meta = {
+                            "mode": res.get("mode"),
+                            "dryRun": res.get("dryRun"),
+                            "policy": res.get("policy"),
+                        }
+                    if isinstance(res.get("counts"), dict):
+                        for k, v in res["counts"].items():
+                            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                merged_counts[k] = merged_counts.get(k, 0) + int(v)
+                    parked_ids.extend(res.get("parkedTabIds") or [])
+                    collapsed_ids.extend(res.get("collapsedGroupIds") or [])
+                    reaped_tabs.extend(res.get("reapedTabs") or [])
+                    all_tabs.extend(res.get("tabs") or [])
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {
+                **base_meta,
+                "counts": merged_counts,
+                "parkedTabIds": parked_ids,
+                "collapsedGroupIds": collapsed_ids,
+                "reapedTabs": reaped_tabs,
+                "tabs": all_tabs,
+            }
+
+        if method == "setCleanupPolicy":
+            first_res: Any = None
+            first_err = None
+            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is None and first_res is None:
+                    first_res = res
+                elif err is not None and first_err is None:
+                    first_err = err
+            if first_res is None and first_err is not None:
+                raise first_err
+            return first_res
+
+        if method == "closeTabGroup":
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_wid is not None:
+                target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is not None:
+                    return self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+            closed_count = 0
+            first_err = None
+            any_ok = False
+            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict):
+                    any_ok = True
+                    closed_count += int(res.get("closedCount") or 0)
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {"closedCount": closed_count}
+
+        if method == "ping":
+            attached: list[Any] = []
+            allow_fa: bool | None = None
+            first_err = None
+            any_ok = False
+            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict):
+                    any_ok = True
+                    attached.extend(res.get("attachedTabs") or [])
+                    if allow_fa is None and isinstance(res.get("allowFileSchemeAccess"), bool):
+                        allow_fa = res["allowFileSchemeAccess"]
+            if not any_ok and first_err is not None:
+                raise first_err
+            return {
+                "pong": True,
+                "attachedTabs": attached,
+                "allowFileSchemeAccess": allow_fa,
+                "clientCount": len(clients),
+            }
+
+        if method in ("bgFetch", "reopenTab"):
+            tid_i = self._as_int_or_none(p.get("tabId"))
+            wid_i = self._as_int_or_none(p.get("windowId"))
+            target = None
+            if tid_i is not None:
+                target = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            elif wid_i is not None:
+                target = self._resolve_client_for_window(wid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if target is None:
+                target = clients[0]
+            res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+            self._record_result_routes(target.client_id, method, res)
+            return res
+
+        # Default fallback for any future RPC method
+        target = clients[0]
+        raw_tid = p.get("tabId") if p.get("tabId") is not None else p.get("chromeTabId")
+        tid_i = self._as_int_or_none(raw_tid)
+        if tid_i is not None:
+            resolved = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if resolved is not None:
+                target = resolved
+        elif self._as_int_or_none(p.get("windowId")) is not None:
+            wid_i = self._as_int_or_none(p.get("windowId"))
+            assert wid_i is not None
+            resolved = self._resolve_client_for_window(wid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if resolved is not None:
+                target = resolved
+        res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+        self._record_result_routes(target.client_id, method, res)
+        return res
 
     def subscribe_cdp_events(
         self, tab_id: int, callback: Callable[[str, dict[str, Any]], None]
@@ -830,12 +1713,24 @@ class ExtensionWebSocketBridge:
     def shutdown(self) -> None:
         self._stopped = True
         with self._client_lock:
-            if self._client_sock is not None:
-                try:
-                    self._client_sock.close()
-                except OSError:
-                    pass
-                self._client_sock = None
+            clients = list(self._clients.values())
+            self._clients.clear()
+            self._ready_event.clear()
+        for c in clients:
+            c.closed = True
+            try:
+                c.sock.close()
+            except OSError:
+                pass
+        with self._route_lock:
+            self._tab_to_client.clear()
+            self._window_to_client.clear()
+        with self._pending_lock:
+            for _, (ev, box, _cid) in list(self._pending.items()):
+                if not box:
+                    box.extend([None, "Extension WebSocket disconnected"])
+                ev.set()
+            self._pending.clear()
         if self._srv_sock is not None:
             try:
                 self._srv_sock.close()
@@ -1047,7 +1942,7 @@ class _ExtensionPageAdapter:
             os.path.abspath(os.path.expanduser(str(f)))
             for f in ([files] if isinstance(files, (str, Path)) else list(files))
         ]
-        bridge_file_access = self._bridge.allow_file_scheme_access
+        bridge_file_access = self._bridge.allow_file_scheme_access_for_tab(self.chrome_tab_id)
         inline_files: list[dict[str, str]] = []
         inline_skipped = ""
         if bridge_file_access is not True:
@@ -1115,7 +2010,7 @@ class _ExtensionPageAdapter:
                         raw_files
                         and "inlineFiles" not in st_norm
                         and not batch_arg.get("skipSnapshot")
-                        and self._bridge.allow_file_scheme_access is not True
+                        and self._bridge.allow_file_scheme_access_for_tab(self.chrome_tab_id) is not True
                     ):
                         flist = [
                             os.path.abspath(os.path.expanduser(str(f)))
@@ -1137,17 +2032,15 @@ class _ExtensionPageAdapter:
                 "tabId": self.chrome_tab_id,
                 "runtimeVersion": _FMU_RUNTIME_VERSION,
             }
-            if self._bridge._sent_runtime_version != _FMU_RUNTIME_VERSION:
+            if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
                 rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
             try:
                 res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
-                self._bridge._sent_runtime_version = _FMU_RUNTIME_VERSION
             except Exception as exc:
                 if "No runtimeJs available" in str(exc):
-                    self._bridge._sent_runtime_version = ""
+                    self._bridge.invalidate_runtime_js(tab_id=self.chrome_tab_id)
                     rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
                     res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
-                    self._bridge._sent_runtime_version = _FMU_RUNTIME_VERSION
                 else:
                     raise
             if isinstance(res, dict):

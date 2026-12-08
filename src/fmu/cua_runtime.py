@@ -1909,6 +1909,9 @@ class CuaNamespace:
         ext_type = opts.get("type") or opts.get("ext_type") or opts.get("extType")
         if ext_type:
             payload["type"] = str(ext_type)
+        raw_wid = opts.get("windowId") if opts.get("windowId") is not None else opts.get("window_id")
+        if raw_wid is not None:
+            payload["windowId"] = int(raw_wid)
         if opts.get("format"):
             payload["format"] = str(opts["format"])
         return _TabListStr(self.runtime.browser.execute_batch({"listExtensions": payload}))
@@ -1941,6 +1944,9 @@ class CuaNamespace:
             )
         eff_enabled = opts["enabled"] if "enabled" in opts else enabled
         payload: dict[str, Any] = {"id": target, "enabled": eff_enabled}
+        raw_wid = opts.get("windowId") if opts.get("windowId") is not None else opts.get("window_id")
+        if raw_wid is not None:
+            payload["windowId"] = int(raw_wid)
         if opts.get("format"):
             payload["format"] = str(opts["format"])
         return self.runtime.browser.execute_batch({"setExtensionEnabled": payload})
