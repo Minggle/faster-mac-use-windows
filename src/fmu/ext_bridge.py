@@ -25,6 +25,7 @@ from fmu.browser_cdp import (
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
+from fmu.prefs import get_profile_prefs
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
 MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -139,6 +140,9 @@ class ExtensionWebSocketBridge:
         self._clients: dict[str, _BridgeClient] = {}
         self._next_client_seq = 1
         self._client_lock = threading.Lock()
+        self._clients_cond = threading.Condition(self._client_lock)
+        self._seen_profile_ids: set[str] = set()
+        self._first_connect_mono: float = 0.0
         self._route_lock = threading.Lock()
         self._tab_to_client: dict[int, str] = {}
         self._window_to_client: dict[int, str] = {}
@@ -235,23 +239,140 @@ class ExtensionWebSocketBridge:
             wids.sort()
         return by_cid
 
+    def _ensure_client_hellos(self, clients: list[_BridgeClient], timeout: float = 0.15) -> None:
+        for c in clients:
+            if not c.hello_info:
+                c.hello_event.wait(timeout=timeout)
+
+    @staticmethod
+    def _profile_matches(client: _BridgeClient, selector: str, labels: dict[str, str]) -> bool:
+        sel = str(selector or "").strip().lower()
+        if not sel:
+            return False
+        pid = str(client.profile_id or "").strip().lower()
+        cid = str(client.client_id or "").strip().lower()
+        lbl = str(labels.get(client.profile_id, "") or "").strip().lower()
+        if sel in (pid, cid) or (lbl and sel == lbl):
+            return True
+        if pid and len(sel) >= 6 and pid.startswith(sel):
+            return True
+        return False
+
+    def _order_clients_default_first(
+        self, clients: list[_BridgeClient]
+    ) -> tuple[list[_BridgeClient], _BridgeClient | None, dict[str, str]]:
+        if not clients:
+            return [], None, {}
+        self._ensure_client_hellos(clients)
+        default_sel, labels = get_profile_prefs()
+        wids_by_cid = self._window_ids_by_client()
+
+        def _sort_key(c: _BridgeClient) -> tuple[int, int, int, str]:
+            is_cfg_default = 0 if (default_sel and self._profile_matches(c, default_sel, labels)) else 1
+            wids = wids_by_cid.get(c.client_id) or []
+            if not wids and isinstance(c.hello_info.get("windowIds"), list):
+                wids = [int(w) for w in c.hello_info["windowIds"] if isinstance(w, int) and not isinstance(w, bool)]
+            has_win = 0 if wids else 1
+            min_wid = min(wids) if wids else 10**18
+            return (is_cfg_default, has_win, min_wid, c.profile_id or c.client_id)
+
+        ordered = sorted(clients, key=_sort_key)
+        return ordered, ordered[0], labels
+
+    def _should_wait_for_reconnect(self, clients: list[_BridgeClient], *, allow_cold_window: bool = True) -> bool:
+        with self._client_lock:
+            if len(self._seen_profile_ids) > len(clients):
+                return True
+            if (
+                allow_cold_window
+                and len(clients) == 1
+                and self._first_connect_mono > 0
+                and (time.monotonic() - self._first_connect_mono) < 2.5
+            ):
+                return True
+            return False
+
+    def _pick_default_client(
+        self,
+        clients: list[_BridgeClient],
+        *,
+        wait_for_configured_s: float = 0.0,
+    ) -> _BridgeClient:
+        default_sel, labels = get_profile_prefs()
+        if wait_for_configured_s > 0 and default_sel:
+            self._ensure_client_hellos(clients)
+            if not any(self._profile_matches(c, default_sel, labels) for c in clients) and self._should_wait_for_reconnect(clients):
+                deadline = time.monotonic() + wait_for_configured_s
+                while time.monotonic() < deadline and not self._stopped:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    with self._clients_cond:
+                        self._clients_cond.wait(timeout=min(0.25, rem))
+                    cur = self._snapshot_clients()
+                    self._ensure_client_hellos(cur, timeout=0.1)
+                    if any(self._profile_matches(c, default_sel, labels) for c in cur):
+                        clients = cur
+                        break
+                    clients = cur
+        ordered, default_client, _ = self._order_clients_default_first(clients)
+        assert default_client is not None
+        return default_client
+
+    def _resolve_client_for_profile(
+        self,
+        profile_sel: str,
+        *,
+        wait_reconnect_s: float = 2.0,
+    ) -> _BridgeClient | None:
+        sel = str(profile_sel or "").strip()
+        if not sel:
+            return None
+        clients = self._snapshot_clients()
+        if not clients:
+            return None
+        if sel.lower() == "default":
+            return self._pick_default_client(clients, wait_for_configured_s=wait_reconnect_s)
+        self._ensure_client_hellos(clients)
+        _, labels = get_profile_prefs()
+        for c in clients:
+            if self._profile_matches(c, sel, labels):
+                return c
+        if wait_reconnect_s > 0 and self._should_wait_for_reconnect(clients):
+            deadline = time.monotonic() + wait_reconnect_s
+            while time.monotonic() < deadline and not self._stopped:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                with self._clients_cond:
+                    self._clients_cond.wait(timeout=min(0.25, rem))
+                cur = self._snapshot_clients()
+                self._ensure_client_hellos(cur, timeout=0.1)
+                _, labels = get_profile_prefs()
+                for c in cur:
+                    if self._profile_matches(c, sel, labels):
+                        return c
+        return None
+
     def get_status(self) -> dict[str, Any]:
         self.ensure_preferred_port()
         clients = self._snapshot_clients()
         connected = bool(clients) and self._ready_event.is_set()
-        for c in clients:
-            if not c.hello_info:
-                c.hello_event.wait(timeout=0.15)
+        ordered, default_client, labels = self._order_clients_default_first(clients)
         wids_by_cid = self._window_ids_by_client()
-        clients_info = [
-            {
+        clients_info = []
+        for c in ordered:
+            info = {
                 "clientId": c.client_id,
                 **dict(c.hello_info),
                 "windowIds": wids_by_cid.get(c.client_id, []),
+                "isDefault": c is default_client,
             }
-            for c in clients
-        ]
-        primary_hello = dict(clients[0].hello_info) if clients else {}
+            lbl = labels.get(c.profile_id, "")
+            if lbl:
+                info["profileLabel"] = lbl
+            clients_info.append(info)
+        primary_hello = dict(default_client.hello_info) if default_client else {}
         return {
             "connected": connected,
             "port": self.port,
@@ -259,7 +380,7 @@ class ExtensionWebSocketBridge:
             "wsUrl": f"ws://127.0.0.1:{self.preferred_port}/ext",
             "portFallbackReason": self.port_fallback_reason,
             "client": primary_hello,
-            "clientCount": len(clients),
+            "clientCount": len(ordered),
             "clients": clients_info,
         }
 
@@ -632,11 +753,15 @@ class ExtensionWebSocketBridge:
             conn.settimeout(None)
 
             with self._client_lock:
+                was_empty = not self._clients
                 client_id = f"c{self._next_client_seq}"
                 self._next_client_seq += 1
                 client = _BridgeClient(client_id, conn)
                 self._clients[client_id] = client
+                if was_empty:
+                    self._first_connect_mono = time.monotonic()
                 self._ready_event.set()
+                self._clients_cond.notify_all()
 
             while not self._stopped:
                 opcode, data = self._read_ws_message(conn, send_lock=client.send_lock)
@@ -657,6 +782,7 @@ class ExtensionWebSocketBridge:
                         if prof_id:
                             with self._client_lock:
                                 client.profile_id = prof_id
+                                self._seen_profile_ids.add(prof_id)
                                 for other_id, other in list(self._clients.items()):
                                     if other is not client and other.profile_id == prof_id:
                                         stale_dups.append(other)
@@ -677,7 +803,9 @@ class ExtensionWebSocketBridge:
                             except OSError:
                                 pass
                         client.hello_event.set()
-                        self._ready_event.set()
+                        with self._client_lock:
+                            self._ready_event.set()
+                            self._clients_cond.notify_all()
                         continue
                     if msg_type == "saveAgentDownload":
                         self._handle_save_agent_download(conn, msg, send_lock=client.send_lock)
@@ -737,6 +865,7 @@ class ExtensionWebSocketBridge:
                         self._clients.pop(cid, None)
                     if not self._clients:
                         self._ready_event.clear()
+                    self._clients_cond.notify_all()
                 with self._route_lock:
                     stale_tabs = [tid for tid, owner in self._tab_to_client.items() if owner == cid]
                     for tid in stale_tabs:
@@ -1165,6 +1294,7 @@ class ExtensionWebSocketBridge:
         *,
         timeout: float = 3.0,
         check_stopped: bool = False,
+        wait_reconnect_s: float = 2.0,
     ) -> _BridgeClient | None:
         with self._route_lock:
             cid = self._tab_to_client.get(tab_id)
@@ -1174,7 +1304,29 @@ class ExtensionWebSocketBridge:
         self._refresh_routes(timeout=timeout, check_stopped=check_stopped)
         with self._route_lock:
             cid = self._tab_to_client.get(tab_id)
-        return self._get_client(cid)
+        client = self._get_client(cid)
+        if client is not None:
+            return client
+        if wait_reconnect_s > 0 and self._should_wait_for_reconnect(self._snapshot_clients()):
+            deadline = time.monotonic() + wait_reconnect_s
+            seen_ids = {c.client_id for c in self._snapshot_clients()}
+            while time.monotonic() < deadline and not self._stopped:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                with self._clients_cond:
+                    self._clients_cond.wait(timeout=min(0.25, rem))
+                cur_clients = self._snapshot_clients()
+                cur_ids = {c.client_id for c in cur_clients}
+                if cur_ids - seen_ids:
+                    seen_ids = cur_ids
+                    self._refresh_routes(timeout=min(timeout, 2.0), check_stopped=check_stopped)
+                    with self._route_lock:
+                        cid = self._tab_to_client.get(tab_id)
+                    client = self._get_client(cid)
+                    if client is not None:
+                        return client
+        return None
 
     def _resolve_client_for_window(
         self,
@@ -1182,6 +1334,7 @@ class ExtensionWebSocketBridge:
         *,
         timeout: float = 3.0,
         check_stopped: bool = False,
+        wait_reconnect_s: float = 2.0,
     ) -> _BridgeClient | None:
         with self._route_lock:
             cid = self._window_to_client.get(window_id)
@@ -1191,7 +1344,34 @@ class ExtensionWebSocketBridge:
         self._refresh_routes(timeout=timeout, check_stopped=check_stopped)
         with self._route_lock:
             cid = self._window_to_client.get(window_id)
-        return self._get_client(cid)
+        client = self._get_client(cid)
+        if client is not None:
+            return client
+        if wait_reconnect_s > 0 and self._should_wait_for_reconnect(self._snapshot_clients()):
+            deadline = time.monotonic() + wait_reconnect_s
+            seen_ids = {c.client_id for c in self._snapshot_clients()}
+            while time.monotonic() < deadline and not self._stopped:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                with self._clients_cond:
+                    self._clients_cond.wait(timeout=min(0.25, rem))
+                with self._route_lock:
+                    cid = self._window_to_client.get(window_id)
+                client = self._get_client(cid)
+                if client is not None:
+                    return client
+                cur_clients = self._snapshot_clients()
+                cur_ids = {c.client_id for c in cur_clients}
+                if cur_ids - seen_ids:
+                    seen_ids = cur_ids
+                    self._refresh_routes(timeout=min(timeout, 2.0), check_stopped=check_stopped)
+                    with self._route_lock:
+                        cid = self._window_to_client.get(window_id)
+                    client = self._get_client(cid)
+                    if client is not None:
+                        return client
+        return None
 
     @staticmethod
     def _hostname_from_url(url: str) -> str:
@@ -1214,6 +1394,7 @@ class ExtensionWebSocketBridge:
         *,
         timeout: float,
         check_stopped: bool,
+        profile_sel: str = "",
     ) -> _BridgeClient:
         explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
         if explicit_tid is not None:
@@ -1229,6 +1410,14 @@ class ExtensionWebSocketBridge:
                 return found
             raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
 
+        if profile_sel:
+            found = self._resolve_client_for_profile(profile_sel)
+            if found is not None:
+                return found
+            raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+
+        ordered, default_client, _ = self._order_clients_default_first(clients)
+        assert default_client is not None
         wf = str(params.get("window") or "").strip().lower()
         reuse = bool(params.get("reuseExisting"))
         reattach = bool(params.get("reattach"))
@@ -1237,6 +1426,8 @@ class ExtensionWebSocketBridge:
 
         if wf or reuse or reattach:
             discovered = self._refresh_routes(timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            rank = {c.client_id: idx for idx, c in enumerate(ordered)}
+            discovered.sort(key=lambda pair: rank.get(pair[0].client_id, len(rank)))
             if wf:
                 for client, t in discovered:
                     tu = str(t.get("url") or "").lower()
@@ -1259,7 +1450,7 @@ class ExtensionWebSocketBridge:
                 for client, t in discovered:
                     if str(t.get("groupTitle") or "") == session_name and not t.get("discarded"):
                         return client
-        return clients[0]
+        return default_client
 
     def call_rpc(
         self,
@@ -1271,6 +1462,7 @@ class ExtensionWebSocketBridge:
         client_id: str | None = None,
     ) -> Any:
         p = dict(params) if params else {}
+        profile_sel = str(p.pop("profile", "") or "").strip()
         if client_id is not None:
             target = self._get_client(client_id)
             if target is None:
@@ -1283,22 +1475,116 @@ class ExtensionWebSocketBridge:
         if not clients:
             raise ConnectionError("No MV3 extension connected to WebSocket bridge")
 
+        # Guard single-client fast path against partial reconnect & explicit profile/window/tab targeting
+        if len(clients) == 1:
+            c0 = clients[0]
+            if profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+                res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+                self._record_result_routes(target.client_id, method, res)
+                return res
+
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_wid is not None and method in (
+                "createBrowserTab",
+                "getTab",
+                "listTabs",
+                "listExtensions",
+                "setExtensionEnabled",
+                "reloadExtension",
+                "bgFetch",
+                "reopenTab",
+                "closeTabGroup",
+            ):
+                self._ensure_client_hellos(clients, timeout=0.15)
+                known_wids = set(self._window_ids_by_client().get(c0.client_id, []))
+                if not known_wids and isinstance(c0.hello_info.get("windowIds"), list):
+                    known_wids = {int(w) for w in c0.hello_info["windowIds"] if isinstance(w, int) and not isinstance(w, bool)}
+                if explicit_wid not in known_wids and (self._should_wait_for_reconnect(clients) or bool(known_wids)):
+                    resolved = self._resolve_client_for_window(
+                        explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped
+                    )
+                    if resolved is not None:
+                        call_p = (
+                            {k: v for k, v in p.items() if k != "windowId"}
+                            if method in ("listExtensions", "setExtensionEnabled", "reloadExtension")
+                            else p
+                        )
+                        res = self._call_rpc_on_client(resolved, method, call_p, timeout, check_stopped=check_stopped)
+                        self._record_result_routes(resolved.client_id, method, res)
+                        return res
+                    if method == "getTab" and p.get("allowMissing"):
+                        return {"found": False}
+                    if method == "listTabs":
+                        return {"tabs": []}
+                    raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+
+            raw_tid = p.get("chromeTabId") if p.get("chromeTabId") is not None else p.get("tabId")
+            explicit_tid = self._as_int_or_none(raw_tid)
+            if (
+                explicit_tid is not None
+                and self._should_wait_for_reconnect(clients, allow_cold_window=False)
+                and (method in _TAB_TARGETED_METHODS or method in ("closeTab", "getTab", "createBrowserTab", "bgFetch", "reopenTab"))
+            ):
+                with self._route_lock:
+                    owner_cid = self._tab_to_client.get(explicit_tid)
+                if owner_cid != c0.client_id:
+                    resolved = self._resolve_client_for_tab(
+                        explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped
+                    )
+                    if resolved is not None:
+                        res = self._call_rpc_on_client(resolved, method, p, timeout, check_stopped=check_stopped)
+                        self._record_result_routes(resolved.client_id, method, res)
+                        if method == "closeTab" and isinstance(res, dict) and res.get("closed"):
+                            self._drop_tab_route(explicit_tid, only_client_id=resolved.client_id)
+                        return res
+
+            if (
+                method in ("createBrowserTab", "bgFetch")
+                and explicit_wid is None
+                and explicit_tid is None
+                and c0.profile_id
+            ):
+                if self._should_wait_for_reconnect(clients, allow_cold_window=False):
+                    self._pick_default_client(clients, wait_for_configured_s=1.5)
+                    clients = self._snapshot_clients()
+                elif self.preferred_port != 0 and self._should_wait_for_reconnect(clients, allow_cold_window=True):
+                    self._pick_default_client(clients, wait_for_configured_s=0.6)
+                    clients = self._snapshot_clients()
+
         # Single-client fast path: zero overhead and full backward compatibility
         if len(clients) == 1:
             c0 = clients[0]
-            res = self._call_rpc_on_client(c0, method, p, timeout, check_stopped=check_stopped)
+            call_p = (
+                {k: v for k, v in p.items() if k != "windowId"}
+                if method in ("listExtensions", "setExtensionEnabled", "reloadExtension")
+                else p
+            )
+            res = self._call_rpc_on_client(c0, method, call_p, timeout, check_stopped=check_stopped)
             self._record_result_routes(c0.client_id, method, res)
             if method == "closeTab" and isinstance(res, dict) and res.get("closed"):
                 self._drop_tab_route(p.get("tabId"), only_client_id=c0.client_id)
             return res
 
         # --- Multi-client routing ---
+        ordered_clients, default_client, profile_labels = self._order_clients_default_first(clients)
+        assert default_client is not None
+
         if method == "listTabs":
+            if profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+                target_clients = [target]
+            else:
+                target_clients = ordered_clients
             merged_tabs: list[dict[str, Any]] = []
             seen_tids: set[int] = set()
             first_err: Exception | None = None
             any_ok = False
-            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for c, res, err in self._fan_out_clients(target_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1306,6 +1592,8 @@ class ExtensionWebSocketBridge:
                 if isinstance(res, dict) and isinstance(res.get("tabs"), list):
                     any_ok = True
                     self._record_tabs_routes(c.client_id, res["tabs"])
+                    lbl = profile_labels.get(c.profile_id, "")
+                    is_def = c is default_client
                     for t in res["tabs"]:
                         if not isinstance(t, dict):
                             continue
@@ -1314,10 +1602,16 @@ class ExtensionWebSocketBridge:
                             if tid_i in seen_tids:
                                 continue
                             seen_tids.add(tid_i)
-                        merged_tabs.append(t)
+                        stamped = dict(t)
+                        if c.profile_id:
+                            stamped["profileId"] = c.profile_id
+                        if lbl:
+                            stamped["profileLabel"] = lbl
+                        stamped["isDefaultProfile"] = is_def
+                        merged_tabs.append(stamped)
             if not any_ok and first_err is not None:
                 raise first_err
-            return {"tabs": merged_tabs}
+            return {"tabs": merged_tabs, "multiProfile": True}
 
         if method in _TAB_TARGETED_METHODS:
             raw_tid = p.get("tabId") if p.get("tabId") is not None else p.get("chromeTabId")
@@ -1327,12 +1621,12 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     if method == "getTabInfo":
                         return {"found": False}
-                    target = clients[0]
+                    target = default_client
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
                 return res
-            res = self._call_rpc_on_client(clients[0], method, p, timeout, check_stopped=check_stopped)
-            self._record_result_routes(clients[0].client_id, method, res)
+            res = self._call_rpc_on_client(default_client, method, p, timeout, check_stopped=check_stopped)
+            self._record_result_routes(default_client.client_id, method, res)
             return res
 
         if method == "closeTab":
@@ -1346,7 +1640,7 @@ class ExtensionWebSocketBridge:
                     self._drop_tab_route(tid_i, only_client_id=target.client_id)
                 return res
             last_res: Any = {"closed": False}
-            for c in clients:
+            for c in ordered_clients:
                 try:
                     res = self._call_rpc_on_client(c, method, p, timeout, check_stopped=check_stopped)
                     last_res = res
@@ -1362,7 +1656,7 @@ class ExtensionWebSocketBridge:
                 target = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 2.0), check_stopped=check_stopped)
                 if target is not None:
                     return self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
-            self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped)
+            self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped)
             return {"stopped": True}
 
         if method == "getTab":
@@ -1374,7 +1668,7 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     if p.get("allowMissing"):
                         return {"found": False}
-                    target = clients[0]
+                    target = default_client
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
                 return res
@@ -1384,13 +1678,22 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     if p.get("allowMissing"):
                         return {"found": False}
-                    target = clients[0]
+                    raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+                res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
+                self._record_result_routes(target.client_id, method, res)
+                return res
+            if profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    if p.get("allowMissing"):
+                        return {"found": False}
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
                 return res
             probe_params = {**p, "allowMissing": True}
             first_err = None
-            for c in clients:
+            for c in ordered_clients:
                 try:
                     res = self._call_rpc_on_client(c, method, probe_params, timeout, check_stopped=check_stopped)
                 except Exception as exc:
@@ -1408,7 +1711,9 @@ class ExtensionWebSocketBridge:
             raise RuntimeError(f"No matching Chrome tab found for '{needle}'")
 
         if method == "createBrowserTab":
-            target = self._pick_client_for_create_tab(clients, p, timeout=timeout, check_stopped=check_stopped)
+            target = self._pick_client_for_create_tab(
+                ordered_clients, p, timeout=timeout, check_stopped=check_stopped, profile_sel=profile_sel
+            )
             res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
             self._record_result_routes(target.client_id, method, res)
             return res
@@ -1421,15 +1726,20 @@ class ExtensionWebSocketBridge:
                     raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
                 clean_p = {k: v for k, v in p.items() if k != "windowId"}
                 return self._call_rpc_on_client(target, method, clean_p, timeout, check_stopped=check_stopped)
+            if profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+                return self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
             wids_by_cid = self._window_ids_by_client()
-            if any(not wids_by_cid.get(c.client_id) for c in clients):
+            if any(not wids_by_cid.get(c.client_id) for c in ordered_clients):
                 self._refresh_routes(timeout=min(timeout, 2.0), check_stopped=check_stopped)
                 wids_by_cid = self._window_ids_by_client()
             merged_exts: list[dict[str, Any]] = []
             self_id = ""
             first_err = None
             any_ok = False
-            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1460,10 +1770,15 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
                 return self._call_rpc_on_client(target, method, clean_p, timeout, check_stopped=check_stopped)
+            if profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+                return self._call_rpc_on_client(target, method, clean_p, timeout, check_stopped=check_stopped)
             target_id = str(clean_p.get("id") or clean_p.get("extensionId") or "").strip()
             if target_id:
                 owners: list[tuple[_BridgeClient, str]] = []
-                for c, res, err in self._fan_out_clients(clients, "listExtensions", {}, min(timeout, 3.0), check_stopped=check_stopped):
+                for c, res, err in self._fan_out_clients(ordered_clients, "listExtensions", {}, min(timeout, 3.0), check_stopped=check_stopped):
                     if err is not None or not isinstance(res, dict):
                         continue
                     self_id = str(res.get("selfId") or "")
@@ -1484,7 +1799,7 @@ class ExtensionWebSocketBridge:
                     raise RuntimeError(
                         f"Extension '{target_id}' is installed in multiple connected Chrome profiles ({win_desc}); pass windowId to select one"
                     )
-            return self._call_rpc_on_client(clients[0], method, clean_p, timeout, check_stopped=check_stopped)
+            return self._call_rpc_on_client(default_client, method, clean_p, timeout, check_stopped=check_stopped)
 
         if method == "reloadExtension":
             explicit_wid = self._as_int_or_none(p.get("windowId"))
@@ -1493,9 +1808,14 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
                 return self._call_rpc_on_client(target, method, {}, timeout, check_stopped=check_stopped)
+            if profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+                return self._call_rpc_on_client(target, method, {}, timeout, check_stopped=check_stopped)
             ok_count = 0
             first_err = None
-            for _c, _res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for _c, _res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is None:
                     ok_count += 1
                 elif first_err is None:
@@ -1513,7 +1833,7 @@ class ExtensionWebSocketBridge:
             closed_tabs: list[Any] = []
             first_err = None
             any_ok = False
-            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1543,7 +1863,7 @@ class ExtensionWebSocketBridge:
             collapsed = 0
             first_err = None
             any_ok = False
-            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for _c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1565,7 +1885,7 @@ class ExtensionWebSocketBridge:
             base_meta: dict[str, Any] = {}
             first_err = None
             any_ok = False
-            for c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1601,7 +1921,7 @@ class ExtensionWebSocketBridge:
         if method == "setCleanupPolicy":
             first_res: Any = None
             first_err = None
-            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for _c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is None and first_res is None:
                     first_res = res
                 elif err is not None and first_err is None:
@@ -1619,7 +1939,7 @@ class ExtensionWebSocketBridge:
             closed_count = 0
             first_err = None
             any_ok = False
-            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for _c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1636,7 +1956,7 @@ class ExtensionWebSocketBridge:
             allow_fa: bool | None = None
             first_err = None
             any_ok = False
-            for _c, res, err in self._fan_out_clients(clients, method, p, timeout, check_stopped=check_stopped):
+            for _c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
                 if err is not None:
                     if first_err is None:
                         first_err = err
@@ -1652,7 +1972,7 @@ class ExtensionWebSocketBridge:
                 "pong": True,
                 "attachedTabs": attached,
                 "allowFileSchemeAccess": allow_fa,
-                "clientCount": len(clients),
+                "clientCount": len(ordered_clients),
             }
 
         if method in ("bgFetch", "reopenTab"):
@@ -1663,14 +1983,20 @@ class ExtensionWebSocketBridge:
                 target = self._resolve_client_for_tab(tid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
             elif wid_i is not None:
                 target = self._resolve_client_for_window(wid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile owns windowId={wid_i}")
+            elif profile_sel:
+                target = self._resolve_client_for_profile(profile_sel)
+                if target is None:
+                    raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
             if target is None:
-                target = clients[0]
+                target = default_client
             res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
             self._record_result_routes(target.client_id, method, res)
             return res
 
         # Default fallback for any future RPC method
-        target = clients[0]
+        target = default_client
         raw_tid = p.get("tabId") if p.get("tabId") is not None else p.get("chromeTabId")
         tid_i = self._as_int_or_none(raw_tid)
         if tid_i is not None:
@@ -1681,6 +2007,10 @@ class ExtensionWebSocketBridge:
             wid_i = self._as_int_or_none(p.get("windowId"))
             assert wid_i is not None
             resolved = self._resolve_client_for_window(wid_i, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if resolved is not None:
+                target = resolved
+        elif profile_sel:
+            resolved = self._resolve_client_for_profile(profile_sel)
             if resolved is not None:
                 target = resolved
         res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)

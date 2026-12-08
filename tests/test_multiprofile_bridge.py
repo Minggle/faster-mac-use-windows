@@ -12,6 +12,7 @@ from pathlib import Path
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -275,6 +276,8 @@ class _MockMv3ProfileClient:
             raise RuntimeError(f"Extension {eid} not found in {self.name}")
         if method == "reloadExtension":
             return {"reloading": True, "profile": self.name}
+        if method == "bgFetch":
+            return {"ok": True, "status": 200, "url": str(params.get("url") or ""), "profile": self.name, "windowId": self.window_id}
         if method == "ping":
             return {"pong": True, "attachedTabs": [t["tabId"] for t in self.tabs], "allowFileSchemeAccess": self.allow_file_access}
         raise RuntimeError(f"Unknown method {method}")
@@ -703,6 +706,188 @@ globalThis.chrome = {{
             stop_bg_node(p2)
             rt.browser._ext_bridge_inst = None
             rt.shutdown()
+
+    def test_default_profile_ignores_reconnect_order_and_pins_bgfetch_and_create_tab(self) -> None:
+        """Even when the secondary profile connects first and holds an open x.com tab, default routing pins to primary/configured profile."""
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = Path(tmp) / "prefs.json"
+            prev_prefs = os.environ.get("FMU_PREFS")
+            prev_default = os.environ.get("FMU_DEFAULT_PROFILE_ID")
+            os.environ["FMU_PREFS"] = str(prefs_file)
+            os.environ.pop("FMU_DEFAULT_PROFILE_ID", None)
+            try:
+                secondary = _MockMv3ProfileClient(
+                    self.bridge.port,
+                    name="Secondary",
+                    window_id=563994152,
+                    profile_id="prof-secondary-aaaa",
+                    send_window_ids_in_hello=True,
+                    tabs=[
+                        {
+                            "tabId": 201,
+                            "windowId": 563994152,
+                            "groupId": -1,
+                            "groupTitle": "",
+                            "active": True,
+                            "discarded": False,
+                            "status": "complete",
+                            "url": "https://x.com/home",
+                            "title": "Home / X",
+                        }
+                    ],
+                )
+                primary = _MockMv3ProfileClient(
+                    self.bridge.port,
+                    name="Primary",
+                    window_id=563991005,
+                    profile_id="prof-primary-bbbb",
+                    send_window_ids_in_hello=True,
+                    tabs=[
+                        {
+                            "tabId": 101,
+                            "windowId": 563991005,
+                            "groupId": -1,
+                            "groupTitle": "",
+                            "active": True,
+                            "discarded": False,
+                            "status": "complete",
+                            "url": "https://github.com/lifan-builds",
+                            "title": "GitHub",
+                        }
+                    ],
+                )
+                # Connect SECONDARY FIRST to reproduce the reconnect-order race
+                secondary.connect()
+                self.clients.append(secondary)
+                primary.connect()
+                self.clients.append(primary)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and self.bridge.connected_client_count() < 2:
+                    time.sleep(0.02)
+                self.assertEqual(self.bridge.connected_client_count(), 2)
+
+                # Zero-config tiebreaker: lowest windowId (563991005) wins over reconnect order (563994152)
+                created = self.bridge.call_rpc("createBrowserTab", {"url": "https://x.com/LifanBuilds"})
+                self.assertEqual(created["windowId"], 563991005)
+                bf = self.bridge.call_rpc("bgFetch", {"url": "https://www.1point3acres.com/api"})
+                self.assertEqual(bf["profile"], "Primary")
+                listed = self.bridge.call_rpc("listTabs", {})
+                self.assertEqual(listed["tabs"][0]["windowId"], 563991005)
+                self.assertTrue(listed["tabs"][0]["isDefaultProfile"])
+
+                # Configured defaultProfileId + friendly labels override tiebreaker cleanly
+                prefs_file.write_text(
+                    json.dumps(
+                        {
+                            "defaultProfileId": "prof-secondary-aaaa",
+                            "profiles": {
+                                "prof-primary-bbbb": "main",
+                                "prof-secondary-aaaa": "work",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                st = self.bridge.get_status()
+                self.assertEqual(st["clients"][0]["profileLabel"], "work")
+                self.assertTrue(st["clients"][0]["isDefault"])
+                self.assertEqual(st["clients"][1]["profileLabel"], "main")
+                self.assertFalse(st["clients"][1]["isDefault"])
+
+                bf_work = self.bridge.call_rpc("bgFetch", {"url": "https://example.com/work"})
+                self.assertEqual(bf_work["profile"], "Secondary")
+                bf_main = self.bridge.call_rpc("bgFetch", {"url": "https://example.com/main", "profile": "main"})
+                self.assertEqual(bf_main["profile"], "Primary")
+                created_main = self.bridge.call_rpc("createBrowserTab", {"url": "https://x.com/LifanBuilds", "profile": "main"})
+                self.assertEqual(created_main["windowId"], 563991005)
+                listed_main = self.bridge.call_rpc("listTabs", {"profile": "main"})
+                self.assertTrue(all(t["windowId"] == 563991005 for t in listed_main["tabs"]))
+            finally:
+                if prev_prefs is None:
+                    os.environ.pop("FMU_PREFS", None)
+                else:
+                    os.environ["FMU_PREFS"] = prev_prefs
+                if prev_default is None:
+                    os.environ.pop("FMU_DEFAULT_PROFILE_ID", None)
+                else:
+                    os.environ["FMU_DEFAULT_PROFILE_ID"] = prev_default
+
+    def test_single_client_partial_reconnect_waits_for_window_owner_and_default_profile(self) -> None:
+        """During partial reconnect (len(clients)==1), explicit windowId and configured defaultProfileId wait for the owning profile instead of misrouting."""
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = Path(tmp) / "prefs.json"
+            prefs_file.write_text(
+                json.dumps(
+                    {
+                        "defaultProfileId": "prof-main-reconnect",
+                        "profiles": {"prof-main-reconnect": "main"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prev_prefs = os.environ.get("FMU_PREFS")
+            os.environ["FMU_PREFS"] = str(prefs_file)
+            try:
+                secondary = _MockMv3ProfileClient(
+                    self.bridge.port,
+                    name="Secondary",
+                    window_id=563994152,
+                    profile_id="prof-sec-reconnect",
+                    send_window_ids_in_hello=True,
+                    tabs=[{"tabId": 201, "windowId": 563994152, "groupId": -1, "groupTitle": "", "active": True, "discarded": False, "status": "complete", "url": "https://x.com/home", "title": "Home"}],
+                )
+                primary = _MockMv3ProfileClient(
+                    self.bridge.port,
+                    name="Primary",
+                    window_id=563991005,
+                    profile_id="prof-main-reconnect",
+                    send_window_ids_in_hello=True,
+                    tabs=[{"tabId": 101, "windowId": 563991005, "groupId": -1, "groupTitle": "", "active": True, "discarded": False, "status": "complete", "url": "https://github.com/lifan-builds", "title": "GitHub"}],
+                )
+                secondary.connect()
+                self.clients.append(secondary)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and self.bridge.connected_client_count() < 1:
+                    time.sleep(0.02)
+
+                # Connect primary 150ms later while createBrowserTab(windowId=563991005) is already in flight
+                def _late_connect() -> None:
+                    time.sleep(0.15)
+                    primary.connect()
+                    self.clients.append(primary)
+
+                t_conn = threading.Thread(target=_late_connect, daemon=True)
+                t_conn.start()
+                created = self.bridge.call_rpc(
+                    "createBrowserTab",
+                    {"url": "https://x.com/LifanBuilds", "windowId": 563991005},
+                    timeout=5.0,
+                )
+                t_conn.join(timeout=2.0)
+                self.assertEqual(created["windowId"], 563991005)
+                self.assertEqual([m for m, _ in secondary.calls if m == "createBrowserTab"], [])
+
+                # Verify bridgeStatus and listTabs surface profile labels cleanly through BrowserEngine
+                rt = FasterMacUseRuntime()
+                try:
+                    rt.browser._ext_bridge_inst = self.bridge
+                    st_text = rt.execute({"bridgeStatus": True})
+                    self.assertIn('label="main"', st_text)
+                    self.assertIn("default=true", st_text)
+                    self.assertIn("windows=[563991005]", st_text)
+                    self.assertIn("windows=[563994152]", st_text)
+
+                    listed = rt.execute({"listTabs": True})
+                    self.assertIn("profile=main", listed)
+                    self.assertIn("profile=prof-sec", listed)
+                finally:
+                    rt.browser._ext_bridge_inst = None
+                    rt.shutdown()
+            finally:
+                if prev_prefs is None:
+                    os.environ.pop("FMU_PREFS", None)
+                else:
+                    os.environ["FMU_PREFS"] = prev_prefs
 
 
 if __name__ == "__main__":

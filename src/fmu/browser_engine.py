@@ -1033,6 +1033,7 @@ class BrowserEngine:
         keep_reason: str = "",
         recycle: bool = True,
         allow_audio: bool | None = None,
+        profile: str | None = None,
     ) -> BrowserTabSession:
         self._cancel_pending_preview()
         with self._state_lock:
@@ -1130,6 +1131,8 @@ class BrowserEngine:
                     rpc_params["window"] = str(window)
                 if window_id is not None:
                     rpc_params["windowId"] = int(window_id)
+                if profile:
+                    rpc_params["profile"] = str(profile)
                 if chrome_tab_id is not None:
                     rpc_params["chromeTabId"] = int(chrome_tab_id)
                 if reuse_existing:
@@ -1554,6 +1557,7 @@ class BrowserEngine:
         window: str | None = None,
         window_id: int | None = None,
         session_name: str | None = None,
+        profile: str | None = None,
         include_internal: bool = False,
         mode: str = "chrome",
         stale: bool = False,
@@ -1564,6 +1568,7 @@ class BrowserEngine:
                 window=window,
                 window_id=window_id,
                 session_name=session_name,
+                profile=profile,
                 include_internal=include_internal,
                 mode=mode,
                 stale=stale,
@@ -1577,6 +1582,7 @@ class BrowserEngine:
         window: str | None = None,
         window_id: int | None = None,
         session_name: str | None = None,
+        profile: str | None = None,
         include_internal: bool = False,
         mode: str = "chrome",
         stale: bool = False,
@@ -1613,10 +1619,13 @@ class BrowserEngine:
                     rpc_p["windowId"] = int(window_id)
                 if session_name:
                     rpc_p["sessionName"] = str(session_name)
+                if profile:
+                    rpc_p["profile"] = str(profile)
                 try:
                     ext_res = self._ext_bridge.call_rpc("listTabs", rpc_p, timeout=4.0, check_stopped=False)
                     if isinstance(ext_res, dict) and isinstance(ext_res.get("tabs"), list):
                         ext_used = True
+                        multi_prof = bool(ext_res.get("multiProfile"))
                         for t in ext_res["tabs"]:
                             if not isinstance(t, dict) or t.get("tabId") is None:
                                 continue
@@ -1626,6 +1635,10 @@ class BrowserEngine:
                                 parts.append(f"session={chrome_tid_to_sess[ctid_i]}")
                             if t.get("windowId") is not None:
                                 parts.append(f"window={t['windowId']}")
+                            if multi_prof:
+                                prof_tag = str(t.get("profileLabel") or "") or str(t.get("profileId") or "")[:8]
+                                if prof_tag:
+                                    parts.append(f"profile={prof_tag}")
                             g_title = str(t.get("groupTitle") or "")
                             if g_title:
                                 parts.append(f"group={json.dumps(g_title, ensure_ascii=False)}")
@@ -4197,11 +4210,22 @@ class BrowserEngine:
             )
             cc = int(st.get("clientCount") or 0)
             clients_str = f" clients={cc}" if cc > 1 else ""
-            return (
+            lines = [
                 f'# fmu-web bridge connected={str(st["connected"]).lower()} '
                 f'port={st["port"]} preferredPort={st["preferredPort"]} '
                 f'ws="{st["wsUrl"]}"{clients_str}{ver}{fa}{fb}'
-            )
+            ]
+            if cc > 1:
+                for c_info in st.get("clients") or []:
+                    if not isinstance(c_info, dict):
+                        continue
+                    pid_short = str(c_info.get("profileId") or c_info.get("clientId") or "")[:8]
+                    lbl = str(c_info.get("profileLabel") or "")
+                    lbl_s = f' label="{lbl}"' if lbl else ""
+                    def_s = " default=true" if c_info.get("isDefault") else ""
+                    wids = c_info.get("windowIds") or []
+                    lines.append(f"# profile id={pid_short}{lbl_s}{def_s} windows={wids}")
+            return "\n".join(lines)
 
         if req.get("reloadExtension"):
             self._ext_bridge.call_rpc("reloadExtension", {}, timeout=3.0, check_stopped=False)
@@ -4272,6 +4296,7 @@ class BrowserEngine:
                     window=str(lt_spec["window"]) if lt_spec.get("window") else (str(req["window"]) if req.get("window") else None),
                     window_id=int(lt_spec["windowId"]) if lt_spec.get("windowId") is not None else (int(req["windowId"]) if req.get("windowId") is not None else None),
                     session_name=str(lt_spec["sessionName"]) if lt_spec.get("sessionName") else (str(req["sessionName"]) if req.get("sessionName") else None),
+                    profile=str(lt_spec["profile"]) if lt_spec.get("profile") else (str(req["profile"]) if req.get("profile") else None),
                     include_internal=bool(lt_spec.get("includeInternal", False)),
                     mode=str(lt_spec.get("mode") or req.get("mode") or "chrome"),
                     stale=bool(lt_spec.get("stale") or lt_spec.get("lifecycle") or req.get("stale")),
@@ -4282,6 +4307,7 @@ class BrowserEngine:
                 window=str(req["window"]) if req.get("window") else None,
                 window_id=int(req["windowId"]) if req.get("windowId") is not None else None,
                 session_name=str(req["sessionName"]) if req.get("sessionName") else None,
+                profile=str(req["profile"]) if req.get("profile") else None,
                 include_internal=bool(req.get("includeInternal", False)),
                 mode=str(req.get("mode") or "chrome"),
                 stale=bool(req.get("stale") or req.get("lifecycle")),
@@ -4529,6 +4555,7 @@ class BrowserEngine:
                 keep_reason=eff_keep_reason,
                 recycle=eff_recycle,
                 allow_audio=eff_allow_audio,
+                profile=str(req["profile"]).strip() if req.get("profile") else None,
             )
         else:
             sess = self._tabs[tab_id]

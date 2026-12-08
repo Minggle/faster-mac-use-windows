@@ -565,6 +565,7 @@ class TabHandle:
         keep_reason: str = "",
         recycle: bool = True,
         allow_audio: bool | None = None,
+        profile: str | None = None,
         *,
         defer_init: bool = False,
     ) -> None:
@@ -583,6 +584,7 @@ class TabHandle:
         self.keep_reason = keep_reason
         self.recycle = recycle
         self.allow_audio = allow_audio
+        self.profile = profile
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
         self._force_ocr: bool = False
@@ -613,6 +615,8 @@ class TabHandle:
             init_req["recycle"] = False
         if allow_audio is not None:
             init_req["allowAudio"] = bool(allow_audio)
+        if profile:
+            init_req["profile"] = str(profile)
         self._init_req = init_req
         if defer_init:
             self._uninitialized = True
@@ -1576,6 +1580,8 @@ class TabHandle:
                 payload["recycle"] = False
             if self.allow_audio is not None:
                 payload["allowAudio"] = bool(self.allow_audio)
+            if self.profile:
+                payload["profile"] = str(self.profile)
         if self.window:
             payload["window"] = self.window
         if self.window_id is not None:
@@ -1825,6 +1831,7 @@ class CuaNamespace:
             allow_audio_opt = bool(opts.get("audio"))
         elif opts.get("mute") is not None:
             allow_audio_opt = not bool(opts.get("mute"))
+        profile_opt = str(opts["profile"]).strip() if opts.get("profile") else None
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -1842,6 +1849,7 @@ class CuaNamespace:
             keep_reason=keep_reason_opt,
             recycle=recycle_opt,
             allow_audio=allow_audio_opt,
+            profile=profile_opt,
             defer_init=defer_init,
         )
         self.handles[tab_id] = h
@@ -1882,6 +1890,7 @@ class CuaNamespace:
                     or ""
                 )
                 or None,
+                profile=str(opts["profile"]).strip() if opts.get("profile") else None,
                 include_internal=bool(opts.get("includeInternal") or opts.get("include_internal")),
                 mode=str(opts.get("mode") or "chrome"),
                 stale=bool(opts.get("stale") or opts.get("lifecycle")),
@@ -5427,6 +5436,7 @@ MCP_TOOL_SCHEMA = {
             "app": {"type": "string", "description": "macOS app name or bundle ID (e.g. 'Calculator')"},
             "window": {"type": "string"},
             "windowId": {"type": "integer"},
+            "profile": {"type": "string", "description": "Target Chrome profile label/ID (or 'default') when multiple profiles are connected"},
             "chromeTabId": {"type": "integer"},
             "url": {"type": "string", "description": "Target web URL"},
             "mode": {"type": "string", "enum": ["chrome", "extension", "headless"], "description": "Browser mode ('chrome' MV3 or 'headless')"},

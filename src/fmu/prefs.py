@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-_cache: tuple[float, dict[str, Any]] = (-1.0, {})
+_cache: tuple[str, float, dict[str, Any]] = ("", -1.0, {})
 
 
 def prefs_path() -> Path:
@@ -64,14 +64,32 @@ def get_tab_cleanup_policy(override: dict[str, Any] | None = None) -> dict[str, 
 
 def load_prefs() -> dict[str, Any]:
     global _cache
+    path = prefs_path()
+    path_key = str(path)
     try:
-        mtime = prefs_path().stat().st_mtime
+        mtime = path.stat().st_mtime
     except OSError:
         return {}
-    if mtime != _cache[0]:
+    if path_key != _cache[0] or mtime != _cache[1]:
         try:
-            data = json.loads(prefs_path().read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
-        _cache = (mtime, data if isinstance(data, dict) else {})
-    return _cache[1]
+        _cache = (path_key, mtime, data if isinstance(data, dict) else {})
+    return _cache[2]
+
+
+def get_profile_prefs() -> tuple[str, dict[str, str]]:
+    """Return (default_profile_id_or_label, {profile_id: label}) from ~/.fmu/prefs.json + env."""
+    prefs = load_prefs()
+    env_default = os.environ.get("FMU_DEFAULT_PROFILE_ID", "").strip()
+    raw_default = env_default or str(prefs.get("defaultProfileId") or "").strip()
+    raw_profiles = prefs.get("profiles")
+    labels: dict[str, str] = {}
+    if isinstance(raw_profiles, dict):
+        for k, v in raw_profiles.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if ks and vs:
+                labels[ks] = vs
+    return raw_default, labels
