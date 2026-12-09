@@ -1011,6 +1011,159 @@ globalThis.chrome = {
         self.assertEqual(out["evalOutputs"], ["epoch-2-done"])
         self.assertGreaterEqual(out["pollStep"], 3)
 
+    def test_set_input_files_on_tab_survives_spa_unmount_after_cdp_change(self) -> None:
+        preamble = r"""
+let mounted = true;
+const changeListeners = [];
+const pageWindow = {};
+const inputEl = {
+  tagName: "INPUT",
+  type: "file",
+  files: [],
+  addEventListener: (ev, fn) => { if (ev === "change") changeListeners.push(fn); },
+  dispatchEvent: () => true,
+};
+const pageDoc = {
+  querySelector: (sel) => (mounted && sel.includes("@u51") ? inputEl : null),
+  querySelectorAll: () => [],
+};
+globalThis.WebSocket = class {
+  static OPEN = 1;
+  static CONNECTING = 0;
+  constructor() { this.readyState = 1; }
+  send() {}
+  close() {}
+};
+globalThis.chrome = {
+  extension: { isAllowedFileSchemeAccess: async () => true },
+  tabs: {
+    get: async (id) => ({ id, windowId: 1, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }),
+    query: async () => [],
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async () => ({}) },
+  windows: { getAll: async () => [{ id: 1, focused: false, type: "normal" }] },
+  downloads: { setUiOptions: async () => ({}), onCreated: { addListener: () => {} }, onDeterminingFilename: { addListener: () => {} }, onChanged: { addListener: () => {} } },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_t, method, params) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: mounted ? 42 : 0 };
+      if (method === "DOM.setFileInputFiles") {
+        // Simulate SPA change handler synchronously unmounting the <input type="file">
+        for (const fn of changeListeners.splice(0)) fn();
+        mounted = false;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String((params && params.expression) || "");
+        if (expr === "1") return { result: { value: 1 } };
+        const fn = new Function("window", "document", `return (${expr});`);
+        return { result: { value: fn(pageWindow, pageDoc) } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { getManifest: () => ({ version: "0.5.13" }), onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
+"""
+        body = r"""
+(async () => {
+  const res = await setInputFilesOnTab(801, '[data-fmu-upload-uid="@u51"]', ["/tmp/video.mp4"]);
+  console.log("OUT:" + JSON.stringify({ res, mounted, remainingKeys: Object.keys(pageWindow.__fmuUploadChangeFired || {}) }));
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = run_bg_node(preamble, body, timeout=15, check=True)
+        line = [ln for ln in proc.stdout.splitlines() if ln.startswith("OUT:")][-1]
+        out = json.loads(line[4:])
+        self.assertTrue(out["res"]["ok"], out)
+        self.assertEqual(out["res"]["via"], "cdpSetFileInputFiles")
+        self.assertTrue(out["res"]["clearedByPage"])
+        self.assertFalse(out["mounted"])
+        self.assertEqual(out["remainingKeys"], [])
+
+    def test_execute_batch_preserves_multiple_upload_uids_in_one_batch(self) -> None:
+        js_code = f"""
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {{}};
+globalThis.location = {{ href: "https://example.com/upload", host: "example.com", hostname: "example.com", pathname: "/upload" }};
+globalThis.performance = {{ now: () => Date.now() }};
+globalThis.MutationObserver = class {{ observe() {{}} disconnect() {{}} }};
+globalThis.Element = class {{}};
+globalThis.HTMLElement = class extends globalThis.Element {{}};
+globalThis.HTMLInputElement = class extends globalThis.HTMLElement {{}};
+function makeFileInput(id) {{
+  const attrs = {{ id, type: "file" }};
+  const el = Object.assign(new globalThis.HTMLInputElement(), {{
+    tagName: "INPUT",
+    nodeType: 1,
+    id,
+    type: "file",
+    attrs,
+    children: [],
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+    removeAttribute: (k) => {{ delete attrs[k]; }},
+    hasAttribute: (k) => (k in attrs),
+    matches: (s) => s === "#" + id || s === "input[type='file']",
+    querySelectorAll: () => [],
+    closest: () => null,
+    scrollIntoView: () => {{}},
+    focus: () => {{}},
+    getBoundingClientRect: () => ({{ left: 10, top: 10, width: 100, height: 30, right: 110, bottom: 40 }}),
+  }});
+  return el;
+}}
+const f1 = makeFileInput("file1");
+const f2 = makeFileInput("file2");
+const allInputs = [f1, f2];
+globalThis.document = {{
+  readyState: "complete",
+  title: "Multi Upload",
+  body: {{ innerText: "Upload files", children: allInputs, querySelectorAll: () => allInputs }},
+  documentElement: {{ clientWidth: 1280, clientHeight: 800, querySelectorAll: () => allInputs }},
+  querySelector: (sel) => (sel === "#file1" ? f1 : sel === "#file2" ? f2 : null),
+  querySelectorAll: (sel) => {{
+    if (sel === "[data-fmu-upload-uid]") return allInputs.filter(e => e.hasAttribute("data-fmu-upload-uid"));
+    if (sel === "#file1") return [f1];
+    if (sel === "#file2") return [f2];
+    if (sel === "*") return allInputs;
+    return [];
+  }},
+  getElementById: (id) => (id === "file1" ? f1 : id === "file2" ? f2 : null),
+  addEventListener: () => {{}},
+}};
+globalThis.getComputedStyle = () => ({{ display: "block", visibility: "visible", opacity: "1", position: "static" }});
+{be.IN_PAGE_RUNTIME_JS}
+(async () => {{
+  const res = await window.__fmu.executeBatch({{
+    steps: [
+      {{ op: "fill", selector: "#file1", value: "/tmp/a.png" }},
+      {{ op: "fill", selector: "#file2", value: "/tmp/b.png" }},
+    ],
+    skipSnapshot: true,
+  }});
+  console.log(JSON.stringify({{
+    errors: res.errors,
+    escalations: res.escalations,
+    u1: f1.getAttribute("data-fmu-upload-uid"),
+    u2: f2.getAttribute("data-fmu-upload-uid"),
+  }}));
+}})();
+"""
+        res = subprocess.run(["node", "-e", js_code], capture_output=True, text=True, timeout=15, check=True)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(len(out["escalations"]), 2)
+        self.assertTrue(bool(out["u1"]), out)
+        self.assertTrue(bool(out["u2"]), out)
+        self.assertNotEqual(out["u1"], out["u2"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3537,6 +3537,12 @@ IN_PAGE_RUNTIME_JS = r"""
       return rawStep;
     }
 
+    if (steps.length > 0) {
+      for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
+        old.removeAttribute("data-fmu-upload-uid");
+      }
+    }
+
     for (let i = 0; i < steps.length; i++) {
       const s = normalizeStepInPage(steps[i] || {});
       let op = String(s.op || s.action || "").trim().toLowerCase();
@@ -3896,9 +3902,6 @@ IN_PAGE_RUNTIME_JS = r"""
               continue;
             }
             const fUid = getUid(fileEl);
-            for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
-              old.removeAttribute("data-fmu-upload-uid");
-            }
             fileEl.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
@@ -3963,9 +3966,6 @@ IN_PAGE_RUNTIME_JS = r"""
               continue;
             }
             const fUid = getUid(el);
-            for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
-              old.removeAttribute("data-fmu-upload-uid");
-            }
             el.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;

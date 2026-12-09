@@ -315,17 +315,23 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
   const dispatchSels = matchedSel ? [matchedSel, ...candidateSelectors.filter(s => s !== matchedSel)] : candidateSelectors;
+  const uploadStateKey = `u_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   try {
     await evalInTab(
       tabId,
-      `((sels) => {
+      `((sels, key) => {
         ${FIND_FILE_INPUT_DEEP_JS}
         const el = __findFileInputDeep(sels);
         if (!el) return false;
+        window.__fmuUploadChangeFired = window.__fmuUploadChangeFired || {};
+        window.__fmuUploadChangeFired[key] = false;
         el.__fmuUploadChangeFired = false;
-        el.addEventListener("change", () => { el.__fmuUploadChangeFired = true; }, { once: true, capture: true });
+        el.addEventListener("change", () => {
+          el.__fmuUploadChangeFired = true;
+          if (window.__fmuUploadChangeFired) window.__fmuUploadChangeFired[key] = true;
+        }, { once: true, capture: true });
         return true;
-      })(${JSON.stringify(dispatchSels)})`,
+      })(${JSON.stringify(dispatchSels)}, ${JSON.stringify(uploadStateKey)})`,
       false
     );
   } catch (err) {
@@ -341,12 +347,17 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
       try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (err) { console.warn("[fmu] releaseObject failed:", err && err.message ? err.message : err); }
     }
   }
-  const dispatchExpr = `((sels) => {
+  const dispatchExpr = `((sels, key) => {
     ${FIND_FILE_INPUT_DEEP_JS}
+    const stateMap = window.__fmuUploadChangeFired;
+    const windowChangeFired = Boolean(stateMap && stateMap[key]);
+    if (stateMap && Object.prototype.hasOwnProperty.call(stateMap, key)) {
+      try { delete stateMap[key]; } catch (_) {}
+    }
     const el = __findFileInputDeep(sels);
     if (el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
       const count = el.files ? el.files.length : 0;
-      const changeFiredByCdp = Boolean(el.__fmuUploadChangeFired);
+      const changeFiredByCdp = Boolean(el.__fmuUploadChangeFired || windowChangeFired);
       try { delete el.__fmuUploadChangeFired; } catch (_) {}
       if (!changeFiredByCdp && (count > 0 || ${fileList.length === 0 ? "true" : "false"})) {
         el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -354,8 +365,8 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
       }
       return { found: true, fileCount: count, changeFiredByCdp };
     }
-    return { found: false, fileCount: 0, changeFiredByCdp: false };
-  })(${JSON.stringify(dispatchSels)})`;
+    return { found: false, fileCount: 0, changeFiredByCdp: windowChangeFired };
+  })(${JSON.stringify(dispatchSels)}, ${JSON.stringify(uploadStateKey)})`;
   const checkRes = await evalInTab(tabId, dispatchExpr, false);
   if (checkRes && typeof checkRes === "object" && checkRes.changeFiredByCdp === true) {
     return {
