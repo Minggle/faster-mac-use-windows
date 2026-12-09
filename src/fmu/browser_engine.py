@@ -4116,14 +4116,19 @@ class BrowserEngine:
             req = {**req, "bounds": True}
         is_list_ext = bool(req.get("listExtensions")) or isinstance(req.get("listExtensions"), dict)
         is_set_ext = bool(req.get("setExtensionEnabled")) or isinstance(req.get("setExtensionEnabled"), dict)
+        is_install_ext = bool(req.get("installExtension")) or isinstance(req.get("installExtension"), dict)
+        is_trigger_ext = bool(req.get("triggerExtensionAction")) or isinstance(req.get("triggerExtensionAction"), dict)
+        raw_reload_ext = req.get("reloadExtension")
+        is_self_reload_ext = raw_reload_ext is True
+        is_cdp_reload_ext = (isinstance(raw_reload_ext, str) and bool(raw_reload_ext.strip())) or isinstance(raw_reload_ext, dict)
         if not any(
             req.get(k) or isinstance(req.get(k), dict)
-            for k in ("reset", "bridgeStatus", "reloadExtension", "listTabs", "listExtensions")
-        ) and is_user_stopped():
+            for k in ("reset", "bridgeStatus", "listTabs", "listExtensions")
+        ) and not is_self_reload_ext and is_user_stopped():
             return USER_STOPPED_ERROR
-        if is_list_ext or is_set_ext:
+        if is_list_ext or is_set_ext or is_install_ext or is_trigger_ext or is_cdp_reload_ext:
             return self._execute_batch_inner(req)
-        if req.get("bridgeStatus") or req.get("reloadExtension"):
+        if req.get("bridgeStatus") or is_self_reload_ext:
             return self._execute_batch_with_retry(req)
         if not req.get("reset") and not req.get("listTabs"):
             agent_id = str(req.get("agent") or req.get("cursor") or "default").strip() or "default"
@@ -4228,8 +4233,103 @@ class BrowserEngine:
             return "\n".join(lines)
 
         if req.get("reloadExtension"):
-            self._ext_bridge.call_rpc("reloadExtension", {}, timeout=3.0, check_stopped=False)
-            return "# fmu-web extension reloading"
+            rel_spec = req["reloadExtension"]
+            if rel_spec is True:
+                self._ext_bridge.call_rpc("reloadExtension", {}, timeout=3.0, check_stopped=False)
+                return "# fmu-web extension reloading"
+            from fmu.extension_dev import reload_unpacked_extension
+
+            spec = rel_spec if isinstance(rel_spec, dict) else {"id": str(rel_spec)}
+            target_key = str(
+                spec.get("id")
+                or spec.get("extensionId")
+                or spec.get("idOrName")
+                or spec.get("id_or_name")
+                or spec.get("name")
+                or spec.get("extension")
+                or ""
+            ).strip()
+            ext_path = str(spec.get("path") or "").strip() or None
+            self_id = str(getattr(self, "_ext_self_id", "") or "")
+            if not ext_path and target_key and self_id and target_key == self_id:
+                self._ext_bridge.call_rpc("reloadExtension", {}, timeout=3.0, check_stopped=False)
+                return "# fmu-web extension reloading"
+            reloaded = reload_unpacked_extension(
+                target_key,
+                path=ext_path,
+                enable_in_incognito=bool(spec.get("enableInIncognito") or spec.get("enable_in_incognito")),
+                ws_endpoint=spec.get("wsEndpoint") or spec.get("ws_endpoint"),
+                browser_url=spec.get("browserUrl") or spec.get("browser_url"),
+                user_data_dir=spec.get("userDataDir") or spec.get("user_data_dir"),
+                channel=str(spec.get("channel") or "stable"),
+                timeout=float(spec.get("timeout") or 15.0),
+            )
+            if str(spec.get("format") or req.get("format") or "text").lower() == "json":
+                return json.dumps(reloaded, ensure_ascii=False)
+            name_part = f' name={json.dumps(reloaded["name"], ensure_ascii=False)}' if reloaded.get("name") else ""
+            return f'# extension reloaded id={reloaded["id"]}{name_part} path={json.dumps(reloaded["path"], ensure_ascii=False)}'
+
+        if req.get("installExtension") or isinstance(req.get("installExtension"), dict):
+            from fmu.extension_dev import install_unpacked_extension
+
+            raw_inst = req["installExtension"]
+            spec = raw_inst if isinstance(raw_inst, dict) else {"path": str(raw_inst)}
+            installed = install_unpacked_extension(
+                str(spec.get("path") or ""),
+                enable_in_incognito=bool(spec.get("enableInIncognito") or spec.get("enable_in_incognito")),
+                ws_endpoint=spec.get("wsEndpoint") or spec.get("ws_endpoint"),
+                browser_url=spec.get("browserUrl") or spec.get("browser_url"),
+                user_data_dir=spec.get("userDataDir") or spec.get("user_data_dir"),
+                channel=str(spec.get("channel") or "stable"),
+                timeout=float(spec.get("timeout") or 15.0),
+            )
+            if str(spec.get("format") or req.get("format") or "text").lower() == "json":
+                return json.dumps(installed, ensure_ascii=False)
+            name_part = f' name={json.dumps(installed["name"], ensure_ascii=False)}' if installed.get("name") else ""
+            return f'# extension installed id={installed["id"]}{name_part} path={json.dumps(installed["path"], ensure_ascii=False)}'
+
+        if req.get("triggerExtensionAction") or isinstance(req.get("triggerExtensionAction"), dict):
+            from fmu.extension_dev import trigger_extension_action
+
+            raw_trig = req["triggerExtensionAction"]
+            spec = raw_trig if isinstance(raw_trig, dict) else {"id": str(raw_trig)}
+            target_key = str(
+                spec.get("id")
+                or spec.get("extensionId")
+                or spec.get("idOrName")
+                or spec.get("id_or_name")
+                or spec.get("name")
+                or spec.get("extension")
+                or ""
+            ).strip()
+            resolved_url = str(spec.get("url") or "").strip() or None
+            resolved_tid = str(spec.get("targetId") or spec.get("target_id") or "").strip() or None
+            chrome_tid = spec.get("chromeTabId") if spec.get("chromeTabId") is not None else spec.get("chrome_tab_id")
+            if chrome_tid is not None and not resolved_url and not resolved_tid and getattr(self, "_ext_bridge", None) is not None:
+                try:
+                    tabs_res = self._ext_bridge.call_rpc("listTabs", {"includeInternal": True}, timeout=3.0, check_stopped=False)
+                    tab_list = tabs_res.get("tabs") if isinstance(tabs_res, dict) else (tabs_res if isinstance(tabs_res, list) else [])
+                    for t in tab_list or []:
+                        if isinstance(t, dict) and int(t.get("id", -1)) == int(chrome_tid):
+                            resolved_url = str(t.get("url") or "").strip() or None
+                            break
+                except (OSError, RuntimeError, TimeoutError, ValueError):
+                    resolved_url = None
+            triggered = trigger_extension_action(
+                target_key,
+                target_id=resolved_tid,
+                url=resolved_url,
+                ws_endpoint=spec.get("wsEndpoint") or spec.get("ws_endpoint"),
+                browser_url=spec.get("browserUrl") or spec.get("browser_url"),
+                user_data_dir=spec.get("userDataDir") or spec.get("user_data_dir"),
+                channel=str(spec.get("channel") or "stable"),
+                timeout=float(spec.get("timeout") or 15.0),
+            )
+            if str(spec.get("format") or req.get("format") or "text").lower() == "json":
+                return json.dumps(triggered, ensure_ascii=False)
+            name_part = f' name={json.dumps(triggered["name"], ensure_ascii=False)}' if triggered.get("name") else ""
+            url_part = f' url={json.dumps(triggered["url"], ensure_ascii=False)}' if triggered.get("url") else ""
+            return f'# extension action triggered id={triggered["id"]}{name_part} targetId={triggered["targetId"]}{url_part}'
 
         if req.get("listExtensions") not in (None, False):
             le_spec = req["listExtensions"]

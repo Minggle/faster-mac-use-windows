@@ -1990,6 +1990,53 @@ class CuaNamespace:
 
     set_extension_enabled = setExtensionEnabled
 
+    def installExtension(
+        self,
+        path: str | dict[str, Any],
+        opts: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> str:
+        payload: dict[str, Any] = dict(opts) if isinstance(opts, dict) else {}
+        payload.update(kwargs)
+        if isinstance(path, dict):
+            payload = {**path, **payload}
+        else:
+            payload["path"] = str(path or "")
+        return self.runtime.browser.execute_batch({"installExtension": payload})
+
+    install_extension = installExtension
+
+    def triggerExtensionAction(
+        self,
+        id_or_name: str | dict[str, Any],
+        tab_or_opts: Any = None,
+        **kwargs: Any,
+    ) -> str:
+        payload: dict[str, Any] = {}
+        if isinstance(id_or_name, dict):
+            payload.update(id_or_name)
+        else:
+            payload["id"] = str(id_or_name or "")
+        if isinstance(tab_or_opts, dict):
+            payload.update(tab_or_opts)
+        elif isinstance(tab_or_opts, TabHandle):
+            if tab_or_opts._chrome_tab_id is not None:
+                payload.setdefault("chromeTabId", int(tab_or_opts._chrome_tab_id))
+            try:
+                cur_url = tab_or_opts.url()
+                if cur_url:
+                    payload.setdefault("url", str(cur_url))
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                cur_url = ""
+        elif isinstance(tab_or_opts, int) and not isinstance(tab_or_opts, bool):
+            payload.setdefault("chromeTabId", int(tab_or_opts))
+        elif isinstance(tab_or_opts, str) and tab_or_opts.strip():
+            payload.setdefault("url" if "://" in tab_or_opts else "targetId", tab_or_opts.strip())
+        payload.update(kwargs)
+        return self.runtime.browser.execute_batch({"triggerExtensionAction": payload})
+
+    trigger_extension_action = triggerExtensionAction
+
     def getTab(self, criteria: dict[str, Any] | str | int | None = None, **kwargs: Any) -> TabHandle:
         self._materialize_deferred_handles()
         # Direct Chrome integer tabId (`cua.getTab(501)`)
@@ -2293,8 +2340,23 @@ class CuaNamespace:
     def getBridgeStatus(self) -> str:
         return self.runtime.browser.execute_batch({"bridgeStatus": True})
 
-    def reloadExtension(self) -> str:
-        return self.runtime.browser.execute_batch({"reloadExtension": True})
+    def reloadExtension(
+        self,
+        id_or_name: str | dict[str, Any] | None = None,
+        opts: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> str:
+        if id_or_name is None and not opts and not kwargs:
+            return self.runtime.browser.execute_batch({"reloadExtension": True})
+        payload: dict[str, Any] = dict(opts) if isinstance(opts, dict) else {}
+        payload.update(kwargs)
+        if isinstance(id_or_name, dict):
+            payload = {**id_or_name, **payload}
+        elif id_or_name is not None:
+            payload.setdefault("id", str(id_or_name))
+        return self.runtime.browser.execute_batch({"reloadExtension": payload})
+
+    reload_extension = reloadExtension
 
     def getPerfReport(self, options: dict[str, Any] | int | None = None) -> str:
         from fmu.telemetry import build_perf_report, clear_perf_logs, get_log_dir
@@ -5206,7 +5268,13 @@ class FasterMacUseRuntime:
             return self.get_cursors()
 
         if req.get("reloadExtension"):
-            return self.browser.execute_batch({"reloadExtension": True})
+            return self.browser.execute_batch({"reloadExtension": req["reloadExtension"]})
+
+        if "installExtension" in req and req["installExtension"] is not None:
+            return self.browser.execute_batch({"installExtension": req["installExtension"]})
+
+        if "triggerExtensionAction" in req and req["triggerExtensionAction"] is not None:
+            return self.browser.execute_batch({"triggerExtensionAction": req["triggerExtensionAction"]})
 
         if "setExtensionEnabled" in req and req["setExtensionEnabled"] is not None:
             return self.browser.execute_batch({"setExtensionEnabled": req["setExtensionEnabled"]})
@@ -5453,8 +5521,10 @@ MCP_TOOL_SCHEMA = {
                 },
                 "required": ["enabled"],
             },
+            "installExtension": {"type": ["string", "object"], "description": "Install/reload unpacked Chrome extension from absolute path"},
+            "triggerExtensionAction": {"type": ["string", "object"], "description": "Trigger a Chrome extension toolbar action by id/name"},
             "bridgeStatus": {"type": "boolean"},
-            "reloadExtension": {"type": "boolean"},
+            "reloadExtension": {"type": ["boolean", "string", "object"], "description": "Reload FMU bridge (true) or another unpacked extension in place (id/name/path)"},
             "perfReport": {"type": ["boolean", "object"]},
             "statusBar": {"type": "boolean"},
             "highlightWindow": {"type": "boolean"},
