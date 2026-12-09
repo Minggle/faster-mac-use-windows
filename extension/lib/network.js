@@ -6,14 +6,13 @@ import {
   capturePendingRequests,
   recentJsonHintUrls,
   CAPTURE_STATIC_EXT_RE,
-  extState
+  extState,
+  pushBridgeEvent
 } from "./state.js";
 
 export function emitTabDiagnostic(tabId, entry) {
-  if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN || !tabId || !entry) return;
-  try {
-    extState.ws.send(JSON.stringify({ type: "tabDiagnostic", tabId, entry }));
-  } catch (_) {}
+  if (!tabId || !entry) return;
+  pushBridgeEvent({ type: "tabDiagnostic", tabId, entry });
 }
 
 export function registrableSiteFromUrl(rawUrl) {
@@ -50,16 +49,12 @@ export function emitJsonEndpointHint(tabId, url, method, status, mimeType, pageU
     }
   }
   recentJsonHintUrls.set(url, now);
-  try {
-    extState.ws.send(JSON.stringify({ type: "jsonEndpointHint", tabId, url, method, status, mimeType, pageUrl }));
-  } catch (_) {}
+  pushBridgeEvent({ type: "jsonEndpointHint", tabId, url, method, status, mimeType, pageUrl });
 }
 
 export function emitNetworkCaptureEntry(tabId, entry) {
-  if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN || !entry) return;
-  try {
-    extState.ws.send(JSON.stringify({ type: "networkCapture", tabId, entry }));
-  } catch (_) {}
+  if (!entry) return;
+  pushBridgeEvent({ type: "networkCapture", tabId, entry });
 }
 
 export function shouldCaptureNetworkCandidate(url, method, rType) {
@@ -91,7 +86,9 @@ export async function finalizeCapturedNetworkRequest(tabId, reqKey) {
       if (bRes && typeof bRes.body === "string" && !bRes.base64Encoded) {
         responseBody = bRes.body.slice(0, cap.maxBodyChars || 524288);
       }
-    } catch (_) {}
+    } catch (_) {
+      responseBody = null;
+    }
   }
   const entry = {
     ts: rec.ts,
@@ -138,7 +135,7 @@ export async function handleBgFetch(params = {}) {
   }
   const t0 = Date.now();
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs) : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
     const resp = await fetch(rawUrl, {
       method,
@@ -172,14 +169,14 @@ export async function handleBgFetch(params = {}) {
             chunks.push(value.subarray(0, remaining));
             total += remaining;
             truncated = true;
-            try { await reader.cancel(); } catch (_) {}
+            try { await reader.cancel(); } catch (err) { console.warn("[fmu] bgFetch reader.cancel failed:", err && err.message ? err.message : err); }
             break;
           }
           chunks.push(value);
           total += value.byteLength;
         }
       } finally {
-        try { reader.releaseLock(); } catch (_) {}
+        try { reader.releaseLock(); } catch (err) { console.warn("[fmu] bgFetch reader.releaseLock failed:", err && err.message ? err.message : err); }
       }
       const merged = new Uint8Array(total);
       let off = 0;
@@ -201,7 +198,9 @@ export async function handleBgFetch(params = {}) {
     if (!truncated && (contentType.toLowerCase().includes("json") || text.trimStart().startsWith("{") || text.trimStart().startsWith("["))) {
       try {
         parsedJson = JSON.parse(text);
-      } catch (_) {}
+      } catch (_) {
+        parsedJson = null;
+      }
     }
     const omitDupBody = parsedJson !== null && !params.includeBody;
     return {

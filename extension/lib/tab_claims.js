@@ -269,7 +269,9 @@ export function isProtectedPageUrlOrTitle(rawUrl, rawTitle) {
     if (PROTECTED_WORK_HOST_RE.test(host)) return "stateful-workspace";
     if (host.endsWith("kaggle.com") && PROTECTED_WORK_PATH_RE.test(path)) return "stateful-workspace";
     if (PROTECTED_WORK_PATH_RE.test(path)) return "stateful-workspace";
-  } catch (_) {}
+  } catch (_) {
+    return "";
+  }
   return "";
 }
 
@@ -461,7 +463,9 @@ export async function sweepAgentTabsImpl(opts = {}) {
       for (const g of groups) {
         if (g && g.id !== undefined) groupById.set(g.id, g);
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] tabGroups.query skipped:", err && err.message ? err.message : err);
+    }
   }
 
   let claimsDirty = false;
@@ -648,7 +652,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
           attachedDebuggers.delete(tid);
           debuggerLastUsedAt.delete(tid);
           verifiedRendererTabs.delete(tid);
-          try { await chrome.debugger.detach({ tabId: tid }); } catch (_) {}
+          try { await chrome.debugger.detach({ tabId: tid }); } catch (err) { console.warn("[fmu] sweep debugger detach skipped:", err && err.message ? err.message : err); }
         }
         if (chrome.tabs && typeof chrome.tabs.discard === "function") {
           try {
@@ -660,7 +664,9 @@ export async function sweepAgentTabsImpl(opts = {}) {
             }
             parkedTabIds.push(tid);
             counts.parked += 1;
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] sweep tab discard skipped:", err && err.message ? err.message : err);
+          }
         }
       } else {
         parkedTabIds.push(tid);
@@ -696,7 +702,9 @@ export async function sweepAgentTabsImpl(opts = {}) {
             await chrome.tabGroups.update(gid, { collapsed: true });
             collapsedGroupIds.push(gid);
             counts.collapsed += 1;
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] sweep group collapse skipped:", err && err.message ? err.message : err);
+          }
         } else {
           collapsedGroupIds.push(gid);
           counts.collapsed += 1;
@@ -750,7 +758,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
 
 export async function sweepAgentTabs(opts = {}) {
   if (extState.activeSweepPromise) {
-    try { await extState.activeSweepPromise; } catch (_) {}
+    try { await extState.activeSweepPromise; } catch (err) { console.warn("[fmu] previous sweep failed:", err && err.message ? err.message : err); }
   }
   const run = sweepAgentTabsImpl(opts);
   extState.activeSweepPromise = run;
@@ -819,7 +827,9 @@ export async function findGroupWindowId(sessionName = "Agent", targetWindowId = 
           return { groupId: chosen.id, windowId: chosen.windowId };
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] resolveExistingSessionGroup lookup skipped:", err && err.message ? err.message : err);
+    }
   }
   return { groupId: undefined, windowId: undefined };
 }
@@ -907,7 +917,9 @@ export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
             350,
             "dialog dismiss timed out"
           );
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[fmu] closeTab pre-close dialog dismiss skipped:", err && err.message ? err.message : err);
+        }
         await withTimeout(
           chrome.debugger.sendCommand({ tabId }, "Page.close", {}),
           1500,
@@ -916,7 +928,9 @@ export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
         if (await waitForTabRemoved(tabId, 400)) {
           return true;
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] CDP Page.close fallback to chrome.tabs.remove:", err && err.message ? err.message : err);
+      }
     }
     if (chrome.tabs && typeof chrome.tabs.remove === "function") {
       try {
@@ -927,7 +941,9 @@ export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
           try {
             await chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true });
             if (await waitForTabRemoved(tabId, 400)) return true;
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] post-remove dialog dismiss skipped:", err && err.message ? err.message : err);
+          }
         }
         if (removedTabIds.has(tabId)) return true;
         if (chrome.tabs && typeof chrome.tabs.get === "function") {

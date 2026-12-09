@@ -1440,7 +1440,7 @@ class ExtensionWebSocketBridge:
             from urllib.parse import urlparse
 
             return (urlparse(raw).hostname or "").lower()
-        except Exception:
+        except ValueError:
             return ""
 
     def _pick_client_for_create_tab(
@@ -1624,7 +1624,6 @@ class ExtensionWebSocketBridge:
                 self._drop_tab_route(p.get("tabId"), only_client_id=c0.client_id)
             return res
 
-        # --- Multi-client routing ---
         ordered_clients, default_client, profile_labels = self._order_clients_default_first(clients)
         assert default_client is not None
 
@@ -1702,7 +1701,7 @@ class ExtensionWebSocketBridge:
                     last_res = res
                     if isinstance(res, dict) and (res.get("closed") or res.get("keptUserTab")):
                         return res
-                except Exception:
+                except (ConnectionError, TimeoutError, RuntimeError):
                     continue
             return last_res
 

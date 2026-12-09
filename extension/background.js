@@ -424,12 +424,8 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       cdpEventTabs.has(tabId)
       && method !== "Page.screencastFrame"
       && method !== "Fetch.requestPaused"
-      && extState.ws
-      && extState.ws.readyState === WebSocket.OPEN
     ) {
-      try {
-        extState.ws.send(JSON.stringify({ type: "cdpEvent", tabId, method, params: params || {} }));
-      } catch (_) {}
+      pushBridgeEvent({ type: "cdpEvent", tabId, method, params: params || {} });
     }
     if (!params) return;
     if (method === "Fetch.requestPaused") {
@@ -549,16 +545,14 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN) return;
       extState.lastScreencastPushAt = now;
       const meta = params.metadata || {};
-      try {
-        extState.ws.send(JSON.stringify({
-          type: "screencastFrame",
-          tabId,
-          data: params.data,
-          vw: Math.round(Number(meta.deviceWidth || 0)),
-          vh: Math.round(Number(meta.deviceHeight || 0)),
-          ts: now
-        }));
-      } catch (_) {}
+      pushBridgeEvent({
+        type: "screencastFrame",
+        tabId,
+        data: params.data,
+        vw: Math.round(Number(meta.deviceWidth || 0)),
+        vh: Math.round(Number(meta.deviceHeight || 0)),
+        ts: now
+      });
       return;
     }
     if (method === "Runtime.exceptionThrown") {
@@ -723,7 +717,7 @@ async function handleRpc(msg) {
     if (method === "ping") {
       let allowFileSchemeAccess = null;
       if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
-        try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
+        try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }
       }
       return { id, result: { pong: true, attachedTabs: Array.from(attachedDebuggers), allowFileSchemeAccess } };
     }
@@ -778,7 +772,9 @@ async function handleRpc(msg) {
             `(() => { if (window.__fmuChunkedUploads) delete window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; return true; })()`,
             false
           );
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[fmu] chunked upload abort cleanup skipped:", err && err.message ? err.message : err);
+        }
         return { id, result: { ok: true } };
       }
       if (stage === "commit") {
@@ -956,13 +952,17 @@ async function handleRpc(msg) {
       if (typeof chrome.management.get === "function") {
         try {
           updated = await chrome.management.get(targetId);
-        } catch (_) {}
+        } catch (_) {
+          updated = null;
+        }
       }
       if (!updated && typeof chrome.management.getAll === "function") {
         try {
           const all = (await chrome.management.getAll()) || [];
           updated = all.find(e => e && e.id === targetId) || null;
-        } catch (_) {}
+        } catch (_) {
+          updated = null;
+        }
       }
       return {
         id,
@@ -1011,7 +1011,9 @@ async function handleRpc(msg) {
             maxResourceBufferSize: 0,
             maxTotalBufferSize: 0
           });
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[fmu] Network.enable reset skipped:", err && err.message ? err.message : err);
+        }
       }
       return { id, result: { ok: true, tabId, capturing: false, records: cap ? cap.records : [] } };
     }
@@ -1088,7 +1090,7 @@ function connectRelay() {
         const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.9.2";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
-          try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) {}
+          try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }
         }
         let profileId = "";
         if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
@@ -1103,14 +1105,18 @@ function connectRelay() {
                 await chrome.storage.local.set({ fmuProfileId: profileId });
               }
             }
-          } catch (_) {}
+          } catch (_) {
+            profileId = "";
+          }
         }
         let windowIds = [];
         if (chrome.windows && typeof chrome.windows.getAll === "function") {
           try {
             const wins = (await chrome.windows.getAll({})) || [];
             windowIds = wins.filter(w => w && typeof w.id === "number").map(w => w.id);
-          } catch (_) {}
+          } catch (_) {
+            windowIds = [];
+          }
         }
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
           const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess, wantsBridgeConfig: true };
@@ -1123,7 +1129,9 @@ function connectRelay() {
             }
           }
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] bridge hello handshake failed:", err && err.message ? err.message : err);
+      }
     };
     extState.ws.onmessage = async (ev) => {
       const msg = JSON.parse(ev.data);

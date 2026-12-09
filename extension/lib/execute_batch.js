@@ -362,7 +362,9 @@ export async function handleExecuteBatch(id, params) {
                   const u1 = new URL(clickUrl);
                   const u2 = new URL(postUrl);
                   samePath = (u1.origin === u2.origin && u1.pathname === u2.pathname);
-                } catch (_) {}
+                } catch (_) {
+                  samePath = false;
+                }
               }
               if (postTab.status === "loading" || postTab.pendingUrl || (clickUrl && postUrl && postUrl !== clickUrl && !samePath)) {
                 initializedRuntimeTabs.delete(tabId);
@@ -377,7 +379,9 @@ export async function handleExecuteBatch(id, params) {
                 curTabUrl = postUrl;
               }
             }
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] post-click tab check failed:", err && err.message ? err.message : err);
+          }
         }
         if (reqPayload.skipSnapshot && curSteps.length === 0) {
           batchRes = {
@@ -500,7 +504,9 @@ export async function handleExecuteBatch(id, params) {
               matchedBox = evalBox;
               break;
             }
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] wait_eval_csp poll error:", err && err.message ? err.message : err);
+          }
           const rem = timeoutMs - (Date.now() - tWait0);
           if (rem <= 0) break;
           await new Promise(r => setTimeout(r, Math.min(intervalMs, rem)));
@@ -566,7 +572,9 @@ export async function handleExecuteBatch(id, params) {
           if (refreshed.count !== undefined) batchRes.count = refreshed.count;
           if (Array.isArray(refreshed.lines)) batchRes.lines = refreshed.lines;
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] post-escalation snapshot refresh failed:", err && err.message ? err.message : err);
+      }
     }
   }
   if (batchRes && typeof batchRes === "object" && navWaitMs > 0) {

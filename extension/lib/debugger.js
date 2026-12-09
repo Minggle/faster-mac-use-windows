@@ -66,7 +66,9 @@ export async function detachIdleDebuggers(now = Date.now(), maxIdleMs = IDLE_DEB
     try {
       await chrome.debugger.detach({ tabId });
       detached += 1;
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] idle debugger detach skipped:", err && err.message ? err.message : err);
+    }
   }
   return detached;
 }
@@ -80,7 +82,9 @@ export async function enableFetchDownloadInterception(tabId) {
       patterns: [{ requestStage: "Response", resourceType: "Document" }]
     });
     fetchEnabledTabs.add(tabId);
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] Fetch.enable skipped:", err && err.message ? err.message : err);
+  }
 }
 
 export async function disableAllFetchInterception() {
@@ -92,7 +96,9 @@ export async function disableAllFetchInterception() {
     fetchEnabledTabs.delete(tid);
     try {
       await chrome.debugger.sendCommand({ tabId: tid }, "Fetch.disable", {});
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] Fetch.disable skipped:", err && err.message ? err.message : err);
+    }
   }
 }
 
@@ -141,7 +147,9 @@ export async function waitForTabLoad(tabId, timeoutMs = 10000, expectedUrl = "",
             if (rs && rs.result && rs.result.value === true) {
               return;
             }
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] waitForTabLoad DOM probe skipped:", err && err.message ? err.message : err);
+          }
         }
     } catch (_) {
       return;
@@ -240,7 +248,7 @@ export async function sendDebuggerCommand(tabId, method, commandParams = {}, exp
 export async function waitForNavigationSettlement(tabId, prevUrl = "", timeoutMs = 10000) {
   if (!chrome.tabs || typeof chrome.tabs.get !== "function") {
     await new Promise(r => setTimeout(r, 80));
-    try { await ensureDebuggerAndFocusEmulation(tabId); } catch (_) {}
+    try { await ensureDebuggerAndFocusEmulation(tabId); } catch (err) { console.warn("[fmu] post-nav debugger attach skipped:", err && err.message ? err.message : err); }
     return { alive: true, url: "", title: "" };
   }
   const commitDeadline = Date.now() + 180;
@@ -268,7 +276,7 @@ export async function waitForNavigationSettlement(tabId, prevUrl = "", timeoutMs
   }
   if (!finalTab) return { alive: false, url: "", title: "" };
   attachedDebuggers.delete(tabId);
-  try { await ensureDebuggerAndFocusEmulation(tabId); } catch (_) {}
+  try { await ensureDebuggerAndFocusEmulation(tabId); } catch (err) { console.warn("[fmu] post-nav debugger reattach skipped:", err && err.message ? err.message : err); }
   return {
     alive: true,
     url: String(finalTab.url || finalTab.pendingUrl || ""),

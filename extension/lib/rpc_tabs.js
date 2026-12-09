@@ -94,13 +94,13 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
   const applyCreateAudioPolicy = async (targetTabId, liveTabObj) => {
     if (explicitAllowAudio === true) {
       if (liveTabObj && liveTabObj.mutedInfo && liveTabObj.mutedInfo.muted === true && chrome.tabs && typeof chrome.tabs.update === "function") {
-        try { await chrome.tabs.update(targetTabId, { muted: false }); } catch (_) {}
+        try { await chrome.tabs.update(targetTabId, { muted: false }); } catch (err) { console.warn("[fmu] unmute tab skipped:", err && err.message ? err.message : err); }
       }
       return;
     }
     if (mute === true) {
       if ((!liveTabObj || !(liveTabObj.mutedInfo && liveTabObj.mutedInfo.muted === true)) && chrome.tabs && typeof chrome.tabs.update === "function") {
-        try { await chrome.tabs.update(targetTabId, { muted: true }); } catch (_) {}
+        try { await chrome.tabs.update(targetTabId, { muted: true }); } catch (err) { console.warn("[fmu] mute tab skipped:", err && err.message ? err.message : err); }
       }
       return;
     }
@@ -147,7 +147,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     const targetCid = Number(explicitChromeTabId);
     let directTab = null;
     if (chrome.tabs && typeof chrome.tabs.get === "function") {
-      try { directTab = await chrome.tabs.get(targetCid); } catch (_) {}
+      try { directTab = await chrome.tabs.get(targetCid); } catch (_) { directTab = null; }
     }
     if (!directTab && chrome.tabs && typeof chrome.tabs.query === "function") {
       const queried = (await chrome.tabs.query({})) || [];
@@ -163,7 +163,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     await bindSessionTab(sessionId, directTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
     await applyCreateAudioPolicy(directTab.id, directTab);
     if (params.focusEmulation !== false) {
-      try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (_) {}
+      try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (err) { console.warn("[fmu] directTab debugger attach skipped:", err && err.message ? err.message : err); }
     }
     return await finalizeCreateTabResult({
       tabId: directTab.id,
@@ -193,7 +193,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
         try {
           const fetched = await chrome.tabs.get(savedId);
           if (fetched && !isDiscardedTab(fetched)) reattachedTab = fetched;
-        } catch (_) {}
+        } catch (_) {
+          reattachedTab = null;
+        }
       }
     }
     if (!reattachedTab || String(reattachedTab.url || "") === "about:blank") {
@@ -217,7 +219,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
       await applyCreateAudioPolicy(reattachedTab.id, reattachedTab);
       if (params.focusEmulation !== false) {
-        try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (_) {}
+        try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (err) { console.warn("[fmu] reattachedTab debugger attach skipped:", err && err.message ? err.message : err); }
       }
       return await finalizeCreateTabResult({
         tabId: reattachedTab.id,
@@ -281,12 +283,14 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
                   finalReusedUrl = rt.url || rt.pendingUrl || finalReusedUrl;
                   finalReusedTitle = rt.title || finalReusedTitle;
                 }
-              } catch (_) {}
+              } catch (err) {
+                console.warn("[fmu] reused tab refresh skipped:", err && err.message ? err.message : err);
+              }
             }
           }
           await applyCreateAudioPolicy(match.id, latestMatchTab);
           if (params.focusEmulation !== false) {
-            try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
+            try { await ensureDebuggerAndFocusEmulation(match.id); } catch (err) { console.warn("[fmu] reused tab debugger attach skipped:", err && err.message ? err.message : err); }
           }
           return await finalizeCreateTabResult({
             tabId: match.id,
@@ -317,7 +321,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
       await applyCreateAudioPolicy(match.id, match);
       if (params.focusEmulation !== false) {
-        try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
+        try { await ensureDebuggerAndFocusEmulation(match.id); } catch (err) { console.warn("[fmu] matched tab debugger attach skipped:", err && err.message ? err.message : err); }
       }
       return await finalizeCreateTabResult({
         tabId: match.id,
@@ -346,7 +350,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
         await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
         await applyCreateAudioPolicy(match.id, match);
         if (params.focusEmulation !== false) {
-          try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
+          try { await ensureDebuggerAndFocusEmulation(match.id); } catch (err) { console.warn("[fmu] matched tab debugger attach skipped:", err && err.message ? err.message : err); }
         }
         return await finalizeCreateTabResult({
           tabId: match.id,
@@ -386,7 +390,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
           targetWindowId = bgWin.id;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] background window lookup skipped:", err && err.message ? err.message : err);
+    }
   }
 
   const navUrl = (url && url !== "about:blank" && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(String(url)))
@@ -412,7 +418,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
             try {
               await withTimeout(ensureDebuggerAndFocusEmulation(blankCand.id), 1500, "debugger attach timed out");
               await enableFetchDownloadInterception(blankCand.id);
-            } catch (_) {}
+            } catch (err) {
+              console.warn("[fmu] recycled tab pre-nav debugger attach skipped:", err && err.message ? err.message : err);
+            }
           }
           await chrome.tabs.update(blankCand.id, { url: navUrl, active: false });
           tab = blankCand;
@@ -453,7 +461,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
         try {
           await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 1500, "debugger attach timed out");
           await enableFetchDownloadInterception(tab.id);
-        } catch (_) {}
+        } catch (err) {
+          console.warn("[fmu] download pre-nav debugger attach skipped:", err && err.message ? err.message : err);
+        }
         await chrome.tabs.update(tab.id, { url: navUrl, active: false });
       }
     }
@@ -472,7 +482,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       await waitForTabLoad(tab.id, timeoutMs, navUrl);
     }
     if (params.focusEmulation !== false) {
-      try { await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 2500, "debugger attach timed out"); } catch (_) {}
+      try { await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 2500, "debugger attach timed out"); } catch (err) { console.warn("[fmu] created tab debugger attach skipped:", err && err.message ? err.message : err); }
     }
     let finalUrl = tab.pendingUrl || tab.url || url;
     let finalTitle = tab.title || "";
@@ -485,7 +495,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
           finalUrl = refreshedTab.url || refreshedTab.pendingUrl || finalUrl;
           finalTitle = refreshedTab.title || finalTitle;
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] created tab refresh skipped:", err && err.message ? err.message : err);
+      }
     }
     await applyCreateAudioPolicy(tab.id, latestTab);
     rememberAgentTabUrl(tab.id, finalUrl);
@@ -520,7 +532,9 @@ export async function handleNavigate(id, params) {
       try {
         prevTab = await chrome.tabs.get(tabId);
         if (prevTab) prevUrl = String(prevTab.url || "");
-      } catch (_) {}
+      } catch (_) {
+        prevTab = null;
+      }
     }
     if (
       prevTab
@@ -539,9 +553,13 @@ export async function handleNavigate(id, params) {
               300,
               "dialog dismiss timed out"
             );
-          } catch (_) {}
+          } catch (err) {
+            console.warn("[fmu] pre-nav dialog dismiss skipped:", err && err.message ? err.message : err);
+          }
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] pre-nav debugger setup skipped:", err && err.message ? err.message : err);
+      }
     }
     if (!skipPreview) {
       startLiveScreencast(tabId);
@@ -561,7 +579,9 @@ export async function handleNavigate(id, params) {
           if (t.title) tabTitle = t.title;
           if (t.audible) await maybeAutoMuteTab(tabId, t);
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] post-nav tab info refresh skipped:", err && err.message ? err.message : err);
+      }
     }
     rememberAgentTabUrl(tabId, finalUrl);
     stopLiveScreencast(tabId);
@@ -594,7 +614,9 @@ export async function handleListTabs(id, params) {
       for (const g of groups) {
         if (g && g.id !== undefined) groupTitleById.set(g.id, String(g.title || ""));
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] listTabs tabGroups.query skipped:", err && err.message ? err.message : err);
+    }
   }
   const q = String(rawQuery || urlPattern || windowFilter || "").trim().toLowerCase();
   const sn = String(sessionName || "").trim();
@@ -652,7 +674,7 @@ export async function handleGetTab(id, params) {
   if (explicitId !== undefined && !Number.isNaN(explicitId)) {
     match = allTabs.find(t => t.id === explicitId) || null;
     if (!match && chrome.tabs && typeof chrome.tabs.get === "function") {
-      try { match = await chrome.tabs.get(explicitId); } catch (_) {}
+      try { match = await chrome.tabs.get(explicitId); } catch (_) { match = null; }
     }
   }
   const pat = String(urlPattern || queryFilter || windowFilter || "").trim().toLowerCase();
@@ -707,7 +729,7 @@ export async function handleGetTab(id, params) {
   }
   rememberAgentTabUrl(match.id, match.url || match.pendingUrl || "");
   if (params.assignGroup === true && sessionName) {
-    try { await ensureAgentGroup(match.id, sessionName, params.color || "blue", match.windowId); } catch (_) {}
+    try { await ensureAgentGroup(match.id, sessionName, params.color || "blue", match.windowId); } catch (err) { console.warn("[fmu] getTab ensureAgentGroup skipped:", err && err.message ? err.message : err); }
   }
   const isDiscardedMatch = isDiscardedTab(match);
   if (params.focusEmulation !== false && !isDiscardedMatch) {
@@ -717,7 +739,9 @@ export async function handleGetTab(id, params) {
         3000,
         `Tab ${match.id} debugger attach timed out`
       );
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] getTab debugger attach skipped:", err && err.message ? err.message : err);
+    }
   }
   return {
     id,
@@ -782,7 +806,7 @@ export async function handleCloseTab(id, params) {
   const claim = agentTabClaims.get(targetId);
   let tabObj = null;
   if (chrome.tabs && typeof chrome.tabs.get === "function") {
-    try { tabObj = await chrome.tabs.get(targetId); } catch (_) {}
+    try { tabObj = await chrome.tabs.get(targetId); } catch (_) { tabObj = null; }
   }
   let canClose = Boolean(force) || Boolean(claim && claim.opened);
   if (!canClose && !claim && tabObj) {
@@ -804,10 +828,12 @@ export async function handleCloseTab(id, params) {
         markFmuGroupingTabs([targetId]);
         await chrome.tabs.ungroup([targetId]);
         ungrouped = true;
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] closeTab ungroup skipped:", err && err.message ? err.message : err);
+      }
     }
     if (attachedDebuggers.has(targetId) && chrome.debugger && typeof chrome.debugger.detach === "function") {
-      try { await chrome.debugger.detach({ tabId: targetId }); } catch (_) {}
+      try { await chrome.debugger.detach({ tabId: targetId }); } catch (err) { console.warn("[fmu] closeTab debugger detach skipped:", err && err.message ? err.message : err); }
     }
     attachedDebuggers.delete(targetId);
     debuggerLastUsedAt.delete(targetId);
@@ -927,7 +953,9 @@ export async function handleCloseAgentTabs(id, params) {
           }
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] closeAgentTabs tab query skipped:", err && err.message ? err.message : err);
+    }
   }
   if (explicitSet !== null) {
     for (const tid of Array.from(targetIds)) {
@@ -943,7 +971,7 @@ export async function handleCloseAgentTabs(id, params) {
     for (const tid of Array.from(targetIds)) {
       let liveTab = liveTabById.get(tid) || null;
       if (chrome.tabs && typeof chrome.tabs.get === "function") {
-        try { liveTab = await chrome.tabs.get(tid); } catch (_) {}
+        try { liveTab = await chrome.tabs.get(tid); } catch (_) { liveTab = liveTabById.get(tid) || null; }
       }
       if (liveTab) liveTabById.set(tid, liveTab);
       const freshClaim = agentTabClaims.get(tid) || null;
@@ -993,7 +1021,9 @@ export async function handleCloseAgentTabs(id, params) {
       markFmuGroupingTabs(filteredUngroupIds);
       await chrome.tabs.ungroup(filteredUngroupIds);
       ungroupedCount = filteredUngroupIds.length;
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] closeAgentTabs ungroup skipped:", err && err.message ? err.message : err);
+    }
   }
   const closedIdSet = new Set(closedIds);
   const pruneIds = [...closedIds];
@@ -1045,7 +1075,9 @@ export async function handleRetireOwner(id, params) {
     try {
       markFmuGroupingTabs(ungroupIds);
       await chrome.tabs.ungroup(ungroupIds);
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] closeTabGroup ungroup skipped:", err && err.message ? err.message : err);
+    }
   }
   const dropIds = new Set([...blankIds, ...deadIds]);
   let changed = false;
@@ -1064,7 +1096,9 @@ export async function handleRetireOwner(id, params) {
       try {
         await chrome.tabGroups.update(g.id, { collapsed: true });
         collapsed += 1;
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] closeTabGroup collapse skipped:", err && err.message ? err.message : err);
+      }
     }
     sessionGroups.delete(title);
   }

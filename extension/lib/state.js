@@ -214,7 +214,9 @@ export function pushBridgeEvent(payload) {
   if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN || !payload) return;
   try {
     extState.ws.send(JSON.stringify(payload));
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] bridge send failed:", err && err.message ? err.message : err);
+  }
 }
 
 export function markFmuGroupingTabs(tabIds, holdMs = 500) {

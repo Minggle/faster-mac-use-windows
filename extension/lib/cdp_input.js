@@ -271,7 +271,9 @@ export async function probeAndPrepIframeInTab(tabId, opts) {
       try {
         const t = await chrome.tabs.get(tabId);
         if (t) tabUrl = String(t.url || t.pendingUrl || "").trim();
-      } catch (_) {}
+      } catch (_) {
+        tabUrl = "";
+      }
     }
     if (!tabUrl) {
       const remembered = agentTabUrls.get(Number(tabId));
@@ -280,7 +282,9 @@ export async function probeAndPrepIframeInTab(tabId, opts) {
     if (tabUrl && hasUrlScheme(tabUrl)) {
       try {
         resolvedFrameSrc = new URL(resolvedFrameSrc, tabUrl).href;
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] invalid frameSrc URL:", err && err.message ? err.message : err);
+      }
     }
   }
   const baseArg = {
@@ -302,7 +306,9 @@ export async function probeAndPrepIframeInTab(tabId, opts) {
           if (window.top[k] === window) { frameIndex = k; break; }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+      frameIndex = -1;
+    }
     if (arg.frameName && window.name !== arg.frameName) {
       return null;
     }
@@ -412,7 +418,7 @@ export async function probeAndPrepIframeInTab(tabId, opts) {
       };
     }
     if (arg.action === "focus_and_select") {
-      try { targetEl.focus({ preventScroll: true }); } catch (_) { try { targetEl.focus(); } catch (_) {} }
+      try { targetEl.focus({ preventScroll: true }); } catch (_) { targetEl.focus(); }
       if (targetEl.isConnected === false) {
         return {
           supported: true,
@@ -434,7 +440,9 @@ export async function probeAndPrepIframeInTab(tabId, opts) {
           const selObj = window.getSelection();
           if (selObj) { selObj.removeAllRanges(); selObj.addRange(range); }
         }
-      } catch (_) {}
+      } catch (err) {
+        if (!(err instanceof DOMException)) throw err;
+      }
       const postActive = getDeepActive();
       const stillFocused = targetEl.isConnected !== false && (!postActive || postActive === targetEl);
       return {
@@ -449,7 +457,7 @@ export async function probeAndPrepIframeInTab(tabId, opts) {
       };
     }
     if (arg.action === "force_clear") {
-      try { targetEl.focus({ preventScroll: true }); } catch (_) {}
+      try { targetEl.focus({ preventScroll: true }); } catch (_) { targetEl.focus(); }
       if (targetEl.isConnected === false) {
         return {
           supported: true,

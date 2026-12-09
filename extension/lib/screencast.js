@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-import { attachedDebuggers, removedTabIds, extState } from "./state.js";
+import { attachedDebuggers, removedTabIds, extState, pushBridgeEvent } from "./state.js";
 import { ensureDebuggerAndFocusEmulation, sendDebuggerCommand } from "./debugger.js";
 
 export function stopLiveScreencast(tabId = undefined) {
@@ -155,7 +155,9 @@ export async function captureViewportPreview(tabId, maxWidth = 1440, expectedPre
         vw = Math.round(Number(vp.clientWidth));
         vh = Math.round(Number(vp.clientHeight));
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] getLayoutMetrics failed, using default viewport:", err && err.message ? err.message : err);
+    }
     if (isStale() || timedOut) return null;
     const scale = Math.min(1, Math.max(0.25, maxWidth / Math.max(320, vw)));
     const shot = await sendDebuggerCommand(tabId, "Page.captureScreenshot", {
@@ -214,17 +216,15 @@ export function scheduleAsyncPreviewPush(tabId, delayMs = 30) {
     const prev = await captureViewportPreview(tabId, 1440, myPreviewGen);
     if (myPreviewGen !== extState.previewGeneration || removedTabIds.has(tabId)) return;
     if (extState.pendingPreviewTabId === tabId) extState.pendingPreviewTabId = null;
-    if (prev && prev.jpeg && extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-      try {
-        extState.ws.send(JSON.stringify({
-          type: "screencastFrame",
-          tabId,
-          data: prev.jpeg,
-          vw: prev.vw,
-          vh: prev.vh,
-          ts: Date.now()
-        }));
-      } catch (_) {}
+    if (prev && prev.jpeg) {
+      pushBridgeEvent({
+        type: "screencastFrame",
+        tabId,
+        data: prev.jpeg,
+        vw: prev.vw,
+        vh: prev.vh,
+        ts: Date.now()
+      });
     }
   }, delayMs);
   if (extState.pendingPreviewTimer && typeof extState.pendingPreviewTimer.unref === "function") {

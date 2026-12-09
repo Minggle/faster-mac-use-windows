@@ -57,7 +57,9 @@ export function extractUrlOriginInfo(rawUrl) {
         site: registrableSiteKey(host)
       };
     }
-  } catch (_) {}
+  } catch (_) {
+    return { url: s, origin: "", host: "", site: "" };
+  }
   return { url: s, origin: "", host: "", site: "" };
 }
 
@@ -149,7 +151,9 @@ export function looksLikeDirectDownloadUrl(rawUrl) {
     if (/(?:^|\/)(?:download|export)(?:\/|$)/i.test(p) || u.searchParams.has("download")) {
       return true;
     }
-  } catch (_) {}
+  } catch (_) {
+    return false;
+  }
   return false;
 }
 
@@ -200,7 +204,9 @@ export async function hydrateAgentTabUrlsFromClaims() {
         rememberAgentTabUrl(t.id, u);
       }
     }
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] hydrateAgentTabUrls skipped:", err && err.message ? err.message : err);
+  }
 }
 
 export function rememberRecentPostUrl(rawUrl) {
@@ -243,7 +249,9 @@ export function setDownloadUiEnabled(enabled) {
       chrome.downloads.setShelfEnabled(Boolean(enabled));
       extState.downloadUiSuppressed = wantSuppressed;
     }
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] setDownloadUiEnabled skipped:", err && err.message ? err.message : err);
+  }
 }
 
 export function clearDownloadUiRestoreTimer() {
@@ -441,7 +449,9 @@ export function decodeDataUrlToBase64(dataUrl) {
     if (normalized.includes("%")) {
       try {
         normalized = decodeURIComponent(normalized);
-      } catch (_) {}
+      } catch (_) {
+        normalized = body;
+      }
     }
     return normalized.replace(/\s+/g, "");
   }
@@ -579,16 +589,16 @@ export async function releaseBlobFromTab(tabId, blobUrl, frameId = undefined) {
       world: "MAIN",
       args: [blobUrl],
       func: (u) => {
-        try {
-          if (typeof window.__fmuReleaseBlob === "function") {
-            window.__fmuReleaseBlob(u);
-          } else if (window.__fmuBlobCache) {
-            window.__fmuBlobCache.delete(u);
-          }
-        } catch (_) {}
+        if (typeof window.__fmuReleaseBlob === "function") {
+          window.__fmuReleaseBlob(u);
+        } else if (window.__fmuBlobCache && typeof window.__fmuBlobCache.delete === "function") {
+          window.__fmuBlobCache.delete(u);
+        }
       }
     });
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] releaseBlobInTab skipped:", err && err.message ? err.message : err);
+  }
 }
 
 export function sendBridgeDownloadMessage(type, payload, timeoutMs = 25000) {
@@ -777,7 +787,9 @@ export async function streamBlobUrlViaCdpContext(tabId, contextId, blobUrl, file
           expression: `(() => { try { const u = ${uLit}; if (typeof window.__fmuReleaseBlob === "function") window.__fmuReleaseBlob(u); else if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u); } catch (_) {} })()`,
           returnByValue: true
         });
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] CDP blob release skipped:", err && err.message ? err.message : err);
+      }
     }
   }
 }
@@ -893,7 +905,7 @@ export async function streamWorkerFetchToBridge(rawUrl, filename, tabId) {
         if (value && value.byteLength > 0) {
           totalBytes += value.byteLength;
           if (totalBytes > AGENT_DOWNLOAD_STREAM_MAX_BYTES) {
-            try { await reader.cancel(); } catch (_) {}
+            try { await reader.cancel(); } catch (err) { console.warn("[fmu] download stream cancel failed:", err && err.message ? err.message : err); }
             await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
             return false;
           }
@@ -901,7 +913,7 @@ export async function streamWorkerFetchToBridge(rawUrl, filename, tabId) {
           bufferedLen += value.byteLength;
           if (bufferedLen >= AGENT_DOWNLOAD_CHUNK_BYTES) {
             if (!(await flushBuffer())) {
-              try { await reader.cancel(); } catch (_) {}
+              try { await reader.cancel(); } catch (err) { console.warn("[fmu] download stream cancel failed:", err && err.message ? err.message : err); }
               await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
               return false;
             }
@@ -915,7 +927,7 @@ export async function streamWorkerFetchToBridge(rawUrl, filename, tabId) {
       const endAck = await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: false });
       return Boolean(endAck && endAck.ok);
     } catch (_) {
-      try { await reader.cancel(); } catch (_) {}
+      try { await reader.cancel(); } catch (err) { console.warn("[fmu] download stream cancel failed:", err && err.message ? err.message : err); }
       await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
       return false;
     }
@@ -937,7 +949,7 @@ export async function streamWorkerFetchToBridge(rawUrl, filename, tabId) {
 export function rejectAllPendingBridgeAcks(reason = "disconnected") {
   for (const [reqId, waiter] of Array.from(pendingBridgeAcks.entries())) {
     pendingBridgeAcks.delete(reqId);
-    try { waiter({ ok: false, error: reason }); } catch (_) {}
+    try { waiter({ ok: false, error: reason }); } catch (err) { console.warn("[fmu] pending ack waiter threw:", err && err.message ? err.message : err); }
   }
 }
 
@@ -945,7 +957,7 @@ export async function cancelAndEraseAgentDownload(downloadId) {
   if (downloadId === undefined || downloadId === null) return false;
   activeAgentDownloadIds.delete(downloadId);
   if (chrome.downloads && typeof chrome.downloads.cancel === "function") {
-    try { await chrome.downloads.cancel(downloadId); } catch (_) {}
+    try { await chrome.downloads.cancel(downloadId); } catch (err) { console.warn("[fmu] downloads.cancel skipped:", err && err.message ? err.message : err); }
   }
   let needsRetryErase = false;
   if (chrome.downloads && typeof chrome.downloads.erase === "function") {
@@ -979,7 +991,9 @@ export async function retryEraseAgentDownload(downloadId) {
     if (!Array.isArray(erased) || erased.includes(downloadId)) {
       erasedAgentDownloadIds.delete(downloadId);
     }
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] retryEraseAgentDownload skipped:", err && err.message ? err.message : err);
+  }
 }
 
 export async function saveAgentDownloadViaBridge(item, filename) {
@@ -1070,7 +1084,9 @@ export function inferFilenameFromUrlAndMime(rawUrl, mimeType) {
       const last = decodeURIComponent(segs[segs.length - 1]);
       if (last && last.includes(".")) return safeSuggestedFilename(last);
     }
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] filename URL parse fallback:", err && err.message ? err.message : err);
+  }
   const mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
   const extMap = {
     "text/csv": ".csv",
@@ -1204,7 +1220,9 @@ export async function streamFetchResponseToBridge(tabId, requestId, match) {
   } finally {
     try {
       await chrome.debugger.sendCommand({ tabId }, "IO.close", { handle: streamHandle });
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] IO.close skipped:", err && err.message ? err.message : err);
+    }
   }
 }
 
@@ -1289,7 +1307,9 @@ export function handleFetchRequestPaused(tabId, params) {
           requestId,
           errorReason: "Aborted"
         });
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] Fetch.failRequest skipped:", err && err.message ? err.message : err);
+      }
     } else {
       scheduleDownloadUiRestore();
       continuePausedFetchRequest(tabId, requestId);
@@ -1324,9 +1344,11 @@ export function handleAgentDownloadDeterminingFilename(item, suggest) {
       let savedByBridge = false;
       try {
         savedByBridge = await saveAgentDownloadViaBridge(item, filename);
-      } catch (_) {}
+      } catch (_) {
+        savedByBridge = false;
+      }
       if (savedByBridge) {
-        try { suggest(); } catch (_) {}
+        try { suggest(); } catch (err) { console.warn("[fmu] download suggest() skipped:", err && err.message ? err.message : err); }
         void retryEraseAgentDownload(item.id);
         return;
       }
@@ -1343,13 +1365,15 @@ export function handleAgentDownloadDeterminingFilename(item, suggest) {
         });
         extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
         scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
-        try { suggest(); } catch (_) {}
+        try { suggest(); } catch (err) { console.warn("[fmu] download suggest() skipped:", err && err.message ? err.message : err); }
         void retryEraseAgentDownload(item.id);
         return;
       }
       try {
         suggest({ filename, conflictAction: "uniquify" });
-      } catch (_) {}
+      } catch (err) {
+        console.warn("[fmu] download suggest(filename) skipped:", err && err.message ? err.message : err);
+      }
     })();
     return true;
   }
@@ -1358,7 +1382,7 @@ export function handleAgentDownloadDeterminingFilename(item, suggest) {
       await cancelAndEraseAgentDownload(item.id);
       extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
       scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
-      try { suggest(); } catch (_) {}
+      try { suggest(); } catch (err) { console.warn("[fmu] download suggest() skipped:", err && err.message ? err.message : err); }
       void retryEraseAgentDownload(item.id);
     })();
     return true;
@@ -1404,19 +1428,21 @@ export function registerDownloadListeners() {
               let saved = false;
               try {
                 saved = await streamBlobUrlFromTabToBridge(null, rawUrl, filename);
-              } catch (_) {}
+              } catch (_) {
+                saved = false;
+              }
               if (saved) {
                 clearDownloadUiRestoreTimer();
                 setDownloadUiEnabled(false);
                 await cancelAndEraseAgentDownload(item.id);
                 extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
                 scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
-                try { suggest(); } catch (_) {}
+                try { suggest(); } catch (err) { console.warn("[fmu] download suggest() skipped:", err && err.message ? err.message : err); }
                 void retryEraseAgentDownload(item.id);
                 return;
               }
             }
-            try { suggest(); } catch (_) {}
+            try { suggest(); } catch (err) { console.warn("[fmu] download suggest() skipped:", err && err.message ? err.message : err); }
           })();
           return true;
         }

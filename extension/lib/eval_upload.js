@@ -253,7 +253,9 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     let allowed = true;
     try {
       allowed = await chrome.extension.isAllowedFileSchemeAccess();
-    } catch (_) {}
+    } catch (_) {
+      allowed = true;
+    }
     if (allowed === false) {
       if (hasInline) {
         const inlineRes = await injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles);
@@ -282,7 +284,9 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
         matchedSel = cand;
         break;
       }
-    } catch (_) {}
+    } catch (_) {
+      continue;
+    }
   }
   let deepObjectId = null;
   if (!nodeId) {
@@ -300,11 +304,13 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
           matchedSel = candidateSelectors[0] || rawSel;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn("[fmu] deep file input lookup failed:", err && err.message ? err.message : err);
+    }
   }
   if (!nodeId) {
     if (deepObjectId) {
-      try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (_) {}
+      try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (err) { console.warn("[fmu] releaseObject failed:", err && err.message ? err.message : err); }
     }
     throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
@@ -322,7 +328,9 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
       })(${JSON.stringify(dispatchSels)})`,
       false
     );
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[fmu] upload change-listener hook failed:", err && err.message ? err.message : err);
+  }
   try {
     await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
       nodeId,
@@ -330,7 +338,7 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     });
   } finally {
     if (deepObjectId) {
-      try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (_) {}
+      try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (err) { console.warn("[fmu] releaseObject failed:", err && err.message ? err.message : err); }
     }
   }
   const dispatchExpr = `((sels) => {
@@ -396,7 +404,9 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
               if (cand && cand.tagName === "INPUT" && String(cand.type || "").toLowerCase() === "file") {
                 return cand;
               }
-            } catch (_) {}
+            } catch (_) {
+              continue;
+            }
           }
           const ownSr = root.shadowRoot || root._sr || root._shadowRoot || root.__shadowRoot;
           if (ownSr && typeof ownSr.querySelector === "function") {
@@ -418,7 +428,9 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
                   const hit = findDeep(selectors, idoc, depth + 1);
                   if (hit) return hit;
                 }
-              } catch (_) {}
+              } catch (_) {
+                continue;
+              }
             }
           }
           return null;
@@ -429,7 +441,7 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
         let totalBytes = 0;
         for (const spec of specs) {
           const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-          const hdrTimer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 5000) : null;
+          const hdrTimer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
           let resp;
           try {
             const fetchOpts = { cache: "no-store", mode: "cors" };

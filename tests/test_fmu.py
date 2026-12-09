@@ -201,7 +201,6 @@ class TestFasterMacUse(unittest.TestCase):
             })
             self.assertIn("42", calc_out)
 
-            # Unchanged diff check on Calculator
             unchanged = self.rt.execute({"surface": "app", "app": "Calculator", "diff": True})
             self.assertIn("= unchanged (crc=", unchanged)
 
