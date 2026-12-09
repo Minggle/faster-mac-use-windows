@@ -543,6 +543,44 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
     if not recommendations:
         recommendations.append("All latency phases and diff ratios are within healthy sub-50ms bounds.")
 
+    alerts: list[dict[str, Any]] = []
+    if total_calls >= 10:
+        err_rate = round(100.0 * error_calls / total_calls, 1)
+        if err_rate > 5.0:
+            alerts.append(
+                {
+                    "code": "high_error_rate",
+                    "severity": "critical" if err_rate >= 15.0 else "warning",
+                    "value": err_rate,
+                    "threshold": 5.0,
+                    "sample_size": total_calls,
+                    "message": f"fmu error rate {err_rate}% ({error_calls}/{total_calls}) exceeds 5% threshold.",
+                }
+            )
+    for sk, st in surfaces_summary.items():
+        if st["calls"] >= 5 and st["p95_ms"] > 3000:
+            alerts.append(
+                {
+                    "code": "high_p95_latency",
+                    "severity": "warning",
+                    "surface": sk,
+                    "value": st["p95_ms"],
+                    "threshold": 3000,
+                    "sample_size": st["calls"],
+                    "message": f"Surface {sk} p95 latency {st['p95_ms']}ms (n={st['calls']}) exceeds 3000ms threshold.",
+                }
+            )
+    if esc_counts.get("bot_challenge", 0) >= 3:
+        alerts.append(
+            {
+                "code": "bot_challenge_spike",
+                "severity": "warning",
+                "value": esc_counts["bot_challenge"],
+                "threshold": 3,
+                "message": f"{esc_counts['bot_challenge']} bot/CAPTCHA challenges triggered in window.",
+            }
+        )
+
     return {
         "window_days": days,
         "log_dir": str(base),
@@ -563,6 +601,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         "escalations": dict(esc_counts),
         "slowest_targets": slowest_targets[:8],
         "top_errors": [{"error": k, "count": v} for k, v in err_counts.most_common(6)],
+        "alerts": alerts,
         "recommendations": recommendations,
     }
 
@@ -610,6 +649,10 @@ def format_perf_report(summary: dict[str, Any], fmt: str = "markdown") -> str:
         lines.append("## Top Errors")
         for err in summary["top_errors"]:
             lines.append(f"- ({err['count']}x) {err['error']}")
+    if summary.get("alerts"):
+        lines.append(f"## Alerts ({len(summary['alerts'])} tripped)")
+        for al in summary["alerts"]:
+            lines.append(f"- [{str(al.get('severity', 'warning')).upper()}] {al.get('code')}: {al.get('message')}")
     if summary.get("recommendations"):
         lines.append("## Optimization Hints")
         for rec in summary["recommendations"]:
