@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.3 (2026-12-09)
+
+### Added
+- **On-demand CDP extension management (`installExtension`, `reloadExtension`, `triggerExtensionAction`):** load unpacked extensions, reload extensions in place without restarting Chrome, and trigger extension actions directly via CDP.
+- **Multi-profile MV3 bridge and deterministic Chrome profile pinning:** support multiple simultaneous Chrome profiles on `/ext` with a deterministic pinned default profile, explicit profile selection, and partial-reconnect guards.
+- **Auto-mute audible background agent tabs:** background agent tabs are muted by default so automated sessions stay silent.
+- **Perf report spike alerts:** deterministic error-rate, p95 latency, and CAPTCHA spike alerts added to telemetry performance reports.
+
+### Fixed
+- **Pre-nav download Save-As fix:** eliminate sticky Save As dialogs via pre-navigation Fetch streaming, OOPIF blob capture, and a prompt guard.
+- **Upload-UID preservation across SPA unmounts:** track CDP upload `change` events on `window` across SPA unmounts and preserve multi-upload UIDs within a batch.
+- **Direct-MV3 Playwright thread marshaling:** marshal Playwright browser and session checks onto the worker thread in direct-MV3 paths.
+
 ## 0.9.2 (2026-12-07)
 
 ### Improved
