@@ -10,14 +10,22 @@ import {
   AGENT_DOWNLOAD_CHUNK_BYTES,
   AGENT_DOWNLOAD_STREAM_MAX_BYTES,
   AGENT_NETWORK_URL_TTL_MS,
+  AGENT_BLOB_URL_TTL_MS,
+  AGENT_FRAME_URL_TTL_MS,
   RECENT_CLOSED_AGENT_URL_TTL_MS,
   agentTabUrls,
+  agentTabFrameUrls,
   recentClosedAgentUrls,
   recentAgentNetworkUrls,
+  recentAgentBlobUrls,
+  tabExecutionContexts,
+  tabChildSessions,
   recentTabPostUrls,
   activeAgentDownloadIds,
+  erasedAgentDownloadIds,
   pendingBridgeAcks,
-  extState
+  extState,
+  pushBridgeEvent
 } from "./state.js";
 import { enableFetchDownloadInterception, disableAllFetchInterception } from "./debugger.js";
 import { loadAgentTabClaims, isAgentGroupId } from "./tab_claims.js";
@@ -58,6 +66,91 @@ export function rememberAgentTabUrl(tabId, rawUrl) {
   const info = extractUrlOriginInfo(rawUrl);
   if (!info.url || info.url === "about:blank") return;
   agentTabUrls.set(Number(tabId), { ...info, updatedAt: Date.now() });
+}
+
+export function rememberAgentFrameUrl(tabId, rawUrl) {
+  if (tabId === undefined || tabId === null) return;
+  const info = extractUrlOriginInfo(rawUrl);
+  if (!info.url || info.url === "about:blank" || (!info.origin && !info.host)) return;
+  const tid = Number(tabId);
+  const now = Date.now();
+  let map = agentTabFrameUrls.get(tid);
+  if (!map) {
+    map = new Map();
+    agentTabFrameUrls.set(tid, map);
+  }
+  const key = info.origin || info.host || info.url;
+  map.set(key, { ...info, ts: now });
+  if (map.size > 32) {
+    for (const [k, rec] of map) {
+      if (!rec || now - rec.ts > AGENT_FRAME_URL_TTL_MS) map.delete(k);
+    }
+    while (map.size > 32) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+}
+
+export function rememberAgentBlobUrl(tabId, blobUrl, contextId = null, sessionId = null) {
+  const u = String(blobUrl || "").trim();
+  if (!u || !u.startsWith("blob:") || tabId === undefined || tabId === null) return;
+  const now = Date.now();
+  recentAgentBlobUrls.set(u, {
+    tabId: Number(tabId),
+    contextId: Number.isFinite(Number(contextId)) ? Number(contextId) : null,
+    sessionId: sessionId ? String(sessionId) : null,
+    ts: now
+  });
+  if (recentAgentBlobUrls.size > 256) {
+    for (const [k, rec] of recentAgentBlobUrls) {
+      if (!rec || now - rec.ts > AGENT_BLOB_URL_TTL_MS) {
+        recentAgentBlobUrls.delete(k);
+      }
+    }
+    while (recentAgentBlobUrls.size > 256) {
+      const oldest = recentAgentBlobUrls.keys().next().value;
+      if (oldest === undefined) break;
+      recentAgentBlobUrls.delete(oldest);
+    }
+  }
+}
+
+export function invalidateAgentBlobContextsForTab(tabId) {
+  if (tabId === undefined || tabId === null) return;
+  const tid = Number(tabId);
+  for (const rec of recentAgentBlobUrls.values()) {
+    if (rec && rec.tabId === tid) {
+      rec.contextId = null;
+      rec.sessionId = null;
+    }
+  }
+}
+
+export function clearAgentTabDownloadState(tabId) {
+  if (tabId === undefined || tabId === null) return;
+  const tid = Number(tabId);
+  agentTabFrameUrls.delete(tid);
+  for (const [k, rec] of recentAgentBlobUrls) {
+    if (rec && rec.tabId === tid) recentAgentBlobUrls.delete(k);
+  }
+}
+
+export function looksLikeDirectDownloadUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!/^https?:\/\//i.test(s)) return false;
+  try {
+    const u = new URL(s);
+    const p = (u.pathname || "").toLowerCase();
+    if (/\.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|csv|xlsx?|docx?|pptx?|dmg|pkg|bin|exe|iso|mp3|wav|flac|ogg|mp4|mov|mkv|webm|jsonl|parquet|pt|pth|ckpt|safetensors|onnx|apk|ipa|deb|rpm)$/i.test(p)) {
+      return true;
+    }
+    if (/(?:^|\/)(?:download|export)(?:\/|$)/i.test(p) || u.searchParams.has("download")) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
 }
 
 export function rememberClosedAgentTabUrl(tabId, info) {
@@ -204,6 +297,20 @@ export function endAgentDownloadAction(holdMs = AGENT_DOWNLOAD_HOLD_MS) {
   scheduleDownloadUiRestore();
 }
 
+export function findMatchingAgentBlobInfo(item) {
+  if (!item || typeof item !== "object") return null;
+  const now = Date.now();
+  for (const raw of [item.finalUrl, item.url]) {
+    const u = String(raw || "").trim();
+    if (!u || !u.startsWith("blob:")) continue;
+    const rec = recentAgentBlobUrls.get(u);
+    if (rec && (now - rec.ts) < AGENT_BLOB_URL_TTL_MS) {
+      return rec;
+    }
+  }
+  return null;
+}
+
 export function findMatchingAgentNetworkTabId(item) {
   if (!item || typeof item !== "object") return null;
   const now = Date.now();
@@ -220,6 +327,8 @@ export function findMatchingAgentNetworkTabId(item) {
 
 export function findMatchingAgentTabId(item) {
   if (!item || typeof item !== "object") return null;
+  const blobInfo = findMatchingAgentBlobInfo(item);
+  if (blobInfo !== null) return blobInfo.tabId;
   const netTabId = findMatchingAgentNetworkTabId(item);
   if (netTabId !== null) return netTabId;
   const refCand = extractUrlOriginInfo(item.referrer);
@@ -230,8 +339,12 @@ export function findMatchingAgentTabId(item) {
   if (String(item.url || "").trim().toLowerCase().startsWith("blob:")) {
     siteCandidates.push(urlCand);
   }
+  const isColabSandboxHost = candidates.some(
+    c => c.host && c.host.endsWith(".colab.googleusercontent.com")
+  );
   let hostFallback = null;
   let siteFallback = null;
+  let colabFallback = null;
   const scanEntry = (tid, tabInfo) => {
     if (!tabInfo) return null;
     for (const cand of candidates) {
@@ -248,6 +361,9 @@ export function findMatchingAgentTabId(item) {
         }
       }
     }
+    if (isColabSandboxHost && colabFallback === null && tabInfo.host === "colab.research.google.com") {
+      colabFallback = tid;
+    }
     return null;
   };
   for (const [tid, tabInfo] of agentTabUrls) {
@@ -255,6 +371,17 @@ export function findMatchingAgentTabId(item) {
     if (exact !== null) return exact;
   }
   const now = Date.now();
+  for (const [tid, frameMap] of agentTabFrameUrls) {
+    if (!frameMap) continue;
+    for (const [fk, frameInfo] of frameMap) {
+      if (!frameInfo || now - frameInfo.ts > AGENT_FRAME_URL_TTL_MS) {
+        frameMap.delete(fk);
+        continue;
+      }
+      const exact = scanEntry(tid, frameInfo);
+      if (exact !== null) return exact;
+    }
+  }
   for (const [k, rec] of recentClosedAgentUrls) {
     if (!rec || now - rec.closedAt > RECENT_CLOSED_AGENT_URL_TTL_MS) {
       recentClosedAgentUrls.delete(k);
@@ -263,7 +390,9 @@ export function findMatchingAgentTabId(item) {
     const exact = scanEntry(rec.tabId, rec);
     if (exact !== null) return exact;
   }
-  return hostFallback !== null ? hostFallback : siteFallback;
+  if (hostFallback !== null) return hostFallback;
+  if (siteFallback !== null) return siteFallback;
+  return colabFallback;
 }
 
 export function isAgentDownloadItem(item) {
@@ -274,9 +403,11 @@ export function isAgentDownloadItem(item) {
   if (hasActionWindow) {
     const rawUrl = String(item.url || "").trim().toLowerCase();
     const hasReferrer = Boolean(String(item.referrer || "").trim());
-    if (!hasReferrer || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) {
-      return true;
+    if (hasReferrer) return false;
+    if (rawUrl.startsWith("blob:")) {
+      return !extractUrlOriginInfo(rawUrl).origin;
     }
+    return true;
   }
   return false;
 }
@@ -336,21 +467,31 @@ export async function readUrlAsBase64FromTab(tabId, targetUrl, { allFrames = fal
       args: [targetUrl, maxBytes, AGENT_DOWNLOAD_STREAM_MAX_BYTES],
       func: async (u, inlineLimit, streamLimit) => {
         try {
-          const resp = await fetch(u, { credentials: "include" });
-          if (!resp.ok) return null;
-          const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
-          if (lenHdr > streamLimit) return null;
-          if (lenHdr > inlineLimit && !String(u || "").startsWith("blob:")) {
-            return { tooLarge: true, size: lenHdr };
+          const isBlob = String(u || "").startsWith("blob:");
+          let blob = isBlob
+            ? ((window.__fmuBlobCache && window.__fmuBlobCache.get(u))
+              || (window.__fmuCreatedBlobs && window.__fmuCreatedBlobs.get(u))
+              || null)
+            : null;
+          if (!blob) {
+            const resp = await fetch(u, { credentials: "include" });
+            if (!resp.ok) return null;
+            const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
+            if (lenHdr > streamLimit) return null;
+            if (lenHdr > inlineLimit && !isBlob) {
+              return { tooLarge: true, size: lenHdr };
+            }
+            blob = await resp.blob();
           }
-          const blob = await resp.blob();
-          if (blob.size > streamLimit) return null;
+          if (!blob || blob.size > streamLimit) return null;
           if (blob.size > inlineLimit) {
-            if (String(u || "").startsWith("blob:")) {
+            if (isBlob) {
               window.__fmuBlobCache = window.__fmuBlobCache || new Map();
               window.__fmuBlobCache.set(u, blob);
+              window.__fmuActiveBlobReads = window.__fmuActiveBlobReads || new Map();
+              window.__fmuActiveBlobReads.set(u, (window.__fmuActiveBlobReads.get(u) || 0) + 1);
             }
-            return { tooLarge: true, size: blob.size, cached: String(u || "").startsWith("blob:") };
+            return { tooLarge: true, size: blob.size, cached: isBlob };
           }
           const dataUrl = await new Promise((resolve) => {
             const reader = new FileReader();
@@ -511,12 +652,165 @@ export async function streamBase64ToBridge({ filename, url, tabId, dataBase64 })
   }
 }
 
-export async function streamBlobUrlFromTabToBridge(tabId, blobUrl, filename) {
+export async function streamBlobUrlViaCdpContext(tabId, contextId, blobUrl, filename, sessionId = null) {
+  if (
+    !tabId
+    || (contextId === null && !sessionId)
+    || (contextId === undefined && !sessionId)
+    || !blobUrl
+    || !attachedDebuggers.has(Number(tabId))
+    || !chrome.debugger
+    || typeof chrome.debugger.sendCommand !== "function"
+  ) {
+    return false;
+  }
+  const tid = Number(tabId);
+  const debuggee = sessionId ? { tabId: tid, sessionId: String(sessionId) } : { tabId: tid };
+  const evalParamsBase = (contextId !== null && contextId !== undefined && Number.isFinite(Number(contextId)))
+    ? { contextId: Number(contextId) }
+    : {};
+  const uLit = JSON.stringify(blobUrl);
+  const evalInCtx = async (expression) => {
+    const res = await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
+      ...evalParamsBase,
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    if (!res || res.exceptionDetails) return null;
+    return res.result ? res.result.value : null;
+  };
+  let acquired = false;
+  try {
+    const probe = await evalInCtx(`(async () => {
+      try {
+        const u = ${uLit};
+        let blob = (window.__fmuBlobCache && window.__fmuBlobCache.get(u))
+          || (window.__fmuCreatedBlobs && window.__fmuCreatedBlobs.get(u))
+          || null;
+        if (!blob) {
+          const resp = await fetch(u);
+          if (!resp.ok) return null;
+          blob = await resp.blob();
+          window.__fmuBlobCache = window.__fmuBlobCache || new Map();
+          window.__fmuBlobCache.set(u, blob);
+        }
+        if (!blob || blob.size > ${AGENT_DOWNLOAD_STREAM_MAX_BYTES}) return null;
+        window.__fmuActiveBlobReads = window.__fmuActiveBlobReads || new Map();
+        window.__fmuActiveBlobReads.set(u, (window.__fmuActiveBlobReads.get(u) || 0) + 1);
+        if (blob.size <= ${AGENT_DOWNLOAD_INLINE_MAX_BYTES}) {
+          const dataUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : "");
+            reader.onerror = () => resolve("");
+            reader.readAsDataURL(blob);
+          });
+          const idx = dataUrl.indexOf(",");
+          return idx >= 0 ? { b64: dataUrl.slice(idx + 1), size: blob.size } : null;
+        }
+        return { tooLarge: true, size: blob.size };
+      } catch (_) {
+        return null;
+      }
+    })()`);
+    if (!probe || typeof probe !== "object") return false;
+    acquired = true;
+    if (typeof probe.b64 === "string") {
+      return await streamBase64ToBridge({ filename, url: blobUrl, tabId: tid, dataBase64: probe.b64 });
+    }
+    if (probe.tooLarge && probe.size > 0) {
+      const startAck = await sendBridgeDownloadMessage("saveAgentDownloadStart", { filename, url: blobUrl, tabId: tid });
+      if (!startAck || !startAck.ok || !startAck.transferId) return false;
+      const transferId = startAck.transferId;
+      try {
+        for (let off = 0; off < probe.size; off += AGENT_DOWNLOAD_CHUNK_BYTES) {
+          const end = Math.min(probe.size, off + AGENT_DOWNLOAD_CHUNK_BYTES);
+          const chunkB64 = await evalInCtx(`(async () => {
+            try {
+              const u = ${uLit};
+              let blob = window.__fmuBlobCache && window.__fmuBlobCache.get(u);
+              if (!blob) {
+                const resp = await fetch(u);
+                if (!resp.ok) return null;
+                blob = await resp.blob();
+                window.__fmuBlobCache = window.__fmuBlobCache || new Map();
+                window.__fmuBlobCache.set(u, blob);
+              }
+              const slice = blob.slice(${off}, ${end});
+              const dataUrl = await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : "");
+                reader.onerror = () => resolve("");
+                reader.readAsDataURL(slice);
+              });
+              const idx = dataUrl.indexOf(",");
+              return idx >= 0 ? dataUrl.slice(idx + 1) : null;
+            } catch (_) {
+              return null;
+            }
+          })()`);
+          if (typeof chunkB64 !== "string") {
+            await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
+            return false;
+          }
+          const cAck = await sendBridgeDownloadMessage("saveAgentDownloadChunk", { transferId, dataBase64: chunkB64 });
+          if (!cAck || !cAck.ok) {
+            await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
+            return false;
+          }
+        }
+        const endAck = await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: false });
+        return Boolean(endAck && endAck.ok);
+      } catch (_) {
+        await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
+        return false;
+      }
+    }
+    return false;
+  } catch (_) {
+    return false;
+  } finally {
+    if (acquired) {
+      try {
+        await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
+          ...evalParamsBase,
+          expression: `(() => { try { const u = ${uLit}; if (typeof window.__fmuReleaseBlob === "function") window.__fmuReleaseBlob(u); else if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u); } catch (_) {} })()`,
+          returnByValue: true
+        });
+      } catch (_) {}
+    }
+  }
+}
+
+export async function streamBlobUrlFromTabToBridge(tabId, blobUrl, filename, contextId = null, sessionId = null) {
   if (!blobUrl) return false;
+  if (tabId && ((contextId !== null && contextId !== undefined) || sessionId)) {
+    const savedViaCdp = await streamBlobUrlViaCdpContext(tabId, contextId, blobUrl, filename, sessionId);
+    if (savedViaCdp) return true;
+  }
   const candidates = [];
   if (tabId) candidates.push(Number(tabId));
   for (const candId of agentTabUrls.keys()) {
     if (!candidates.includes(Number(candId))) candidates.push(Number(candId));
+  }
+  // Probe live OOPIF child sessions & CDP execution contexts (reaches opaque sandboxed blob:null/ iframes)
+  for (const tid of candidates) {
+    if (!attachedDebuggers.has(tid)) continue;
+    const childSessions = tabChildSessions.get(tid);
+    if (childSessions && childSessions.size > 0) {
+      for (const sid of Array.from(childSessions)) {
+        if (tabId && Number(tabId) === tid && sessionId && sid === sessionId) continue;
+        const savedViaChild = await streamBlobUrlViaCdpContext(tid, null, blobUrl, filename, sid);
+        if (savedViaChild) return true;
+      }
+    }
+    const ctxSet = tabExecutionContexts.get(tid);
+    if (!ctxSet || ctxSet.size === 0) continue;
+    for (const ctxId of Array.from(ctxSet)) {
+      if (tabId && Number(tabId) === tid && !sessionId && contextId !== null && Number(contextId) === ctxId) continue;
+      const savedViaCtx = await streamBlobUrlViaCdpContext(tid, ctxId, blobUrl, filename, null);
+      if (savedViaCtx) return true;
+    }
   }
   for (const tid of candidates) {
     const res = await readUrlAsBase64FromTab(tid, blobUrl, { allFrames: true });
@@ -647,11 +941,53 @@ export function rejectAllPendingBridgeAcks(reason = "disconnected") {
   }
 }
 
+export async function cancelAndEraseAgentDownload(downloadId) {
+  if (downloadId === undefined || downloadId === null) return false;
+  activeAgentDownloadIds.delete(downloadId);
+  if (chrome.downloads && typeof chrome.downloads.cancel === "function") {
+    try { await chrome.downloads.cancel(downloadId); } catch (_) {}
+  }
+  let needsRetryErase = false;
+  if (chrome.downloads && typeof chrome.downloads.erase === "function") {
+    try {
+      const erased = await chrome.downloads.erase({ id: downloadId });
+      if (Array.isArray(erased) && !erased.includes(downloadId)) {
+        needsRetryErase = true;
+      }
+    } catch (_) {
+      needsRetryErase = true;
+    }
+  }
+  if (needsRetryErase) {
+    erasedAgentDownloadIds.add(downloadId);
+    if (erasedAgentDownloadIds.size > 128) {
+      const oldest = erasedAgentDownloadIds.values().next().value;
+      if (oldest !== undefined) erasedAgentDownloadIds.delete(oldest);
+    }
+  }
+  return needsRetryErase;
+}
+
+export async function retryEraseAgentDownload(downloadId) {
+  if (downloadId === undefined || downloadId === null || !erasedAgentDownloadIds.has(downloadId)) return;
+  if (!chrome.downloads || typeof chrome.downloads.erase !== "function") {
+    erasedAgentDownloadIds.delete(downloadId);
+    return;
+  }
+  try {
+    const erased = await chrome.downloads.erase({ id: downloadId });
+    if (!Array.isArray(erased) || erased.includes(downloadId)) {
+      erasedAgentDownloadIds.delete(downloadId);
+    }
+  } catch (_) {}
+}
+
 export async function saveAgentDownloadViaBridge(item, filename) {
   if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN) return false;
   const rawUrl = String(item.finalUrl || item.url || "").trim();
   if (!rawUrl || isRecentPostUrl(rawUrl) || isRecentPostUrl(item.url)) return false;
-  const tabId = findMatchingAgentTabId(item);
+  const blobInfo = findMatchingAgentBlobInfo(item);
+  const tabId = blobInfo ? blobInfo.tabId : findMatchingAgentTabId(item);
   let saved = false;
   if (rawUrl.startsWith("data:")) {
     const dataBase64 = decodeDataUrlToBase64(rawUrl);
@@ -659,7 +995,13 @@ export async function saveAgentDownloadViaBridge(item, filename) {
       saved = await streamBase64ToBridge({ filename, url: rawUrl, tabId, dataBase64 });
     }
   } else if (rawUrl.startsWith("blob:")) {
-    saved = await streamBlobUrlFromTabToBridge(tabId, rawUrl, filename);
+    saved = await streamBlobUrlFromTabToBridge(
+      tabId,
+      rawUrl,
+      filename,
+      blobInfo ? blobInfo.contextId : null,
+      blobInfo ? blobInfo.sessionId : null
+    );
   } else if (/^https?:\/\//i.test(rawUrl)) {
     const tabInfo = tabId ? agentTabUrls.get(Number(tabId)) : null;
     const urlInfo = extractUrlOriginInfo(rawUrl);
@@ -681,15 +1023,7 @@ export async function saveAgentDownloadViaBridge(item, filename) {
     }
   }
   if (!saved) return false;
-  if (item.id !== undefined) {
-    activeAgentDownloadIds.delete(item.id);
-    if (chrome.downloads && typeof chrome.downloads.cancel === "function") {
-      try { await chrome.downloads.cancel(item.id); } catch (_) {}
-    }
-    if (chrome.downloads && typeof chrome.downloads.erase === "function") {
-      try { await chrome.downloads.erase({ id: item.id }); } catch (_) {}
-    }
-  }
+  await cancelAndEraseAgentDownload(item.id);
   extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
   scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
   return true;
@@ -765,12 +1099,19 @@ export function isDownloadDocumentResponse(tabId, params) {
   const isInline = /^\s*inline\b/i.test(cd);
   const isDownloadMime = !isInline && (
     ct === "application/octet-stream"
+    || ct === "application/binary"
     || ct === "application/force-download"
     || ct === "application/x-download"
     || ct === "application/zip"
     || ct === "application/gzip"
     || ct === "application/x-gzip"
     || ct === "application/x-tar"
+    || ct === "application/tar"
+    || ct === "application/x-bzip2"
+    || ct === "application/x-xz"
+    || ct === "application/x-7z-compressed"
+    || ct === "application/vnd.rar"
+    || ct === "application/x-rar-compressed"
     || ct === "text/csv"
     || ct === "application/vnd.ms-excel"
     || ct.startsWith("application/vnd.openxmlformats-officedocument.")
@@ -796,6 +1137,77 @@ export function continuePausedFetchRequest(tabId, requestId) {
   });
 }
 
+export async function streamFetchResponseToBridge(tabId, requestId, match) {
+  if (!chrome.debugger || typeof chrome.debugger.sendCommand !== "function") {
+    return { taken: false, saved: false };
+  }
+  let streamHandle = null;
+  try {
+    const takeRes = await chrome.debugger.sendCommand({ tabId }, "Fetch.takeResponseBodyAsStream", { requestId });
+    streamHandle = takeRes && typeof takeRes.stream === "string" && takeRes.stream ? takeRes.stream : null;
+  } catch (_) {
+    streamHandle = null;
+  }
+  if (!streamHandle) {
+    return { taken: false, saved: false };
+  }
+  let transferId = null;
+  let totalBytes = 0;
+  try {
+    const startAck = await sendBridgeDownloadMessage("saveAgentDownloadStart", {
+      filename: match.filename,
+      url: match.url,
+      tabId
+    });
+    if (!startAck || !startAck.ok || !startAck.transferId) {
+      return { taken: true, saved: false };
+    }
+    transferId = startAck.transferId;
+    while (true) {
+      const readRes = await chrome.debugger.sendCommand({ tabId }, "IO.read", {
+        handle: streamHandle,
+        size: AGENT_DOWNLOAD_CHUNK_BYTES
+      });
+      const chunkStr = readRes && typeof readRes.data === "string" ? readRes.data : "";
+      if (chunkStr) {
+        let dataBase64;
+        if (readRes.base64Encoded) {
+          dataBase64 = chunkStr;
+          totalBytes += Math.floor((chunkStr.length * 3) / 4);
+        } else {
+          const bytes = new TextEncoder().encode(chunkStr);
+          totalBytes += bytes.byteLength;
+          dataBase64 = arrayBufferToBase64(bytes.buffer);
+        }
+        if (totalBytes > AGENT_DOWNLOAD_STREAM_MAX_BYTES) {
+          await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
+          transferId = null;
+          return { taken: true, saved: false };
+        }
+        const cAck = await sendBridgeDownloadMessage("saveAgentDownloadChunk", { transferId, dataBase64 });
+        if (!cAck || !cAck.ok) {
+          await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
+          transferId = null;
+          return { taken: true, saved: false };
+        }
+      }
+      if (!readRes || readRes.eof) break;
+    }
+    const endAck = await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: false });
+    transferId = null;
+    return { taken: true, saved: Boolean(endAck && endAck.ok) };
+  } catch (_) {
+    if (transferId) {
+      await sendBridgeDownloadMessage("saveAgentDownloadEnd", { transferId, abort: true }, 5000);
+    }
+    return { taken: true, saved: false };
+  } finally {
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "IO.close", { handle: streamHandle });
+    } catch (_) {}
+  }
+}
+
 export function handleFetchRequestPaused(tabId, params) {
   const requestId = params && params.requestId;
   if (!requestId) return;
@@ -804,32 +1216,49 @@ export function handleFetchRequestPaused(tabId, params) {
     continuePausedFetchRequest(tabId, requestId);
     return;
   }
-  // Avoid OOMing Chrome + Service Worker RAM by buffering >50MB responses as a single base64 string;
-  // fall through so GET downloads stream via chrome.downloads -> streamWorkerFetchToBridge (ReadableStream).
-  if (match.contentLength > AGENT_DOWNLOAD_MAX_BYTES) {
+  if (match.contentLength > AGENT_DOWNLOAD_STREAM_MAX_BYTES) {
     continuePausedFetchRequest(tabId, requestId);
     return;
   }
   void (async () => {
     let saved = false;
+    let streamTaken = false;
     try {
-      clearDownloadUiRestoreTimer();
-      setDownloadUiEnabled(false);
-      const bodyRes = await chrome.debugger.sendCommand({ tabId }, "Fetch.getResponseBody", { requestId });
-      if (bodyRes && typeof bodyRes.body === "string") {
-        let dataBase64;
-        if (bodyRes.base64Encoded) {
-          dataBase64 = bodyRes.body;
-        } else {
-          const bytes = new TextEncoder().encode(bodyRes.body);
-          dataBase64 = arrayBufferToBase64(bytes.buffer);
+      if (match.contentLength > AGENT_DOWNLOAD_MAX_BYTES) {
+        // Large (>50MB) response: only stream via CDP IO.read (never buffer whole body in RAM).
+        const streamRes = await streamFetchResponseToBridge(tabId, requestId, match);
+        streamTaken = streamRes.taken;
+        saved = streamRes.saved;
+        if (streamTaken) {
+          clearDownloadUiRestoreTimer();
+          setDownloadUiEnabled(false);
         }
-        saved = await streamBase64ToBridge({
-          filename: match.filename,
-          url: match.url,
-          tabId,
-          dataBase64
-        });
+      } else {
+        clearDownloadUiRestoreTimer();
+        setDownloadUiEnabled(false);
+        if (match.contentLength === 0 || match.contentLength > AGENT_DOWNLOAD_INLINE_MAX_BYTES) {
+          const streamRes = await streamFetchResponseToBridge(tabId, requestId, match);
+          streamTaken = streamRes.taken;
+          saved = streamRes.saved;
+        }
+        if (!streamTaken) {
+          const bodyRes = await chrome.debugger.sendCommand({ tabId }, "Fetch.getResponseBody", { requestId });
+          if (bodyRes && typeof bodyRes.body === "string") {
+            let dataBase64;
+            if (bodyRes.base64Encoded) {
+              dataBase64 = bodyRes.body;
+            } else {
+              const bytes = new TextEncoder().encode(bodyRes.body);
+              dataBase64 = arrayBufferToBase64(bytes.buffer);
+            }
+            saved = await streamBase64ToBridge({
+              filename: match.filename,
+              url: match.url,
+              tabId,
+              dataBase64
+            });
+          }
+        }
       }
     } catch (_) {
       saved = false;
@@ -845,6 +1274,22 @@ export function handleFetchRequestPaused(tabId, params) {
       } catch (_) {
         continuePausedFetchRequest(tabId, requestId);
       }
+    } else if (streamTaken) {
+      // Once Fetch.takeResponseBodyAsStream has been called, the response cannot be continued as-is.
+      scheduleDownloadUiRestore();
+      pushBridgeEvent({
+        type: "agentDownloadFailed",
+        filename: match.filename,
+        url: match.url,
+        tabId,
+        reason: "fetch_stream_capture_failed"
+      });
+      try {
+        await chrome.debugger.sendCommand({ tabId }, "Fetch.failRequest", {
+          requestId,
+          errorReason: "Aborted"
+        });
+      } catch (_) {}
     } else {
       scheduleDownloadUiRestore();
       continuePausedFetchRequest(tabId, requestId);
@@ -880,13 +1325,41 @@ export function handleAgentDownloadDeterminingFilename(item, suggest) {
       try {
         savedByBridge = await saveAgentDownloadViaBridge(item, filename);
       } catch (_) {}
+      if (savedByBridge) {
+        try { suggest(); } catch (_) {}
+        void retryEraseAgentDownload(item.id);
+        return;
+      }
+      if (extState.promptForDownload) {
+        // Chrome's "Ask where to save each file" is enabled: calling suggest({conflictAction:"uniquify"})
+        // still pops up a sticky macOS Save As sheet that blocks Chrome indefinitely. Cancel instead.
+        await cancelAndEraseAgentDownload(item.id);
+        pushBridgeEvent({
+          type: "agentDownloadFailed",
+          filename,
+          url: String(item.finalUrl || item.url || ""),
+          tabId: findMatchingAgentTabId(item),
+          reason: "bridge_capture_failed_prompt_suppressed"
+        });
+        extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
+        scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
+        try { suggest(); } catch (_) {}
+        void retryEraseAgentDownload(item.id);
+        return;
+      }
       try {
-        if (savedByBridge) {
-          suggest();
-        } else {
-          suggest({ filename, conflictAction: "uniquify" });
-        }
+        suggest({ filename, conflictAction: "uniquify" });
       } catch (_) {}
+    })();
+    return true;
+  }
+  if (extState.promptForDownload) {
+    void (async () => {
+      await cancelAndEraseAgentDownload(item.id);
+      extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
+      scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
+      try { suggest(); } catch (_) {}
+      void retryEraseAgentDownload(item.id);
     })();
     return true;
   }
@@ -910,14 +1383,40 @@ export function registerDownloadListeners() {
         if (isAgentDownloadItem(item)) {
           return handleAgentDownloadDeterminingFilename(item, suggest);
         }
-        if (!extState.agentTabUrlsHydrated || (agentTabUrls.size === 0 && extState.ws && extState.ws.readyState === WebSocket.OPEN)) {
+        const rawUrl = String((item && (item.finalUrl || item.url)) || "").trim();
+        const isBlobUrl = rawUrl.toLowerCase().startsWith("blob:");
+        const needsHydrate = !extState.agentTabUrlsHydrated
+          || (agentTabUrls.size === 0 && extState.ws && extState.ws.readyState === WebSocket.OPEN);
+        if (needsHydrate || (isBlobUrl && agentTabUrls.size > 0 && extState.ws && extState.ws.readyState === WebSocket.OPEN)) {
           void (async () => {
-            await hydrateAgentTabUrlsFromClaims();
+            if (needsHydrate) {
+              await hydrateAgentTabUrlsFromClaims();
+            }
             if (isAgentDownloadItem(item)) {
               handleAgentDownloadDeterminingFilename(item, suggest);
-            } else {
-              try { suggest(); } catch (_) {}
+              return;
             }
+            // Delayed blob: downloads from cross-origin/sandboxed iframes (e.g. Colab files.download()
+            // finishing >5m after idle debugger detach) carry empty referrer and a unique 128-bit UUID
+            // scoped strictly to the creating frame. Probing claimed agent tabs has zero false positives.
+            if (isBlobUrl && agentTabUrls.size > 0 && extState.ws && extState.ws.readyState === WebSocket.OPEN) {
+              const filename = safeSuggestedFilename(item.filename);
+              let saved = false;
+              try {
+                saved = await streamBlobUrlFromTabToBridge(null, rawUrl, filename);
+              } catch (_) {}
+              if (saved) {
+                clearDownloadUiRestoreTimer();
+                setDownloadUiEnabled(false);
+                await cancelAndEraseAgentDownload(item.id);
+                extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
+                scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
+                try { suggest(); } catch (_) {}
+                void retryEraseAgentDownload(item.id);
+                return;
+              }
+            }
+            try { suggest(); } catch (_) {}
           })();
           return true;
         }
@@ -926,8 +1425,12 @@ export function registerDownloadListeners() {
     }
     if (chrome.downloads.onChanged && typeof chrome.downloads.onChanged.addListener === "function") {
       chrome.downloads.onChanged.addListener(delta => {
-        if (!delta || delta.id === undefined || !activeAgentDownloadIds.has(delta.id)) return;
+        if (!delta || delta.id === undefined) return;
         const nextState = delta.state && delta.state.current;
+        if (nextState === "interrupted" && erasedAgentDownloadIds.has(delta.id)) {
+          void retryEraseAgentDownload(delta.id);
+        }
+        if (!activeAgentDownloadIds.has(delta.id)) return;
         if (nextState === "complete" || nextState === "interrupted") {
           activeAgentDownloadIds.delete(delta.id);
           extState.downloadUiHoldUntil = Math.max(extState.downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);

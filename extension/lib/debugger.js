@@ -192,7 +192,9 @@ export async function ensureDebuggerAndFocusEmulation(tabId) {
       sendSafe("Page.enable", {}),
       sendSafe("Page.addScriptToEvaluateOnNewDocument", { source: BLOB_REVOKE_DEFER_SCRIPT }),
       sendSafe("Runtime.enable", {}),
+      sendSafe("Runtime.addBinding", { name: "__fmuBlobCreated" }),
       sendSafe("Runtime.evaluate", { expression: BLOB_REVOKE_DEFER_SCRIPT, returnByValue: true }),
+      sendSafe("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
       sendSafe("Log.enable", {}),
       sendSafe("Network.enable", {
         maxPostDataSize: 0,

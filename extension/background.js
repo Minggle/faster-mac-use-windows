@@ -21,12 +21,15 @@ import {
   inFlightRpcCounts,
   swStartedAt,
   agentTabUrls,
+  tabExecutionContexts,
+  tabChildSessions,
   fetchEnabledTabs,
   closingTabIds,
   navigatingTabIds,
   recentlyActivatedTabIds,
   pendingBridgeAcks,
   extState,
+  BLOB_REVOKE_DEFER_SCRIPT,
   bumpTabNavGeneration,
   clearTabNavGeneration,
   isAgentDownloadWindowActive,
@@ -71,6 +74,10 @@ import {
 import {
   extractUrlOriginInfo,
   rememberAgentTabUrl,
+  rememberAgentFrameUrl,
+  rememberAgentBlobUrl,
+  invalidateAgentBlobContextsForTab,
+  clearAgentTabDownloadState,
   rememberClosedAgentTabUrl,
   rememberAgentNetworkUrl,
   rememberRecentPostUrl,
@@ -116,6 +123,9 @@ chrome.tabs.onRemoved.addListener(tabId => {
   fetchEnabledTabs.delete(tabId);
   initializedRuntimeTabs.delete(tabId);
   agentTabUrls.delete(Number(tabId));
+  tabExecutionContexts.delete(tabId);
+  tabChildSessions.delete(tabId);
+  clearAgentTabDownloadState(tabId);
   fmuGroupingUntil.delete(Number(tabId));
   recentlyActivatedTabIds.delete(Number(tabId));
   fmuRestoringTabIds.delete(Number(tabId));
@@ -319,6 +329,9 @@ if (chrome.debugger && chrome.debugger.onDetach) {
     if (source.tabId) {
       attachedDebuggers.delete(source.tabId);
       fetchEnabledTabs.delete(source.tabId);
+      tabExecutionContexts.delete(source.tabId);
+      tabChildSessions.delete(source.tabId);
+      invalidateAgentBlobContextsForTab(source.tabId);
       capturingNetworkTabs.delete(source.tabId);
       cdpEventTabs.delete(source.tabId);
       for (const k of Array.from(capturePendingRequests.keys())) {
@@ -430,7 +443,96 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       }
       return;
     }
+    const childSessionId = source.sessionId ? String(source.sessionId) : null;
+    if (method === "Target.attachedToTarget") {
+      const sid = params.sessionId ? String(params.sessionId) : "";
+      const tInfo = params.targetInfo || {};
+      if (sid && (tInfo.type === "iframe" || tInfo.type === "page")) {
+        let sessSet = tabChildSessions.get(tabId);
+        if (!sessSet) {
+          sessSet = new Set();
+          tabChildSessions.set(tabId, sessSet);
+        }
+        sessSet.add(sid);
+        if (tInfo.url) rememberAgentFrameUrl(tabId, tInfo.url);
+        const childTarget = { tabId, sessionId: sid };
+        const sendChild = (m, p) => chrome.debugger.sendCommand(childTarget, m, p).catch(() => {});
+        void sendChild("Runtime.enable", {});
+        void sendChild("Runtime.addBinding", { name: "__fmuBlobCreated" });
+        void sendChild("Page.addScriptToEvaluateOnNewDocument", { source: BLOB_REVOKE_DEFER_SCRIPT });
+        void sendChild("Runtime.evaluate", { expression: BLOB_REVOKE_DEFER_SCRIPT, returnByValue: true });
+        void sendChild("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+      }
+      return;
+    }
+    if (method === "Target.detachedFromTarget") {
+      const sid = params.sessionId ? String(params.sessionId) : "";
+      const sessSet = tabChildSessions.get(tabId);
+      if (sessSet && sid) sessSet.delete(sid);
+      return;
+    }
+    if (method === "Runtime.bindingCalled" && params.name === "__fmuBlobCreated") {
+      if (typeof params.payload === "string" && params.payload.startsWith("blob:")) {
+        rememberAgentBlobUrl(tabId, params.payload, params.executionContextId, childSessionId);
+      }
+      return;
+    }
+    if (childSessionId) {
+      // Child OOPIF target events: only inject blob hook on new contexts & track frame URLs;
+      // never mutate top-level tab navGen / runtime init / network state.
+      if (method === "Runtime.executionContextCreated") {
+        const ctx = params.context;
+        if (ctx && Number.isFinite(Number(ctx.id)) && ctx.auxData && ctx.auxData.isDefault === true && ctx.auxData.type !== "isolated") {
+          chrome.debugger.sendCommand({ tabId, sessionId: childSessionId }, "Runtime.evaluate", {
+            contextId: Number(ctx.id),
+            expression: BLOB_REVOKE_DEFER_SCRIPT,
+            returnByValue: true
+          }).catch(() => {});
+        }
+      } else if (method === "Page.frameNavigated" && params.frame && params.frame.url) {
+        rememberAgentFrameUrl(tabId, params.frame.url);
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextCreated") {
+      const ctx = params.context;
+      if (ctx && Number.isFinite(Number(ctx.id)) && (!ctx.auxData || ctx.auxData.isDefault !== false)) {
+        const ctxId = Number(ctx.id);
+        let ctxSet = tabExecutionContexts.get(tabId);
+        if (!ctxSet) {
+          ctxSet = new Set();
+          tabExecutionContexts.set(tabId, ctxSet);
+        }
+        ctxSet.add(ctxId);
+        if (ctx.auxData && ctx.auxData.isDefault === true && ctx.auxData.type !== "isolated") {
+          chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+            contextId: ctxId,
+            expression: BLOB_REVOKE_DEFER_SCRIPT,
+            returnByValue: true
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextDestroyed") {
+      const ctxSet = tabExecutionContexts.get(tabId);
+      if (ctxSet && params.executionContextId !== undefined) {
+        ctxSet.delete(Number(params.executionContextId));
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextsCleared") {
+      tabExecutionContexts.delete(tabId);
+      return;
+    }
     if (method === "Page.frameNavigated") {
+      if (params.frame && params.frame.url) {
+        if (!params.frame.parentId) {
+          rememberAgentTabUrl(tabId, params.frame.url);
+        } else {
+          rememberAgentFrameUrl(tabId, params.frame.url);
+        }
+      }
       if (!params.frame || !params.frame.parentId) {
         initializedRuntimeTabs.delete(tabId);
         bumpTabNavGeneration(tabId);
@@ -752,7 +854,12 @@ async function handleRpc(msg) {
         ? expression
         : `((__fn, __arg) => (typeof __fn === "function" ? __fn(__arg) : __fn))((${expression}), ${JSON.stringify(arg === undefined ? null : arg)})`;
       const trackDownloadAction = !runtimeInit;
-      if (trackDownloadAction) beginAgentDownloadAction(tabId, curTabUrl);
+      if (trackDownloadAction) {
+        beginAgentDownloadAction(tabId, curTabUrl);
+        if (attachedDebuggers.has(tabId)) {
+          await enableFetchDownloadInterception(tabId);
+        }
+      }
       let val;
       try {
         try {
@@ -1006,7 +1113,7 @@ function connectRelay() {
           } catch (_) {}
         }
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess };
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess, wantsBridgeConfig: true };
           if (profileId) helloMsg.profileId = profileId;
           if (windowIds.length > 0) helloMsg.windowIds = windowIds;
           extState.ws.send(JSON.stringify(helloMsg));
@@ -1020,6 +1127,12 @@ function connectRelay() {
     };
     extState.ws.onmessage = async (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg && msg.type === "bridgeConfig") {
+        if (typeof msg.promptForDownload === "boolean") {
+          extState.promptForDownload = msg.promptForDownload;
+        }
+        return;
+      }
       if (msg && msg.type === "saveAgentDownloadAck" && msg.reqId !== undefined) {
         const waiter = pendingBridgeAcks.get(msg.reqId);
         if (waiter) {

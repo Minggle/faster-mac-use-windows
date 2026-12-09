@@ -149,6 +149,7 @@ class ExtensionWebSocketBridge:
         self._fallback_send_lock = threading.Lock()
         self._ready_event = threading.Event()
         self.recent_downloads: list[dict[str, Any]] = []
+        self.recent_download_failures: list[dict[str, Any]] = []
         self._downloads_lock = threading.Lock()
         self._download_transfers: dict[str, dict[str, Any]] = {}
         self._upload_tokens_lock = threading.Lock()
@@ -806,6 +807,33 @@ class ExtensionWebSocketBridge:
                         with self._client_lock:
                             self._ready_event.set()
                             self._clients_cond.notify_all()
+                        if msg.get("wantsBridgeConfig"):
+                            cfg = {
+                                "type": "bridgeConfig",
+                                "promptForDownload": self._is_prompt_for_download_enabled(),
+                            }
+                            try:
+                                self._send_ws_frame(
+                                    conn,
+                                    json.dumps(cfg).encode("utf-8"),
+                                    opcode=0x1,
+                                    send_lock=client.send_lock,
+                                )
+                            except OSError:
+                                pass
+                        continue
+                    if msg_type == "agentDownloadFailed":
+                        rec = {
+                            "filename": str(msg.get("filename") or ""),
+                            "url": str(msg.get("url") or ""),
+                            "tabId": msg.get("tabId"),
+                            "reason": str(msg.get("reason") or "capture_failed"),
+                            "failedAt": time.time(),
+                        }
+                        with self._downloads_lock:
+                            self.recent_download_failures.append(rec)
+                            if len(self.recent_download_failures) > 20:
+                                del self.recent_download_failures[:-20]
                         continue
                     if msg_type == "saveAgentDownload":
                         self._handle_save_agent_download(conn, msg, send_lock=client.send_lock)
@@ -884,6 +912,34 @@ class ExtensionWebSocketBridge:
                 conn.close()
             except OSError:
                 pass
+
+    @staticmethod
+    def _is_prompt_for_download_enabled() -> bool:
+        env_flag = os.environ.get("FMU_PROMPT_FOR_DOWNLOAD", "").strip().lower()
+        if env_flag in ("1", "true", "yes", "on"):
+            return True
+        if env_flag in ("0", "false", "no", "off"):
+            return False
+        if os.environ.get("FMU_DOWNLOAD_DIR", "").strip():
+            return False
+        chrome_dir = Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+        candidates = [chrome_dir / "Default" / "Preferences"]
+        try:
+            if chrome_dir.is_dir():
+                for child in sorted(chrome_dir.iterdir()):
+                    if child.is_dir() and child.name.startswith("Profile "):
+                        candidates.append(child / "Preferences")
+        except OSError:
+            pass
+        for prefs_path in candidates:
+            try:
+                if prefs_path.is_file():
+                    prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+                    if bool(((prefs.get("download") or {}).get("prompt_for_download"))):
+                        return True
+            except (OSError, json.JSONDecodeError):
+                continue
+        return False
 
     @staticmethod
     def _resolve_download_dir() -> Path:

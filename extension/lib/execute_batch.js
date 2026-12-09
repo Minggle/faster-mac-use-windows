@@ -15,6 +15,7 @@ import {
 import {
   loadStrictCspHosts,
   rememberStrictCspHost,
+  enableFetchDownloadInterception,
   waitForTabLoad,
   sendDebuggerCommand,
   waitForNavigationSettlement,
@@ -152,7 +153,12 @@ export async function handleExecuteBatch(id, params) {
   const origSteps = Array.isArray(reqPayload.steps) ? reqPayload.steps : [];
   rememberAgentTabUrl(tabId, curTabUrl);
   const trackDownloadAction = origSteps.length > 0;
-  if (trackDownloadAction) beginAgentDownloadAction(tabId, curTabUrl);
+  if (trackDownloadAction) {
+    beginAgentDownloadAction(tabId, curTabUrl);
+    if (attachedDebuggers.has(tabId)) {
+      await enableFetchDownloadInterception(tabId);
+    }
+  }
   try {
   const tabHost = getHostname(curTabUrl);
   if (tabHost) await loadStrictCspHosts();

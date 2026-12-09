@@ -59,12 +59,19 @@ export const AGENT_DOWNLOAD_INLINE_MAX_BYTES = 4 * 1024 * 1024;
 export const AGENT_DOWNLOAD_CHUNK_BYTES = 3 * 1024 * 1024;
 export const AGENT_DOWNLOAD_STREAM_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 export const AGENT_NETWORK_URL_TTL_MS = 60000;
+export const AGENT_BLOB_URL_TTL_MS = 15 * 60 * 1000;
+export const AGENT_FRAME_URL_TTL_MS = 15 * 60 * 1000;
 export const RECENT_CLOSED_AGENT_URL_TTL_MS = 30000;
 export const agentTabUrls = new Map();
+export const agentTabFrameUrls = new Map();
 export const recentClosedAgentUrls = new Map();
 export const recentAgentNetworkUrls = new Map();
+export const recentAgentBlobUrls = new Map();
+export const tabExecutionContexts = new Map();
+export const tabChildSessions = new Map();
 export const recentTabPostUrls = new Map();
 export const activeAgentDownloadIds = new Set();
+export const erasedAgentDownloadIds = new Set();
 export const fetchEnabledTabs = new Set();
 export const closingTabIds = new Set();
 export const navigatingTabIds = new Set();
@@ -100,12 +107,35 @@ export const extState = {
   downloadUiHoldUntil: 0,
   downloadUiRestoreTimer: null,
   agentTabUrlsHydrated: false,
+  promptForDownload: false,
 };
 
 export const BLOB_REVOKE_DEFER_SCRIPT = `(() => {
   try {
     if (window.__fmuBlobRevokeHooked) return;
     window.__fmuBlobRevokeHooked = true;
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      const origCreate = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = function(obj) {
+        const u = origCreate(obj);
+        try {
+          if (typeof u === "string" && u.startsWith("blob:")) {
+            if (obj && typeof obj.size === "number" && typeof obj.slice === "function") {
+              const created = (window.__fmuCreatedBlobs = window.__fmuCreatedBlobs || new Map());
+              if (created.size >= 16) {
+                const oldest = created.keys().next().value;
+                if (oldest !== undefined) created.delete(oldest);
+              }
+              created.set(u, obj);
+            }
+            if (typeof window.__fmuBlobCreated === "function") {
+              window.__fmuBlobCreated(u);
+            }
+          }
+        } catch (_) {}
+        return u;
+      };
+    }
     if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
       const orig = URL.revokeObjectURL.bind(URL);
       const pendingRevokes = (window.__fmuPendingBlobRevokes = window.__fmuPendingBlobRevokes || new Map());
@@ -120,6 +150,7 @@ export const BLOB_REVOKE_DEFER_SCRIPT = `(() => {
             return;
           }
           pendingRevokes.delete(u);
+          if (window.__fmuCreatedBlobs) window.__fmuCreatedBlobs.delete(u);
           try { orig(u); } catch (_) {}
         }, 15000);
         pendingRevokes.set(u, { orig, timer });
@@ -127,6 +158,7 @@ export const BLOB_REVOKE_DEFER_SCRIPT = `(() => {
       window.__fmuReleaseBlob = function(u) {
         try {
           if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u);
+          if (window.__fmuCreatedBlobs) window.__fmuCreatedBlobs.delete(u);
           if (window.__fmuActiveBlobReads) window.__fmuActiveBlobReads.delete(u);
           const pending = pendingRevokes.get(u);
           if (pending) {

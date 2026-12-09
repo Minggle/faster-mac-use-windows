@@ -20,7 +20,7 @@ import {
   withTimeout,
   isDiscardedTab
 } from "./state.js";
-import { waitForTabLoad, ensureDebuggerAndFocusEmulation } from "./debugger.js";
+import { waitForTabLoad, ensureDebuggerAndFocusEmulation, enableFetchDownloadInterception } from "./debugger.js";
 import { stopLiveScreencast, startLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
 import {
   loadAgentTabClaims,
@@ -39,7 +39,7 @@ import {
   ensureAgentGroup,
   closeChromeTabIgnoringBeforeUnload
 } from "./tab_claims.js";
-import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
+import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction, looksLikeDirectDownloadUrl } from "./downloads.js";
 
 export async function handleCreateBrowserTab(id, params, runSubRpc) {
   clearPendingPreview();
@@ -407,6 +407,13 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
         try {
           initializedRuntimeTabs.delete(blankCand.id);
           bumpTabNavGeneration(blankCand.id);
+          rememberAgentTabUrl(blankCand.id, navUrl);
+          if (params.focusEmulation !== false && chrome.debugger && typeof chrome.debugger.sendCommand === "function") {
+            try {
+              await withTimeout(ensureDebuggerAndFocusEmulation(blankCand.id), 1500, "debugger attach timed out");
+              await enableFetchDownloadInterception(blankCand.id);
+            } catch (_) {}
+          }
           await chrome.tabs.update(blankCand.id, { url: navUrl, active: false });
           tab = blankCand;
           recycled = true;
@@ -416,17 +423,38 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       }
     }
     if (!tab) {
+      const preAttachForDownload = Boolean(
+        navUrl
+        && navUrl !== "about:blank"
+        && looksLikeDirectDownloadUrl(navUrl)
+        && params.focusEmulation !== false
+        && chrome.tabs
+        && typeof chrome.tabs.update === "function"
+        && chrome.debugger
+        && typeof chrome.debugger.sendCommand === "function"
+      );
+      const initialCreateOpts = preAttachForDownload
+        ? { ...createOpts, url: "about:blank" }
+        : createOpts;
       try {
-        tab = await chrome.tabs.create(createOpts);
+        tab = await chrome.tabs.create(initialCreateOpts);
       } catch (err) {
         if (String(err && err.message || err).includes("No current window") && chrome.windows && typeof chrome.windows.create === "function") {
-          const win = await chrome.windows.create({ url: navUrl, focused: false });
+          const win = await chrome.windows.create({ url: initialCreateOpts.url, focused: false });
           tab = (win && Array.isArray(win.tabs) && win.tabs[0])
             ? win.tabs[0]
-            : await chrome.tabs.create({ url: navUrl, active: false, windowId: win.id });
+            : await chrome.tabs.create({ url: initialCreateOpts.url, active: false, windowId: win.id });
         } else {
           throw err;
         }
+      }
+      if (preAttachForDownload && tab && tab.id !== undefined) {
+        rememberAgentTabUrl(tab.id, navUrl);
+        try {
+          await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 1500, "debugger attach timed out");
+          await enableFetchDownloadInterception(tab.id);
+        } catch (_) {}
+        await chrome.tabs.update(tab.id, { url: navUrl, active: false });
       }
     }
     rememberAgentTabUrl(tab.id, tab.pendingUrl || tab.url || navUrl);
@@ -497,19 +525,22 @@ export async function handleNavigate(id, params) {
     if (
       prevTab
       && !isDiscardedTab(prevTab)
-      && isDebuggableTabUrl(prevUrl)
+      && (isDebuggableTabUrl(prevUrl) || !prevUrl || prevUrl === "about:blank")
       && chrome.debugger
       && typeof chrome.debugger.sendCommand === "function"
     ) {
       try {
         await withTimeout(ensureDebuggerAndFocusEmulation(tabId), 1500, "debugger attach timed out");
-        try {
-          await withTimeout(
-            chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }),
-            300,
-            "dialog dismiss timed out"
-          );
-        } catch (_) {}
+        await enableFetchDownloadInterception(tabId);
+        if (isDebuggableTabUrl(prevUrl)) {
+          try {
+            await withTimeout(
+              chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }),
+              300,
+              "dialog dismiss timed out"
+            );
+          } catch (_) {}
+        }
       } catch (_) {}
     }
     if (!skipPreview) {

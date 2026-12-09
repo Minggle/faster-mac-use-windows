@@ -7524,6 +7524,283 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
                 os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
             rt.shutdown()
 
+    def test_mv3_no_sticky_save_as_for_large_fetch_streams_sandbox_blobs_and_prompt_fallback(self) -> None:
+        rt = FasterMacUseRuntime()
+        bridge = rt.browser.ensure_bridge()
+        prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
+        prev_prompt = os.environ.get("FMU_PROMPT_FOR_DOWNLOAD")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dl:
+                os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
+                os.environ["FMU_PROMPT_FOR_DOWNLOAD"] = "1"
+                preamble = """
+const state = {
+  tabs: [
+    { id: 970, windowId: 97, groupId: 7, active: false, title: "Blank", url: "about:blank", status: "complete", discarded: false },
+    { id: 971, windowId: 97, groupId: 7, active: false, title: "Colab", url: "https://colab.research.google.com/drive/1ABC", status: "complete", discarded: false },
+    { id: 972, windowId: 97, groupId: -1, active: true, title: "User Tab", url: "https://user-manual.example/page", status: "complete", discarded: false }
+  ],
+  groups: [{ id: 7, windowId: 97, title: "Agent", collapsed: false }],
+  storage: {},
+  timeline: [],
+  cdpCalls: [],
+  cancelledIds: [],
+  eraseCalls: [],
+  eraseReturnEmptyOnce: new Set([401, 403]),
+  ioReads: 0,
+  listeners: { onCreated: [], onDet: [], onChanged: [], onEvent: [], onDetach: [] }
+};
+globalThis.fetch = async () => ({ ok: false, headers: { get: () => "0" }, arrayBuffer: async () => new ArrayBuffer(0) });
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", getManifest: () => ({ version: "0.9.2" }), onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: {
+    local: { async get(k) { return {}; }, async set() {} },
+    session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } }
+  },
+  tabs: {
+    query: async () => state.tabs,
+    get: async (id) => state.tabs.find(t => t.id === id),
+    create: async (opts) => {
+      const nt = { id: 975, windowId: opts.windowId || 97, groupId: -1, active: false, title: "", url: opts.url || "about:blank", status: "complete", discarded: false };
+      state.tabs.push(nt);
+      state.timeline.push({ op: "tabs.create", id: nt.id, url: nt.url });
+      return nt;
+    },
+    update: async (id, opts) => {
+      const t = state.tabs.find(x => x.id === id);
+      if (t) Object.assign(t, opts);
+      state.timeline.push({ op: "tabs.update", id, url: opts.url });
+      return t;
+    },
+    group: async ({ tabIds, groupId }) => {
+      for (const tid of tabIds) { const t = state.tabs.find(x => x.id === tid); if (t) t.groupId = groupId || 7; }
+      return groupId || 7;
+    },
+    onCreated: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: () => {} }
+  },
+  tabGroups: {
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups,
+    update: async (gid, opts) => Object.assign(state.groups[0], opts)
+  },
+  windows: { getAll: async () => [{ id: 97, focused: false }] },
+  scripting: {
+    executeScript: async ({ target, args }) => {
+      const u = String((args && args[0]) || "");
+      // Delayed Colab cross-origin iframe blob after idle debugger detach (only exists in tab 971)
+      if (target && target.tabId === 971 && u === "blob:https://abc123-colab.googleusercontent.com/delayed-uuid") {
+        return [{ frameId: 9, result: Buffer.from("COLAB_DELAYED_BLOB_DATA").toString("base64") }];
+      }
+      return [{ frameId: 0, result: null }];
+    }
+  },
+  debugger: {
+    attach: async ({ tabId }) => { state.timeline.push({ op: "debugger.attach", id: tabId }); return {}; },
+    detach: async () => ({}),
+    sendCommand: async (target, method, params) => {
+      const tabId = target && target.tabId;
+      const sessionId = target && target.sessionId;
+      state.cdpCalls.push({ tabId, sessionId: sessionId || null, method, params });
+      if (method === "Fetch.enable") {
+        state.timeline.push({ op: "Fetch.enable", id: tabId });
+        return {};
+      }
+      if (method === "Fetch.takeResponseBodyAsStream" && params && params.requestId === "req-tar-76mb") {
+        return { stream: "stream-tar-1" };
+      }
+      if (method === "IO.read" && params && params.handle === "stream-tar-1") {
+        state.ioReads += 1;
+        if (state.ioReads === 1) return { data: Buffer.from("TAR_PART_1_").toString("base64"), base64Encoded: true, eof: false };
+        return { data: Buffer.from("TAR_PART_2").toString("base64"), base64Encoded: true, eof: true };
+      }
+      if (method === "IO.close") return {};
+      if (method === "Runtime.evaluate" && sessionId === "oopif-sess-1" && params && params.contextId === 88) {
+        const expr = String(params.expression || "");
+        if (expr.includes("blob:null/opaque-colab-uuid") && !expr.includes("__fmuReleaseBlob")) {
+          return { result: { value: { b64: Buffer.from("OPAQUE_SANDBOX_BLOB_BYTES").toString("base64"), size: 25 } } };
+        }
+        return { result: { value: null } };
+      }
+      return {};
+    },
+    onDetach: { addListener: (fn) => state.listeners.onDetach.push(fn) },
+    onEvent: { addListener: (fn) => state.listeners.onEvent.push(fn) }
+  },
+  downloads: {
+    setUiOptions: async () => ({}),
+    cancel: async (id) => { state.cancelledIds.push(id); },
+    erase: async (q) => {
+      const id = q && q.id;
+      state.eraseCalls.push(id);
+      if (state.eraseReturnEmptyOnce.has(id)) {
+        state.eraseReturnEmptyOnce.delete(id);
+        return [];
+      }
+      return [id];
+    },
+    search: async () => [],
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onDeterminingFilename: { addListener: (fn) => state.listeners.onDet.push(fn) },
+    onChanged: { addListener: (fn) => state.listeners.onChanged.push(fn) }
+  }
+};
+"""
+                body = """
+async function run() {
+  for (let i = 0; i < 80 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN || !extState.promptForDownload); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const promptSynced = extState.promptForDownload;
+
+  // 1. handleNavigate from about:blank pre-attaches debugger + Fetch.enable BEFORE tabs.update
+  await handleRpc({ id: 1, method: "navigate", params: { tabId: 970, url: "https://8774-gpu.colab.dev/v3_gate.zip?t=one-time", skipPreview: true, timeoutMs: 200 } });
+  const navUpdates = state.timeline.filter(e => e.id === 970);
+  const navFetchIdx = navUpdates.findIndex(e => e.op === "Fetch.enable");
+  const navUpdateIdx = navUpdates.findIndex(e => e.op === "tabs.update");
+
+  // 2. handleCreateBrowserTab on direct-download URL creates about:blank -> Fetch.enable -> tabs.update
+  await handleRpc({ id: 2, method: "createBrowserTab", params: { url: "https://8774-gpu.colab.dev/v13_rerenders.tar?t=tok2", recycle: false, skipPreview: true, timeoutMs: 200 } });
+  const createEvents = state.timeline.filter(e => e.id === 975);
+  const createUrl = createEvents.find(e => e.op === "tabs.create")?.url;
+  const createFetchIdx = createEvents.findIndex(e => e.op === "Fetch.enable");
+  const createUpdateIdx = createEvents.findIndex(e => e.op === "tabs.update");
+
+  // 3. >50MB CDP Fetch response (76MB application/x-tar) streams via Fetch.takeResponseBodyAsStream + IO.read (zero getResponseBody)
+  agentTabClaims.set(970, { owner: "agent:1", opened: true, agent: "a1" });
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 970 }, "Fetch.requestPaused", {
+      requestId: "req-tar-76mb",
+      responseStatusCode: 200,
+      request: { url: "https://18765-gpu.colab.dev/v13_rerenders.tar", method: "GET" },
+      responseHeaders: [
+        { name: "Content-Type", value: "application/x-tar" },
+        { name: "Content-Length", value: String(76 * 1024 * 1024) }
+      ]
+    });
+  }
+  await new Promise(r => setTimeout(r, 120));
+
+  // 4. Opaque sandboxed OOPIF iframe blob:null/... captured via Target.attachedToTarget + Runtime.bindingCalled + CDP sessionId/contextId
+  attachedDebuggers.add(971);
+  rememberAgentTabUrl(971, "https://colab.research.google.com/drive/1ABC");
+  extState.inFlightAgentDownloadActions = 0;
+  extState.downloadUiHoldUntil = 0;
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 971 }, "Target.attachedToTarget", {
+      sessionId: "oopif-sess-1",
+      targetInfo: { type: "iframe", url: "about:srcdoc" }
+    });
+    fn({ tabId: 971, sessionId: "oopif-sess-1" }, "Runtime.bindingCalled", {
+      name: "__fmuBlobCreated",
+      payload: "blob:null/opaque-colab-uuid",
+      executionContextId: 88
+    });
+  }
+  const runDet = (item) => new Promise((resolve) => {
+    let done = false;
+    const suggest = (arg) => { if (!done) { done = true; resolve(arg); } };
+    for (const fn of state.listeners.onCreated) fn(item);
+    for (const fn of state.listeners.onDet) fn(item, suggest);
+  });
+  const sBlobNull = await runDet({
+    id: 401,
+    url: "blob:null/opaque-colab-uuid",
+    referrer: "",
+    filename: "sandbox_export.tar"
+  });
+  // Trigger onChanged interrupted to verify erase retry when first erase returned []
+  for (const fn of state.listeners.onChanged) fn({ id: 401, state: { current: "interrupted" } });
+  await new Promise(r => setTimeout(r, 40));
+
+  // 5. Delayed Colab iframe blob AFTER idle debugger detach -> matched & saved via claimed-tab UUID probe
+  for (const fn of state.listeners.onDetach) fn({ tabId: 971 });
+  const sDelayedColab = await runDet({
+    id: 402,
+    url: "blob:https://abc123-colab.googleusercontent.com/delayed-uuid",
+    referrer: "",
+    filename: "delayed_colab.zip"
+  });
+
+  // 6. Uncapturable agent download with promptForDownload=true -> cancelled instead of opening sticky Save As!
+  rememberRecentPostUrl("https://colab.research.google.com/one-time-failed");
+  const sFailedPromptSuppressed = await runDet({
+    id: 403,
+    url: "https://colab.research.google.com/one-time-failed",
+    referrer: "https://colab.research.google.com/drive/1ABC",
+    filename: "cannot_refetch.zip"
+  });
+  for (const fn of state.listeners.onChanged) fn({ id: 403, state: { current: "interrupted" } });
+  await new Promise(r => setTimeout(r, 40));
+
+  // 7. Manual user blob: download on non-agent tab -> untouched (suggest() with undefined, NOT cancelled)
+  const sUserBlob = await runDet({
+    id: 404,
+    url: "blob:https://user-manual.example/manual-uuid",
+    referrer: "https://user-manual.example/page",
+    filename: "user_file.pdf"
+  });
+
+  console.log("RESULT:" + JSON.stringify({
+    promptSynced,
+    navFetchBeforeUpdate: navFetchIdx >= 0 && navUpdateIdx > navFetchIdx,
+    createUrl,
+    createFetchBeforeUpdate: createFetchIdx >= 0 && createUpdateIdx > createFetchIdx,
+    sBlobNull,
+    sDelayedColab,
+    sFailedPromptSuppressed,
+    sUserBlob,
+    cancelledIds: state.cancelledIds,
+    eraseCalls: state.eraseCalls,
+    cdpMethods: state.cdpCalls.map(c => c.method)
+  }));
+  process.exit(0);
+}
+run().catch(e => { console.error(e); process.exit(1); });
+"""
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
+                self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+                res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+                res = json.loads(res_line.split("RESULT:", 1)[1])
+
+                self.assertTrue(res["promptSynced"])
+                self.assertTrue(res["navFetchBeforeUpdate"])
+                self.assertEqual(res["createUrl"], "about:blank")
+                self.assertTrue(res["createFetchBeforeUpdate"])
+                # 76MB tar streamed via Fetch.takeResponseBodyAsStream + IO.read (never Fetch.getResponseBody)
+                self.assertEqual((Path(tmp_dl) / "v13_rerenders.tar").read_text(encoding="utf-8"), "TAR_PART_1_TAR_PART_2")
+                self.assertNotIn("Fetch.getResponseBody", res["cdpMethods"])
+                self.assertIn("Fetch.takeResponseBodyAsStream", res["cdpMethods"])
+                self.assertIn("IO.read", res["cdpMethods"])
+                self.assertIn("IO.close", res["cdpMethods"])
+                self.assertIn("Fetch.failRequest", res["cdpMethods"])
+                # Sandboxed blob:null/... saved via CDP contextId=88
+                self.assertEqual((Path(tmp_dl) / "sandbox_export.tar").read_text(encoding="utf-8"), "OPAQUE_SANDBOX_BLOB_BYTES")
+                # Delayed Colab iframe blob after debugger detach saved silently
+                self.assertEqual((Path(tmp_dl) / "delayed_colab.zip").read_text(encoding="utf-8"), "COLAB_DELAYED_BLOB_DATA")
+                # Failed capture with promptForDownload=true cancelled (no suggest({conflictAction:"uniquify"})) and recorded
+                self.assertIsNone(res.get("sFailedPromptSuppressed"))
+                self.assertEqual(res["cancelledIds"], [401, 402, 403])
+                self.assertGreaterEqual(res["eraseCalls"].count(401), 2)
+                self.assertGreaterEqual(res["eraseCalls"].count(403), 2)
+                self.assertEqual(len(bridge.recent_download_failures), 1)
+                self.assertEqual(bridge.recent_download_failures[0]["filename"], "cannot_refetch.zip")
+                # Manual user blob download passed through untouched
+                self.assertIsNone(res.get("sUserBlob"))
+                self.assertNotIn(404, res["cancelledIds"])
+        finally:
+            if prev_dl_dir is None:
+                os.environ.pop("FMU_DOWNLOAD_DIR", None)
+            else:
+                os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            if prev_prompt is None:
+                os.environ.pop("FMU_PROMPT_FOR_DOWNLOAD", None)
+            else:
+                os.environ["FMU_PROMPT_FOR_DOWNLOAD"] = prev_prompt
+            rt.shutdown()
+
     def test_perf_and_reliability_wave_lazy_fusion_csp_arrow_nav_fold_lit_fill_and_dsh_setup(self) -> None:
         import re as _re
         from fmu import __version__
