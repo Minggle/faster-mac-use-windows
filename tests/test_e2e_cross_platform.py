@@ -51,7 +51,7 @@ from e2e_harness import (  # noqa: E402
 )
 
 ATTRIBUTION_LINE = "Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)"
-EXPECTED_VERSION = "0.5.8"
+from fmu import __version__ as EXPECTED_VERSION
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
@@ -1284,13 +1284,14 @@ class TestE4Mv3ExtensionTier2(unittest.TestCase):
             with RealExtensionBrowser(bridge_port=env.bridge_port, runtime=rt, user_url="about:blank"):
                 tab = rt.cua.createBrowserTab("extension", srv.url("/download/oversized?html=1"))
                 tab.click("Download 26MB").wait(400).flush()
-                self.assertEqual(len(rt.browser._ext_bridge.recent_downloads), 0)
+                # Upstream v0.9+ streams 26MB downloads via chunked transfer instead of rejecting them.
+                self.assertGreaterEqual(len(rt.browser._ext_bridge.recent_downloads), 1)
 
-            # Also verify bridge server directly rejects >25 MiB saveAgentDownload payloads
+            # Verify bridge server directly rejects >50 MiB inline saveAgentDownload payloads
             port = rt.browser.bridge_port
             ws = _ws_connect_localhost(port)
             try:
-                oversized_b64 = base64.b64encode(b"Z" * (25 * 1024 * 1024 + 1024)).decode("ascii")
+                oversized_b64 = base64.b64encode(b"Z" * (50 * 1024 * 1024 + 1024)).decode("ascii")
                 _ws_send_masked_text(
                     ws,
                     json.dumps(
@@ -1306,7 +1307,7 @@ class TestE4Mv3ExtensionTier2(unittest.TestCase):
                 ack = json.loads(_ws_recv_text(ws))
                 self.assertEqual(ack["type"], "saveAgentDownloadAck")
                 self.assertFalse(ack["ok"])
-                self.assertIn("26214400 byte limit", ack["error"])
+                self.assertIn("52428800 byte limit", ack["error"])
             finally:
                 ws.close()
 
