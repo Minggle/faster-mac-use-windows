@@ -160,12 +160,13 @@ def _chromium_with_extra_extensions(
         profile_dir = tmp_root / "profile"
         shutil.copytree(src_ext, bridge_ext_dir)
         profile_dir.mkdir(parents=True, exist_ok=True)
-        bg_path = bridge_ext_dir / "background.js"
-        bg_src = bg_path.read_text(encoding="utf-8")
-        bg_path.write_text(
-            bg_src.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge_port}/ext"),
-            encoding="utf-8",
-        )
+        target_ws = f"ws://127.0.0.1:{bridge_port}/ext"
+        for candidate in [bridge_ext_dir / "background.js", *sorted((bridge_ext_dir / "lib").glob("*.js"))]:
+            if not candidate.is_file():
+                continue
+            src_text = candidate.read_text(encoding="utf-8")
+            if "ws://127.0.0.1:19222/ext" in src_text:
+                candidate.write_text(src_text.replace("ws://127.0.0.1:19222/ext", target_ws), encoding="utf-8")
 
         ext_dirs = [str(bridge_ext_dir)]
         for idx, ext_name in enumerate(extra_ext_names):

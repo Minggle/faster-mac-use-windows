@@ -1009,12 +1009,17 @@ class RealExtensionBrowser:
         shutil.copytree(src_ext, self.ext_dir)
         self.profile_dir.mkdir(parents=True, exist_ok=True)
 
-        bg_path = self.ext_dir / "background.js"
-        bg_src = bg_path.read_text(encoding="utf-8")
         target_ws = f"ws://127.0.0.1:{self.bridge_port}/ext"
-        if "ws://127.0.0.1:19222/ext" not in bg_src:
-            raise RuntimeError("Expected ws://127.0.0.1:19222/ext in extension/background.js")
-        bg_path.write_text(bg_src.replace("ws://127.0.0.1:19222/ext", target_ws), encoding="utf-8")
+        patched_ext_files = 0
+        for candidate in [self.ext_dir / "background.js", *sorted((self.ext_dir / "lib").glob("*.js"))]:
+            if not candidate.is_file():
+                continue
+            src_text = candidate.read_text(encoding="utf-8")
+            if "ws://127.0.0.1:19222/ext" in src_text:
+                candidate.write_text(src_text.replace("ws://127.0.0.1:19222/ext", target_ws), encoding="utf-8")
+                patched_ext_files += 1
+        if patched_ext_files == 0:
+            raise RuntimeError("Expected ws://127.0.0.1:19222/ext in extension/background.js or extension/lib/*.js")
 
         args = [
             f"--disable-extensions-except={self.ext_dir}",
