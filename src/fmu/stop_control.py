@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import threading
 import time
 from typing import Any
 
@@ -23,6 +25,24 @@ _STANDALONE_STOP_CONTROL_RE = re.compile(
     r"^\s*(?:return\s+)?(?:await\s+)?cua\.(resume|getStatus|get_status|stop)\s*\(\s*\)\s*;?\s*$"
 )
 _ACTION_PAYLOAD_KEYS = ("steps", "parallel", "app", "url")
+
+
+def reap_process_in_background(
+    proc: subprocess.Popen[Any],
+    *,
+    name: str = "fmu-child-reaper",
+) -> threading.Thread:
+    """Reap a detached child process on exit via a daemon thread so it never becomes a zombie."""
+
+    def _reaper() -> None:
+        try:
+            proc.wait()
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_reaper, name=name, daemon=True)
+    t.start()
+    return t
 
 
 def is_standalone_stop_control_code(code: str, *, allow_stop: bool = False) -> bool:

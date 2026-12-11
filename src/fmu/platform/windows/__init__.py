@@ -16,13 +16,17 @@ from fmu.platform.windows.paths import WindowsBrowserPaths
 from fmu.platform.windows.process import WindowsProcessInspector
 from fmu.platform.windows.status import WindowsStatusNotifier
 
-_DETACHED_PROCESS = 0x00000008
+_CREATE_NO_WINDOW = 0x08000000
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
 def _windows_detached_popen_kwargs() -> dict[str, Any]:
+    # Use CREATE_NO_WINDOW rather than DETACHED_PROCESS: DETACHED_PROCESS leaves
+    # the child without any console, causing Windows 11 (with Windows Terminal
+    # as default terminal) to pop up a visible console window when the venv
+    # python.exe launcher or Playwright spawns child console processes.
     return {
-        "creationflags": _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP,
+        "creationflags": _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
         "close_fds": True,
     }
 

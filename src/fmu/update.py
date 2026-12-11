@@ -615,15 +615,17 @@ def _run_subprocess(
     timeout: int = 300,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
+    run_kwargs: dict[str, Any] = {
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "check": False,
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
+        proc = subprocess.run(cmd, **run_kwargs)
         return proc.returncode, proc.stdout.strip()[-400:], proc.stderr.strip()[-400:]
     except FileNotFoundError:
         return 127, "", f"Executable not found: {cmd[0]}"
@@ -748,14 +750,23 @@ def _restart_warm_daemon(socket_path: str) -> dict[str, Any]:
             daemon_cmd = [str(sibling_fmu), "--daemon", socket_path]
         else:
             daemon_cmd = [sys.executable, "-m", "fmu.cli", "--daemon", socket_path]
+    daemon_popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        daemon_popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        daemon_popen_kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(
             daemon_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
+            **daemon_popen_kwargs,
         )
     except OSError as exc:
         return {
@@ -951,7 +962,7 @@ def maybe_trigger_auto_update(
     if os.name == "nt":
         popen_kwargs["creationflags"] = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
     else:
         popen_kwargs["start_new_session"] = True

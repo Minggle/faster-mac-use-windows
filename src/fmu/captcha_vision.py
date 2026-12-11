@@ -55,7 +55,11 @@ def install_captcha_vision(dry_run: bool = False) -> list[str]:
     for c in cmds:
         if (c[0] == "uv" and c[1] == "venv" and py.exists()) or (c[0] == "curl" and Path(c[3]).exists()):
             continue
-        subprocess.run(c, check=True)
+        subprocess.run(
+            c,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
     return [str(VENV_DIR)]
 
 
@@ -78,6 +82,7 @@ def _worker() -> subprocess.Popen[str]:
         text=True,
         bufsize=1,
         cwd=str(Path(py).resolve().parent.parent),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     line = proc.stdout.readline() if proc.stdout else ""
     if not line or not json.loads(line).get("ready"):

@@ -130,6 +130,15 @@ class WindowsDesktopSafety(unittest.TestCase):
                 'os.replace=replace\ncli.main()\n',encoding='utf8')
             self.assertIn('# fmu-web bridge',execute_via_daemon({'bridgeStatus':True},entry))
 
+    def test_detached_popen_uses_create_no_window_not_detached_process(self):
+        from fmu.platform import get_platform_backend
+
+        kwargs = get_platform_backend().detached_popen_kwargs()
+        flags = int(kwargs.get("creationflags") or 0)
+        self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
+        self.assertTrue(flags & subprocess.CREATE_NEW_PROCESS_GROUP)
+        self.assertFalse(flags & subprocess.DETACHED_PROCESS)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

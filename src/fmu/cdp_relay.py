@@ -522,6 +522,7 @@ def run_opencli(
             text=True,
             timeout=float(timeout),
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         stdout = proc.stdout or ""

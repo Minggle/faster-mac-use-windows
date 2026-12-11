@@ -84,7 +84,7 @@ class WindowsStatusNotifier:
             proc = subprocess.Popen(
                 [str(pythonw if pythonw.is_file() else sys.executable), '-m', 'fmu.platform.windows.live_view'],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
                 close_fds=True,
             )
             deadline = time.monotonic() + 5
