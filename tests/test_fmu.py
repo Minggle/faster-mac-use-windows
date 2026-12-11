@@ -8005,7 +8005,7 @@ run().catch(e => { console.error(e); process.exit(1); });
                     '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src \'none\'"><title>Strict CSP App</title></head><body><p>Locked</p></body></html>',
                     encoding="utf-8",
                 )
-                csp_url = f"file://{csp_html.resolve()}"
+                csp_url = csp_html.resolve().as_uri()
                 csp_arrow_out = rt.execute(
                     {
                         "code": (
