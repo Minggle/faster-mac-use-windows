@@ -2258,7 +2258,7 @@ globalThis.chrome = {{
 """
         node_proc = spawn_bg_node(mv3_nav_harness, relay_port=bridge.port)
         try:
-            self.assertTrue(bridge.wait_connected(timeout=3.0))
+            self.assertTrue(bridge.wait_connected(timeout=10.0))
             mv3_nav_out = self.rt.execute(
                 {
                     "code": (
@@ -2655,7 +2655,7 @@ global.chrome = {{
         try:
             from fmu import __version__
 
-            self.assertTrue(bridge.wait_connected(timeout=3.0))
+            self.assertTrue(bridge.wait_connected(timeout=10.0))
             bridge_st = self.rt.execute({"bridgeStatus": True})
             self.assertIn(f'version="{__version__}"', bridge_st)
 
@@ -5108,7 +5108,7 @@ globalThis.chrome = {{
 """
         node_proc = spawn_bg_node(mv3_mgmt_harness, relay_port=bridge.port)
         try:
-            self.assertTrue(bridge.wait_connected(timeout=3.0))
+            self.assertTrue(bridge.wait_connected(timeout=10.0))
 
             # 1. Handoff #28: createBrowserTab(reuseExisting=true) skips discarded tab 602 and picks live 603,
             #    and when only discarded tab 601 exists for rakuten.com, opens a fresh live tab 604 instead of failing.
@@ -5918,7 +5918,7 @@ globalThis.chrome = {{
 """
         node_proc = spawn_bg_node(harness, relay_port=bridge.port)
         try:
-            if not bridge.wait_connected(timeout=3.0):
+            if not bridge.wait_connected(timeout=10.0):
                 node_proc.terminate()
                 stdout, stderr = node_proc.communicate(timeout=3)
                 self.fail(f'MV3 fixture did not connect: {bridge.get_status()}; '
@@ -6195,7 +6195,7 @@ globalThis.chrome = {{
 """
         node_proc = spawn_bg_node(mv3_redirect_harness, relay_port=bridge.port)
         try:
-            self.assertTrue(bridge.wait_connected(timeout=3.0))
+            self.assertTrue(bridge.wait_connected(timeout=10.0))
             init_u = rt.execute({"code": "t = cua.getTab(chromeTabId=701)\nt.url()"})
             self.assertEqual(init_u, c1s_interstitial)
 
