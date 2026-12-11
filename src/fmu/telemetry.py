@@ -39,7 +39,7 @@ _QUOTED_PATH_RE = re.compile(
     r'"(?:[A-Za-z]:[\\/]|\\\\[^\\\s"\';)]+[\\/]|/(?:Users|private|var|tmp|home)/)[^"\r\n]*"'
     r"|'(?:[A-Za-z]:[\\/]|\\\\[^\\\s\"';)]+[\\/]|/(?:Users|private|var|tmp|home)/)[^'\r\n]*'"
 )
-_PATH_SEGMENT_WORD = r"(?:[^\s\"';():\\/]|:(?=[^\s\"';()\\/])|\([^\r\n\"';()\\/]*\))+"
+_PATH_SEGMENT_WORD = r"(?:[^\s\"';():\\/&?#,]|:(?=[^\s\"';()\\/&?#,])|\([^\r\n\"';()\\/&?#,]*\))+"
 _PATH_TOKEN_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s\"';)]+[\\/]|/(?:Users|private|var|tmp|home)/)"
     + _PATH_SEGMENT_WORD

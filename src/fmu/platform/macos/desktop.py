@@ -12,9 +12,15 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from fmu import stop_control
 from fmu.telemetry import record_perf_event, sanitize_error
@@ -41,6 +47,23 @@ def _shim_attr(name: str, default: Any) -> Any:
     if shim is not None and hasattr(shim, name):
         return getattr(shim, name)
     return default
+
+
+def _atomic_copy_binary(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _pkill_daemon_pattern(socket_path: str) -> str:
+    return rf"(^|/)fmu-ax --daemon {re.escape(socket_path)}$"
 
 
 def _resolve_ax_binary(
@@ -77,7 +100,7 @@ def _resolve_ax_binary(
             if root_dir is None:
                 try:
                     if user_cache_bin.is_file() and user_cache_bin.stat().st_mtime < repo_bin.stat().st_mtime:
-                        shutil.copy2(repo_bin, user_cache_bin)
+                        _atomic_copy_binary(repo_bin, user_cache_bin)
                 except OSError:
                     pass
             return repo_bin
@@ -99,21 +122,33 @@ def _resolve_ax_binary(
         except OSError:
             target_bin = user_cache_bin
             target_bin.parent.mkdir(parents=True, exist_ok=True)
+        tmp_compile_path: Path | None = None
         try:
+            fd, tmp_compile_name = tempfile.mkstemp(
+                prefix=f".{target_bin.name}.",
+                suffix=".tmp",
+                dir=str(target_bin.parent),
+            )
+            os.close(fd)
+            tmp_compile_path = Path(tmp_compile_name)
             subproc.run(
-                ["swiftc", "-O", str(swift_src), "-o", str(target_bin)],
+                ["swiftc", "-O", str(swift_src), "-o", str(tmp_compile_path)],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            os.replace(tmp_compile_path, target_bin)
+            tmp_compile_path = None
             if root_dir is None and target_bin == repo_bin:
                 try:
                     if user_cache_bin.parent.is_dir():
-                        shutil.copy2(repo_bin, user_cache_bin)
+                        _atomic_copy_binary(repo_bin, user_cache_bin)
                 except OSError:
                     pass
         except FileNotFoundError as exc:
+            if tmp_compile_path is not None:
+                tmp_compile_path.unlink(missing_ok=True)
             if target_bin.is_file():
                 return target_bin
             if repo_bin.is_file():
@@ -123,6 +158,8 @@ def _resolve_ax_binary(
                 "Install Xcode Command Line Tools with: xcode-select --install"
             ) from exc
         except subprocess.CalledProcessError as exc:
+            if tmp_compile_path is not None:
+                tmp_compile_path.unlink(missing_ok=True)
             if target_bin.is_file():
                 return target_bin
             if repo_bin.is_file():
@@ -131,6 +168,10 @@ def _resolve_ax_binary(
             raise RuntimeError(
                 f"Failed to compile {swift_src} with swiftc: {err_detail}"
             ) from exc
+        except BaseException:
+            if tmp_compile_path is not None:
+                tmp_compile_path.unlink(missing_ok=True)
+            raise
         if target_bin.is_file():
             return target_bin
     return repo_bin if repo_bin.is_file() else target_bin
@@ -156,12 +197,13 @@ class MacNativeEngine:
     def socket_path(self, value: str | None) -> None:
         self._explicit_socket_path = value
 
-    def ensure_daemon(self) -> bool:
+    def ensure_daemon(self, *, force_restart: bool = False) -> bool:
         resolve_fn = _shim_attr("_resolve_ax_binary", _resolve_ax_binary)
         subproc = _shim_attr("subprocess", subprocess)
         now_mono = time.monotonic()
         if (
-            self._cached_ax_bin is not None
+            not force_restart
+            and self._cached_ax_bin is not None
             and (now_mono - self._last_bin_check_mono) < 2.0
             and self._can_connect()
         ):
@@ -174,65 +216,75 @@ class MacNativeEngine:
             if not ax_bin.is_file():
                 raise FileNotFoundError(f"Native binary not found at {ax_bin}")
             sock_path = Path(self.socket_path)
-            if not sock_path.parent.exists():
-                sock_path.parent.mkdir(parents=True, exist_ok=True)
-            owner_marker = Path(f"{self.socket_path}.bin")
-            identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
-            if self._can_connect():
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+            boot_lock_path = Path(f"{self.socket_path}.boot.lock")
+            with open(boot_lock_path, "a+", encoding="utf-8") as lock_fp:
+                if fcntl is not None:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
                 try:
-                    if owner_marker.read_text(encoding="utf-8") == identity:
-                        return False
-                except OSError:
-                    pass
-            if self._daemon_proc and self._daemon_proc.poll() is None:
-                self._daemon_proc.terminate()
-            subproc.run(
-                ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            sock_path.unlink(missing_ok=True)
-            launchctl_bin = Path("/bin/launchctl")
-            spawn_cmd = (
-                [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
-                if launchctl_bin.is_file()
-                else [str(ax_bin), "--daemon", self.socket_path]
-            )
-            spawn_env = None
-            if self.socket_path == DEFAULT_SOCK:
-                spawn_env = {
-                    k: v
-                    for k, v in os.environ.items()
-                    if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
-                }
-            elif os.environ.get("FMU_HOME", "").strip():
-                extra_env: dict[str, str] = {}
-                if not os.environ.get("FMU_STOP_FILE", "").strip():
-                    extra_env["FMU_STOP_FILE"] = str(stop_control.get_stop_file())
-                if not os.environ.get("FMU_PREFS", "").strip():
-                    from fmu.prefs import prefs_path
+                    owner_marker = Path(f"{self.socket_path}.bin")
+                    identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
+                    if not force_restart and self._can_connect():
+                        try:
+                            if owner_marker.read_text(encoding="utf-8") == identity:
+                                return False
+                        except OSError:
+                            pass
+                    if self._daemon_proc and self._daemon_proc.poll() is None:
+                        self._daemon_proc.terminate()
+                    subproc.run(
+                        ["pkill", "-f", _pkill_daemon_pattern(self.socket_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    sock_path.unlink(missing_ok=True)
+                    launchctl_bin = Path("/bin/launchctl")
+                    spawn_cmd = (
+                        [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
+                        if launchctl_bin.is_file()
+                        else [str(ax_bin), "--daemon", self.socket_path]
+                    )
+                    spawn_env = None
+                    if self.socket_path == DEFAULT_SOCK:
+                        spawn_env = {
+                            k: v
+                            for k, v in os.environ.items()
+                            if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
+                        }
+                    elif os.environ.get("FMU_HOME", "").strip():
+                        extra_env: dict[str, str] = {}
+                        if not os.environ.get("FMU_STOP_FILE", "").strip():
+                            extra_env["FMU_STOP_FILE"] = str(stop_control.get_stop_file())
+                        if not os.environ.get("FMU_PREFS", "").strip():
+                            from fmu.prefs import prefs_path
 
-                    extra_env["FMU_PREFS"] = str(prefs_path())
-                if extra_env:
-                    spawn_env = {**os.environ, **extra_env}
-            proc = subproc.Popen(
-                spawn_cmd,
-                env=spawn_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-            proc._child_created = False  # Detach intentional background daemon from Popen.__del__ warning
-            self._daemon_proc = proc
-            owner_marker.write_text(identity, encoding="utf-8")
-            for _ in range(80):
-                if self._can_connect():
+                            extra_env["FMU_PREFS"] = str(prefs_path())
+                        if extra_env:
+                            spawn_env = {**os.environ, **extra_env}
+                    proc = subproc.Popen(
+                        spawn_cmd,
+                        env=spawn_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                    stop_control.reap_process_in_background(proc, name="fmu-ax-reaper")
+                    self._daemon_proc = proc
+                    owner_marker.write_text(identity, encoding="utf-8")
+                    for _ in range(80):
+                        if self._can_connect():
+                            return True
+                        time.sleep(0.02)
                     return True
-                time.sleep(0.02)
-            return True
+                finally:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
 
     def _can_connect(self) -> bool:
         if not Path(self.socket_path).exists():
@@ -351,7 +403,21 @@ class MacNativeEngine:
                 pass
             chunks: list[bytes] = []
             s.settimeout(0.05)
-            deadline = time.perf_counter() + 15.0
+            extra_s = 0.0
+            for st in req.get("steps") or []:
+                if not isinstance(st, dict):
+                    continue
+                sop = str(st.get("op") or st.get("action") or "").lower()
+                rep = max(1, min(8, int(st.get("count") or 1)))
+                if sop in ("wait", "sleep", "delay"):
+                    extra_s += max(0.0, float(st.get("ms") or 0) / 1000.0)
+                elif sop in ("longpress", "long_press", "hold"):
+                    extra_s += max(0.65, float(st.get("durationMs") or st.get("duration_ms") or st.get("ms") or 650) / 1000.0) + 0.5
+                elif sop in ("drag", "swipe", "scroll"):
+                    extra_s += rep * 0.6
+                else:
+                    extra_s += 0.35
+            deadline = time.perf_counter() + min(90.0, max(15.0, 15.0 + extra_s))
             while True:
                 if not is_control and stop_control.is_user_stopped():
                     return stop_control.USER_STOPPED_ERROR
@@ -368,15 +434,14 @@ class MacNativeEngine:
         finally:
             s.close()
 
-        if "AXIsProcessTrusted=false" in out and not was_cold and not _retried_tcc:
-            subproc.run(
-                ["pkill", "-f", f"fmu-ax --daemon {self.socket_path}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            Path(self.socket_path).unlink(missing_ok=True)
+        if (
+            out.startswith("Error:")
+            and "AXIsProcessTrusted=false" in out.split("\n", 1)[0]
+            and not was_cold
+            and not _retried_tcc
+        ):
             self._last_bin_check_mono = 0.0
+            self.ensure_daemon(force_restart=True)
             return self.execute(req, _retried_tcc=True)
 
         if not is_control:
@@ -399,7 +464,7 @@ class MacNativeEngine:
                 for l in out.splitlines()
                 if l.startswith(("! errors:", "Error:"))
             ]
-            record_perf_event(
+            _shim_attr("record_perf_event", record_perf_event)(
                 {
                     "surface": "app",
                     "bridge": "ax",

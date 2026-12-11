@@ -11,6 +11,8 @@ from fmu.platform.macos.desktop import (
     PKG_DIR,
     ROOT,
     MacNativeEngine,
+    _atomic_copy_binary,
+    _pkill_daemon_pattern,
     _resolve_ax_binary,
 )
 from fmu.stop_control import (
@@ -27,9 +29,9 @@ from fmu.stop_control import (
     notify_menubar_status,
     reap_process_in_background,
 )
+from fmu.telemetry import record_perf_event
 
 DEFAULT_STOP_FILE = "/tmp/fmu-stop.json"
-
 
 __all__ = [
     "DEFAULT_SOCK",
@@ -38,6 +40,8 @@ __all__ = [
     "ROOT",
     "USER_STOPPED_ERROR",
     "MacNativeEngine",
+    "_atomic_copy_binary",
+    "_pkill_daemon_pattern",
     "_resolve_ax_binary",
     "clear_user_stop",
     "engage_user_stop",
@@ -50,5 +54,6 @@ __all__ = [
     "is_user_stopped",
     "notify_menubar_status",
     "reap_process_in_background",
+    "record_perf_event",
     "subprocess",
 ]

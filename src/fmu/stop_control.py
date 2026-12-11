@@ -157,34 +157,40 @@ def engage_user_stop(
     socket_path: str | None = None,
 ) -> str:
     stop_file = get_stop_file()
+    file_err: OSError | None = None
     try:
         stop_file.parent.mkdir(parents=True, exist_ok=True)
         stop_file.write_text(
             json.dumps({"stopped": True, "ts": time.time(), "reason": reason}) + "\n",
             encoding="utf-8",
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        file_err = exc
     res = get_platform_backend().status_notifier.status_action(
         {"stop": True},
         socket_path=socket_path,
     )
     if res is not None:
         return res
+    if file_err is not None:
+        raise RuntimeError(f"Failed to engage stop: file error ({file_err}); RPC unavailable") from file_err
     return '# fmu-menubar state="stopped" title="fmu Stopped · Resume" stopped=true'
 
 
 def clear_user_stop(socket_path: str | None = None) -> str:
+    file_err: OSError | None = None
     try:
         get_stop_file().unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        file_err = exc
     res = get_platform_backend().status_notifier.status_action(
         {"resume": True},
         socket_path=socket_path,
     )
     if res is not None:
         return res
+    if file_err is not None:
+        raise RuntimeError(f"Failed to clear stop: file error ({file_err}); RPC unavailable") from file_err
     return '# fmu-menubar state="idle" title="fmu Idle" stopped=false'
 
 

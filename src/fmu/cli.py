@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -280,7 +281,7 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    if not ipc.is_daemon_running():
+    if not can_connect_runtime_daemon(socket_path):
         if req.get("shutdown_daemon"):
             return "# fmu daemon stopped"
         if req.get("reset") and len(req) == 1 or (req.get("reset") and req.get("resume") and len(req) == 2):
@@ -293,7 +294,7 @@ def execute_via_daemon(
         if not spawn_lock.acquire(timeout=-1.0):
             raise RuntimeError('DAEMON_START_LOCK: could not acquire daemon spawn lock')
         try:
-            if not ipc.is_daemon_running():
+            if not can_connect_runtime_daemon(socket_path):
                 t_spawn0 = time.perf_counter()
                 log_dir = ipc.spawn_lock_path().parent / 'daemon-boot'
                 log_dir.mkdir(parents=True, exist_ok=True)
