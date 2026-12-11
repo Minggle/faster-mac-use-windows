@@ -1,538 +1,112 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-const DEFAULT_RELAY_URL = "ws://127.0.0.1:19222/ext";
-let relayUrl = DEFAULT_RELAY_URL;
-let ws = null;
-let isConnecting = false;
-let reconnectTimer = null;
-const sessionGroups = new Map();
-const sessionTabs = new Map();
-const attachedDebuggers = new Set();
-const debuggerLastUsedAt = new Map();
-const verifiedRendererTabs = new Map();
-const IDLE_DEBUGGER_DETACH_MS = 5 * 60 * 1000;
-const initializedRuntimeTabs = new Map();
-const STRICT_CSP_HOSTS_KEY = "fmuStrictCspHosts";
-const strictCspHosts = new Set();
-let strictCspHostsLoaded = null;
-const pendingNetRequests = new Map();
-let cachedRuntimeJs = "";
-let cachedRuntimeVersion = "";
-let activeScreencastTabId = null;
-let desiredScreencastTabId = null;
-let screencastGeneration = 0;
-let screencastTransitionChain = Promise.resolve();
-let screencastIdleTimer = null;
-let lastScreencastPushAt = 0;
-let pendingPreviewTimer = null;
-let navGenSeq = 0;
-const tabNavGenerations = new Map();
-const removedTabIds = new Set();
+import {
+  sessionTabs,
+  attachedDebuggers,
+  debuggerLastUsedAt,
+  verifiedRendererTabs,
+  initializedRuntimeTabs,
+  pendingNetRequests,
+  capturingNetworkTabs,
+  cdpEventTabs,
+  capturePendingRequests,
+  removedTabIds,
+  agentTabClaims,
+  lastActiveTabByWindow,
+  agentActionRestoreTab,
+  fmuRestoringTabIds,
+  fmuSuppressTouchUntil,
+  fileChooserInterceptSeq,
+  fmuGroupingUntil,
+  inFlightRpcCounts,
+  swStartedAt,
+  agentTabUrls,
+  tabExecutionContexts,
+  tabChildSessions,
+  fetchEnabledTabs,
+  closingTabIds,
+  navigatingTabIds,
+  recentlyActivatedTabIds,
+  pendingBridgeAcks,
+  extState,
+  BLOB_REVOKE_DEFER_SCRIPT,
+  bumpTabNavGeneration,
+  clearTabNavGeneration,
+  isAgentDownloadWindowActive,
+  pushBridgeEvent,
+  markFmuGroupingTabs,
+  isFmuGroupingTab,
+  isTabInFlight,
+  isNavigationError,
+  formatExtensionInfo
+} from "./lib/state.js";
+import {
+  detachIdleDebuggers,
+  enableFetchDownloadInterception,
+  disableAllFetchInterception,
+  ensureDebuggerAndFocusEmulation,
+  sendDebuggerCommand,
+  waitForNavigationSettlement,
+  getLiveTabOrThrow,
+  ensureResponsiveTabDebugger,
+  evalInTab
+} from "./lib/debugger.js";
+import { stopLiveScreencast, captureViewportPreview, clearPendingPreview } from "./lib/screencast.js";
+import {
+  emitTabDiagnostic,
+  emitJsonEndpointHint,
+  shouldCaptureNetworkCandidate,
+  finalizeCapturedNetworkRequest,
+  handleBgFetch
+} from "./lib/network.js";
+import { readRecaptchaChallengeFrame, dispatchHumanizedClick } from "./lib/cdp_input.js";
+import { buildUploadCandidateSelectors, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
+import {
+  loadAgentTabClaims,
+  saveAgentTabClaims,
+  isAgentGroupId,
+  claimTab,
+  touchAgentTab,
+  releaseTabClaims,
+  maybeAutoMuteTab,
+  sweepAgentTabs
+} from "./lib/tab_claims.js";
+import {
+  extractUrlOriginInfo,
+  rememberAgentTabUrl,
+  rememberAgentFrameUrl,
+  rememberAgentBlobUrl,
+  invalidateAgentBlobContextsForTab,
+  clearAgentTabDownloadState,
+  rememberClosedAgentTabUrl,
+  rememberAgentNetworkUrl,
+  rememberRecentPostUrl,
+  setDownloadUiEnabled,
+  beginAgentDownloadAction,
+  endAgentDownloadAction,
+  rejectAllPendingBridgeAcks,
+  handleFetchRequestPaused,
+  reconcileActiveAgentDownloads,
+  registerDownloadListeners
+} from "./lib/downloads.js";
+import { handleExecuteBatch } from "./lib/execute_batch.js";
+import {
+  handleCreateBrowserTab,
+  handleNavigate,
+  handleListTabs,
+  handleGetTab,
+  handleGetTabInfo,
+  handleCloseTab,
+  handleCloseAgentTabs,
+  handleRetireOwner,
+  handleSetCleanupPolicy,
+  handleSetTabKeep,
+  handleSetTabMuted,
+  handleReopenTab,
+  handleCloseTabGroup
+} from "./lib/rpc_tabs.js";
 
-function currentTabNavGeneration(tabId) {
-  let gen = tabNavGenerations.get(tabId);
-  if (!gen) {
-    gen = ++navGenSeq;
-    tabNavGenerations.set(tabId, gen);
-  }
-  return gen;
-}
-
-function bumpTabNavGeneration(tabId) {
-  const next = ++navGenSeq;
-  tabNavGenerations.set(tabId, next);
-  return next;
-}
-
-function clearTabNavGeneration(tabId) {
-  tabNavGenerations.delete(tabId);
-}
-
-const AGENT_TAB_CLAIMS_KEY = "fmuAgentTabClaims";
-const AGENT_GROUP_TITLE_RE = /^(?:(?:🤖\s*)?Agent(?:$|\s)|(?:Devin|Codex|Claude|Antigravity|Gemini|Cursor|OpenCode|Goose|Amp)(?:$|\s+\d+$| · ))/;
-const agentTabClaims = new Map();
-let agentTabClaimsLoaded = null;
-
-const AGENT_DOWNLOAD_HOLD_MS = 8000;
-const AGENT_DOWNLOAD_POST_COMPLETE_MS = 1500;
-const AGENT_DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024;
-const agentTabUrls = new Map();
-const recentTabPostUrls = new Map();
-const activeAgentDownloadIds = new Set();
-const pendingBridgeAcks = new Map();
-let bridgeAckSeq = 0;
-let inFlightAgentDownloadActions = 0;
-let downloadUiSuppressed = false;
-let downloadUiHoldUntil = 0;
-let downloadUiRestoreTimer = null;
-
-function extractUrlOriginInfo(rawUrl) {
-  const s = String(rawUrl || "").trim();
-  if (!s) return { url: "", origin: "", host: "" };
-  const unwrapped = s.startsWith("blob:") ? s.slice(5) : s;
-  try {
-    const u = new URL(unwrapped);
-    if (u.protocol === "http:" || u.protocol === "https:") {
-      return {
-        url: s,
-        origin: u.origin.toLowerCase(),
-        host: (u.hostname || "").toLowerCase()
-      };
-    }
-  } catch (_) {}
-  return { url: s, origin: "", host: "" };
-}
-
-function rememberAgentTabUrl(tabId, rawUrl) {
-  if (tabId === undefined || tabId === null) return;
-  const info = extractUrlOriginInfo(rawUrl);
-  if (!info.url || info.url === "about:blank") return;
-  agentTabUrls.set(Number(tabId), { ...info, updatedAt: Date.now() });
-}
-
-function rememberRecentPostUrl(rawUrl) {
-  const u = String(rawUrl || "").trim();
-  if (!u) return;
-  const now = Date.now();
-  recentTabPostUrls.set(u, now);
-  if (recentTabPostUrls.size > 64) {
-    for (const [k, ts] of recentTabPostUrls) {
-      if (now - ts > 30000) recentTabPostUrls.delete(k);
-    }
-  }
-}
-
-function isRecentPostUrl(rawUrl) {
-  const u = String(rawUrl || "").trim();
-  if (!u) return false;
-  const ts = recentTabPostUrls.get(u);
-  return Boolean(ts && (Date.now() - ts) < 30000);
-}
-
-function setDownloadUiEnabled(enabled) {
-  const wantSuppressed = !enabled;
-  if (downloadUiSuppressed === wantSuppressed) return;
-  if (!chrome.downloads) return;
-  try {
-    if (typeof chrome.downloads.setUiOptions === "function") {
-      const res = chrome.downloads.setUiOptions({ enabled: Boolean(enabled) });
-      if (res && typeof res.catch === "function") res.catch(() => {});
-      downloadUiSuppressed = wantSuppressed;
-      return;
-    }
-    if (typeof chrome.downloads.setShelfEnabled === "function") {
-      chrome.downloads.setShelfEnabled(Boolean(enabled));
-      downloadUiSuppressed = wantSuppressed;
-    }
-  } catch (_) {}
-}
-
-function clearDownloadUiRestoreTimer() {
-  if (downloadUiRestoreTimer) {
-    clearTimeout(downloadUiRestoreTimer);
-    downloadUiRestoreTimer = null;
-  }
-}
-
-function restoreDownloadUiIfIdle() {
-  clearDownloadUiRestoreTimer();
-  if (inFlightAgentDownloadActions > 0 || activeAgentDownloadIds.size > 0) return;
-  const remaining = downloadUiHoldUntil - Date.now();
-  if (remaining > 0) {
-    downloadUiRestoreTimer = setTimeout(() => restoreDownloadUiIfIdle(), remaining);
-    return;
-  }
-  setDownloadUiEnabled(true);
-}
-
-function scheduleDownloadUiRestore(minDelayMs = 0) {
-  clearDownloadUiRestoreTimer();
-  if (inFlightAgentDownloadActions > 0 || activeAgentDownloadIds.size > 0) return;
-  const delay = Math.max(0, minDelayMs, downloadUiHoldUntil - Date.now());
-  if (delay === 0) {
-    setDownloadUiEnabled(true);
-  } else {
-    downloadUiRestoreTimer = setTimeout(() => restoreDownloadUiIfIdle(), delay);
-  }
-}
-
-function beginAgentDownloadAction(tabId, rawUrl = "") {
-  if (tabId !== undefined && tabId !== null && rawUrl) {
-    rememberAgentTabUrl(tabId, rawUrl);
-  }
-  inFlightAgentDownloadActions += 1;
-  clearDownloadUiRestoreTimer();
-  setDownloadUiEnabled(false);
-}
-
-function endAgentDownloadAction(holdMs = AGENT_DOWNLOAD_HOLD_MS) {
-  inFlightAgentDownloadActions = Math.max(0, inFlightAgentDownloadActions - 1);
-  if (holdMs > 0) {
-    downloadUiHoldUntil = Math.max(downloadUiHoldUntil, Date.now() + holdMs);
-  }
-  scheduleDownloadUiRestore();
-}
-
-function findMatchingAgentTabId(item) {
-  if (!item || typeof item !== "object") return null;
-  const candidates = [
-    extractUrlOriginInfo(item.referrer),
-    extractUrlOriginInfo(item.finalUrl),
-    extractUrlOriginInfo(item.url)
-  ];
-  let hostFallback = null;
-  for (const [tid, tabInfo] of agentTabUrls) {
-    if (!tabInfo) continue;
-    for (const cand of candidates) {
-      if (tabInfo.origin && cand.origin && tabInfo.origin === cand.origin) return tid;
-      if (tabInfo.host && cand.host && tabInfo.host === cand.host && hostFallback === null) {
-        hostFallback = tid;
-      }
-    }
-  }
-  return hostFallback;
-}
-
-function isAgentDownloadItem(item) {
-  if (!item || typeof item !== "object") return false;
-  if (item.id !== undefined && activeAgentDownloadIds.has(item.id)) return true;
-  if (findMatchingAgentTabId(item) !== null) return true;
-  const hasActionWindow = inFlightAgentDownloadActions > 0 || Date.now() < downloadUiHoldUntil;
-  if (hasActionWindow) {
-    const rawUrl = String(item.url || "").trim().toLowerCase();
-    const hasReferrer = Boolean(String(item.referrer || "").trim());
-    if (!hasReferrer || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function safeSuggestedFilename(rawFilename) {
-  const cleaned = String(rawFilename || "")
-    .replace(/\\/g, "/")
-    .split("/")
-    .filter(seg => seg && seg !== "." && seg !== "..")
-    .join("/");
-  return cleaned || "download";
-}
-
-function arrayBufferToBase64(buf) {
-  const bytes = new Uint8Array(buf);
-  const chunks = [];
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
-  }
-  return btoa(chunks.join(""));
-}
-
-function decodeDataUrlToBase64(dataUrl) {
-  const commaIdx = dataUrl.indexOf(",");
-  if (commaIdx < 0) return null;
-  const meta = dataUrl.slice(5, commaIdx);
-  const body = dataUrl.slice(commaIdx + 1);
-  if (/;base64$/i.test(meta)) {
-    return body;
-  }
-  try {
-    const decoded = decodeURIComponent(body);
-    const bytes = new TextEncoder().encode(decoded);
-    if (bytes.byteLength > AGENT_DOWNLOAD_MAX_BYTES) return null;
-    return arrayBufferToBase64(bytes.buffer);
-  } catch (_) {
-    return null;
-  }
-}
-
-async function readBlobUrlAsBase64FromTab(tabId, blobUrl) {
-  if (!tabId || !blobUrl || !chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
-    return null;
-  }
-  try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      args: [blobUrl, AGENT_DOWNLOAD_MAX_BYTES],
-      func: async (u, maxBytes) => {
-        try {
-          const resp = await fetch(u);
-          if (!resp.ok) return null;
-          const blob = await resp.blob();
-          if (blob.size > maxBytes) return null;
-          const dataUrl = await new Promise((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : "");
-            reader.onerror = () => resolve("");
-            reader.readAsDataURL(blob);
-          });
-          const idx = dataUrl.indexOf(",");
-          return idx >= 0 ? dataUrl.slice(idx + 1) : null;
-        } catch (_) {
-          return null;
-        }
-      }
-    });
-    const first = Array.isArray(results) && results[0] ? results[0].result : null;
-    return typeof first === "string" ? first : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-async function fetchAgentDownloadBase64(item, tabId) {
-  const rawUrl = String(item.finalUrl || item.url || "").trim();
-  if (!rawUrl) return null;
-  if (rawUrl.startsWith("data:")) {
-    return decodeDataUrlToBase64(rawUrl);
-  }
-  if (rawUrl.startsWith("blob:")) {
-    return await readBlobUrlAsBase64FromTab(tabId, rawUrl);
-  }
-  if (!/^https?:\/\//i.test(rawUrl)) return null;
-  if (typeof fetch !== "function") return null;
-  try {
-    const resp = await fetch(rawUrl, { credentials: "include" });
-    if (!resp.ok) return null;
-    const lenHdr = Number(resp.headers && resp.headers.get ? resp.headers.get("content-length") : 0);
-    if (lenHdr > AGENT_DOWNLOAD_MAX_BYTES) return null;
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > AGENT_DOWNLOAD_MAX_BYTES) return null;
-    return arrayBufferToBase64(buf);
-  } catch (_) {
-    return null;
-  }
-}
-
-function sendSaveAgentDownloadToBridge(payload, timeoutMs = 8000) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    return Promise.resolve({ ok: false, error: "bridge not connected" });
-  }
-  const reqId = ++bridgeAckSeq;
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (res) => {
-      if (settled) return;
-      settled = true;
-      pendingBridgeAcks.delete(reqId);
-      resolve(res);
-    };
-    const timer = setTimeout(() => done({ ok: false, error: "timeout" }), timeoutMs);
-    pendingBridgeAcks.set(reqId, (ack) => {
-      clearTimeout(timer);
-      done(ack || { ok: false });
-    });
-    try {
-      ws.send(JSON.stringify({ type: "saveAgentDownload", reqId, ...payload }));
-    } catch (err) {
-      clearTimeout(timer);
-      done({ ok: false, error: String((err && err.message) || err) });
-    }
-  });
-}
-
-function rejectAllPendingBridgeAcks(reason = "disconnected") {
-  for (const [reqId, waiter] of Array.from(pendingBridgeAcks.entries())) {
-    pendingBridgeAcks.delete(reqId);
-    try { waiter({ ok: false, error: reason }); } catch (_) {}
-  }
-}
-
-async function saveAgentDownloadViaBridge(item, filename) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-  const rawUrl = String(item.finalUrl || item.url || "").trim();
-  if (!rawUrl || isRecentPostUrl(rawUrl) || isRecentPostUrl(item.url)) return false;
-  const tabId = findMatchingAgentTabId(item);
-  const dataBase64 = await fetchAgentDownloadBase64(item, tabId);
-  if (dataBase64 === null) return false;
-  const ack = await sendSaveAgentDownloadToBridge({
-    filename,
-    dataBase64,
-    url: rawUrl,
-    tabId
-  });
-  if (!ack || !ack.ok) return false;
-  if (item.id !== undefined) {
-    activeAgentDownloadIds.delete(item.id);
-    if (chrome.downloads && typeof chrome.downloads.cancel === "function") {
-      try { await chrome.downloads.cancel(item.id); } catch (_) {}
-    }
-    if (chrome.downloads && typeof chrome.downloads.erase === "function") {
-      try { await chrome.downloads.erase({ id: item.id }); } catch (_) {}
-    }
-  }
-  downloadUiHoldUntil = Math.max(downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
-  scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
-  return true;
-}
-
-async function reconcileActiveAgentDownloads() {
-  if (activeAgentDownloadIds.size > 0 && chrome.downloads && typeof chrome.downloads.search === "function") {
-    try {
-      const inProgress = (await chrome.downloads.search({ state: "in_progress" })) || [];
-      const liveIds = new Set(inProgress.map(d => d && d.id).filter(id => id !== undefined));
-      for (const id of Array.from(activeAgentDownloadIds)) {
-        if (!liveIds.has(id)) {
-          activeAgentDownloadIds.delete(id);
-        }
-      }
-    } catch (_) {
-      activeAgentDownloadIds.clear();
-    }
-  }
-  restoreDownloadUiIfIdle();
-}
-
-if (chrome.downloads) {
-  if (chrome.downloads.onCreated && typeof chrome.downloads.onCreated.addListener === "function") {
-    chrome.downloads.onCreated.addListener(item => {
-      if (!isAgentDownloadItem(item)) return;
-      if (item.id !== undefined) activeAgentDownloadIds.add(item.id);
-      clearDownloadUiRestoreTimer();
-      setDownloadUiEnabled(false);
-    });
-  }
-  if (chrome.downloads.onDeterminingFilename && typeof chrome.downloads.onDeterminingFilename.addListener === "function") {
-    chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-      if (typeof suggest !== "function") return;
-      if (!isAgentDownloadItem(item)) {
-        suggest();
-        return;
-      }
-      if (item.id !== undefined) activeAgentDownloadIds.add(item.id);
-      clearDownloadUiRestoreTimer();
-      setDownloadUiEnabled(false);
-      const filename = safeSuggestedFilename(item.filename);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        void (async () => {
-          let savedByBridge = false;
-          try {
-            savedByBridge = await saveAgentDownloadViaBridge(item, filename);
-          } catch (_) {}
-          try {
-            if (savedByBridge) {
-              suggest();
-            } else {
-              suggest({ filename, conflictAction: "uniquify" });
-            }
-          } catch (_) {}
-        })();
-        return true;
-      }
-      suggest({ filename, conflictAction: "uniquify" });
-    });
-  }
-  if (chrome.downloads.onChanged && typeof chrome.downloads.onChanged.addListener === "function") {
-    chrome.downloads.onChanged.addListener(delta => {
-      if (!delta || delta.id === undefined || !activeAgentDownloadIds.has(delta.id)) return;
-      const nextState = delta.state && delta.state.current;
-      if (nextState === "complete" || nextState === "interrupted") {
-        activeAgentDownloadIds.delete(delta.id);
-        downloadUiHoldUntil = Math.max(downloadUiHoldUntil, Date.now() + AGENT_DOWNLOAD_POST_COMPLETE_MS);
-        scheduleDownloadUiRestore(AGENT_DOWNLOAD_POST_COMPLETE_MS);
-      }
-    });
-  }
-}
-
-function claimStorage() {
-  return (chrome.storage && (chrome.storage.local || chrome.storage.session)) || null;
-}
-
-function loadAgentTabClaims() {
-  if (!agentTabClaimsLoaded) {
-    const store = claimStorage();
-    agentTabClaimsLoaded = store
-      ? store.get(AGENT_TAB_CLAIMS_KEY).then(saved => {
-          for (const [tabId, claim] of Object.entries((saved && saved[AGENT_TAB_CLAIMS_KEY]) || {})) {
-            agentTabClaims.set(Number(tabId), claim);
-          }
-        })
-      : Promise.resolve();
-  }
-  return agentTabClaimsLoaded;
-}
-
-function saveAgentTabClaims() {
-  const store = claimStorage();
-  return store ? store.set({ [AGENT_TAB_CLAIMS_KEY]: Object.fromEntries(agentTabClaims) }) : Promise.resolve();
-}
-
-async function isAgentGroupId(groupId) {
-  if (groupId === undefined || groupId === null || groupId < 0) return false;
-  if (!chrome.tabGroups || typeof chrome.tabGroups.get !== "function") return false;
-  try {
-    const g = await chrome.tabGroups.get(groupId);
-    return Boolean(g && AGENT_GROUP_TITLE_RE.test(String(g.title || "").trim()));
-  } catch (_) {
-    return false;
-  }
-}
-
-async function claimTab(tabId, owner, opened, agent = "") {
-  await loadAgentTabClaims();
-  const prev = agentTabClaims.get(tabId);
-  agentTabClaims.set(tabId, {
-    owner: owner || (prev ? prev.owner : ""),
-    opened: Boolean(opened || (prev && prev.opened)),
-    agent: agent || (prev && prev.agent) || ""
-  });
-  await saveAgentTabClaims();
-}
-
-async function bindSessionTab(sessionId, tabId, owner, prevGroupId = undefined, agent = "") {
-  sessionTabs.set(sessionId, tabId);
-  await loadAgentTabClaims();
-  const prev = agentTabClaims.get(tabId);
-  const inheritedOpened = !prev && (await isAgentGroupId(prevGroupId));
-  await claimTab(tabId, owner, inheritedOpened, agent);
-}
-
-async function foreignTabIds(owner) {
-  if (!owner) return new Set();
-  await loadAgentTabClaims();
-  return new Set([...agentTabClaims].filter(([, c]) => c.owner && c.owner !== owner).map(([tabId]) => tabId));
-}
-
-async function releaseTabClaims(tabIds) {
-  await loadAgentTabClaims();
-  let changed = false;
-  for (const tabId of tabIds) {
-    agentTabUrls.delete(Number(tabId));
-    changed = agentTabClaims.delete(tabId) || changed;
-  }
-  if (changed) await saveAgentTabClaims();
-}
-
-function loadStrictCspHosts() {
-  if (!strictCspHostsLoaded) {
-    const store = claimStorage();
-    strictCspHostsLoaded = store
-      ? store.get(STRICT_CSP_HOSTS_KEY).then(saved => {
-          const list = (saved && saved[STRICT_CSP_HOSTS_KEY]) || [];
-          if (Array.isArray(list)) {
-            for (const host of list) {
-              if (host) strictCspHosts.add(String(host));
-            }
-          }
-        })
-      : Promise.resolve();
-  }
-  return strictCspHostsLoaded;
-}
-
-async function rememberStrictCspHost(host) {
-  if (!host) return;
-  await loadStrictCspHosts();
-  if (strictCspHosts.has(host)) return;
-  strictCspHosts.add(host);
-  if (strictCspHosts.size > 256) {
-    const oldest = strictCspHosts.values().next().value;
-    if (oldest) strictCspHosts.delete(oldest);
-  }
-  const store = claimStorage();
-  if (store) await store.set({ [STRICT_CSP_HOSTS_KEY]: Array.from(strictCspHosts) });
-}
+registerDownloadListeners();
 
 chrome.tabs.onRemoved.addListener(tabId => {
   removedTabIds.add(tabId);
@@ -540,11 +114,23 @@ chrome.tabs.onRemoved.addListener(tabId => {
     const oldest = removedTabIds.values().next().value;
     if (oldest !== undefined) removedTabIds.delete(oldest);
   }
+  const prevUrlInfo = agentTabUrls.get(Number(tabId));
+  if (prevUrlInfo) rememberClosedAgentTabUrl(tabId, prevUrlInfo);
   debuggerLastUsedAt.delete(tabId);
   verifiedRendererTabs.delete(tabId);
   attachedDebuggers.delete(tabId);
+  cdpEventTabs.delete(tabId);
+  fetchEnabledTabs.delete(tabId);
   initializedRuntimeTabs.delete(tabId);
   agentTabUrls.delete(Number(tabId));
+  tabExecutionContexts.delete(tabId);
+  tabChildSessions.delete(tabId);
+  clearAgentTabDownloadState(tabId);
+  fmuGroupingUntil.delete(Number(tabId));
+  recentlyActivatedTabIds.delete(Number(tabId));
+  fmuRestoringTabIds.delete(Number(tabId));
+  fmuSuppressTouchUntil.delete(Number(tabId));
+  fileChooserInterceptSeq.delete(Number(tabId));
   clearTabNavGeneration(tabId);
   for (const [sid, tid] of Array.from(sessionTabs.entries())) {
     if (tid === tabId) sessionTabs.delete(sid);
@@ -553,81 +139,177 @@ chrome.tabs.onRemoved.addListener(tabId => {
   for (const key of Array.from(pendingNetRequests.keys())) {
     if (key.startsWith(netPrefix)) pendingNetRequests.delete(key);
   }
-  if (activeScreencastTabId === tabId || desiredScreencastTabId === tabId) {
+  if (extState.activeScreencastTabId === tabId || extState.desiredScreencastTabId === tabId) {
     void stopLiveScreencast(tabId);
   }
+  clearPendingPreview(tabId);
+  pushBridgeEvent({ type: "tabRemoved", tabId });
   return releaseTabClaims([tabId]);
 });
+
+if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.addListener === "function") {
+  chrome.tabs.onActivated.addListener(activeInfo => {
+    if (!activeInfo || activeInfo.tabId === undefined) return;
+    const tid = Number(activeInfo.tabId);
+    if (fmuRestoringTabIds.delete(tid)) {
+      if (activeInfo.windowId !== undefined) lastActiveTabByWindow.set(activeInfo.windowId, tid);
+      return;
+    }
+    const suppressUntil = fmuSuppressTouchUntil.get(tid) || 0;
+    if (suppressUntil > Date.now()) {
+      return;
+    }
+    if (suppressUntil > 0) fmuSuppressTouchUntil.delete(tid);
+    if (activeInfo.windowId !== undefined) {
+      lastActiveTabByWindow.set(activeInfo.windowId, tid);
+    }
+    recentlyActivatedTabIds.add(tid);
+    if (recentlyActivatedTabIds.size > 512) {
+      const oldest = recentlyActivatedTabIds.values().next().value;
+      if (oldest !== undefined) recentlyActivatedTabIds.delete(oldest);
+    }
+    void (async () => {
+      await loadAgentTabClaims();
+      const claim = agentTabClaims.get(tid);
+      if (claim && claim.opened && !claim.userTouched) {
+        claim.userTouched = true;
+        claim.parkedAt = 0;
+        await saveAgentTabClaims();
+        pushBridgeEvent({ type: "tabUserTouched", tabId: tid, reason: "activated" });
+      }
+    })();
+  });
+}
 
 if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === "function") {
   chrome.tabs.onCreated.addListener(tab => {
     if (!tab || tab.id === undefined) return;
     removedTabIds.delete(tab.id);
+    const createdActive = Boolean(tab.active || recentlyActivatedTabIds.has(Number(tab.id)));
+    const createdUrl = String(tab.pendingUrl || tab.url || "");
+    const openerInFlight = tab.openerTabId !== undefined && isTabInFlight(tab.openerTabId);
+    if (openerInFlight) {
+      fmuSuppressTouchUntil.set(Number(tab.id), Date.now() + 1500);
+    }
     void (async () => {
       await loadAgentTabClaims();
-      if (removedTabIds.has(tab.id) || agentTabClaims.has(tab.id)) return;
       const openerClaim = tab.openerTabId !== undefined ? agentTabClaims.get(tab.openerTabId) : null;
+      if (openerClaim && createdUrl) {
+        const info = extractUrlOriginInfo(createdUrl);
+        if (info.url && info.url !== "about:blank") {
+          rememberClosedAgentTabUrl(tab.id, info);
+        }
+      }
+      if (removedTabIds.has(tab.id) || agentTabClaims.has(tab.id)) return;
+      const inAgentGroup = await isAgentGroupId(tab.groupId);
+      if (openerClaim && openerClaim.userTouched) {
+        if (inAgentGroup && !removedTabIds.has(tab.id)) {
+          await claimTab(tab.id, "", false, "", { userTouched: true });
+        }
+        return;
+      }
       let inheritedOwner = "";
       let inheritedAgent = "";
       let shouldClaim = false;
+      let openerTab = null;
+      if (tab.openerTabId !== undefined && chrome.tabs && typeof chrome.tabs.get === "function") {
+        try { openerTab = await chrome.tabs.get(tab.openerTabId); } catch (_err) { openerTab = null; }
+      }
       if (openerClaim && openerClaim.opened) {
         inheritedOwner = openerClaim.owner || "";
         inheritedAgent = openerClaim.agent || "";
         shouldClaim = true;
-      } else if (await isAgentGroupId(tab.groupId)) {
+      } else if (inAgentGroup) {
         inheritedOwner = (openerClaim && openerClaim.owner) || "";
         inheritedAgent = (openerClaim && openerClaim.agent) || "";
         shouldClaim = true;
-      } else if (!openerClaim && tab.openerTabId !== undefined && chrome.tabs && typeof chrome.tabs.get === "function") {
-        try {
-          const openerTab = await chrome.tabs.get(tab.openerTabId);
-          if (openerTab && (await isAgentGroupId(openerTab.groupId))) {
-            shouldClaim = true;
-          }
-        } catch (_) {}
+      } else if (!openerClaim && openerTab && (await isAgentGroupId(openerTab.groupId))) {
+        shouldClaim = true;
       }
       if (shouldClaim && !removedTabIds.has(tab.id)) {
-        await claimTab(tab.id, inheritedOwner, true, inheritedAgent);
+        const userForeground = createdActive || recentlyActivatedTabIds.has(Number(tab.id));
+        if (userForeground && !openerInFlight) {
+          if (inAgentGroup) {
+            await claimTab(tab.id, "", false, "", { userTouched: true });
+          }
+          return;
+        }
+        if (createdUrl) rememberAgentTabUrl(tab.id, createdUrl);
+        await claimTab(
+          tab.id,
+          inheritedOwner,
+          true,
+          inheritedAgent,
+          openerInFlight ? { userTouched: false } : (userForeground ? { userTouched: true } : null)
+        );
+        if (tab.audible) {
+          void maybeAutoMuteTab(tab.id, tab);
+        }
+        if (openerInFlight && openerTab && !openerTab.active && !removedTabIds.has(tab.id)) {
+          const openerWinId = openerTab.windowId;
+          const restoreId = agentActionRestoreTab.get(openerWinId) || lastActiveTabByWindow.get(openerWinId);
+          if (openerWinId !== undefined && tab.windowId !== openerWinId) {
+            let moved = false;
+            if (chrome.tabs && typeof chrome.tabs.move === "function") {
+              try {
+                await chrome.tabs.move(tab.id, { windowId: openerWinId, index: -1 });
+                moved = true;
+              } catch (_moveErr) {
+                moved = false;
+              }
+            }
+            if (!moved && chrome.windows && typeof chrome.windows.update === "function" && tab.windowId !== undefined) {
+              try {
+                await chrome.windows.update(tab.windowId, { focused: false });
+              } catch (winErr) {
+                console.debug("[fmu] popup unfocus skipped:", winErr && winErr.message ? winErr.message : winErr);
+              }
+            }
+          }
+          if (openerTab.groupId !== undefined && openerTab.groupId >= 0 && tab.groupId !== openerTab.groupId && chrome.tabs && typeof chrome.tabs.group === "function") {
+            try {
+              markFmuGroupingTabs([tab.id]);
+              await chrome.tabs.group({ tabIds: [tab.id], groupId: openerTab.groupId });
+            } catch (grpErr) {
+              console.debug("[fmu] popup regroup skipped:", grpErr && grpErr.message ? grpErr.message : grpErr);
+            }
+          }
+          if (createdActive && restoreId && restoreId !== tab.id && !removedTabIds.has(restoreId) && chrome.tabs && typeof chrome.tabs.update === "function") {
+            try {
+              fmuRestoringTabIds.add(Number(restoreId));
+              await chrome.tabs.update(restoreId, { active: true });
+            } catch (_) {
+              fmuRestoringTabIds.delete(Number(restoreId));
+            }
+          }
+        }
       }
     })();
   });
 }
 
 function scheduleReconnect(delayMs = 500) {
-  if (reconnectTimer) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+  if (extState.reconnectTimer) return;
+  extState.reconnectTimer = setTimeout(() => {
+    extState.reconnectTimer = null;
+    if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN) {
       connectRelay();
     }
   }, delayMs);
 }
 
-async function detachIdleDebuggers(now = Date.now(), maxIdleMs = IDLE_DEBUGGER_DETACH_MS) {
-  if (!chrome.debugger || typeof chrome.debugger.detach !== "function") return 0;
-  let detached = 0;
-  for (const tabId of Array.from(attachedDebuggers)) {
-    if (tabId === activeScreencastTabId) continue;
-    const lastUsed = debuggerLastUsedAt.get(tabId) || 0;
-    if (now - lastUsed < maxIdleMs) continue;
-    attachedDebuggers.delete(tabId);
-    debuggerLastUsedAt.delete(tabId);
-    verifiedRendererTabs.delete(tabId);
-    try {
-      await chrome.debugger.detach({ tabId });
-      detached += 1;
-    } catch (_) {}
-  }
-  return detached;
-}
-
 chrome.alarms.create("fmu-keepalive", { periodInMinutes: 0.25 });
 chrome.alarms.onAlarm.addListener(() => {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+  if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN) {
     connectRelay();
   }
   void detachIdleDebuggers();
   void reconcileActiveAgentDownloads();
+  const now = Date.now();
+  if (extState.lastCleanupPolicy.mode !== "off" && now - swStartedAt >= 60000 && now - extState.lastAutoSweepAt >= 60000) {
+    extState.lastAutoSweepAt = now;
+    void sweepAgentTabs({ policy: extState.lastCleanupPolicy });
+  }
 });
 if (chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
@@ -642,214 +324,30 @@ if (chrome.runtime && chrome.runtime.onInstalled) {
   });
 }
 
-function getHostname(rawUrl) {
-  try {
-    const u = new URL(normalizeNavUrl(rawUrl));
-    return (u.hostname || "").toLowerCase();
-  } catch (_) {
-    return "";
-  }
-}
-
-function hasUrlScheme(rawUrl) {
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(String(rawUrl || "").trim());
-}
-
-function normalizeNavUrl(rawUrl) {
-  const s = String(rawUrl || "").trim();
-  if (!s || s === "about:blank") return s || "about:blank";
-  return hasUrlScheme(s) ? s : `https://${s}`;
-}
-
-async function findGroupWindowId(sessionName = "Agent", targetWindowId = undefined) {
-  const cacheKey = targetWindowId !== undefined ? `${sessionName}@${targetWindowId}` : sessionName;
-  const cachedGid = sessionGroups.get(cacheKey);
-  if (cachedGid !== undefined && chrome.tabGroups && typeof chrome.tabGroups.get === "function") {
-    try {
-      const g = await chrome.tabGroups.get(cachedGid);
-      if (g && g.windowId !== undefined && (targetWindowId === undefined || g.windowId === targetWindowId)) {
-        return { groupId: g.id, windowId: g.windowId };
-      }
-    } catch (_) {
-      sessionGroups.delete(cacheKey);
-    }
-  }
-  if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
-    try {
-      const q = { title: sessionName };
-      if (targetWindowId !== undefined) q.windowId = targetWindowId;
-      const existing = await chrome.tabGroups.query(q);
-      if (existing && existing.length > 0) {
-        const chosen = targetWindowId !== undefined
-          ? existing.find(g => g.windowId === targetWindowId) || existing[0]
-          : existing[0];
-        if (chosen && (targetWindowId === undefined || chosen.windowId === targetWindowId)) {
-          sessionGroups.set(cacheKey, chosen.id);
-          sessionGroups.set(sessionName, chosen.id);
-          return { groupId: chosen.id, windowId: chosen.windowId };
-        }
-      }
-    } catch (_) {}
-  }
-  return { groupId: undefined, windowId: undefined };
-}
-
-async function ensureAgentGroup(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
-  const { groupId: existingGid } = await findGroupWindowId(sessionName, targetWindowId);
-  let groupId = existingGid;
-  if (groupId !== undefined) {
-    try {
-      await chrome.tabs.group({ tabIds: [tabId], groupId });
-      return groupId;
-    } catch (_) {
-      sessionGroups.delete(sessionName);
-      if (targetWindowId !== undefined) sessionGroups.delete(`${sessionName}@${targetWindowId}`);
-      groupId = undefined;
-    }
-  }
-  const groupOpts = { tabIds: [tabId] };
-  if (targetWindowId !== undefined) {
-    groupOpts.createProperties = { windowId: targetWindowId };
-  }
-  try {
-    groupId = await chrome.tabs.group(groupOpts);
-  } catch (_) {
-    groupId = await chrome.tabs.group({ tabIds: [tabId] });
-  }
-  await chrome.tabGroups.update(groupId, {
-    title: sessionName,
-    color,
-    collapsed: false
-  });
-  sessionGroups.set(sessionName, groupId);
-  if (targetWindowId !== undefined) {
-    sessionGroups.set(`${sessionName}@${targetWindowId}`, groupId);
-  }
-  return groupId;
-}
-
-async function waitForTabLoad(tabId, timeoutMs = 10000, expectedUrl = "", prevUrl = "") {
-  if (!chrome.tabs || typeof chrome.tabs.get !== "function") return;
-  const start = Date.now();
-  const deadline = start + Math.max(500, timeoutMs);
-  const wantRealUrl = Boolean(expectedUrl && expectedUrl !== "about:blank");
-  let lastDomProbeAt = 0;
-  while (Date.now() < deadline) {
-    try {
-      const t = await chrome.tabs.get(tabId);
-      if (!t) return;
-      const curUrl = String(t.url || "");
-      const pendingUrl = String(t.pendingUrl || "");
-      const elapsed = Date.now() - start;
-      if (t.status === "complete" && !pendingUrl) {
-        if (!wantRealUrl || (curUrl && curUrl !== "about:blank") || elapsed > 450) {
-          return;
-        }
-      }
-        if (
-          !pendingUrl
-          && curUrl
-          && curUrl !== "about:blank"
-          && !curUrl.startsWith("chrome://")
-          && (!prevUrl || curUrl !== prevUrl || elapsed >= 400)
-          && elapsed >= 350
-          && Date.now() - lastDomProbeAt >= 150
-          && chrome.debugger
-          && typeof chrome.debugger.sendCommand === "function"
-        ) {
-          lastDomProbeAt = Date.now();
-          try {
-            await ensureDebuggerAndFocusEmulation(tabId);
-            const rs = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-              expression: "(location.href !== 'about:blank' && (document.readyState === 'interactive' || document.readyState === 'complete') && Boolean(document.body && document.body.children && document.body.children.length > 0))",
-              returnByValue: true
-            });
-            if (rs && rs.result && rs.result.value === true) {
-              return;
-            }
-          } catch (_) {}
-        }
-    } catch (_) {
-      return;
-    }
-    await new Promise(r => setTimeout(r, 35));
-  }
-}
-
-async function ensureDebuggerAndFocusEmulation(tabId) {
-  debuggerLastUsedAt.set(tabId, Date.now());
-  if (attachedDebuggers.has(tabId)) return;
-  try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-  } catch (err) {
-    const msg = String((err && err.message) || err || "").toLowerCase();
-    if (!msg.includes("already attached")) {
-      throw err;
-    }
-  }
-  attachedDebuggers.add(tabId);
-  debuggerLastUsedAt.set(tabId, Date.now());
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true });
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Page.setWebLifecycleState", { state: "active" });
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {});
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Log.enable", {});
-  } catch (_) {}
-  try {
-    await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
-      maxPostDataSize: 0,
-      maxResourceBufferSize: 0,
-      maxTotalBufferSize: 0
-    });
-  } catch (_) {}
-}
-
-async function sendDebuggerCommand(tabId, method, commandParams = {}, expectedNavGen = null) {
-  if (expectedNavGen !== null && tabNavGenerations.get(tabId) !== expectedNavGen) {
-    const e = new Error("target document changed before debugger command");
-    e.code = "TARGET_CHANGED";
-    throw e;
-  }
-  await ensureDebuggerAndFocusEmulation(tabId);
-  if (expectedNavGen !== null && tabNavGenerations.get(tabId) !== expectedNavGen) {
-    const e = new Error("target document changed before debugger command");
-    e.code = "TARGET_CHANGED";
-    throw e;
-  }
-  try {
-    return await chrome.debugger.sendCommand({ tabId }, method, commandParams);
-  } catch (err) {
-    const msg = String((err && err.message) || err || "").toLowerCase();
-    if (expectedNavGen === null && (msg.includes("not attached") || msg.includes("detached"))) {
-      attachedDebuggers.delete(tabId);
-      await ensureDebuggerAndFocusEmulation(tabId);
-      return await chrome.debugger.sendCommand({ tabId }, method, commandParams);
-    }
-    throw err;
-  }
-}
-
 if (chrome.debugger && chrome.debugger.onDetach) {
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
       attachedDebuggers.delete(source.tabId);
+      fetchEnabledTabs.delete(source.tabId);
+      tabExecutionContexts.delete(source.tabId);
+      tabChildSessions.delete(source.tabId);
+      invalidateAgentBlobContextsForTab(source.tabId);
+      capturingNetworkTabs.delete(source.tabId);
+      cdpEventTabs.delete(source.tabId);
+      for (const k of Array.from(capturePendingRequests.keys())) {
+        if (k.startsWith(`${source.tabId}:`)) capturePendingRequests.delete(k);
+      }
       debuggerLastUsedAt.delete(source.tabId);
       verifiedRendererTabs.delete(source.tabId);
       initializedRuntimeTabs.delete(source.tabId);
       bumpTabNavGeneration(source.tabId);
-      if (activeScreencastTabId === source.tabId || desiredScreencastTabId === source.tabId) {
-        screencastGeneration += 1;
-        if (activeScreencastTabId === source.tabId) activeScreencastTabId = null;
-        if (desiredScreencastTabId === source.tabId) desiredScreencastTabId = null;
-        if (screencastIdleTimer) {
-          clearTimeout(screencastIdleTimer);
-          screencastIdleTimer = null;
+      if (extState.activeScreencastTabId === source.tabId || extState.desiredScreencastTabId === source.tabId) {
+        extState.screencastGeneration += 1;
+        if (extState.activeScreencastTabId === source.tabId) extState.activeScreencastTabId = null;
+        if (extState.desiredScreencastTabId === source.tabId) extState.desiredScreencastTabId = null;
+        if (extState.screencastIdleTimer) {
+          clearTimeout(extState.screencastIdleTimer);
+          extState.screencastIdleTimer = null;
         }
       }
     }
@@ -857,7 +355,7 @@ if (chrome.debugger && chrome.debugger.onDetach) {
 }
 
 if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo && changeInfo.url && (agentTabClaims.has(tabId) || agentTabUrls.has(Number(tabId)))) {
       rememberAgentTabUrl(tabId, changeInfo.url);
     }
@@ -865,21 +363,172 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
       initializedRuntimeTabs.delete(tabId);
       bumpTabNavGeneration(tabId);
     }
+    if (changeInfo && changeInfo.mutedInfo && changeInfo.mutedInfo.muted === false && changeInfo.mutedInfo.reason === "user") {
+      void (async () => {
+        await loadAgentTabClaims();
+        const claim = agentTabClaims.get(tabId);
+        if (claim) {
+          if (!claim.allowAudio || claim.autoMuted) {
+            claim.allowAudio = true;
+            claim.autoMuted = false;
+            await saveAgentTabClaims();
+            pushBridgeEvent({ type: "tabUserUnmuted", tabId });
+          }
+        } else if (tab && (await isAgentGroupId(tab.groupId))) {
+          await claimTab(tabId, "", true, "", { allowAudio: true, autoMuted: false });
+          pushBridgeEvent({ type: "tabUserUnmuted", tabId });
+        }
+      })();
+    }
+    if (changeInfo && changeInfo.audible === true) {
+      void maybeAutoMuteTab(tabId, tab || null);
+    }
+    if (changeInfo && changeInfo.pinned === true) {
+      const claim = agentTabClaims.get(tabId);
+      if (claim && claim.opened && !claim.userTouched) {
+        claim.userTouched = true;
+        void saveAgentTabClaims();
+        pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "pinned" });
+      }
+    }
+    if (changeInfo && changeInfo.groupId !== undefined && !isFmuGroupingTab(tabId)) {
+      const claim = agentTabClaims.get(tabId);
+      if (claim && claim.opened) {
+        if (changeInfo.groupId === -1) {
+          claim.opened = false;
+          claim.userTouched = true;
+          void saveAgentTabClaims();
+          pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "ungrouped" });
+        } else {
+          void (async () => {
+            if (!(await isAgentGroupId(changeInfo.groupId))) {
+              const cur = agentTabClaims.get(tabId);
+              if (cur && cur.opened && !cur.userTouched) {
+                cur.userTouched = true;
+                await saveAgentTabClaims();
+                pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "regrouped" });
+              }
+            }
+          })();
+        }
+      }
+    }
   });
-}
-
-function emitTabDiagnostic(tabId, entry) {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !tabId || !entry) return;
-  try {
-    ws.send(JSON.stringify({ type: "tabDiagnostic", tabId, entry }));
-  } catch (_) {}
 }
 
 if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent.addListener === "function") {
   chrome.debugger.onEvent.addListener((source, method, params) => {
-    if (!source || !source.tabId || !params) return;
+    if (!source || !source.tabId) return;
     const tabId = source.tabId;
+    if (
+      cdpEventTabs.has(tabId)
+      && method !== "Page.screencastFrame"
+      && method !== "Fetch.requestPaused"
+    ) {
+      pushBridgeEvent({ type: "cdpEvent", tabId, method, params: params || {} });
+    }
+    if (!params) return;
+    if (method === "Fetch.requestPaused") {
+      handleFetchRequestPaused(tabId, params);
+      return;
+    }
+    if (method === "Page.javascriptDialogOpening") {
+      const dlgType = String(params.type || "").toLowerCase();
+      if (dlgType === "beforeunload" && (closingTabIds.has(tabId) || navigatingTabIds.has(tabId))) {
+        chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+      }
+      return;
+    }
+    const childSessionId = source.sessionId ? String(source.sessionId) : null;
+    if (method === "Target.attachedToTarget") {
+      const sid = params.sessionId ? String(params.sessionId) : "";
+      const tInfo = params.targetInfo || {};
+      if (sid && (tInfo.type === "iframe" || tInfo.type === "page")) {
+        let sessSet = tabChildSessions.get(tabId);
+        if (!sessSet) {
+          sessSet = new Set();
+          tabChildSessions.set(tabId, sessSet);
+        }
+        sessSet.add(sid);
+        if (tInfo.url) rememberAgentFrameUrl(tabId, tInfo.url);
+        const childTarget = { tabId, sessionId: sid };
+        const sendChild = (m, p) => chrome.debugger.sendCommand(childTarget, m, p).catch(() => {});
+        void sendChild("Runtime.enable", {});
+        void sendChild("Runtime.addBinding", { name: "__fmuBlobCreated" });
+        void sendChild("Page.addScriptToEvaluateOnNewDocument", { source: BLOB_REVOKE_DEFER_SCRIPT });
+        void sendChild("Runtime.evaluate", { expression: BLOB_REVOKE_DEFER_SCRIPT, returnByValue: true });
+        void sendChild("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+      }
+      return;
+    }
+    if (method === "Target.detachedFromTarget") {
+      const sid = params.sessionId ? String(params.sessionId) : "";
+      const sessSet = tabChildSessions.get(tabId);
+      if (sessSet && sid) sessSet.delete(sid);
+      return;
+    }
+    if (method === "Runtime.bindingCalled" && params.name === "__fmuBlobCreated") {
+      if (typeof params.payload === "string" && params.payload.startsWith("blob:")) {
+        rememberAgentBlobUrl(tabId, params.payload, params.executionContextId, childSessionId);
+      }
+      return;
+    }
+    if (childSessionId) {
+      // Child OOPIF target events: only inject blob hook on new contexts & track frame URLs;
+      // never mutate top-level tab navGen / runtime init / network state.
+      if (method === "Runtime.executionContextCreated") {
+        const ctx = params.context;
+        if (ctx && Number.isFinite(Number(ctx.id)) && ctx.auxData && ctx.auxData.isDefault === true && ctx.auxData.type !== "isolated") {
+          chrome.debugger.sendCommand({ tabId, sessionId: childSessionId }, "Runtime.evaluate", {
+            contextId: Number(ctx.id),
+            expression: BLOB_REVOKE_DEFER_SCRIPT,
+            returnByValue: true
+          }).catch(() => {});
+        }
+      } else if (method === "Page.frameNavigated" && params.frame && params.frame.url) {
+        rememberAgentFrameUrl(tabId, params.frame.url);
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextCreated") {
+      const ctx = params.context;
+      if (ctx && Number.isFinite(Number(ctx.id)) && (!ctx.auxData || ctx.auxData.isDefault !== false)) {
+        const ctxId = Number(ctx.id);
+        let ctxSet = tabExecutionContexts.get(tabId);
+        if (!ctxSet) {
+          ctxSet = new Set();
+          tabExecutionContexts.set(tabId, ctxSet);
+        }
+        ctxSet.add(ctxId);
+        if (ctx.auxData && ctx.auxData.isDefault === true && ctx.auxData.type !== "isolated") {
+          chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+            contextId: ctxId,
+            expression: BLOB_REVOKE_DEFER_SCRIPT,
+            returnByValue: true
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextDestroyed") {
+      const ctxSet = tabExecutionContexts.get(tabId);
+      if (ctxSet && params.executionContextId !== undefined) {
+        ctxSet.delete(Number(params.executionContextId));
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextsCleared") {
+      tabExecutionContexts.delete(tabId);
+      return;
+    }
     if (method === "Page.frameNavigated") {
+      if (params.frame && params.frame.url) {
+        if (!params.frame.parentId) {
+          rememberAgentTabUrl(tabId, params.frame.url);
+        } else {
+          rememberAgentFrameUrl(tabId, params.frame.url);
+        }
+      }
       if (!params.frame || !params.frame.parentId) {
         initializedRuntimeTabs.delete(tabId);
         bumpTabNavGeneration(tabId);
@@ -890,22 +539,20 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       if (params.sessionId !== undefined) {
         chrome.debugger.sendCommand({ tabId }, "Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
       }
-      if (tabId !== activeScreencastTabId) return;
+      if (tabId !== extState.activeScreencastTabId) return;
       const now = Date.now();
-      if (!params.data || now - lastScreencastPushAt < 120) return;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      lastScreencastPushAt = now;
+      if (!params.data || now - extState.lastScreencastPushAt < 120) return;
+      if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN) return;
+      extState.lastScreencastPushAt = now;
       const meta = params.metadata || {};
-      try {
-        ws.send(JSON.stringify({
-          type: "screencastFrame",
-          tabId,
-          data: params.data,
-          vw: Math.round(Number(meta.deviceWidth || 0)),
-          vh: Math.round(Number(meta.deviceHeight || 0)),
-          ts: now
-        }));
-      } catch (_) {}
+      pushBridgeEvent({
+        type: "screencastFrame",
+        tabId,
+        data: params.data,
+        vw: Math.round(Number(meta.deviceWidth || 0)),
+        vh: Math.round(Number(meta.deviceHeight || 0)),
+        ts: now
+      });
       return;
     }
     if (method === "Runtime.exceptionThrown") {
@@ -932,6 +579,12 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
     if (method === "Network.requestWillBeSent" && params.requestId && params.request) {
       const rMethod = String(params.request.method || "GET").toUpperCase();
       const rUrl = String(params.request.url || "");
+      if (rUrl) {
+        rememberAgentNetworkUrl(tabId, rUrl);
+      }
+      if (params.redirectResponse && params.redirectResponse.url) {
+        rememberAgentNetworkUrl(tabId, params.redirectResponse.url);
+      }
       if (rMethod !== "GET" && rMethod !== "HEAD" && rUrl) {
         rememberRecentPostUrl(rUrl);
       }
@@ -944,8 +597,39 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
         pendingNetRequests.set(`${tabId}:${params.requestId}`, {
           method: rMethod,
           url: rUrl,
-          type: rType
+          type: rType,
+          docUrl: String(
+            params.documentURL
+            || (params.request && params.request.headers && (params.request.headers.Referer || params.request.headers.referer))
+            || ""
+          )
         });
+      }
+      if (capturingNetworkTabs.has(tabId) && shouldCaptureNetworkCandidate(rUrl, rMethod, rType)) {
+        if (capturePendingRequests.size > 400) {
+          const oldestCap = capturePendingRequests.keys().next().value;
+          if (oldestCap !== undefined) capturePendingRequests.delete(oldestCap);
+        }
+        capturePendingRequests.set(`${tabId}:${params.requestId}`, {
+          requestId: params.requestId,
+          method: rMethod,
+          url: rUrl,
+          type: rType,
+          requestHeaders: Object.assign({}, params.request.headers || {}),
+          requestBody: typeof params.request.postData === "string" ? params.request.postData.slice(0, 65536) : null,
+          status: 0,
+          mimeType: "",
+          ts: Date.now()
+        });
+      }
+      return;
+    }
+    if (method === "Network.requestWillBeSentExtraInfo" && params.requestId && params.headers) {
+      if (capturingNetworkTabs.has(tabId)) {
+        const capRec = capturePendingRequests.get(`${tabId}:${params.requestId}`);
+        if (capRec) {
+          Object.assign(capRec.requestHeaders, params.headers);
+        }
       }
       return;
     }
@@ -956,9 +640,32 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       const rType = String(params.type || (tracked && tracked.type) || "");
       const status = Number(params.response.status || 0);
       const u = String(params.response.url || (tracked && tracked.url) || "");
+      const mimeType = String(params.response.mimeType || "");
+      const verb = (tracked && tracked.method) || "GET";
+      if (u) {
+        rememberAgentNetworkUrl(tabId, u);
+      }
+      if (status === 200 && verb === "GET" && (rType === "Fetch" || rType === "XHR") && mimeType.toLowerCase().includes("json") && u.startsWith("http")) {
+        const pageUrl = String((tracked && tracked.docUrl) || agentTabUrls.get(Number(tabId)) || "");
+        emitJsonEndpointHint(tabId, u, verb, status, mimeType, pageUrl);
+      }
+      if (capturingNetworkTabs.has(tabId)) {
+        const capRec = capturePendingRequests.get(reqKey);
+        if (capRec) {
+          capRec.status = status;
+          capRec.mimeType = mimeType;
+          if (u) capRec.url = u;
+        }
+      }
       if (status >= 400 && (rType === "Document" || rType === "Fetch" || rType === "XHR") && !u.endsWith("/favicon.ico")) {
-        const verb = (tracked && tracked.method) || "GET";
         emitTabDiagnostic(tabId, { kind: "http", status, url: u, message: `${status} ${verb} ${u}`.slice(0, 500) });
+      }
+      return;
+    }
+    if (method === "Network.loadingFinished" && params.requestId) {
+      const reqKey = `${tabId}:${params.requestId}`;
+      if (capturingNetworkTabs.has(tabId) && capturePendingRequests.has(reqKey)) {
+        void finalizeCapturedNetworkRequest(tabId, reqKey);
       }
       return;
     }
@@ -966,6 +673,7 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       const reqKey = `${tabId}:${params.requestId}`;
       const tracked = pendingNetRequests.get(reqKey);
       pendingNetRequests.delete(reqKey);
+      capturePendingRequests.delete(reqKey);
       const errText = String(params.errorText || "failed");
       if (tracked && !params.canceled && errText !== "net::ERR_ABORTED" && !tracked.url.endsWith("/favicon.ico")) {
         emitTabDiagnostic(tabId, {
@@ -978,1322 +686,128 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
   });
 }
 
-function stopLiveScreencast(tabId = undefined) {
-  const stopsCurrent = (
-    tabId === undefined
-    || tabId === activeScreencastTabId
-    || tabId === desiredScreencastTabId
-  );
-  let stopGen = screencastGeneration;
-  if (stopsCurrent) {
-    stopGen = ++screencastGeneration;
-    desiredScreencastTabId = null;
-    if (screencastIdleTimer) {
-      clearTimeout(screencastIdleTimer);
-      screencastIdleTimer = null;
-    }
-  }
-  const targetId = tabId !== undefined ? tabId : activeScreencastTabId;
-  screencastTransitionChain = screencastTransitionChain
-    .catch(() => {})
-    .then(async () => {
-      const idToStop = tabId !== undefined ? tabId : (targetId || activeScreencastTabId);
-      if (stopsCurrent && screencastGeneration !== stopGen) {
-        if (idToStop && idToStop !== activeScreencastTabId && attachedDebuggers.has(idToStop)) {
-          await chrome.debugger.sendCommand({ tabId: idToStop }, "Page.stopScreencast", {}).catch(() => {});
-        }
-        return;
-      }
-      if (idToStop && attachedDebuggers.has(idToStop)) {
-        await chrome.debugger.sendCommand({ tabId: idToStop }, "Page.stopScreencast", {}).catch(() => {});
-      }
-      if (stopsCurrent && screencastGeneration === stopGen && (tabId === undefined || activeScreencastTabId === tabId)) {
-        activeScreencastTabId = null;
-      }
-    });
-  return screencastTransitionChain;
-}
-
-async function startLiveScreencast(tabId) {
-  if (!tabId) return;
-  const myGen = ++screencastGeneration;
-  desiredScreencastTabId = tabId;
-  if (screencastIdleTimer) {
-    clearTimeout(screencastIdleTimer);
-  }
-  screencastIdleTimer = setTimeout(() => {
-    screencastIdleTimer = null;
-    void stopLiveScreencast();
-  }, 12000);
-  if (screencastIdleTimer && typeof screencastIdleTimer.unref === "function") {
-    screencastIdleTimer.unref();
-  }
-  try {
-    await ensureDebuggerAndFocusEmulation(tabId);
-  } catch (_) {
-    if (myGen === screencastGeneration && desiredScreencastTabId === tabId) {
-      desiredScreencastTabId = null;
-    }
-    return;
-  }
-  if (myGen !== screencastGeneration) return;
-  const transition = screencastTransitionChain
-    .catch(() => {})
-    .then(async () => {
-      if (myGen !== screencastGeneration) return;
-      if (activeScreencastTabId && activeScreencastTabId !== tabId) {
-        const prevTabId = activeScreencastTabId;
-        activeScreencastTabId = null;
-        if (attachedDebuggers.has(prevTabId)) {
-          await chrome.debugger.sendCommand({ tabId: prevTabId }, "Page.stopScreencast", {}).catch(() => {});
-        }
-      }
-      if (myGen !== screencastGeneration) return;
-      if (activeScreencastTabId === tabId) return;
-      try {
-        await chrome.debugger.sendCommand({ tabId }, "Page.startScreencast", {
-          format: "jpeg",
-          quality: 66,
-          maxWidth: 1440,
-          maxHeight: 900,
-          everyNthFrame: 1
-        });
-      } catch (_) {
-        if (myGen === screencastGeneration && activeScreencastTabId === tabId) {
-          activeScreencastTabId = null;
-        }
-        return;
-      }
-      if (myGen !== screencastGeneration) {
-        if (attachedDebuggers.has(tabId)) {
-          await chrome.debugger.sendCommand({ tabId }, "Page.stopScreencast", {}).catch(() => {});
-        }
-        return;
-      }
-      activeScreencastTabId = tabId;
-    });
-  screencastTransitionChain = transition;
-  await transition;
-}
-
-async function captureViewportPreview(tabId, maxWidth = 1440) {
-  if (!tabId) return null;
-  const work = (async () => {
-    await ensureDebuggerAndFocusEmulation(tabId);
-    let pageX = 0;
-    let pageY = 0;
-    let vw = 1280;
-    let vh = 800;
-    try {
-      const metrics = await sendDebuggerCommand(tabId, "Page.getLayoutMetrics", {});
-      const vp = (metrics && (metrics.cssVisualViewport || metrics.visualViewport)) || null;
-      if (vp && Number(vp.clientWidth) > 80 && Number(vp.clientHeight) > 60) {
-        pageX = Math.max(0, Number(vp.pageX || 0));
-        pageY = Math.max(0, Number(vp.pageY || 0));
-        vw = Math.round(Number(vp.clientWidth));
-        vh = Math.round(Number(vp.clientHeight));
-      }
-    } catch (_) {}
-    const scale = Math.min(1, Math.max(0.25, maxWidth / Math.max(320, vw)));
-    const shot = await sendDebuggerCommand(tabId, "Page.captureScreenshot", {
-      format: "jpeg",
-      quality: 68,
-      optimizeForSpeed: true,
-      clip: {
-        x: pageX,
-        y: pageY,
-        width: vw,
-        height: vh,
-        scale
-      }
-    });
-    if (shot && typeof shot.data === "string" && shot.data.length > 64) {
-      lastScreencastPushAt = Date.now();
-      return { jpeg: shot.data, vw, vh };
-    }
-    return null;
-  })();
-  const timeout = new Promise((resolve) => {
-    const t = setTimeout(() => resolve(null), 650);
-    if (t && typeof t.unref === "function") t.unref();
-  });
-  try {
-    return await Promise.race([work, timeout]);
-  } catch (_) {
-    return null;
-  }
-}
-
-function clearPendingPreview() {
-  if (pendingPreviewTimer) {
-    clearTimeout(pendingPreviewTimer);
-    pendingPreviewTimer = null;
-  }
-}
-
-function scheduleAsyncPreviewPush(tabId, delayMs = 30) {
-  if (!tabId) return;
-  clearPendingPreview();
-  pendingPreviewTimer = setTimeout(async () => {
-    pendingPreviewTimer = null;
-    const prev = await captureViewportPreview(tabId);
-    if (prev && prev.jpeg && ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({
-          type: "screencastFrame",
-          tabId,
-          data: prev.jpeg,
-          vw: prev.vw,
-          vh: prev.vh,
-          ts: Date.now()
-        }));
-      } catch (_) {}
-    }
-  }, delayMs);
-  if (pendingPreviewTimer && typeof pendingPreviewTimer.unref === "function") {
-    pendingPreviewTimer.unref();
-  }
-}
-
-const UPLOAD_FILE_URL_ERR = 'upload failed: enable "Allow access to file URLs" for the fmu extension in chrome://extensions';
-
-function uploadFileUrlError(inlineSkipped) {
-  return new Error(inlineSkipped ? `${UPLOAD_FILE_URL_ERR}, or fix the inline fallback: ${inlineSkipped}` : UPLOAD_FILE_URL_ERR);
-}
-
-function fnv1a32(str) {
-  let h = 0x811c9dc5;
-  const s = String(str || "");
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h.toString(16).padStart(8, "0");
-}
-
-function normalizeFieldValueForCheck(str) {
-  return String(str || "").replace(/[\s\-/]+/g, "");
-}
-
-const CDP_SPECIAL_KEYS = {
-  backspace: ["Backspace", "Backspace", 8, null],
-  tab: ["Tab", "Tab", 9, null],
-  enter: ["Enter", "Enter", 13, "\r"],
-  return: ["Enter", "Enter", 13, "\r"],
-  escape: ["Escape", "Escape", 27, null],
-  esc: ["Escape", "Escape", 27, null],
-  space: [" ", "Space", 32, " "],
-  end: ["End", "End", 35, null],
-  home: ["Home", "Home", 36, null],
-  arrowleft: ["ArrowLeft", "ArrowLeft", 37, null],
-  left: ["ArrowLeft", "ArrowLeft", 37, null],
-  arrowup: ["ArrowUp", "ArrowUp", 38, null],
-  up: ["ArrowUp", "ArrowUp", 38, null],
-  arrowright: ["ArrowRight", "ArrowRight", 39, null],
-  right: ["ArrowRight", "ArrowRight", 39, null],
-  arrowdown: ["ArrowDown", "ArrowDown", 40, null],
-  down: ["ArrowDown", "ArrowDown", 40, null],
-  delete: ["Delete", "Delete", 46, null],
-  del: ["Delete", "Delete", 46, null]
-};
-
-const CDP_CHAR_KEYS = {
-  " ": ["Space", 32, false],
-  "-": ["Minus", 189, false],
-  "_": ["Minus", 189, true],
-  "=": ["Equal", 187, false],
-  "+": ["Equal", 187, true],
-  "[": ["BracketLeft", 219, false],
-  "{": ["BracketLeft", 219, true],
-  "]": ["BracketRight", 221, false],
-  "}": ["BracketRight", 221, true],
-  "\\": ["Backslash", 220, false],
-  "|": ["Backslash", 220, true],
-  ";": ["Semicolon", 186, false],
-  ":": ["Semicolon", 186, true],
-  "'": ["Quote", 222, false],
-  '"': ["Quote", 222, true],
-  ",": ["Comma", 188, false],
-  "<": ["Comma", 188, true],
-  ".": ["Period", 190, false],
-  ">": ["Period", 190, true],
-  "/": ["Slash", 191, false],
-  "?": ["Slash", 191, true],
-  "`": ["Backquote", 192, false],
-  "~": ["Backquote", 192, true],
-  "!": ["Digit1", 49, true],
-  "@": ["Digit2", 50, true],
-  "#": ["Digit3", 51, true],
-  "$": ["Digit4", 52, true],
-  "%": ["Digit5", 53, true],
-  "^": ["Digit6", 54, true],
-  "&": ["Digit7", 55, true],
-  "*": ["Digit8", 56, true],
-  "(": ["Digit9", 57, true],
-  ")": ["Digit0", 48, true]
-};
-
-function isMacHost() {
-  if (typeof navigator !== "undefined") {
-    const plat = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
-    if (plat.trim()) return /Mac|Darwin/i.test(plat);
-  }
-  return typeof process !== "undefined" && process.platform === "darwin";
-}
-
-function parseCdpKeySpec(rawKey) {
-  const keyStr = String(rawKey || "Enter");
-  let modifiers = 0;
-  let main = keyStr;
-  if (keyStr.length > 1 && keyStr.includes("+")) {
-    const parts = keyStr.split("+").map(p => p.trim()).filter(Boolean);
-    if (keyStr.endsWith("+") && parts.length > 0) parts.push("+");
-    main = parts.length > 0 ? parts[parts.length - 1] : keyStr;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const m = parts[i].toLowerCase();
-      if (m === "alt" || m === "opt" || m === "option") modifiers |= 1;
-      else if (m === "ctrl" || m === "control") modifiers |= 2;
-      else if (m === "meta" || m === "cmd" || m === "command" || m === "super") modifiers |= 4;
-      else if (m === "shift") modifiers |= 8;
-      else if (m === "cmdorctrl") modifiers |= isMacHost() ? 4 : 2;
-    }
-  }
-  const low = main.toLowerCase();
-  let commands = [];
-  if (Object.prototype.hasOwnProperty.call(CDP_SPECIAL_KEYS, low)) {
-    const [keyVal, code, vk, txt] = CDP_SPECIAL_KEYS[low];
-    if (modifiers === 0 && low === "backspace") commands = ["deleteBackward"];
-    else if (modifiers === 0 && (low === "delete" || low === "del")) commands = ["deleteForward"];
-    const noCmd = (modifiers & 7) === 0;
-    return {
-      key: keyVal,
-      code,
-      vk,
-      modifiers,
-      text: noCmd ? txt : null,
-      unmodifiedText: noCmd ? txt : null,
-      commands
-    };
-  }
-  if (main.length === 1) {
-    const ch = main;
-    const chCode = ch.charCodeAt(0);
-    let code = "";
-    let vk = 0;
-    if (ch >= "0" && ch <= "9") {
-      code = `Digit${ch}`;
-      vk = chCode;
-    } else if (low >= "a" && low <= "z") {
-      code = `Key${ch.toUpperCase()}`;
-      vk = ch.toUpperCase().charCodeAt(0);
-      if (ch !== low) modifiers |= 8;
-      if ((modifiers & 6) !== 0 && (modifiers & 9) === 0 && low === "a") {
-        commands = ["selectAll"];
-      }
-    } else if (Object.prototype.hasOwnProperty.call(CDP_CHAR_KEYS, ch)) {
-      const [cName, cVk, needShift] = CDP_CHAR_KEYS[ch];
-      code = cName;
-      vk = cVk;
-      if (needShift) modifiers |= 8;
-    } else {
-      vk = chCode < 128 ? ch.toUpperCase().charCodeAt(0) : 0;
-    }
-    const noCmd = (modifiers & 7) === 0;
-    const txt = (noCmd && chCode >= 32) ? ch : null;
-    const unmod = (noCmd && chCode >= 32) ? ((ch >= "A" && ch <= "Z") ? ch.toLowerCase() : ch) : null;
-    return { key: ch, code, vk, modifiers, text: txt, unmodifiedText: unmod, commands };
-  }
-  return { key: main, code: main, vk: 0, modifiers, text: null, unmodifiedText: null, commands };
-}
-
-function makeTargetChangedError(sentChars, totalChars) {
-  const e = new Error(
-    totalChars > 0
-      ? `partial input aborted: target document changed after ${sentChars}/${totalChars} chars`
-      : "input aborted: target document changed"
-  );
-  e.code = "TARGET_CHANGED";
-  e.sentChars = sentChars;
-  e.totalChars = totalChars;
-  return e;
-}
-
-async function dispatchCdpKey(tabId, rawKey, expectedNavGen = null) {
-  const boundGen = expectedNavGen !== null ? expectedNavGen : currentTabNavGeneration(tabId);
-  if (tabNavGenerations.get(tabId) !== boundGen) {
-    throw makeTargetChangedError(0, 1);
-  }
-  const ks = parseCdpKeySpec(rawKey);
-  const downParams = {
-    type: "keyDown",
-    key: ks.key,
-    code: ks.code,
-    windowsVirtualKeyCode: ks.vk,
-    nativeVirtualKeyCode: ks.vk,
-    modifiers: ks.modifiers
-  };
-  if (ks.text !== null) {
-    downParams.text = ks.text;
-    downParams.unmodifiedText = ks.unmodifiedText;
-  }
-  if (ks.commands && ks.commands.length > 0) {
-    downParams.commands = ks.commands;
-  }
-  await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", downParams, boundGen);
-  if (tabNavGenerations.get(tabId) !== boundGen) {
-    return;
-  }
-  await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
-    type: "keyUp",
-    key: ks.key,
-    code: ks.code,
-    windowsVirtualKeyCode: ks.vk,
-    nativeVirtualKeyCode: ks.vk,
-    modifiers: ks.modifiers
-  }, boundGen);
-}
-
-async function dispatchCdpTextKeys(tabId, text, expectedNavGen = null) {
-  const s = String(text || "");
-  const boundGen = expectedNavGen !== null ? expectedNavGen : currentTabNavGeneration(tabId);
-  for (let i = 0; i < s.length; i++) {
-    if (tabNavGenerations.get(tabId) !== boundGen) {
-      throw makeTargetChangedError(i, s.length);
-    }
-    const ch = s[i];
-    const cp = ch.charCodeAt(0);
-    if (ch === "\n" || ch === "\r") {
-      await dispatchCdpKey(tabId, "Enter", boundGen);
-    } else if (cp >= 32 && cp <= 126) {
-      const ks = parseCdpKeySpec(ch);
-      await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
-        type: "keyDown",
-        key: ch,
-        code: ks.code,
-        windowsVirtualKeyCode: ks.vk,
-        nativeVirtualKeyCode: ks.vk,
-        modifiers: ks.modifiers,
-        text: ch,
-        unmodifiedText: (ch >= "A" && ch <= "Z") ? ch.toLowerCase() : ch
-      }, boundGen);
-      if (tabNavGenerations.get(tabId) !== boundGen) {
-        if (i + 1 < s.length) throw makeTargetChangedError(i + 1, s.length);
-        return;
-      }
-      await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: ch,
-        code: ks.code,
-        windowsVirtualKeyCode: ks.vk,
-        nativeVirtualKeyCode: ks.vk,
-        modifiers: ks.modifiers
-      }, boundGen);
-    } else {
-      await sendDebuggerCommand(tabId, "Input.insertText", { text: ch }, boundGen);
-    }
-    if (i + 1 < s.length) {
-      await new Promise(r => setTimeout(r, 5));
-      if (tabNavGenerations.get(tabId) !== boundGen) {
-        throw makeTargetChangedError(i + 1, s.length);
-      }
-    }
-  }
-}
-
-async function probeAndPrepIframeInTab(tabId, opts) {
-  if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
-    return { supported: false, matched: false };
-  }
-  const value = String((opts && opts.value) || "");
-  const expNorm = normalizeFieldValueForCheck(value);
-  const explicitDocumentId = (opts && typeof opts.documentId === "string" && opts.documentId.trim())
-    ? opts.documentId.trim()
-    : null;
-  const explicitFrameId = (opts && opts.frameId !== undefined && opts.frameId !== null)
-    ? Number(opts.frameId)
-    : null;
-  const wantFrameIndex = (opts && typeof opts.frameIndex === "number")
-    ? opts.frameIndex
-    : null;
-  const requestedAction = String((opts && opts.action) || "verify");
-  const baseArg = {
-    frameSrc: String((opts && opts.frameSrc) || "").trim(),
-    frameName: String((opts && opts.frameName) || "").trim(),
-    frameIndex: wantFrameIndex,
-    expectedHash: fnv1a32(value),
-    expectedLen: value.length,
-    expectedNormHash: fnv1a32(expNorm),
-    expectedNormLen: expNorm.length
-  };
-  const frameFunc = (arg) => {
-    if (window === window.top) return null;
-    const curHref = String(location.href || "");
-    let score = 0;
-    if (arg.frameSrc) {
-      if (curHref === arg.frameSrc) {
-        score = 100 + (arg.frameName && window.name === arg.frameName ? 10 : 0);
-      } else {
-        try {
-          const u1 = new URL(curHref);
-          const u2 = new URL(arg.frameSrc, curHref);
-          const p1 = u1.pathname.replace(/\/+$/, "") || "/";
-          const p2 = u2.pathname.replace(/\/+$/, "") || "/";
-          if (u1.origin === u2.origin && p1 === p2) {
-            score = 80 + (arg.frameName && window.name === arg.frameName ? 10 : 0);
-          } else {
-            return null;
-          }
-        } catch (_) {
-          return null;
-        }
-      }
-      if (arg.frameName && window.name && window.name !== arg.frameName) {
-        score -= 20;
-      }
-    } else {
-      score = (arg.frameName && window.name === arg.frameName) ? 60 : 10;
-    }
-    let frameIndex = -1;
-    try {
-      if (window.parent === window.top) {
-        for (let k = 0; k < window.top.length; k++) {
-          if (window.top[k] === window) { frameIndex = k; break; }
-        }
-      }
-    } catch (_) {}
-    const isEditable = (el) => {
-      if (!el || el.disabled || el.readOnly) return false;
-      const tag = (el.tagName || "").toLowerCase();
-      if (tag === "textarea") return true;
-      if (tag === "input") {
-        const tp = String(el.type || "text").toLowerCase();
-        return !["hidden", "checkbox", "radio", "button", "submit", "reset", "file", "image"].includes(tp);
-      }
-      const ce = el.getAttribute && el.getAttribute("contenteditable");
-      return Boolean(el.isContentEditable || ce === "true" || ce === "" || ce === "plaintext-only");
-    };
-    const isVisibleEditable = (el) => {
-      if (!isEditable(el)) return false;
-      try {
-        const r = el.getBoundingClientRect();
-        const st = window.getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
-      } catch (_) {
-        return true;
-      }
-    };
-    const findFirstEditableDeep = (root) => {
-      const sel = "input:not([type='hidden']):not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit']):not([type='reset']):not([type='file']):not([type='image']), textarea, [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only']";
-      const list = root.querySelectorAll ? Array.from(root.querySelectorAll(sel)) : [];
-      let fallback = null;
-      for (const cand of list) {
-        if (isVisibleEditable(cand)) return cand;
-        if (!fallback && isEditable(cand)) fallback = cand;
-      }
-      const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
-      for (let i = 0; i < all.length; i++) {
-        if (all[i].shadowRoot) {
-          const inner = findFirstEditableDeep(all[i].shadowRoot);
-          if (inner) {
-            if (isVisibleEditable(inner)) return inner;
-            if (!fallback) fallback = inner;
-          }
-        }
-      }
-      return fallback;
-    };
-    const getDeepActive = () => {
-      let el = document.activeElement;
-      while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
-      return el;
-    };
-    const a = getDeepActive();
-    const hasFocus = Boolean(document.hasFocus && document.hasFocus());
-    const activeIsEditable = isEditable(a);
-    const targetEl = activeIsEditable ? a : findFirstEditableDeep(document);
-    if (!targetEl) {
-      return { supported: true, matched: false, score, frameIndex, hasFocus, activeIsEditable };
-    }
-    const readVal = () => (
-      "value" in targetEl && targetEl.value !== undefined && typeof targetEl.value === "string"
-        ? targetEl.value
-        : String(targetEl.innerText || targetEl.textContent || "")
-    );
-    if (arg.action === "probe") {
-      return {
-        supported: true,
-        matched: true,
-        score,
-        frameIndex,
-        hasFocus,
-        activeIsEditable,
-        curLen: readVal().length
-      };
-    }
-    if (arg.action === "focus_and_select") {
-      try { targetEl.focus({ preventScroll: true }); } catch (_) { try { targetEl.focus(); } catch (_) {} }
-      if (targetEl.isConnected === false) {
-        return {
-          supported: true,
-          matched: false,
-          staleTarget: true,
-          score,
-          frameIndex,
-          hasFocus: Boolean(document.hasFocus && document.hasFocus()),
-          activeIsEditable: false,
-          curLen: 0
-        };
-      }
-      try {
-        if (typeof targetEl.select === "function") {
-          targetEl.select();
-        } else if (window.getSelection && document.createRange) {
-          const range = document.createRange();
-          range.selectNodeContents(targetEl);
-          const selObj = window.getSelection();
-          if (selObj) { selObj.removeAllRanges(); selObj.addRange(range); }
-        }
-      } catch (_) {}
-      const postActive = getDeepActive();
-      const stillFocused = targetEl.isConnected !== false && (!postActive || postActive === targetEl);
-      return {
-        supported: true,
-        matched: stillFocused,
-        staleTarget: !stillFocused,
-        score,
-        frameIndex,
-        hasFocus: Boolean(document.hasFocus && document.hasFocus()),
-        activeIsEditable: stillFocused && isEditable(targetEl),
-        curLen: readVal().length
-      };
-    }
-    if (arg.action === "force_clear") {
-      try { targetEl.focus({ preventScroll: true }); } catch (_) {}
-      if (targetEl.isConnected === false) {
-        return {
-          supported: true,
-          matched: false,
-          staleTarget: true,
-          score,
-          frameIndex,
-          hasFocus: Boolean(document.hasFocus && document.hasFocus()),
-          activeIsEditable: false,
-          curLen: 0
-        };
-      }
-      const tag = (targetEl.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "textarea") {
-        const proto = tag === "textarea" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-        const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-        try {
-          if (desc && desc.set) desc.set.call(targetEl, "");
-          else targetEl.value = "";
-        } catch (_) { targetEl.value = ""; }
-      } else {
-        targetEl.textContent = "";
-      }
-      targetEl.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward", data: null }));
-      targetEl.dispatchEvent(new Event("change", { bubbles: true }));
-      return {
-        supported: true,
-        matched: true,
-        score,
-        frameIndex,
-        hasFocus: Boolean(document.hasFocus && document.hasFocus()),
-        activeIsEditable: isEditable(targetEl),
-        curLen: readVal().length
-      };
-    }
-    const actual = readVal();
-    const normActual = actual.replace(/[\s\-/]+/g, "");
-    const fnv = (s) => {
-      let h = 0x811c9dc5;
-      for (let i = 0; i < s.length; i++) {
-        h ^= s.charCodeAt(i);
-        h = Math.imul(h, 0x01000193) >>> 0;
-      }
-      return h.toString(16).padStart(8, "0");
-    };
-    const exactMatch = fnv(actual) === arg.expectedHash && actual.length === arg.expectedLen;
-    const normMatch = fnv(normActual) === arg.expectedNormHash && normActual.length === arg.expectedNormLen;
-    const bulletMasked = normActual.length > 0 && /^[•*]+$/.test(normActual) && arg.expectedNormLen >= 8 && normActual.length === arg.expectedNormLen;
-    return {
-      supported: true,
-      matched: true,
-      score,
-      frameIndex,
-      hasFocus,
-      activeIsEditable,
-      curLen: actual.length,
-      actualNormLen: normActual.length,
-      verified: Boolean(exactMatch || normMatch || bulletMasked)
-    };
-  };
-
-  const rankOf = (r) => [
-    (wantFrameIndex !== null && r.frameIndex === wantFrameIndex) ? 1 : 0,
-    Number(r.score || 0),
-    (r.hasFocus && r.activeIsEditable) ? 1 : 0,
-    r.hasFocus ? 1 : 0
-  ];
-  const compareRank = (a, b) => {
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) return a[i] - b[i];
-    }
-    return 0;
-  };
-  const pickUnambiguous = (results) => {
-    let best = null;
-    let bestRank = [-1, -1, -1, -1];
-    let tieCount = 0;
-    for (const fr of results || []) {
-      const r = fr && fr.result;
-      if (!r || !r.matched) continue;
-      const candRank = rankOf(r);
-      const cmp = best ? compareRank(candRank, bestRank) : 1;
-      if (cmp > 0) {
-        best = {
-          ...r,
-          frameId: fr.frameId,
-          ...(typeof fr.documentId === "string" && fr.documentId ? { documentId: fr.documentId } : {})
-        };
-        bestRank = candRank;
-        tieCount = 1;
-      } else if (cmp === 0) {
-        tieCount += 1;
-      }
-    }
-    if (tieCount > 1) {
-      return { supported: true, matched: false, ambiguous: true, candidates: tieCount };
-    }
-    return best || { supported: true, matched: false };
-  };
-
-  const hasExplicitTarget = Boolean(
-    explicitDocumentId || (explicitFrameId !== null && !Number.isNaN(explicitFrameId))
-  );
-  if (hasExplicitTarget) {
-    const directTarget = explicitDocumentId
-      ? { tabId, documentIds: [explicitDocumentId] }
-      : { tabId, frameIds: [explicitFrameId] };
-    let directResults = [];
-    try {
-      directResults = await chrome.scripting.executeScript({
-        target: directTarget,
-        args: [{ ...baseArg, action: requestedAction }],
-        func: frameFunc
-      });
-    } catch (_) {
-      return { supported: true, matched: false, staleDocument: Boolean(explicitDocumentId) };
-    }
-    const picked = pickUnambiguous(directResults);
-    if (!picked.matched && explicitDocumentId && !picked.staleTarget) {
-      return { ...picked, staleDocument: true };
-    }
-    return picked;
-  }
-
-  // Always run the allFrames pass as probe-only so multiple candidate frames are never mutated/focused.
-  let probeResults = [];
-  try {
-    probeResults = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      args: [{ ...baseArg, action: "probe" }],
-      func: frameFunc
-    });
-  } catch (_) {
-    return { supported: false, matched: false };
-  }
-  const probeBest = pickUnambiguous(probeResults);
-  if (!probeBest.matched || requestedAction === "probe") {
-    return probeBest;
-  }
-
-  const singleTarget = probeBest.documentId
-    ? { tabId, documentIds: [probeBest.documentId] }
-    : (probeBest.frameId !== undefined && probeBest.frameId !== null
-        ? { tabId, frameIds: [probeBest.frameId] }
-        : null);
-  if (!singleTarget) {
-    return { supported: true, matched: false };
-  }
-  let actionResults = [];
-  try {
-    actionResults = await chrome.scripting.executeScript({
-      target: singleTarget,
-      args: [{ ...baseArg, action: requestedAction }],
-      func: frameFunc
-    });
-  } catch (_) {
-    return { supported: true, matched: false, staleDocument: true };
-  }
-  const actionRes = pickUnambiguous(actionResults);
-  if (!actionRes.matched && !actionRes.staleTarget) {
-    return { ...actionRes, staleDocument: true };
-  }
-  return actionRes;
-}
-
-async function prepCdpIframeInTab(tabId, spec) {
-  if (!spec || (!spec.uid && !spec.frameSrc && !spec.frameName && !spec.frameTitle && spec.frameIndex === undefined)) {
-    return spec;
-  }
-  const uid = String(spec.uid || spec.label || "iframe");
-  const querySpec = {
-    uid: spec.uid || null,
-    frameSrc: spec.frameSrc || "",
-    frameName: spec.frameName || "",
-    frameTitle: spec.frameTitle || "",
-    frameIndex: typeof spec.frameIndex === "number" ? spec.frameIndex : -1
-  };
-  let prep = null;
-  try {
-    prep = await evalInTab(
-      tabId,
-      `(window.__fmu && typeof window.__fmu.prepIframeTarget === "function") ? window.__fmu.prepIframeTarget(${JSON.stringify(querySpec)}) : null`,
-      false
-    );
-  } catch (_) {
-    prep = null;
-  }
-  if (prep && typeof prep === "object") {
-    if (prep.inViewport === false) {
-      throw new Error(`cross-origin iframe ${uid} is outside visible viewport`);
-    }
-    const nextSpec = { ...spec };
-    if (typeof prep.x === "number" && Number.isFinite(prep.x) && typeof prep.y === "number" && Number.isFinite(prep.y)) {
-      nextSpec.x = prep.x;
-      nextSpec.y = prep.y;
-    }
-    if (typeof prep.frameIndex === "number" && prep.frameIndex >= 0) {
-      nextSpec.frameIndex = prep.frameIndex;
-    }
-    return nextSpec;
-  }
-  return spec;
-}
-
-async function clearCdpFocusedInput(tabId, spec) {
-  await dispatchCdpKey(tabId, isMacHost() ? "Meta+a" : "Control+a");
-  await dispatchCdpKey(tabId, "Backspace");
-  await dispatchCdpKey(tabId, "Delete");
-  await new Promise(r => setTimeout(r, 20));
-  const st = await probeAndPrepIframeInTab(tabId, { ...spec, action: "verify", value: "" });
-  if (st.matched && Number(st.curLen || 0) > 0) {
-    await probeAndPrepIframeInTab(tabId, { ...spec, action: "focus_and_select", value: "" });
-    await dispatchCdpKey(tabId, "Backspace");
-    await new Promise(r => setTimeout(r, 15));
-    const st2 = await probeAndPrepIframeInTab(tabId, { ...spec, action: "verify", value: "" });
-    if (st2.matched && Number(st2.curLen || 0) > 0) {
-      await probeAndPrepIframeInTab(tabId, { ...spec, action: "force_clear", value: "" });
-    }
-  }
-}
-
-async function dispatchCdpInput(tabId, spec) {
-  const kind = String((spec && spec.kind) || "fill");
-  const startGen = currentTabNavGeneration(tabId);
-  if (kind === "key") {
-    await dispatchCdpKey(tabId, String((spec && spec.key) || "Enter"), startGen);
-    return;
-  }
-  if (kind === "type") {
-    await dispatchCdpTextKeys(tabId, String((spec && spec.value) || ""), startGen);
-    return;
-  }
-  const preppedSpec = await prepCdpIframeInTab(tabId, spec);
-  const x = Number(preppedSpec.x);
-  const y = Number(preppedSpec.y);
-  const value = String(preppedSpec.value || "");
-  const clear = preppedSpec.clear !== false;
-  const uid = String(preppedSpec.uid || preppedSpec.label || "iframe");
-  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, startGen);
-  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 }, startGen);
-  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 }, startGen);
-  await new Promise(r => setTimeout(r, 30));
-  const probeRes = await probeAndPrepIframeInTab(tabId, { ...preppedSpec, action: "probe", value: "" });
-  const pinnedSpec = (probeRes && probeRes.matched)
-    ? {
-        ...preppedSpec,
-        ...(probeRes.documentId ? { documentId: probeRes.documentId } : {}),
-        ...(probeRes.frameId !== undefined && probeRes.frameId !== null ? { frameId: probeRes.frameId } : {})
-      }
-    : preppedSpec;
-  if (!probeRes || !probeRes.ambiguous) {
-    await probeAndPrepIframeInTab(tabId, { ...pinnedSpec, action: "focus_and_select", value: "" });
-  }
-  if (clear) {
-    await clearCdpFocusedInput(tabId, pinnedSpec);
-  }
-  if (value) {
-    await sendDebuggerCommand(tabId, "Input.insertText", { text: value }, startGen);
-    await new Promise(r => setTimeout(r, 25));
-  }
-  let verifyRes = await probeAndPrepIframeInTab(tabId, { ...pinnedSpec, action: "verify", value });
-  if (verifyRes.matched && !verifyRes.verified) {
-    await probeAndPrepIframeInTab(tabId, { ...pinnedSpec, action: "focus_and_select", value: "" });
-    await clearCdpFocusedInput(tabId, pinnedSpec);
-    if (value) {
-      await dispatchCdpTextKeys(tabId, value, startGen);
-      await new Promise(r => setTimeout(r, 25));
-    }
-    verifyRes = await probeAndPrepIframeInTab(tabId, { ...pinnedSpec, action: "verify", value });
-    if (verifyRes.matched && !verifyRes.verified) {
-      const expLen = normalizeFieldValueForCheck(value).length;
-      const actLen = Number(verifyRes.actualNormLen || 0);
-      throw new Error(`cross-origin iframe verification failed for ${uid} (expected_len=${expLen}, actual_len=${actLen})`);
-    }
-  }
-}
-
-const NON_EXPR_STMT_RE = /^(?:const|let|var|if|for|while|do|switch|try|throw|return|break|continue|function|class|debugger)\b/;
-
-function isNavigationError(err) {
-  const msg = String((err && err.message) || err || "").toLowerCase();
-  if (
-    msg.includes("inspected target navigated or closed")
-    || msg.includes("inspected target navigated")
-    || msg.includes("execution context was destroyed")
-    || msg.includes("most likely because of a navigation")
-    || msg.includes("cannot find context with specified id")
-    || msg.includes("frame with the given id was not found")
-    || msg.includes("frame was detached")
-    || msg.includes("navigating frame was detached")
-  ) {
-    return true;
-  }
-  return msg.includes("-32000") && msg.includes("navigat");
-}
-
-async function waitForNavigationSettlement(tabId, prevUrl = "", timeoutMs = 10000) {
-  if (!chrome.tabs || typeof chrome.tabs.get !== "function") {
-    await new Promise(r => setTimeout(r, 80));
-    try { await ensureDebuggerAndFocusEmulation(tabId); } catch (_) {}
-    return { alive: true, url: "", title: "" };
-  }
-  const commitDeadline = Date.now() + 180;
-  while (Date.now() < commitDeadline) {
-    let t = null;
-    try {
-      t = await chrome.tabs.get(tabId);
-    } catch (_) {
-      return { alive: false, url: "", title: "" };
-    }
-    if (!t) return { alive: false, url: "", title: "" };
-    const curUrl = String(t.url || "");
-    const pendingUrl = String(t.pendingUrl || "");
-    if (t.status === "loading" || pendingUrl || (prevUrl && curUrl && curUrl !== prevUrl)) {
-      break;
-    }
-    await new Promise(r => setTimeout(r, 20));
-  }
-  await waitForTabLoad(tabId, timeoutMs, "", prevUrl);
-  let finalTab = null;
-  try {
-    finalTab = await chrome.tabs.get(tabId);
-  } catch (_) {
-    return { alive: false, url: "", title: "" };
-  }
-  if (!finalTab) return { alive: false, url: "", title: "" };
-  attachedDebuggers.delete(tabId);
-  try { await ensureDebuggerAndFocusEmulation(tabId); } catch (_) {}
-  return {
-    alive: true,
-    url: String(finalTab.url || finalTab.pendingUrl || ""),
-    title: String(finalTab.title || "")
-  };
-}
-
-function scanJsTopLevel(rawCode) {
-  const src = String(rawCode || "").trim();
-  const n = src.length;
-  let inStr = null;
-  let inLineComment = false;
-  let inBlockComment = false;
-  let escape = false;
-  let depth = 0;
-  let hasTopReturn = false;
-  const semiPositions = [];
-
-  for (let i = 0; i < n; i++) {
-    const ch = src[i];
-    const nxt = i + 1 < n ? src[i + 1] : "";
-    if (inLineComment) {
-      if (ch === "\n") inLineComment = false;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && nxt === "/") {
-        inBlockComment = false;
-        i++;
-      }
-      continue;
-    }
-    if (escape) {
-      escape = false;
-      continue;
-    }
-    if (inStr !== null) {
-      if (ch === "\\") escape = true;
-      else if (ch === inStr) inStr = null;
-      continue;
-    }
-    if (ch === "/" && nxt === "/") {
-      inLineComment = true;
-      i++;
-      continue;
-    }
-    if (ch === "/" && nxt === "*") {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      inStr = ch;
-      continue;
-    }
-    if (ch === "(" || ch === "[" || ch === "{") {
-      depth++;
-      continue;
-    }
-    if (ch === ")" || ch === "]" || ch === "}") {
-      depth = Math.max(0, depth - 1);
-      continue;
-    }
-    if (depth === 0) {
-      if (ch === ";") {
-        semiPositions.push(i);
-      } else if (
-        ch === "r"
-        && src.slice(i, i + 6) === "return"
-        && (i === 0 || !/[a-zA-Z0-9_$.]/.test(src[i - 1]))
-        && (i + 6 >= n || !/[a-zA-Z0-9_$]/.test(src[i + 6]))
-      ) {
-        hasTopReturn = true;
-      }
-    }
-  }
-
-  let trimmed = src;
-  while (trimmed.endsWith(";")) {
-    trimmed = trimmed.slice(0, -1).trimEnd();
-  }
-  let lastSemi = -1;
-  for (let i = 0; i < semiPositions.length; i++) {
-    const pos = semiPositions[i];
-    if (pos < trimmed.length && trimmed.slice(pos + 1).trim().length > 0) {
-      lastSemi = pos;
-    }
-  }
-  const tailStmt = lastSemi >= 0 ? trimmed.slice(lastSemi + 1).trim() : trimmed;
-  let tailHasAssign = false;
-  if (tailStmt) {
-    let tStr = null;
-    let tEsc = false;
-    let tDepth = 0;
-    for (let i = 0; i < tailStmt.length; i++) {
-      const ch = tailStmt[i];
-      if (tEsc) { tEsc = false; continue; }
-      if (tStr !== null) {
-        if (ch === "\\") tEsc = true;
-        else if (ch === tStr) tStr = null;
-        continue;
-      }
-      if (ch === "'" || ch === '"' || ch === "`") { tStr = ch; continue; }
-      if (ch === "(" || ch === "[" || ch === "{") tDepth++;
-      else if (ch === ")" || ch === "]" || ch === "}") tDepth = Math.max(0, tDepth - 1);
-      else if (ch === "=" && tDepth === 0) {
-        const prev = i > 0 ? tailStmt[i - 1] : "";
-        const next = i + 1 < tailStmt.length ? tailStmt[i + 1] : "";
-        if (prev !== "=" && prev !== "!" && prev !== "<" && prev !== ">" && next !== "=" && next !== ">") {
-          tailHasAssign = true;
-          break;
-        }
-      }
-    }
-  }
-  return { code: String(rawCode || ""), trimmed, hasTopReturn, lastSemi, tailHasAssign };
-}
-
-function buildEvalCandidates(rawCode) {
-  const info = scanJsTopLevel(rawCode);
-  if (!info.trimmed || info.hasTopReturn) return [info.code];
-  const out = [`return (\n${info.trimmed}\n)`];
-  if (info.lastSemi >= 0) {
-    const prefix = info.trimmed.slice(0, info.lastSemi + 1);
-    const lastStmt = info.trimmed.slice(info.lastSemi + 1).trim();
-    if (lastStmt && !NON_EXPR_STMT_RE.test(lastStmt) && !info.tailHasAssign) {
-      out.push(`${prefix}\nreturn (\n${lastStmt}\n);`);
-    }
-  }
-  out.push(info.code);
-  return out;
-}
-
-function withTimeout(promise, ms, message) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        reject(new Error(message));
-      }
-    }, ms);
-    if (timer && typeof timer.unref === "function") timer.unref();
-    Promise.resolve(promise).then(
-      (val) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(val);
-        }
-      },
-      (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        }
-      }
-    );
-  });
-}
-
-function isDiscardedTab(t) {
-  return !t || t.discarded === true || t.status === "unloaded";
-}
-
-function formatExtensionInfo(ext) {
-  return {
-    id: String((ext && ext.id) || ""),
-    name: String((ext && ext.name) || ""),
-    enabled: Boolean(ext && ext.enabled),
-    type: String((ext && ext.type) || ""),
-    version: String((ext && ext.version) || "")
-  };
-}
-
-async function getLiveTabOrThrow(tabId) {
-  if (!chrome.tabs || typeof chrome.tabs.get !== "function") {
-    return null;
-  }
-  let curTab = null;
-  try {
-    curTab = await chrome.tabs.get(tabId);
-  } catch (_) {
-    curTab = null;
-  }
-  if (!curTab) {
-    attachedDebuggers.delete(tabId);
-    debuggerLastUsedAt.delete(tabId);
-    verifiedRendererTabs.delete(tabId);
-    initializedRuntimeTabs.delete(tabId);
-    throw new Error(`Tab ${tabId} was closed or does not exist; call cua.listTabs() to see active tabs`);
-  }
-  const curUrl = String(curTab.url || curTab.pendingUrl || "");
-  if (isDiscardedTab(curTab)) {
-    attachedDebuggers.delete(tabId);
-    debuggerLastUsedAt.delete(tabId);
-    verifiedRendererTabs.delete(tabId);
-    initializedRuntimeTabs.delete(tabId);
-    throw new Error(
-      `Tab ${tabId} (${curUrl || "about:blank"}) is discarded/unloaded by Chrome; reload it via tab.goto(${JSON.stringify(curUrl || "about:blank")}) or open a new tab`
-    );
-  }
-  return curTab;
-}
-
-async function ensureResponsiveTabDebugger(tabId, curTabUrl = "", timeoutMs = 3000) {
-  const lastVerified = verifiedRendererTabs.get(tabId) || 0;
-  if (attachedDebuggers.has(tabId) && (Date.now() - lastVerified) < 5000) return;
-  try {
-    await withTimeout(
-      (async () => {
-        await ensureDebuggerAndFocusEmulation(tabId);
-        await evalInTab(tabId, "1", false);
-      })(),
-      timeoutMs,
-      `Tab ${tabId} (${curTabUrl || "about:blank"}) is unresponsive (debugger/renderer timed out after ${timeoutMs}ms); reload or reopen the tab`
-    );
-    verifiedRendererTabs.set(tabId, Date.now());
-  } catch (err) {
-    if (isNavigationError(err)) return;
-    attachedDebuggers.delete(tabId);
-    debuggerLastUsedAt.delete(tabId);
-    verifiedRendererTabs.delete(tabId);
-    initializedRuntimeTabs.delete(tabId);
-    throw err;
-  }
-}
-
-async function evalInTab(tabId, expression, awaitPromise = true) {
-  const res = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
-    expression,
-    awaitPromise,
-    returnByValue: true
-  });
-  verifiedRendererTabs.set(tabId, Date.now());
-  if (res && res.exceptionDetails) {
-    const exc = res.exceptionDetails.exception;
-    const desc = (res.result && res.result.description) || (exc && exc.description) || res.exceptionDetails.text || "Runtime.evaluate error";
-    throw new Error(desc);
-  }
-  return res && res.result ? res.result.value : undefined;
-}
-
-async function evalStepCodeOnTab(tabId, rawCode) {
-  const candidates = buildEvalCandidates(rawCode);
-  let lastErr = null;
-  for (let i = 0; i < candidates.length; i++) {
-    const body = candidates[i];
-    const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __val = await __fmuRun();\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
-    try {
-      const val = await evalInTab(tabId, expr, true);
-      if (val && typeof val === "object" && val.__fmuEvalBox === true) {
-        return val;
-      }
-      if (val === undefined) {
-        return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
-      }
-      const txt = typeof val === "string" ? val : JSON.stringify(val);
-      return { __fmuEvalBox: true, hasValue: true, text: txt, raw: val };
-    } catch (err) {
-      lastErr = err;
-      const msg = String((err && err.message) || err || "");
-      if (i + 1 < candidates.length && msg.includes("SyntaxError")) {
-        continue;
-      }
-      throw err;
-    }
-  }
-  if (lastErr) throw lastErr;
-  return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
-}
-
-async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles) {
-  const expr = `((sels, items) => {
-    let el = null;
-    for (const sel of sels) {
-      try {
-        el = document.querySelector(sel);
-        if (el) break;
-      } catch (_) {}
-    }
-    if (!el) return { found: false, fileCount: 0 };
-    const dt = new DataTransfer();
-    for (const item of items) {
-      const bin = atob(String(item.dataB64 || ""));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      dt.items.add(new File([bytes], String(item.name || "upload.bin"), {
-        type: String(item.type || "application/octet-stream"),
-        lastModified: Date.now()
-      }));
-    }
-    el.files = dt.files;
-    const count = el.files ? el.files.length : 0;
-    if (count > 0) {
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    return { found: true, fileCount: count };
-  })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(inlineFiles)})`;
-  return await evalInTab(tabId, expr, false);
-}
-
-async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, inlineSkipped = "") {
-  const fileList = Array.isArray(files) ? files.map(String) : [String(files)];
-  const rawSel = selector || "input[type='file']";
-  const candidateSelectors = [];
-  if (rawSel.startsWith("[")) {
-    candidateSelectors.push(`input[type='file']${rawSel}`);
-  }
-  candidateSelectors.push(rawSel);
-  if (rawSel !== "input[type='file']") {
-    candidateSelectors.push("input[type='file']");
-  }
-  const hasInline = Array.isArray(inlineFiles) && inlineFiles.length === fileList.length && inlineFiles.length > 0;
-
-  if (
-    fileList.length > 0
-    && chrome.extension
-    && typeof chrome.extension.isAllowedFileSchemeAccess === "function"
-  ) {
-    let allowed = true;
-    try {
-      allowed = await chrome.extension.isAllowedFileSchemeAccess();
-    } catch (_) {}
-    if (allowed === false) {
-      if (hasInline) {
-        const inlineRes = await injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles);
-        if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
-          return { ok: true, files: fileList, via: "inlineDataTransfer" };
-        }
-        if (inlineRes && !inlineRes.found) {
-          throw new Error(`No <input type="file"> found matching ${rawSel}`);
-        }
-      }
-      throw uploadFileUrlError(inlineSkipped);
-    }
-  }
-  const doc = await sendDebuggerCommand(tabId, "DOM.getDocument", { depth: 0 });
-  const rootId = doc && doc.root ? doc.root.nodeId : 1;
-  let nodeId = 0;
-  let matchedSel = "input[type='file']";
-  for (const cand of candidateSelectors) {
-    try {
-      const q = await sendDebuggerCommand(tabId, "DOM.querySelector", {
-        nodeId: rootId,
-        selector: cand
-      });
-      if (q && q.nodeId) {
-        nodeId = q.nodeId;
-        matchedSel = cand;
-        break;
-      }
-    } catch (_) {}
-  }
-  if (!nodeId) {
-    throw new Error(`No <input type="file"> found matching ${rawSel}`);
-  }
-  await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
-    nodeId,
-    files: fileList
-  });
-  const dispatchExpr = `(() => {
-    const el = document.querySelector(${JSON.stringify(matchedSel)}) || document.querySelector("input[type='file']");
-    if (el) {
-      const count = el.files ? el.files.length : 0;
-      if (count > 0 || ${fileList.length === 0 ? "true" : "false"}) {
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      return { found: true, fileCount: count };
-    }
-    return { found: false, fileCount: 0 };
-  })()`;
-  const checkRes = await evalInTab(tabId, dispatchExpr, false);
-  if (
-    fileList.length > 0
-    && checkRes !== true
-    && (!checkRes || typeof checkRes !== "object" || Number(checkRes.fileCount || 0) === 0)
-  ) {
-    if (hasInline) {
-      const inlineRes = await injectInlineFilesOnTab(tabId, [matchedSel, ...candidateSelectors], inlineFiles);
-      if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
-        return { ok: true, files: fileList, via: "inlineDataTransfer" };
-      }
-    }
-    throw uploadFileUrlError(inlineSkipped);
-  }
-  return { ok: true, files: fileList };
-}
+const PASSIVE_RPC_METHODS = new Set([
+  "ping",
+  "listTabs",
+  "sweepTabs",
+  "setTabKeep",
+  "setTabMuted",
+  "setCleanupPolicy",
+  "reopenTab",
+  "closeTab",
+  "closeAgentTabs",
+  "retireOwner",
+  "closeTabGroup",
+  "listExtensions",
+  "setExtensionEnabled",
+  "reloadExtension"
+]);
 
 async function handleRpc(msg) {
   const { id, method, params = {} } = msg;
+  const rawRpcTid = params && (params.tabId !== undefined ? params.tabId : params.chromeTabId);
+  const rpcTabId = (!PASSIVE_RPC_METHODS.has(method) && rawRpcTid !== undefined && rawRpcTid !== null && !Number.isNaN(Number(rawRpcTid)))
+    ? Number(rawRpcTid)
+    : null;
+  if (rpcTabId !== null) {
+    inFlightRpcCounts.set(rpcTabId, (inFlightRpcCounts.get(rpcTabId) || 0) + 1);
+    touchAgentTab(rpcTabId);
+  }
   try {
     if (method === "ping") {
-      return { id, result: { pong: true, attachedTabs: Array.from(attachedDebuggers) } };
+      let allowFileSchemeAccess = null;
+      if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
+        try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }
+      }
+      return { id, result: { pong: true, attachedTabs: Array.from(attachedDebuggers), allowFileSchemeAccess } };
+    }
+    if (method === "uploadFilesStream") {
+      const { tabId, selector = "", files = [] } = params;
+      const res = await streamFilesViaHttpOnTab(tabId, selector, files);
+      return { id, result: res };
+    }
+    if (method === "uploadFileChunk") {
+      const { tabId, uploadId, stage, name = "upload.bin", type = "application/octet-stream", dataB64 = "", selector = "" } = params;
+      await ensureDebuggerAndFocusEmulation(tabId);
+      if (stage === "begin") {
+        await evalInTab(
+          tabId,
+          `(() => { window.__fmuChunkedUploads = window.__fmuChunkedUploads || Object.create(null); window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}] = { files: [] }; return true; })()`,
+          false
+        );
+        return { id, result: { ok: true } };
+      }
+      if (stage === "fileStart") {
+        await evalInTab(
+          tabId,
+          `(() => { const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; if (!st) return false; st.files.push({ name: ${JSON.stringify(String(name))}, type: ${JSON.stringify(String(type))}, blobs: [] }); return true; })()`,
+          false
+        );
+        return { id, result: { ok: true } };
+      }
+      if (stage === "chunk") {
+        await evalInTab(
+          tabId,
+          `(() => {
+            const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}];
+            if (!st || !st.files.length) return false;
+            const bin = atob(${JSON.stringify(String(dataB64))});
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const cur = st.files[st.files.length - 1];
+            cur.blobs.push(new Blob([bytes]));
+            if (cur.blobs.length >= 16) {
+              cur.blobs = [new Blob(cur.blobs)];
+            }
+            return true;
+          })()`,
+          false
+        );
+        return { id, result: { ok: true } };
+      }
+      if (stage === "abort") {
+        try {
+          await evalInTab(
+            tabId,
+            `(() => { if (window.__fmuChunkedUploads) delete window.__fmuChunkedUploads[${JSON.stringify(String(uploadId))}]; return true; })()`,
+            false
+          );
+        } catch (err) {
+          console.warn("[fmu] chunked upload abort cleanup skipped:", err && err.message ? err.message : err);
+        }
+        return { id, result: { ok: true } };
+      }
+      if (stage === "commit") {
+        const { rawSel, candidateSelectors } = buildUploadCandidateSelectors(selector);
+        const commitRes = await evalInTab(
+          tabId,
+          `((sels, uid) => {
+            const st = window.__fmuChunkedUploads && window.__fmuChunkedUploads[uid];
+            if (window.__fmuChunkedUploads) delete window.__fmuChunkedUploads[uid];
+            if (!st) return { found: false, fileCount: 0 };
+            ${FIND_FILE_INPUT_DEEP_JS}
+            const el = __findFileInputDeep(sels);
+            if (!el) return { found: false, fileCount: 0 };
+            const dt = new DataTransfer();
+            for (const f of st.files) {
+              dt.items.add(new File(f.blobs, f.name, { type: f.type, lastModified: Date.now() }));
+            }
+            el.files = dt.files;
+            const count = el.files ? el.files.length : 0;
+            if (count > 0) {
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            return { found: true, fileCount: count };
+          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`,
+          false
+        );
+        if (!commitRes || !commitRes.found || Number(commitRes.fileCount || 0) === 0) {
+          throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
+        }
+        return { id, result: { ok: true, fileCount: commitRes.fileCount, via: "chunkedDataTransfer" } };
+      }
+      throw new Error(`Unknown uploadFileChunk stage: ${stage}`);
     }
     if (method === "reloadExtension") {
       setTimeout(() => {
@@ -2304,578 +818,19 @@ async function handleRpc(msg) {
       return { id, result: { reloading: true } };
     }
     if (method === "createBrowserTab") {
-      clearPendingPreview();
-      const {
-        url = "about:blank",
-        sessionName = "Agent",
-        sessionId = "default",
-        color = "blue",
-        window: windowFilter,
-        windowId: explicitWindowId,
-        chromeTabId: explicitChromeTabId,
-        reuseExisting = false,
-        reattach = false,
-        navigateIfReused = false,
-        timeoutMs = 10000,
-        owner = "",
-        agent = ""
-      } = params;
-
-      const foreign = await foreignTabIds(owner);
-      const allTabs = ((chrome.tabs && typeof chrome.tabs.query === "function")
-        ? (await chrome.tabs.query({})) || []
-        : []).filter(t => !foreign.has(t.id));
-      const wf = String(windowFilter || "").trim().toLowerCase();
-      let filterMatchedWindowId = undefined;
-
-      if (explicitChromeTabId !== undefined && explicitChromeTabId !== null) {
-        const targetCid = Number(explicitChromeTabId);
-        let directTab = allTabs.find(t => t.id === targetCid) || null;
-        if (!directTab && chrome.tabs && typeof chrome.tabs.get === "function") {
-          try { directTab = await chrome.tabs.get(targetCid); } catch (_) {}
-        }
-        if (!directTab || directTab.id === undefined) {
-          throw new Error(`No Chrome tab found with tabId=${targetCid}`);
-        }
-        const prevGroupId = directTab.groupId;
-        const groupId = params.assignGroup === false
-          ? directTab.groupId
-          : await ensureAgentGroup(directTab.id, sessionName, color, directTab.windowId);
-        await bindSessionTab(sessionId, directTab.id, owner, prevGroupId, agent);
-        if (params.focusEmulation !== false) {
-          try { await ensureDebuggerAndFocusEmulation(directTab.id); } catch (_) {}
-        }
-        if (params.skipPreview !== true) {
-          scheduleAsyncPreviewPush(directTab.id);
-        }
-        return {
-          id,
-          result: {
-            tabId: directTab.id,
-            windowId: directTab.windowId,
-            groupId,
-            sessionName,
-            reused: true,
-            url: directTab.url || directTab.pendingUrl || "about:blank",
-            title: directTab.title || ""
-          }
-        };
-      }
-
-      if (reattach && (!url || url === "about:blank")) {
-        let reattachedTab = null;
-        if (sessionTabs.has(sessionId)) {
-          const savedId = sessionTabs.get(sessionId);
-          const cand = allTabs.find(t => t.id === savedId) || null;
-          if (cand && !isDiscardedTab(cand)) {
-            reattachedTab = cand;
-          } else if (!cand && chrome.tabs && typeof chrome.tabs.get === "function") {
-            try {
-              const fetched = await chrome.tabs.get(savedId);
-              if (fetched && !isDiscardedTab(fetched)) reattachedTab = fetched;
-            } catch (_) {}
-          }
-        }
-        if (!reattachedTab || String(reattachedTab.url || "") === "about:blank") {
-          const { groupId: existingGid } = await findGroupWindowId(sessionName, explicitWindowId);
-          if (existingGid !== undefined) {
-            const groupTabs = allTabs.filter(t => t.groupId === existingGid && !isDiscardedTab(t));
-            const nonBlank = groupTabs.filter(t => {
-              const u = String(t.url || t.pendingUrl || "");
-              return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
-            });
-            if (nonBlank.length > 0) {
-              reattachedTab = nonBlank[nonBlank.length - 1];
-            } else if (!reattachedTab && groupTabs.length > 0) {
-              reattachedTab = groupTabs[groupTabs.length - 1];
-            }
-          }
-        }
-        if (reattachedTab && reattachedTab.id !== undefined) {
-          const prevGroupId = reattachedTab.groupId;
-          const groupId = await ensureAgentGroup(reattachedTab.id, sessionName, color, reattachedTab.windowId);
-          await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent);
-          if (params.focusEmulation !== false) {
-            try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (_) {}
-          }
-          if (params.skipPreview !== true) {
-            scheduleAsyncPreviewPush(reattachedTab.id);
-          }
-          return {
-            id,
-            result: {
-              tabId: reattachedTab.id,
-              windowId: reattachedTab.windowId,
-              groupId,
-              sessionName,
-              reused: true,
-              reattached: true,
-              url: reattachedTab.url || reattachedTab.pendingUrl || "about:blank",
-              title: reattachedTab.title || ""
-            }
-          };
-        }
-      }
-
-      if (wf) {
-        const wfTabs = allTabs.filter(t => {
-          if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
-          const tUrl = String(t.url || t.pendingUrl || "").toLowerCase();
-          const tTitle = String(t.title || "").toLowerCase();
-          return tTitle.includes(wf) || tUrl.includes(wf);
-        });
-        if (wfTabs.length > 0) {
-          filterMatchedWindowId = wfTabs[0].windowId;
-          if (reuseExisting) {
-            const liveWfTabs = wfTabs.filter(t => !isDiscardedTab(t));
-            const urlStr = String(url || "").trim();
-            const urlLower = urlStr.toLowerCase();
-            const exactUrlMatch = (urlStr && urlStr !== "about:blank")
-              ? liveWfTabs.find(t => {
-                  const tu = String(t.url || t.pendingUrl || "");
-                  return tu.startsWith(urlStr) || tu.toLowerCase().includes(urlLower);
-                })
-              : null;
-            const match = exactUrlMatch || liveWfTabs[0];
-            if (match && match.id !== undefined) {
-              const prevGroupId = match.groupId;
-              const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
-              await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent);
-              const curMatchUrl = String(match.url || match.pendingUrl || "");
-              const alreadyMatchesUrl = !urlStr
-                || urlStr === "about:blank"
-                || !hasUrlScheme(urlStr)
-                || curMatchUrl === urlStr
-                || curMatchUrl.startsWith(urlStr)
-                || curMatchUrl.toLowerCase().includes(urlLower)
-                || (getHostname(curMatchUrl) && getHostname(curMatchUrl) === getHostname(urlStr) && !navigateIfReused);
-              let finalReusedUrl = curMatchUrl || urlStr;
-              let finalReusedTitle = match.title || "";
-              if (navigateIfReused || (!alreadyMatchesUrl && hasUrlScheme(urlStr))) {
-                const targetNavUrl = normalizeNavUrl(urlStr);
-                initializedRuntimeTabs.delete(match.id);
-                await chrome.tabs.update(match.id, { url: targetNavUrl, active: false });
-                await waitForTabLoad(match.id, timeoutMs, targetNavUrl);
-                finalReusedUrl = targetNavUrl;
-                if (chrome.tabs && typeof chrome.tabs.get === "function") {
-                  try {
-                    const rt = await chrome.tabs.get(match.id);
-                    if (rt) {
-                      finalReusedUrl = rt.url || rt.pendingUrl || finalReusedUrl;
-                      finalReusedTitle = rt.title || finalReusedTitle;
-                    }
-                  } catch (_) {}
-                }
-              }
-              if (params.focusEmulation !== false) {
-                try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
-              }
-              if (params.skipPreview !== true) {
-                scheduleAsyncPreviewPush(match.id);
-              }
-              return {
-                id,
-                result: {
-                  tabId: match.id,
-                  windowId: match.windowId,
-                  groupId,
-                  sessionName,
-                  reused: true,
-                  url: finalReusedUrl,
-                  title: finalReusedTitle
-                }
-              };
-            }
-          }
-        }
-      } else if (reuseExisting && url && url !== "about:blank") {
-        const urlLower = String(url).toLowerCase();
-        const wantHost = getHostname(url);
-        const match = allTabs.find(t => {
-          if (isDiscardedTab(t)) return false;
-          if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
-          const tUrl = String(t.url || t.pendingUrl || "");
-          if (tUrl.startsWith(url) || tUrl.toLowerCase().includes(urlLower)) return true;
-          if (!hasUrlScheme(url) && wantHost && getHostname(tUrl) === wantHost) return true;
-          return false;
-        });
-        if (match && match.id !== undefined) {
-          const prevGroupId = match.groupId;
-          const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
-          await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent);
-          if (params.focusEmulation !== false) {
-            try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
-          }
-          if (params.skipPreview !== true) {
-            scheduleAsyncPreviewPush(match.id);
-          }
-          return {
-            id,
-            result: {
-              tabId: match.id,
-              windowId: match.windowId,
-              groupId,
-              sessionName,
-              reused: true,
-              url: match.url || match.pendingUrl || normalizeNavUrl(url),
-              title: match.title || ""
-            }
-          };
-        }
-      } else if (reuseExisting && (!url || url === "about:blank")) {
-        const { groupId: existingGid } = await findGroupWindowId(sessionName, explicitWindowId);
-        if (existingGid !== undefined) {
-          const groupTabs = allTabs.filter(t => t.groupId === existingGid && !isDiscardedTab(t));
-          const nonBlank = groupTabs.filter(t => {
-            const u = String(t.url || t.pendingUrl || "");
-            return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
-          });
-          const match = nonBlank.length > 0
-            ? nonBlank[nonBlank.length - 1]
-            : (groupTabs.length > 0 ? groupTabs[groupTabs.length - 1] : null);
-          if (match && match.id !== undefined) {
-            const prevGroupId = match.groupId;
-            const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
-            await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent);
-            if (params.focusEmulation !== false) {
-              try { await ensureDebuggerAndFocusEmulation(match.id); } catch (_) {}
-            }
-            if (params.skipPreview !== true) {
-              scheduleAsyncPreviewPush(match.id);
-            }
-            return {
-              id,
-              result: {
-                tabId: match.id,
-                windowId: match.windowId,
-                groupId,
-                sessionName,
-                reused: true,
-                url: match.url || match.pendingUrl || "about:blank",
-                title: match.title || ""
-              }
-            };
-          }
-        }
-      }
-
-      let targetWindowId = explicitWindowId !== undefined ? explicitWindowId : filterMatchedWindowId;
-      if (targetWindowId === undefined) {
-        const { windowId: groupWinId } = await findGroupWindowId(sessionName);
-        if (groupWinId !== undefined) {
-          targetWindowId = groupWinId;
-        }
-      }
-      if (targetWindowId === undefined && url && url !== "about:blank") {
-        const wantHost = getHostname(url);
-        if (wantHost) {
-          const sameHostTab = allTabs.find(t => getHostname(t.url || t.pendingUrl) === wantHost);
-          if (sameHostTab && sameHostTab.windowId !== undefined) {
-            targetWindowId = sameHostTab.windowId;
-          }
-        }
-      }
-      if (targetWindowId === undefined && chrome.windows && typeof chrome.windows.getAll === "function") {
-        try {
-          const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
-          if (Array.isArray(wins) && wins.length > 0) {
-            const bgWin = wins.find(w => !w.focused) || wins[0];
-            if (bgWin && bgWin.id !== undefined) {
-              targetWindowId = bgWin.id;
-            }
-          }
-        } catch (_) {}
-      }
-
-      const navUrl = (url && url !== "about:blank" && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(String(url)))
-        ? `https://${url}`
-        : url;
-      const createOpts = { url: navUrl, active: false };
-      if (targetWindowId !== undefined) {
-        createOpts.windowId = targetWindowId;
-      }
-      const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
-      if (trackDownloadAction) beginAgentDownloadAction(null, navUrl);
-      try {
-        let tab;
-        try {
-          tab = await chrome.tabs.create(createOpts);
-        } catch (err) {
-          if (String(err && err.message || err).includes("No current window") && chrome.windows && typeof chrome.windows.create === "function") {
-            const win = await chrome.windows.create({ url: navUrl, focused: false });
-            tab = (win && Array.isArray(win.tabs) && win.tabs[0])
-              ? win.tabs[0]
-              : await chrome.tabs.create({ url: navUrl, active: false, windowId: win.id });
-          } else {
-            throw err;
-          }
-        }
-        rememberAgentTabUrl(tab.id, tab.pendingUrl || tab.url || navUrl);
-        await claimTab(tab.id, owner, true, agent);
-        const effectiveWinId = tab.windowId !== undefined ? tab.windowId : targetWindowId;
-        const groupId = await ensureAgentGroup(tab.id, sessionName, color, effectiveWinId);
-        await bindSessionTab(sessionId, tab.id, owner, undefined, agent);
-        if (params.focusEmulation !== false && params.skipPreview !== true) {
-          startLiveScreencast(tab.id);
-        }
-        if (navUrl && navUrl !== "about:blank") {
-          await waitForTabLoad(tab.id, timeoutMs, navUrl);
-        }
-        if (params.focusEmulation !== false) {
-          try { await ensureDebuggerAndFocusEmulation(tab.id); } catch (_) {}
-        }
-        let finalUrl = tab.pendingUrl || tab.url || url;
-        let finalTitle = tab.title || "";
-        if (chrome.tabs && typeof chrome.tabs.get === "function") {
-          try {
-            const refreshedTab = await chrome.tabs.get(tab.id);
-            if (refreshedTab) {
-              finalUrl = refreshedTab.url || refreshedTab.pendingUrl || finalUrl;
-              finalTitle = refreshedTab.title || finalTitle;
-            }
-          } catch (_) {}
-        }
-        rememberAgentTabUrl(tab.id, finalUrl);
-        stopLiveScreencast(tab.id);
-        if (params.skipPreview !== true) {
-          scheduleAsyncPreviewPush(tab.id);
-        }
-        return {
-          id,
-          result: {
-            tabId: tab.id,
-            windowId: effectiveWinId,
-            groupId,
-            sessionName,
-            url: finalUrl,
-            title: finalTitle
-          }
-        };
-      } finally {
-        if (trackDownloadAction) endAgentDownloadAction();
-      }
+      return await handleCreateBrowserTab(id, params, handleRpc);
     }
     if (method === "navigate" || method === "goto") {
-      clearPendingPreview();
-      const { tabId, url, timeoutMs = 10000, skipPreview = false } = params;
-      const navUrl = normalizeNavUrl(url);
-      initializedRuntimeTabs.delete(tabId);
-      bumpTabNavGeneration(tabId);
-      const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
-      if (trackDownloadAction) beginAgentDownloadAction(tabId, navUrl);
-      try {
-        if (!skipPreview) {
-          startLiveScreencast(tabId);
-        }
-        await chrome.tabs.update(tabId, { url: navUrl, active: false });
-        if (navUrl && navUrl !== "about:blank") {
-          await waitForTabLoad(tabId, timeoutMs, navUrl);
-        }
-        await ensureDebuggerAndFocusEmulation(tabId);
-        let finalUrl = navUrl;
-        let tabTitle = "";
-        if (chrome.tabs && typeof chrome.tabs.get === "function") {
-          try {
-            const t = await chrome.tabs.get(tabId);
-            if (t) {
-              if (t.url || t.pendingUrl) finalUrl = t.url || t.pendingUrl;
-              if (t.title) tabTitle = t.title;
-            }
-          } catch (_) {}
-        }
-        rememberAgentTabUrl(tabId, finalUrl);
-        stopLiveScreencast(tabId);
-        if (!skipPreview) {
-          scheduleAsyncPreviewPush(tabId);
-        }
-        return { id, result: { tabId, url: finalUrl, title: tabTitle } };
-      } finally {
-        if (trackDownloadAction) endAgentDownloadAction();
-      }
+      return await handleNavigate(id, params);
     }
     if (method === "listTabs") {
-      const {
-        query: rawQuery = "",
-        urlPattern = "",
-        window: windowFilter = "",
-        windowId: explicitWindowId,
-        sessionName = "",
-        includeInternal = false
-      } = params;
-      const allTabs = (chrome.tabs && typeof chrome.tabs.query === "function")
-        ? (await chrome.tabs.query({})) || []
-        : [];
-      const groupTitleById = new Map();
-      if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
-        try {
-          const groups = (await chrome.tabGroups.query({})) || [];
-          for (const g of groups) {
-            if (g && g.id !== undefined) groupTitleById.set(g.id, String(g.title || ""));
-          }
-        } catch (_) {}
-      }
-      const q = String(rawQuery || urlPattern || windowFilter || "").trim().toLowerCase();
-      const sn = String(sessionName || "").trim();
-      const outTabs = [];
-      for (const t of allTabs) {
-        if (!t || t.id === undefined) continue;
-        if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) continue;
-        const u = String(t.url || t.pendingUrl || "");
-        const title = String(t.title || "");
-        if (!includeInternal && (u.startsWith("chrome://") || u.startsWith("devtools://") || u.startsWith("chrome-extension://"))) {
-          continue;
-        }
-        const gTitle = (t.groupId !== undefined && t.groupId >= 0) ? (groupTitleById.get(t.groupId) || "") : "";
-        if (sn && gTitle !== sn) continue;
-        if (q && !u.toLowerCase().includes(q) && !title.toLowerCase().includes(q) && !gTitle.toLowerCase().includes(q) && String(t.id) !== q) {
-          continue;
-        }
-        outTabs.push({
-          tabId: t.id,
-          windowId: t.windowId,
-          groupId: t.groupId !== undefined ? t.groupId : -1,
-          groupTitle: gTitle,
-          active: Boolean(t.active),
-          discarded: isDiscardedTab(t),
-          status: String(t.status || ""),
-          url: u,
-          title
-        });
-      }
-      return { id, result: { tabs: outTabs } };
+      return await handleListTabs(id, params);
     }
     if (method === "getTab") {
-      const {
-        sessionId = "default",
-        urlPattern,
-        query: queryFilter,
-        window: windowFilter,
-        windowId: explicitWindowId,
-        sessionName,
-        tabId,
-        chromeTabId,
-        allowMissing = false,
-        owner = "",
-        agent = ""
-      } = params;
-      const foreign = await foreignTabIds(owner);
-      const allTabs = ((chrome.tabs && typeof chrome.tabs.query === "function")
-        ? (await chrome.tabs.query({})) || []
-        : []).filter(t => !foreign.has(t.id));
-      const explicitId = chromeTabId !== undefined ? Number(chromeTabId) : (tabId !== undefined ? Number(tabId) : undefined);
-      let match = null;
-      if (explicitId !== undefined && !Number.isNaN(explicitId)) {
-        match = allTabs.find(t => t.id === explicitId) || null;
-        if (!match && chrome.tabs && typeof chrome.tabs.get === "function") {
-          try { match = await chrome.tabs.get(explicitId); } catch (_) {}
-        }
-      }
-      const pat = String(urlPattern || queryFilter || windowFilter || "").trim().toLowerCase();
-      if (!match && !pat && explicitWindowId === undefined && !sessionName && sessionTabs.has(sessionId)) {
-        const savedId = sessionTabs.get(sessionId);
-        const cand = allTabs.find(t => t.id === savedId) || null;
-        if (cand && String(cand.url || cand.pendingUrl || "") !== "about:blank") {
-          match = cand;
-        }
-      }
-      if (!match && sessionName) {
-        const { groupId: gid } = await findGroupWindowId(sessionName, explicitWindowId);
-        if (gid !== undefined) {
-          const gTabs = allTabs.filter(t => t.groupId === gid && (explicitWindowId === undefined || t.windowId === explicitWindowId));
-          const filtered = pat
-            ? gTabs.filter(t => String(t.url || t.pendingUrl || "").toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat))
-            : gTabs.filter(t => {
-                const u = String(t.url || t.pendingUrl || "");
-                return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
-              });
-          if (filtered.length > 0) {
-            const liveFiltered = filtered.filter(t => !isDiscardedTab(t));
-            const pool = liveFiltered.length > 0 ? liveFiltered : filtered;
-            match = pool[pool.length - 1];
-          }
-        }
-      }
-      if (!match) {
-        const candidates = allTabs.filter(t => {
-          if (!t || t.id === undefined) return false;
-          if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
-          const u = String(t.url || t.pendingUrl || "");
-          if (u.startsWith("chrome://") || u.startsWith("devtools://") || u.startsWith("chrome-extension://") || u.startsWith("chrome-error://")) {
-            return false;
-          }
-          if (!pat) return u !== "" && u !== "about:blank";
-          return u.toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat);
-        });
-        if (candidates.length > 0) {
-          const liveCandidates = candidates.filter(t => !isDiscardedTab(t));
-          const pool = liveCandidates.length > 0 ? liveCandidates : candidates;
-          match = pool.find(t => t.active) || pool[pool.length - 1];
-        }
-      }
-      if (!match) {
-        if (allowMissing) return { id, result: { found: false } };
-        throw new Error(`No matching Chrome tab found for '${urlPattern || queryFilter || windowFilter || sessionName || sessionId}'`);
-      }
-      await bindSessionTab(sessionId, match.id, owner, match.groupId, agent);
-      if (params.assignGroup === true && sessionName) {
-        try { await ensureAgentGroup(match.id, sessionName, params.color || "blue", match.windowId); } catch (_) {}
-      }
-      const isDiscardedMatch = isDiscardedTab(match);
-      if (params.focusEmulation !== false && !isDiscardedMatch) {
-        try {
-          await withTimeout(
-            ensureDebuggerAndFocusEmulation(match.id),
-            3000,
-            `Tab ${match.id} debugger attach timed out`
-          );
-        } catch (_) {}
-      }
-      return {
-        id,
-        result: {
-          found: true,
-          reused: true,
-          tabId: match.id,
-          windowId: match.windowId,
-          groupId: match.groupId,
-          discarded: isDiscardedMatch,
-          url: match.url || match.pendingUrl || "",
-          title: match.title || ""
-        }
-      };
+      return await handleGetTab(id, params);
     }
     if (method === "getTabInfo") {
-      const tid = Number(params && (params.tabId !== undefined ? params.tabId : params.chromeTabId));
-      if (!tid || Number.isNaN(tid)) {
-        throw new Error("getTabInfo requires numeric tabId");
-      }
-      if (!chrome.tabs || typeof chrome.tabs.get !== "function") {
-        return { id, result: { found: false } };
-      }
-      try {
-        const t = await chrome.tabs.get(tid);
-        if (!t) return { id, result: { found: false } };
-        const committedUrl = String(t.url || "");
-        const liveUrl = (committedUrl && committedUrl !== "about:blank")
-          ? committedUrl
-          : String(t.pendingUrl || committedUrl || "");
-        return {
-          id,
-          result: {
-            found: true,
-            tabId: t.id,
-            windowId: t.windowId,
-            groupId: t.groupId,
-            status: String(t.status || ""),
-            discarded: isDiscardedTab(t),
-            url: liveUrl,
-            pendingUrl: String(t.pendingUrl || ""),
-            title: String(t.title || "")
-          }
-        };
-      } catch (_) {
-        return { id, result: { found: false } };
-      }
+      return await handleGetTabInfo(id, params);
     }
     if (method === "setInputFiles") {
       const { tabId, selector = "input[type='file']", files = [], inlineFiles = null, inlineSkipped = "" } = params;
@@ -2885,6 +840,9 @@ async function handleRpc(msg) {
     if (method === "evaluate") {
       const { tabId, expression, arg, runtimeInit, awaitPromise = true } = params;
       const curTab = await getLiveTabOrThrow(tabId);
+      if (curTab && curTab.audible) {
+        void maybeAutoMuteTab(tabId, curTab);
+      }
       const curTabUrl = curTab ? String(curTab.url || curTab.pendingUrl || "") : "";
       rememberAgentTabUrl(tabId, curTabUrl);
       await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
@@ -2892,7 +850,12 @@ async function handleRpc(msg) {
         ? expression
         : `((__fn, __arg) => (typeof __fn === "function" ? __fn(__arg) : __fn))((${expression}), ${JSON.stringify(arg === undefined ? null : arg)})`;
       const trackDownloadAction = !runtimeInit;
-      if (trackDownloadAction) beginAgentDownloadAction(tabId, curTabUrl);
+      if (trackDownloadAction) {
+        beginAgentDownloadAction(tabId, curTabUrl);
+        if (attachedDebuggers.has(tabId)) {
+          await enableFetchDownloadInterception(tabId);
+        }
+      }
       let val;
       try {
         try {
@@ -2909,418 +872,7 @@ async function handleRpc(msg) {
       return { id, result: val };
     }
     if (method === "executeBatch") {
-      clearPendingPreview();
-      const { tabId, runtimeJs, runtimeVersion, batchReq, ...restParams } = params;
-      const reqPayload = batchReq || restParams || {};
-      if (runtimeJs) {
-        cachedRuntimeJs = runtimeJs;
-      }
-      if (runtimeVersion) {
-        cachedRuntimeVersion = String(runtimeVersion);
-      }
-      const effectiveRuntimeJs = runtimeJs || cachedRuntimeJs;
-      const effectiveRuntimeVer = String(runtimeVersion || cachedRuntimeVersion || "init");
-      stopLiveScreencast(tabId);
-
-      let navWaitMs = 0;
-      let curTabUrl = "";
-      const curTab = await getLiveTabOrThrow(tabId);
-      if (curTab) {
-        curTabUrl = String(curTab.url || curTab.pendingUrl || "");
-        if (curTab.status === "loading" || curTab.pendingUrl) {
-          initializedRuntimeTabs.delete(tabId);
-          const tNav0 = Date.now();
-          await waitForTabLoad(tabId, 6000);
-          navWaitMs += (Date.now() - tNav0);
-          const postLoadTab = await getLiveTabOrThrow(tabId);
-          if (postLoadTab) {
-            curTabUrl = String(postLoadTab.url || postLoadTab.pendingUrl || curTabUrl);
-          }
-        }
-      }
-      await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
-
-      const injectAndRunBatch = async (payloadObj, forceReinit = false) => {
-        const needsInit = forceReinit || initializedRuntimeTabs.get(tabId) !== effectiveRuntimeVer;
-        if (needsInit && effectiveRuntimeJs) {
-          try {
-            await withTimeout(
-              evalInTab(tabId, effectiveRuntimeJs, false),
-              4000,
-              `Tab ${tabId} (${curTabUrl || "about:blank"}) timed out during runtime injection after 4000ms; reload or reopen the tab`
-            );
-            initializedRuntimeTabs.set(tabId, effectiveRuntimeVer);
-          } catch (rtErr) {
-            if (!isNavigationError(rtErr)) throw rtErr;
-            const tNav0 = Date.now();
-            const navSt = await waitForNavigationSettlement(tabId, "", 8000);
-            navWaitMs += (Date.now() - tNav0);
-            if (!navSt.alive) throw rtErr;
-            await withTimeout(
-              evalInTab(tabId, effectiveRuntimeJs, false),
-              4000,
-              `Tab ${tabId} (${curTabUrl || "about:blank"}) timed out during runtime injection after 4000ms; reload or reopen the tab`
-            );
-            initializedRuntimeTabs.set(tabId, effectiveRuntimeVer);
-          }
-        }
-        const batchExpr = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
-        try {
-          return await evalInTab(tabId, batchExpr, true);
-        } catch (runErr) {
-          const msg = String((runErr && runErr.message) || runErr || "");
-          if (
-            effectiveRuntimeJs
-            && (msg.includes("window.__fmu") || (msg.includes("executeBatch") && (msg.includes("undefined") || msg.includes("null"))))
-          ) {
-            initializedRuntimeTabs.delete(tabId);
-            await evalInTab(tabId, effectiveRuntimeJs, false);
-            initializedRuntimeTabs.set(tabId, effectiveRuntimeVer);
-            return await evalInTab(tabId, batchExpr, true);
-          }
-          throw runErr;
-        }
-      };
-
-      const isPostNavSafeOp = (op) => (
-        op === "wait" || op === "sleep" || op === "delay" || op === "settle"
-        || op === "waitfor" || op === "wait_for" || op === "waituntil"
-        || op === "eval" || op === "evaluate"
-        || op === "text" || op === "readtext" || op === "readmain"
-        || op === "snapshot" || op === "diff"
-      );
-
-      const origSteps = Array.isArray(reqPayload.steps) ? reqPayload.steps : [];
-      rememberAgentTabUrl(tabId, curTabUrl);
-      const trackDownloadAction = origSteps.length > 0;
-      if (trackDownloadAction) beginAgentDownloadAction(tabId, curTabUrl);
-      try {
-      const tabHost = getHostname(curTabUrl);
-      if (tabHost) await loadStrictCspHosts();
-      const isPureEvalOnKnownCspHost = (
-        tabHost
-        && strictCspHosts.has(tabHost)
-        && origSteps.length > 0
-        && origSteps.every(stp => {
-          const op = String((stp && (stp.op || stp.action)) || "").trim().toLowerCase();
-          return op === "eval" || op === "evaluate";
-        })
-      );
-
-      let batchRes;
-      if (isPureEvalOnKnownCspHost) {
-        const preEvals = [];
-        const preRaws = [];
-        const preErrors = [];
-        for (let idx = 0; idx < origSteps.length; idx++) {
-          const stp = origSteps[idx] || {};
-          const code = String(stp.code ?? stp.value ?? stp.text ?? "");
-          try {
-            const evalBox = await evalStepCodeOnTab(tabId, code);
-            if (evalBox && evalBox.hasValue) preEvals.push(evalBox.text);
-            if (reqPayload && reqPayload.returnRawEval) {
-              preRaws.push(evalBox && evalBox.hasValue ? evalBox.raw : null);
-            }
-          } catch (evalErr) {
-            preErrors.push(`step ${idx + 1} (eval): ${(evalErr && evalErr.message) || evalErr}`);
-          }
-        }
-        if (reqPayload && reqPayload.skipSnapshot) {
-          batchRes = {
-            url: curTabUrl,
-            title: "",
-            errors: preErrors,
-            evalOutputs: preEvals,
-            rawEvalValues: preRaws,
-            escalations: [{ reason: "eval_csp_cached", handled: true }],
-            canvases: [],
-            timings: { execMs: 0, settleMs: 0, snapMs: 0, totalInPageMs: 0 },
-            lines: []
-          };
-        } else {
-          batchRes = await injectAndRunBatch({ ...reqPayload, steps: [], hadPreSteps: true });
-          if (batchRes && typeof batchRes === "object") {
-            batchRes.errors = preErrors.concat(Array.isArray(batchRes.errors) ? batchRes.errors : []);
-            batchRes.evalOutputs = preEvals.concat(Array.isArray(batchRes.evalOutputs) ? batchRes.evalOutputs : []);
-            batchRes.rawEvalValues = preRaws.concat(Array.isArray(batchRes.rawEvalValues) ? batchRes.rawEvalValues : []);
-            batchRes.escalations = [{ reason: "eval_csp_cached", handled: true }].concat(
-              Array.isArray(batchRes.escalations) ? batchRes.escalations : []
-            );
-          }
-        }
-      } else {
-        const canCdpClick = Boolean(chrome.debugger && typeof chrome.debugger.sendCommand === "function");
-        let curSteps = origSteps;
-        let stepOffset = Number(reqPayload.stepOffset || 0);
-        let hadPreSteps = Boolean(reqPayload.hadPreSteps);
-        let curDiff = reqPayload.diff;
-        let forceReinit = false;
-        let didNavigate = false;
-        const accErrors = [];
-        const accEvals = [];
-        const accRawVals = [];
-        const accEscalations = [];
-        let accExecMs = 0;
-        let lastCursor = null;
-        const maxSlices = origSteps.length + 3;
-
-        for (let sliceIdx = 0; sliceIdx < maxSlices; sliceIdx++) {
-          const sliceReq = {
-            ...reqPayload,
-            steps: curSteps,
-            stepOffset,
-            hadPreSteps,
-            cdpClick: canCdpClick
-          };
-          if (curDiff !== undefined) sliceReq.diff = curDiff;
-
-          try {
-            batchRes = await injectAndRunBatch(sliceReq, forceReinit);
-            forceReinit = false;
-          } catch (batchErr) {
-            if (!isNavigationError(batchErr)) throw batchErr;
-            initializedRuntimeTabs.delete(tabId);
-            const tNav0 = Date.now();
-            const navSt = await waitForNavigationSettlement(tabId, curTabUrl, 8000);
-            navWaitMs += (Date.now() - tNav0);
-            if (!navSt.alive) throw batchErr;
-            curTabUrl = navSt.url || curTabUrl;
-            didNavigate = true;
-            forceReinit = true;
-            const navIdx = curSteps.findIndex(stp => {
-              const op = String((stp && (stp.op || stp.action)) || "").trim().toLowerCase();
-              return op === "click" || op === "press" || op === "key" || op === "eval" || op === "evaluate" || op === "webmcp" || op === "calltool";
-            });
-            if (navIdx >= 0) {
-              stepOffset += navIdx + 1;
-              curSteps = curSteps.slice(navIdx + 1).filter(stp => {
-                const op = String((stp && (stp.op || stp.action)) || "").trim().toLowerCase();
-                return isPostNavSafeOp(op);
-              });
-            } else {
-              stepOffset += curSteps.length;
-              curSteps = [];
-            }
-            hadPreSteps = true;
-            if (!reqPayload.skipSnapshot) curDiff = false;
-            if (reqPayload.skipSnapshot && curSteps.length === 0) {
-              batchRes = {
-                didNavigate: true,
-                url: navSt.url || "",
-                title: navSt.title || "",
-                errors: accErrors,
-                evalOutputs: accEvals,
-                rawEvalValues: accRawVals,
-                escalations: accEscalations,
-                cursor: lastCursor,
-                canvases: [],
-                timings: { execMs: Math.round(accExecMs * 100) / 100 },
-                lines: []
-              };
-              break;
-            }
-            continue;
-          }
-
-          if (batchRes && typeof batchRes === "object") {
-            if (Array.isArray(batchRes.errors)) accErrors.push(...batchRes.errors);
-            if (Array.isArray(batchRes.evalOutputs)) accEvals.push(...batchRes.evalOutputs);
-            if (Array.isArray(batchRes.rawEvalValues)) accRawVals.push(...batchRes.rawEvalValues);
-            if (Array.isArray(batchRes.escalations)) accEscalations.push(...batchRes.escalations);
-            if (batchRes.timings && typeof batchRes.timings.execMs === "number") {
-              accExecMs += batchRes.timings.execMs;
-            }
-            if (batchRes.cursor) lastCursor = batchRes.cursor;
-          }
-
-          const cdpPt = batchRes && batchRes.cdpClick;
-          const cdpInp = batchRes && batchRes.cdpInput;
-          if ((cdpPt || cdpInp) && canCdpClick) {
-            const clickUrl = String(batchRes.url || curTabUrl || "");
-            const nextIdx = typeof batchRes.nextStepIndex === "number" ? batchRes.nextStepIndex : curSteps.length;
-            stepOffset += nextIdx;
-            curSteps = nextIdx < curSteps.length ? curSteps.slice(nextIdx) : [];
-            hadPreSteps = true;
-            const actionLabel = cdpPt ? "click" : String((cdpInp && cdpInp.kind) || "input");
-            try {
-              if (cdpPt) {
-                await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cdpPt.x, y: cdpPt.y, button: "none" });
-                await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 1, clickCount: 1 });
-                await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 0, clickCount: 1 });
-              } else if (cdpInp) {
-                await dispatchCdpInput(tabId, cdpInp);
-              }
-            } catch (clickErr) {
-              if (!isNavigationError(clickErr)) {
-                accErrors.push(`step ${stepOffset} (${actionLabel}): ${(clickErr && clickErr.message) || clickErr}`);
-              }
-            }
-            await new Promise(r => setTimeout(r, 15));
-            if (chrome.tabs && typeof chrome.tabs.get === "function") {
-              try {
-                const postTab = await chrome.tabs.get(tabId);
-                if (postTab) {
-                  const postUrl = String(postTab.url || postTab.pendingUrl || "");
-                  let samePath = false;
-                  if (clickUrl && postUrl) {
-                    try {
-                      const u1 = new URL(clickUrl);
-                      const u2 = new URL(postUrl);
-                      samePath = (u1.origin === u2.origin && u1.pathname === u2.pathname);
-                    } catch (_) {}
-                  }
-                  if (postTab.status === "loading" || postTab.pendingUrl || (clickUrl && postUrl && postUrl !== clickUrl && !samePath)) {
-                    initializedRuntimeTabs.delete(tabId);
-                    const tNav0 = Date.now();
-                    const navSt = await waitForNavigationSettlement(tabId, clickUrl, 8000);
-                    navWaitMs += (Date.now() - tNav0);
-                    curTabUrl = navSt.url || postUrl || curTabUrl;
-                    didNavigate = true;
-                    forceReinit = true;
-                    if (!reqPayload.skipSnapshot) curDiff = false;
-                  } else if (postUrl) {
-                    curTabUrl = postUrl;
-                  }
-                }
-              } catch (_) {}
-            }
-            if (reqPayload.skipSnapshot && curSteps.length === 0) {
-              batchRes = {
-                didNavigate,
-                url: curTabUrl || clickUrl,
-                title: String(batchRes.title || ""),
-                errors: accErrors,
-                evalOutputs: accEvals,
-                rawEvalValues: accRawVals,
-                escalations: accEscalations,
-                cursor: lastCursor,
-                canvases: [],
-                timings: { execMs: Math.round(accExecMs * 100) / 100 },
-                lines: []
-              };
-              break;
-            }
-            continue;
-          }
-
-          if (batchRes && batchRes.navigated) {
-            const navFrom = String(batchRes.url || curTabUrl || "");
-            const nextIdx = typeof batchRes.nextStepIndex === "number" ? batchRes.nextStepIndex : curSteps.length;
-            stepOffset += nextIdx;
-            curSteps = nextIdx < curSteps.length ? curSteps.slice(nextIdx) : [];
-            hadPreSteps = true;
-            initializedRuntimeTabs.delete(tabId);
-            const tNav0 = Date.now();
-            const navSt = await waitForNavigationSettlement(tabId, navFrom, 8000);
-            navWaitMs += (Date.now() - tNav0);
-            curTabUrl = navSt.url || navFrom || curTabUrl;
-            didNavigate = true;
-            forceReinit = true;
-            if (!reqPayload.skipSnapshot) curDiff = false;
-            if (reqPayload.skipSnapshot && curSteps.length === 0) {
-              batchRes = {
-                didNavigate: true,
-                url: curTabUrl,
-                title: navSt.title || batchRes.title || "",
-                errors: accErrors,
-                evalOutputs: accEvals,
-                rawEvalValues: accRawVals,
-                escalations: accEscalations,
-                cursor: lastCursor,
-                canvases: [],
-                timings: { ...(batchRes.timings || {}), execMs: Math.round(accExecMs * 100) / 100 },
-                lines: []
-              };
-              break;
-            }
-            continue;
-          }
-
-          if (batchRes && typeof batchRes === "object") {
-            if (didNavigate) batchRes.didNavigate = true;
-            batchRes.errors = accErrors;
-            batchRes.evalOutputs = accEvals;
-            batchRes.rawEvalValues = accRawVals;
-            batchRes.escalations = accEscalations;
-            if (lastCursor && !batchRes.cursor) batchRes.cursor = lastCursor;
-            if (batchRes.timings && typeof batchRes.timings === "object") {
-              batchRes.timings.execMs = Math.round(accExecMs * 100) / 100;
-            }
-          }
-          break;
-        }
-      }
-
-      if (batchRes && Array.isArray(batchRes.escalations) && batchRes.escalations.length > 0) {
-        const steps = (reqPayload && reqPayload.steps) || [];
-        if (!Array.isArray(batchRes.evalOutputs)) batchRes.evalOutputs = [];
-        if (!Array.isArray(batchRes.rawEvalValues)) batchRes.rawEvalValues = [];
-        if (!Array.isArray(batchRes.errors)) batchRes.errors = [];
-        let didMutate = false;
-        for (const esc of batchRes.escalations) {
-          if (esc.reason === "eval_csp" && !esc.handled) {
-            esc.handled = true;
-            didMutate = true;
-            const escHost = getHostname((batchRes && batchRes.url) || curTabUrl);
-            if (escHost) await rememberStrictCspHost(escHost);
-            try {
-              const evalBox = await evalStepCodeOnTab(tabId, esc.code);
-              if (evalBox && evalBox.hasValue) {
-                batchRes.evalOutputs.push(evalBox.text);
-              }
-              if (reqPayload && reqPayload.returnRawEval) {
-                batchRes.rawEvalValues.push(evalBox && evalBox.hasValue ? evalBox.raw : null);
-              }
-            } catch (evalErr) {
-              batchRes.errors.push(`step ${esc.step || 1} (eval): ${(evalErr && evalErr.message) || evalErr}`);
-            }
-          } else if (esc.reason === "file_input" && !esc.handled && !reqPayload.skipSnapshot) {
-            const stepObj = steps[(esc.step || 1) - 1] || {};
-            const files = stepObj.files || stepObj.value;
-            if (files) {
-              const sel = esc.uid ? `[data-fmu-upload-uid="${esc.uid}"]` : "input[type='file']";
-              esc.handled = true;
-              didMutate = true;
-              try {
-                await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
-              } catch (upErr) {
-                batchRes.errors.push(String((upErr && upErr.message) || upErr));
-              }
-            }
-          }
-        }
-        if (didMutate && !reqPayload.skipSnapshot) {
-          try {
-            const refreshOpts = {
-              agent: (reqPayload && reqPayload.agent) || "default",
-              query: (reqPayload && reqPayload.query) || "",
-              fullTable: Boolean(reqPayload && reqPayload.fullTable),
-              useDiff: Boolean(batchRes.useDiff)
-            };
-            const refreshed = await evalInTab(
-              tabId,
-              `window.__fmu && window.__fmu.refreshAfterOcr ? window.__fmu.refreshAfterOcr(${JSON.stringify(refreshOpts)}) : null`,
-              false
-            );
-            if (refreshed && typeof refreshed === "object") {
-              if (refreshed.crc !== undefined) batchRes.crc = refreshed.crc;
-              if (refreshed.seq !== undefined) batchRes.seq = refreshed.seq;
-              if (refreshed.count !== undefined) batchRes.count = refreshed.count;
-              if (Array.isArray(refreshed.lines)) batchRes.lines = refreshed.lines;
-            }
-          } catch (_) {}
-        }
-      }
-      if (batchRes && typeof batchRes === "object" && navWaitMs > 0) {
-        batchRes.navWaitMs = Math.round(navWaitMs * 100) / 100;
-      }
-      if (batchRes && typeof batchRes === "object" && (!reqPayload || reqPayload.skipPreview !== true)) {
-        scheduleAsyncPreviewPush(tabId);
-      }
-      return { id, result: batchRes };
-      } finally {
-        if (trackDownloadAction) endAgentDownloadAction();
-      }
+      return await handleExecuteBatch(id, params);
     }
     if (method === "capturePreview") {
       const { tabId, maxWidth = 1440 } = params;
@@ -3339,239 +891,32 @@ async function handleRpc(msg) {
       return { id, result: shot };
     }
     if (method === "closeTab") {
-      clearPendingPreview();
-      const { tabId, sessionId, force = false } = params;
-      const targetId = tabId || (sessionId ? sessionTabs.get(sessionId) : undefined);
-      if (!targetId) {
-        if (sessionId) sessionTabs.delete(sessionId);
-        return { id, result: { closed: false } };
-      }
-      await loadAgentTabClaims();
-      const claim = agentTabClaims.get(targetId);
-      let tabObj = null;
-      if (chrome.tabs && typeof chrome.tabs.get === "function") {
-        try { tabObj = await chrome.tabs.get(targetId); } catch (_) {}
-      }
-      let canClose = Boolean(force) || Boolean(claim && claim.opened);
-      if (!canClose && !claim && tabObj) {
-        canClose = await isAgentGroupId(tabObj.groupId);
-      }
-      stopLiveScreencast(targetId);
-      if (!canClose) {
-        let ungrouped = false;
-        if (tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
-          try {
-            await chrome.tabs.ungroup([targetId]);
-            ungrouped = true;
-          } catch (_) {}
-        }
-        if (attachedDebuggers.has(targetId) && chrome.debugger && typeof chrome.debugger.detach === "function") {
-          try { await chrome.debugger.detach({ tabId: targetId }); } catch (_) {}
-        }
-        attachedDebuggers.delete(targetId);
-        debuggerLastUsedAt.delete(targetId);
-        verifiedRendererTabs.delete(targetId);
-        initializedRuntimeTabs.delete(targetId);
-        await releaseTabClaims([targetId]);
-        if (sessionId) sessionTabs.delete(sessionId);
-        for (const [sid, tid] of sessionTabs) {
-          if (tid === targetId) sessionTabs.delete(sid);
-        }
-        return { id, result: { closed: false, keptUserTab: true, ungrouped } };
-      }
-      try { await chrome.tabs.remove(targetId); } catch (_) {}
-      attachedDebuggers.delete(targetId);
-      debuggerLastUsedAt.delete(targetId);
-      verifiedRendererTabs.delete(targetId);
-      initializedRuntimeTabs.delete(targetId);
-      await releaseTabClaims([targetId]);
-      if (sessionId) sessionTabs.delete(sessionId);
-      for (const [sid, tid] of sessionTabs) {
-        if (tid === targetId) sessionTabs.delete(sid);
-      }
-      return { id, result: { closed: true } };
+      return await handleCloseTab(id, params);
     }
     if (method === "closeAgentTabs") {
-      clearPendingPreview();
-      const { owner = "", groupTitle = "", agent = "", keepTabIds = [], tabIds: explicitTabIds = null } = params;
-      await loadAgentTabClaims();
-      const keepSet = new Set(
-        (Array.isArray(keepTabIds) ? keepTabIds : [])
-          .map(v => Number(v))
-          .filter(v => !Number.isNaN(v))
-      );
-      const explicitSet = Array.isArray(explicitTabIds)
-        ? new Set(explicitTabIds.map(v => Number(v)).filter(v => !Number.isNaN(v)))
-        : null;
-      const matchesAgent = (claimAgent) => Boolean(
-        agent && claimAgent && (claimAgent === agent || claimAgent.startsWith(`${agent}.`))
-      );
-      const targetIds = new Set(
-        [...agentTabClaims]
-          .filter(([, c]) => {
-            if (!c.opened) return false;
-            if (agent) {
-              if (!matchesAgent(c.agent)) return false;
-              return !owner || !c.owner || c.owner === owner;
-            }
-            return !owner || c.owner === owner;
-          })
-          .map(([tabId]) => tabId)
-      );
-      const ungroupIds = [];
-      let liveTabIds = null;
-      if (chrome.tabs && typeof chrome.tabs.query === "function") {
-        try {
-          const allTabs = (await chrome.tabs.query({})) || [];
-          liveTabIds = new Set(allTabs.filter(t => t && t.id !== undefined).map(t => t.id));
-          if (agent) {
-            for (const t of allTabs) {
-              if (!t || t.id === undefined) continue;
-              const claim = agentTabClaims.get(t.id);
-              if (claim && !claim.opened && matchesAgent(claim.agent) && (!owner || !claim.owner || claim.owner === owner)) {
-                if (await isAgentGroupId(t.groupId)) ungroupIds.push(t.id);
-              }
-            }
-          } else if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
-            const allGroups = (await chrome.tabGroups.query({})) || [];
-            const allowSubgroups = Boolean(groupTitle && groupTitle.includes(" · "));
-            const matchingGroupIds = new Set();
-            for (const g of allGroups) {
-              const title = String((g && g.title) || "").trim();
-              if (!title) continue;
-              const matches = owner
-                ? Boolean(groupTitle && (title === groupTitle || (allowSubgroups && title.startsWith(`${groupTitle} · `))))
-                : AGENT_GROUP_TITLE_RE.test(title);
-              if (matches) matchingGroupIds.add(g.id);
-            }
-            if (matchingGroupIds.size > 0) {
-              for (const t of allTabs) {
-                if (!t || t.id === undefined || !matchingGroupIds.has(t.groupId)) continue;
-                const claim = agentTabClaims.get(t.id);
-                if (!claim) {
-                  targetIds.add(t.id);
-                } else if (!claim.opened) {
-                  if (!owner && !claim.owner) {
-                    targetIds.add(t.id);
-                  } else if (!owner || claim.owner === owner) {
-                    ungroupIds.push(t.id);
-                  }
-                }
-              }
-            }
-          }
-        } catch (_) {}
-      }
-      if (explicitSet !== null) {
-        for (const tid of Array.from(targetIds)) {
-          if (!explicitSet.has(tid)) targetIds.delete(tid);
-        }
-      }
-      let keptCount = 0;
-      for (const tid of keepSet) {
-        if (targetIds.delete(tid)) keptCount += 1;
-      }
-      const filteredUngroupIds = ungroupIds.filter(tid => !keepSet.has(tid) && (explicitSet === null || explicitSet.has(tid)));
-      const tabIds = [...targetIds];
-      for (const tid of tabIds) {
-        stopLiveScreencast(tid);
-        attachedDebuggers.delete(tid);
-        debuggerLastUsedAt.delete(tid);
-        verifiedRendererTabs.delete(tid);
-        initializedRuntimeTabs.delete(tid);
-      }
-      const removals = await Promise.allSettled(tabIds.map(tid => chrome.tabs.remove(tid)));
-      let ungroupedCount = 0;
-      if (filteredUngroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
-        try {
-          await chrome.tabs.ungroup(filteredUngroupIds);
-          ungroupedCount = filteredUngroupIds.length;
-        } catch (_) {}
-      }
-      const pruneIds = [...tabIds];
-      if (liveTabIds) {
-        for (const tid of agentTabClaims.keys()) {
-          if (!liveTabIds.has(tid)) pruneIds.push(tid);
-        }
-      }
-      await releaseTabClaims(pruneIds);
-      for (const [sid, tid] of sessionTabs) {
-        if (targetIds.has(tid)) sessionTabs.delete(sid);
-      }
-      if (!owner && !agent && keepSet.size === 0 && explicitSet === null) sessionGroups.clear();
-      return {
-        id,
-        result: {
-          tabIds,
-          closedCount: removals.filter(r => r.status === "fulfilled").length,
-          keptCount,
-          ungroupedCount
-        }
-      };
+      return await handleCloseAgentTabs(id, params);
     }
     if (method === "retireOwner") {
-      const { owner, titles = [] } = params;
-      await loadAgentTabClaims();
-      const owned = [...agentTabClaims].filter(([, c]) => c.owner === owner);
-      const blankIds = [];
-      const deadIds = [];
-      const ungroupIds = [];
-      for (const [tid, claim] of owned) {
-        try {
-          const t = await chrome.tabs.get(tid);
-          if (claim.opened) {
-            const u = String(t.url || t.pendingUrl || "");
-            if (!u || u === "about:blank" || u.startsWith("chrome://newtab")) blankIds.push(tid);
-          } else if (await isAgentGroupId(t.groupId)) {
-            ungroupIds.push(tid);
-          }
-        } catch (_) {
-          deadIds.push(tid);
-        }
-      }
-      await Promise.allSettled(blankIds.map(tid => chrome.tabs.remove(tid)));
-      if (ungroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
-        try {
-          await chrome.tabs.ungroup(ungroupIds);
-        } catch (_) {}
-      }
-      const dropIds = new Set([...blankIds, ...deadIds]);
-      let changed = false;
-      for (const [tid, claim] of owned) {
-        if (dropIds.has(tid) || !claim.opened) {
-          changed = agentTabClaims.delete(tid) || changed;
-        } else {
-          agentTabClaims.set(tid, { owner: "", opened: true, agent: claim.agent || "" });
-          changed = true;
-        }
-      }
-      if (changed) await saveAgentTabClaims();
-      let collapsed = 0;
-      for (const title of titles) {
-        for (const g of await chrome.tabGroups.query({ title })) {
-          try {
-            await chrome.tabGroups.update(g.id, { collapsed: true });
-            collapsed += 1;
-          } catch (_) {}
-        }
-        sessionGroups.delete(title);
-      }
-      return { id, result: { closedCount: blankIds.length, collapsed } };
+      return await handleRetireOwner(id, params);
+    }
+    if (method === "sweepTabs") {
+      const res = await sweepAgentTabs(params || {});
+      return { id, result: res };
+    }
+    if (method === "setCleanupPolicy") {
+      return await handleSetCleanupPolicy(id, params);
+    }
+    if (method === "setTabKeep") {
+      return await handleSetTabKeep(id, params);
+    }
+    if (method === "setTabMuted") {
+      return await handleSetTabMuted(id, params);
+    }
+    if (method === "reopenTab") {
+      return await handleReopenTab(id, params);
     }
     if (method === "closeTabGroup") {
-      const { sessionName = "Agent" } = params;
-      const groups = await chrome.tabGroups.query({ title: sessionName });
-      let closedCount = 0;
-      for (const g of groups) {
-        const tabs = await chrome.tabs.query({ groupId: g.id });
-        const ids = tabs.map(t => t.id).filter(Boolean);
-        if (ids.length) {
-          await chrome.tabs.remove(ids);
-          closedCount += ids.length;
-        }
-      }
-      sessionGroups.delete(sessionName);
-      return { id, result: { closedCount } };
+      return await handleCloseTabGroup(id, params);
     }
     if (method === "listExtensions") {
       if (!chrome.management || typeof chrome.management.getAll !== "function") {
@@ -3607,13 +952,17 @@ async function handleRpc(msg) {
       if (typeof chrome.management.get === "function") {
         try {
           updated = await chrome.management.get(targetId);
-        } catch (_) {}
+        } catch (_) {
+          updated = null;
+        }
       }
       if (!updated && typeof chrome.management.getAll === "function") {
         try {
           const all = (await chrome.management.getAll()) || [];
           updated = all.find(e => e && e.id === targetId) || null;
-        } catch (_) {}
+        } catch (_) {
+          updated = null;
+        }
       }
       return {
         id,
@@ -3622,34 +971,176 @@ async function handleRpc(msg) {
           : { id: targetId, name: String(params.name || ""), enabled: params.enabled, type: "", version: "" }
       };
     }
+    if (method === "bgFetch") {
+      const res = await handleBgFetch(params);
+      return { id, result: res };
+    }
+    if (method === "startNetworkCapture") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("startNetworkCapture requires a valid numeric 'tabId'");
+      }
+      await ensureDebuggerAndFocusEmulation(tabId);
+      const maxEvents = Math.max(10, Math.min(500, Number(params.maxEvents || 150)));
+      const maxBodyChars = Math.max(4096, Math.min(2097152, Number(params.maxBodyChars || 524288)));
+      capturingNetworkTabs.set(tabId, {
+        maxEvents,
+        maxBodyChars,
+        includeBodies: params.includeBodies !== false,
+        startedAt: Date.now(),
+        records: []
+      });
+      await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
+        maxPostDataSize: 262144,
+        maxResourceBufferSize: 2097152,
+        maxTotalBufferSize: 16777216
+      });
+      return { id, result: { ok: true, tabId, capturing: true } };
+    }
+    if (method === "stopNetworkCapture") {
+      const tabId = Number(params.tabId);
+      const cap = capturingNetworkTabs.get(tabId);
+      capturingNetworkTabs.delete(tabId);
+      for (const k of Array.from(capturePendingRequests.keys())) {
+        if (k.startsWith(`${tabId}:`)) capturePendingRequests.delete(k);
+      }
+      if (attachedDebuggers.has(tabId)) {
+        try {
+          await chrome.debugger.sendCommand({ tabId }, "Network.enable", {
+            maxPostDataSize: 0,
+            maxResourceBufferSize: 0,
+            maxTotalBufferSize: 0
+          });
+        } catch (err) {
+          console.warn("[fmu] Network.enable reset skipped:", err && err.message ? err.message : err);
+        }
+      }
+      return { id, result: { ok: true, tabId, capturing: false, records: cap ? cap.records : [] } };
+    }
+    if (method === "getCapturedNetwork") {
+      const tabId = Number(params.tabId);
+      const cap = capturingNetworkTabs.get(tabId);
+      const records = cap ? cap.records.slice() : [];
+      if (cap && params.clear) {
+        cap.records = [];
+      }
+      return { id, result: { ok: true, tabId, capturing: Boolean(cap), records } };
+    }
+    if (method === "cdpSubscribe") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("cdpSubscribe requires a valid numeric 'tabId'");
+      }
+      await ensureDebuggerAndFocusEmulation(tabId);
+      cdpEventTabs.add(tabId);
+      return { id, result: { ok: true, tabId, subscribed: true } };
+    }
+    if (method === "cdpUnsubscribe") {
+      const tabId = Number(params.tabId);
+      cdpEventTabs.delete(tabId);
+      return { id, result: { ok: true, tabId, subscribed: false } };
+    }
+    if (method === "humanizedClick") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("humanizedClick requires a valid numeric 'tabId'");
+      }
+      debuggerLastUsedAt.set(tabId, Date.now());
+      await dispatchHumanizedClick(tabId, Number(params.x), Number(params.y), { warmth: params.warmth !== false });
+      return { id, result: { ok: true } };
+    }
+    if (method === "recaptchaFrame") {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) {
+        throw new Error("recaptchaFrame requires a valid numeric 'tabId'");
+      }
+      return { id, result: await readRecaptchaChallengeFrame(tabId) };
+    }
     if (method === "cdp") {
       const { tabId } = params;
       const cdpMethod = params.cdpMethod || params.method;
       const cdpParams = params.cdpParams || params.commandParams || {};
+      debuggerLastUsedAt.set(tabId, Date.now());
       const res = await sendDebuggerCommand(tabId, cdpMethod, cdpParams);
       return { id, result: res };
     }
     throw new Error(`Unknown extension RPC method: ${method}`);
   } catch (err) {
     return { id, error: String(err.message || err) };
+  } finally {
+    if (rpcTabId !== null) {
+      const nextCount = Math.max(0, (inFlightRpcCounts.get(rpcTabId) || 1) - 1);
+      if (nextCount === 0) inFlightRpcCounts.delete(rpcTabId);
+      else inFlightRpcCounts.set(rpcTabId, nextCount);
+      touchAgentTab(rpcTabId);
+    }
   }
 }
 
 function connectRelay() {
-  if (isConnecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
+  if (extState.isConnecting || (extState.ws && (extState.ws.readyState === WebSocket.OPEN || extState.ws.readyState === WebSocket.CONNECTING))) {
     return;
   }
-  isConnecting = true;
+  extState.isConnecting = true;
   try {
-    ws = new WebSocket(relayUrl);
-    ws.onopen = () => {
-      isConnecting = false;
+    extState.ws = new WebSocket(extState.relayUrl);
+    extState.ws.onopen = async () => {
+      extState.isConnecting = false;
       try {
-        ws.send(JSON.stringify({ type: "hello", client: "fmu-mv3-extension", version: "0.5.7" }));
-      } catch (_) {}
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.9.3";
+        let allowFileSchemeAccess = null;
+        if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
+          try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }
+        }
+        let profileId = "";
+        if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === "function") {
+          try {
+            const stored = await chrome.storage.local.get(["fmuProfileId"]);
+            profileId = stored && typeof stored.fmuProfileId === "string" ? stored.fmuProfileId.trim() : "";
+            if (!profileId) {
+              profileId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+                ? crypto.randomUUID()
+                : `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+              if (typeof chrome.storage.local.set === "function") {
+                await chrome.storage.local.set({ fmuProfileId: profileId });
+              }
+            }
+          } catch (_) {
+            profileId = "";
+          }
+        }
+        let windowIds = [];
+        if (chrome.windows && typeof chrome.windows.getAll === "function") {
+          try {
+            const wins = (await chrome.windows.getAll({})) || [];
+            windowIds = wins.filter(w => w && typeof w.id === "number").map(w => w.id);
+          } catch (_) {
+            windowIds = [];
+          }
+        }
+        if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess, wantsBridgeConfig: true };
+          if (profileId) helloMsg.profileId = profileId;
+          if (windowIds.length > 0) helloMsg.windowIds = windowIds;
+          extState.ws.send(JSON.stringify(helloMsg));
+          if (isAgentDownloadWindowActive()) {
+            for (const tid of Array.from(attachedDebuggers)) {
+              void enableFetchDownloadInterception(tid);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("[fmu] bridge hello handshake failed:", err && err.message ? err.message : err);
+      }
     };
-    ws.onmessage = async (ev) => {
+    extState.ws.onmessage = async (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg && msg.type === "bridgeConfig") {
+        if (typeof msg.promptForDownload === "boolean") {
+          extState.promptForDownload = msg.promptForDownload;
+        }
+        return;
+      }
       if (msg && msg.type === "saveAgentDownloadAck" && msg.reqId !== undefined) {
         const waiter = pendingBridgeAcks.get(msg.reqId);
         if (waiter) {
@@ -3660,29 +1151,49 @@ function connectRelay() {
       }
       if (!msg || !msg.method) return;
       const resp = await handleRpc(msg);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(resp));
+      if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
+        extState.ws.send(JSON.stringify(resp));
       }
     };
-    ws.onclose = () => {
-      isConnecting = false;
-      ws = null;
+    extState.ws.onclose = () => {
+      extState.isConnecting = false;
+      extState.ws = null;
+      cdpEventTabs.clear();
+      clearPendingPreview();
+      void stopLiveScreencast();
+      void disableAllFetchInterception();
       rejectAllPendingBridgeAcks("closed");
       void reconcileActiveAgentDownloads();
       scheduleReconnect(500);
     };
-    ws.onerror = () => {
-      isConnecting = false;
-      ws = null;
+    extState.ws.onerror = () => {
+      extState.isConnecting = false;
+      extState.ws = null;
+      cdpEventTabs.clear();
+      clearPendingPreview();
+      void stopLiveScreencast();
+      void disableAllFetchInterception();
       rejectAllPendingBridgeAcks("error");
       void reconcileActiveAgentDownloads();
       scheduleReconnect(500);
     };
   } catch (_) {
-    isConnecting = false;
-    ws = null;
+    extState.isConnecting = false;
+    extState.ws = null;
     scheduleReconnect(800);
   }
 }
 
 connectRelay();
+
+export { handleRpc, scheduleReconnect, connectRelay };
+export * from "./lib/state.js";
+export * from "./lib/debugger.js";
+export * from "./lib/screencast.js";
+export * from "./lib/network.js";
+export * from "./lib/cdp_input.js";
+export * from "./lib/eval_upload.js";
+export * from "./lib/tab_claims.js";
+export * from "./lib/downloads.js";
+export * from "./lib/execute_batch.js";
+export * from "./lib/rpc_tabs.js";

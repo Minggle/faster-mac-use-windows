@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -20,33 +22,146 @@ DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )
+_CODE_WAIT_CALL_RE = re.compile(r"\b(?:waitFor|wait_for|waitUntil)\s*\(")
+_CODE_GOTO_CALL_RE = re.compile(r"\b(?:goto|navigate)\s*\(")
+_CODE_SLEEP_S_RE = re.compile(r"\btime\.sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)")
+_CODE_LOOP_RE = re.compile(r"\b(?:for|while)\b")
+_CODE_RANGE_RE = re.compile(
+    r"\brange\s*\(\s*(-?\d+)(?:\s*,\s*(-?\d+)(?:\s*,\s*(-?\d+))?)?\s*\)"
+)
+_CODE_UPLOAD_HINT_RE = re.compile(r"\b(?:upload|setInputFiles|set_input_files)\b")
+_QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[A-Za-z0-9._/@+\- ]+)["']""")
+
+
+def _collect_upload_file_bytes(raw_files: Any) -> int:
+    if not raw_files:
+        return 0
+    items = [raw_files] if isinstance(raw_files, (str, Path)) else (list(raw_files) if isinstance(raw_files, (list, tuple)) else [])
+    total = 0
+    for item in items:
+        if not isinstance(item, (str, Path)):
+            continue
+        raw_s = str(item).strip()
+        if not raw_s:
+            continue
+        try:
+            p = Path(raw_s).expanduser()
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _estimate_upload_bytes(req: dict[str, Any]) -> int:
+    total_bytes = _collect_upload_file_bytes(req.get("files"))
+    steps = req.get("steps")
+    if isinstance(steps, list):
+        for st_item in steps:
+            if not isinstance(st_item, dict):
+                continue
+            sop = str(st_item.get("op") or st_item.get("action") or "").strip().lower()
+            raw_files = st_item.get("files") or (st_item.get("value") if sop == "upload" else None)
+            if raw_files:
+                total_bytes += _collect_upload_file_bytes(raw_files)
+    code_str = str(req.get("code") or "")
+    if code_str and _CODE_UPLOAD_HINT_RE.search(code_str):
+        seen_paths: set[str] = set()
+        for m in _QUOTED_PATH_RE.finditer(code_str):
+            cand = m.group(1)
+            if cand in seen_paths:
+                continue
+            seen_paths.add(cand)
+            total_bytes += _collect_upload_file_bytes(cand)
+    return total_bytes
+
+
+def _parse_wait_ms(val: Any) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        ms = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return ms if math.isfinite(ms) and ms > 0.0 else 0.0
+
+
+def _step_wait_ms(st_item: dict[str, Any]) -> float:
+    for key in ("timeoutMs", "timeout", "ms", "wait", "waitFor", "wait_for"):
+        val = st_item.get(key)
+        if isinstance(val, dict):
+            for sub_key in ("timeoutMs", "timeout", "ms"):
+                ms = _parse_wait_ms(val.get(sub_key))
+                if ms > 0.0:
+                    return ms
+        else:
+            ms = _parse_wait_ms(val)
+            if ms > 0.0:
+                return ms
+    return 0.0
+
+
+# waitFor can escalate into the autonomous CAPTCHA pipeline (click, local
+# vision, solver service, then same-tab handoff), which outlives the step's own
+# timeout; the CLI must keep listening for the daemon's answer.
+_CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve_captcha", "waitforcaptchaclear", "captchatiles", "captcha_tiles", "click"}
+_CAPTCHA_PIPELINE_ALLOWANCE_S = 300.0
+
+
+def _estimate_code_loop_multiplier(code_str: str, loop_count: int) -> float:
+    base = 8.0 if loop_count >= 2 else 4.0
+    max_range_iters = 0
+    for m in _CODE_RANGE_RE.finditer(code_str):
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) is not None else None
+        step = int(m.group(3)) if m.group(3) is not None else 1
+        if step == 0:
+            continue
+        iters = len(range(a)) if b is None else len(range(a, b, step))
+        if iters > max_range_iters:
+            max_range_iters = iters
+    return min(40.0, max(base, float(max_range_iters)))
 
 
 def _estimate_request_wait_s(req: dict[str, Any]) -> float:
     extra_s = 0.0
-    raw_steps = req.get("steps")
-    if isinstance(raw_steps, list):
-        for st_item in raw_steps:
+    steps = req.get("steps")
+    if isinstance(steps, list):
+        for st_item in steps:
             if isinstance(st_item, dict):
-                raw_ms = (
-                    st_item.get("timeoutMs")
-                    or st_item.get("timeout")
-                    or st_item.get("ms")
-                    or st_item.get("wait")
-                    or 0
-                )
-                try:
-                    ms_val = float(raw_ms)
-                except (TypeError, ValueError):
-                    ms_val = 0.0
-                if ms_val > 0 and ms_val != float("inf"):
-                    extra_s += ms_val / 1000.0
+                extra_s += _step_wait_ms(st_item) / 1000.0
+        if any(
+            isinstance(st, dict)
+            and str(st.get("op") or st.get("action") or "").lower() in _CAPTCHA_SOLVE_OPS
+            and st.get("captchaHandoff") is not False
+            for st in steps
+        ):
+            extra_s += _CAPTCHA_PIPELINE_ALLOWANCE_S
     code_str = str(req.get("code") or "")
     if code_str:
+        code_wait_s = 0.0
+        explicit_wait_matches = 0
         for m in _CODE_WAIT_MS_RE.finditer(code_str):
             raw_ms = m.group(1) or m.group(2)
             if raw_ms:
-                extra_s += min(30.0, float(raw_ms) / 1000.0)
+                explicit_wait_matches += 1
+                code_wait_s += min(30.0, float(raw_ms) / 1000.0)
+        for m in _CODE_SLEEP_S_RE.finditer(code_str):
+            code_wait_s += min(30.0, float(m.group(1)))
+        wait_calls = len(_CODE_WAIT_CALL_RE.findall(code_str))
+        if wait_calls > explicit_wait_matches:
+            code_wait_s += (wait_calls - explicit_wait_matches) * 8.0
+        goto_calls = len(_CODE_GOTO_CALL_RE.findall(code_str))
+        if goto_calls > 0:
+            code_wait_s += goto_calls * 5.0
+        if code_wait_s > 0.0:
+            loop_count = len(_CODE_LOOP_RE.findall(code_str))
+            if loop_count >= 1:
+                code_wait_s *= _estimate_code_loop_multiplier(code_str, loop_count)
+            extra_s += min(155.0, code_wait_s)
+    upload_bytes = _estimate_upload_bytes(req)
+    if upload_bytes > 0:
+        extra_s += max(30.0, (upload_bytes / (20 * 1024 * 1024)) + 30.0)
     par = req.get("parallel")
     if isinstance(par, list) and par:
         sub_waits = [_estimate_request_wait_s(sub) for sub in par if isinstance(sub, dict)]
@@ -90,6 +205,7 @@ def execute_via_daemon(
         is_standalone_stop_control_code,
         is_standalone_stop_control_request,
         is_user_stopped,
+        reap_process_in_background,
     )
 
     backend = get_platform_backend()
@@ -124,7 +240,12 @@ def execute_via_daemon(
                 "bridgeStatus",
                 "closeAgentTabs",
                 "closeMyTabs",
+                "cleanupTabs",
+                "sweepTabs",
+                "reopenClosedTab",
+                "closedTabs",
                 "agentSessions",
+                "listSites",
             )
         )
     )
@@ -187,22 +308,29 @@ def execute_via_daemon(
                         stdin=subprocess.DEVNULL,
                         **backend.detached_popen_kwargs(),
                     )
-                proc._child_created = False  # type: ignore[attr-defined]  # Detach from Popen finalizer.
-                # Windows cold imports/antivirus scanning can exceed 1.2s.
-                # Poll readiness, not a fixed count whose budget varies with
-                # the transport probe cost. Warm calls never take this path.
-                startup_deadline = time.monotonic() + 10.0
-                while time.monotonic() < startup_deadline:
-                    if ipc.is_daemon_running():
-                        break
-                    exit_code = proc.poll()
-                    if exit_code is not None:
-                        raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness"
-                                           + _boot_diagnostic(boot_log))
-                    time.sleep(0.025)
-                else:
-                    raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready"
-                                       + _boot_diagnostic(boot_log))
+                try:
+                    # Windows cold imports/antivirus scanning can exceed 1.2s.
+                    # Poll readiness, not a fixed count whose budget varies with
+                    # the transport probe cost. Warm calls never take this path.
+                    startup_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < startup_deadline:
+                        if ipc.is_daemon_running():
+                            break
+                        exit_code = proc.poll()
+                        if exit_code is not None:
+                            raise RuntimeError(
+                                f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness"
+                                + _boot_diagnostic(boot_log)
+                            )
+                        time.sleep(0.025)
+                    else:
+                        raise TimeoutError(
+                            "DAEMON_START_TIMEOUT: fmu daemon did not become ready"
+                            + _boot_diagnostic(boot_log)
+                        )
+                finally:
+                    if proc.returncode is None:
+                        reap_process_in_background(proc, name="fmu-daemon-reaper")
                 from fmu.telemetry import record_perf_event
 
                 record_perf_event(
@@ -219,7 +347,8 @@ def execute_via_daemon(
             spawn_lock.release()
 
     extra_wait_s = _estimate_request_wait_s(req)
-    timeout_budget_s = min(180.0, max(45.0, 25.0 + extra_wait_s))
+    max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 or extra_wait_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S else 180.0
+    timeout_budget_s = min(max_budget_s, max(45.0, 25.0 + extra_wait_s))
     abort_fn = None if is_control else (lambda: is_user_stopped() and not is_standalone_stop_control_request(req))
     try:
         resp = ipc.request(req, timeout=timeout_budget_s, abort_check=abort_fn)
@@ -278,19 +407,60 @@ def serve_mcp(bin_path: Path | None = None) -> None:
             msg = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(msg, dict):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: JSON-RPC message must be an object"},
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
         mid = msg.get("id")
         method = msg.get("method")
         if method == "initialize":
             from fmu import ATTRIBUTION, __version__
 
+            result: dict[str, Any] = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "faster-mac-use", "title": ATTRIBUTION, "version": __version__},
+            }
+            try:
+                from fmu.update import (
+                    get_update_status,
+                    is_update_check_disabled,
+                    maybe_sync_installed_setup_on_version_change,
+                    parse_version_tuple,
+                )
+
+                maybe_sync_installed_setup_on_version_change()
+                upd = get_update_status(cached_only=True)
+                auto_ver = upd.auto_updated_to
+                if auto_ver and parse_version_tuple(auto_ver) > parse_version_tuple(__version__):
+                    result["instructions"] = (
+                        f"faster-mac-use auto-updated to v{auto_ver} in the background "
+                        f"(running v{__version__}). {upd.mcp_reload_hint}"
+                    )
+                elif upd.update_available and upd.latest_version:
+                    result["instructions"] = (
+                        f"A newer version of faster-mac-use is available "
+                        f"(v{__version__} -> v{upd.latest_version}). "
+                        f"Briefly let the user know they can upgrade with `{upd.upgrade_command}`. "
+                        f"{upd.mcp_reload_hint}"
+                    )
+                if not is_update_check_disabled():
+                    threading.Thread(
+                        target=_run_bg_update_check_and_auto_update,
+                        args=(upd if upd.update_available else None,),
+                        daemon=True,
+                    ).start()
+            except (OSError, ValueError):
+                pass
             resp = {
                 "jsonrpc": "2.0",
                 "id": mid,
-                "result": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "faster-mac-use", "title": ATTRIBUTION, "version": __version__},
-                },
+                "result": result,
             }
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
@@ -305,8 +475,40 @@ def serve_mcp(bin_path: Path | None = None) -> None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         elif method == "tools/call":
-            params = msg.get("params", {})
-            args = params.get("arguments", {})
+            params = msg.get("params")
+            if not isinstance(params, dict):
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "Invalid params: tools/call params must be an object"},
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                continue
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or tool_name != "cua":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": f"Unknown tool: {tool_name!r} (expected 'cua')"},
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                continue
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "Invalid params: tool arguments must be an object"},
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+                continue
             try:
                 text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
                 is_err = any(line.startswith(("Error:", "! errors:")) for line in text.splitlines())
@@ -334,14 +536,22 @@ USAGE_TEXT = """Usage:
   fmu '<json>'            Execute a web, native desktop, REPL, or parallel CUA request
   '<json>' | fmu          Read JSON from stdin (recommended in Windows PowerShell)
   fmu mcp                 Run as an MCP stdio server
-  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--skill-only|--all)
-  fmu --status            Show macOS menu bar & agent working/stopped status
+  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
+  fmu site ...            Run, list, export, or import headlessified site adapters (list|show|run|export|import|delete|<site> <action>)
+  fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
+  fmu headlessify ...     Detect repeated sites, capture/probe headless APIs, heal drift, or scaffold user-approved skills (suggest|watch|probe|analyze|skill|heal)
+  fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
+  fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
+  fmu --status [--json]   Show macOS menu bar, daemon & update status
   fmu --highlight         Flash neon highlight border around active target window on screen
   fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)
   fmu --resume            Clear user stop latch and resume fmu (same as menu bar Resume)
   fmu --live-view on|off  Show or permanently hide the floating Live View monitor (saved in ~/.fmu/prefs.json)
   fmu --perf [days]       Summarize recent fmu performance & error logs (~/.fmu/logs)
   fmu --perf --clear      Remove all recorded fmu session/perf logs (~/.fmu/logs/perf-*.jsonl)
+  fmu --cleanup-tabs [--dry-run] [--force]
+                          Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
+  fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
   fmu replay <trace.jsonl> [-o out.html|out.svg]
                           Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay
                           with @uid bounds, +/~/- diff counts, and per-step ms HUD
@@ -353,42 +563,908 @@ USAGE_TEXT = """Usage:
 """
 
 
-def main(bin_path: Path | None = None) -> None:
-    _ensure_utf8_stdio()
+def _should_emit_tty_update_notice(argv: list[str]) -> bool:
+    if not sys.stderr.isatty():
+        return False
+    if "--json" in argv[1:]:
+        return False
+    if len(argv) >= 2 and argv[1] in (
+        "mcp",
+        "--mcp",
+        "--daemon",
+        "daemon",
+        "update",
+        "--update",
+        "--status",
+        "status",
+        "--menubar",
+        "autofill-plan",
+        "--autofill-plan",
+        "site",
+        "--site",
+        "opencli",
+        "--opencli",
+        "headlessify",
+        "--headlessify",
+    ):
+        return False
+    return True
+
+
+def _should_run_cli_auto_update(argv: list[str]) -> bool:
+    if len(argv) >= 2 and argv[1] in (
+        "mcp",
+        "--mcp",
+        "--daemon",
+        "daemon",
+        "update",
+        "--update",
+    ):
+        return False
+    return True
+
+
+def _run_bg_update_check_and_auto_update(cached_status: Any = None) -> None:
+    try:
+        from fmu.update import get_update_status, maybe_trigger_auto_update
+
+        if cached_status is not None and getattr(cached_status, "update_available", False):
+            maybe_trigger_auto_update(cached_status)
+        status = get_update_status()
+        if status.update_available:
+            maybe_trigger_auto_update(status)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return
+
+
+def _start_bg_update_check(*, run_sync: bool = False) -> threading.Thread | None:
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        or os.environ.get("FMU_NO_UPDATE_CHECK", "").strip().lower() in {"1", "true", "yes"}
+        or os.environ.get("NO_UPDATE_NOTIFIER", "").strip().lower() in {"1", "true", "yes"}
+        or os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
+    ):
+        return None
+
+    def _worker() -> None:
+        try:
+            from fmu.update import get_update_status, maybe_sync_installed_setup_on_version_change
+
+            if run_sync:
+                maybe_sync_installed_setup_on_version_change()
+            cached = get_update_status(cached_only=True)
+            _run_bg_update_check_and_auto_update(cached if cached.update_available else None)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            return
+
+    try:
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return thread
+    except RuntimeError:
+        return None
+
+
+def _maybe_print_tty_update_notice(bg_thread: threading.Thread | None = None) -> None:
+    if not sys.stderr.isatty():
+        return
+    try:
+        if bg_thread is not None:
+            bg_thread.join(timeout=0.05)
+        from fmu import __version__
+        from fmu.update import get_update_status, mark_update_notified, parse_version_tuple
+
+        upd = get_update_status(cached_only=True)
+        auto_ver = upd.auto_updated_to
+        if (
+            upd.should_notify
+            and auto_ver
+            and parse_version_tuple(auto_ver) > parse_version_tuple(__version__)
+        ):
+            sys.stderr.write(
+                f"Auto-updated: faster-mac-use v{__version__} -> v{auto_ver} in background · "
+                f"{upd.mcp_reload_hint}\n"
+            )
+            sys.stderr.flush()
+            mark_update_notified(auto_ver)
+        elif upd.should_notify and upd.latest_version:
+            sys.stderr.write(
+                f"Update available: faster-mac-use v{__version__} -> v{upd.latest_version} · "
+                f"{upd.upgrade_command}\n"
+            )
+            sys.stderr.flush()
+            mark_update_notified(upd.latest_version)
+    except (OSError, ValueError):
+        return
+
+
+def _run_update_cli(argv: list[str]) -> int:
+    import argparse
+
+    from fmu.update import run_update
+
+    parser = argparse.ArgumentParser(
+        prog="fmu update",
+        description="Check for updates or upgrade faster-mac-use and resync installed skills/plugins.",
+    )
+    parser.add_argument("--check", action="store_true", help="Check for updates without installing")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Output structured JSON")
+    parser.add_argument(
+        "--no-setup",
+        action="store_true",
+        help="Skip re-syncing installed Antigravity/DSH plugin and browser-routing skill",
+    )
+    args = parser.parse_args(argv)
+    result = run_update(check_only=args.check, resync_setup=not args.no_setup)
+
+    if args.json_output:
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        return 0 if result.get("ok") else 1
+
+    if result.get("check_only"):
+        cur = result.get("current_version")
+        latest = result.get("latest_version")
+        kind = result.get("install_kind")
+        if result.get("update_available") and latest:
+            sys.stdout.write(
+                f"Update available: faster-mac-use v{cur} -> v{latest} ({kind})\n"
+                f"Upgrade: {result.get('upgrade_command')}\n"
+            )
+        elif latest:
+            sys.stdout.write(f"faster-mac-use v{cur} is up to date (latest: v{latest}, install: {kind}).\n")
+        else:
+            sys.stdout.write(
+                f"faster-mac-use v{cur} (could not check latest version; install: {kind}).\n"
+            )
+        return 0
+
+    if result.get("action_required"):
+        sys.stdout.write(f"{result.get('message')}\n")
+        if result.get("mcp_reload_hint"):
+            sys.stdout.write(f"Next: {result['mcp_reload_hint']}\n")
+        return 0
+
+    if result.get("ok"):
+        sys.stdout.write(
+            f"faster-mac-use updated — v{result.get('version')} ({result.get('install_kind')})\n"
+        )
+    else:
+        sys.stderr.write(f"Update failed: {result.get('error')}\n")
+
+    for step in result.get("steps") or []:
+        state = "SKIPPED" if step.get("skipped") else ("OK" if step.get("ok") else "FAILED")
+        sys.stdout.write(f"  - {step.get('step')}: {state}\n")
+
+    if result.get("ok"):
+        if result.get("mcp_reload_hint"):
+            sys.stdout.write(f"Next: {result['mcp_reload_hint']}\n")
+        if result.get("chrome_extension_hint"):
+            sys.stdout.write(f"Chrome: {result['chrome_extension_hint']}\n")
+        return 0
+    return 1
+
+
+def _run_status_cli(argv: list[str]) -> None:
+    from fmu import __version__
+    from fmu.mac_engine import get_menubar_status
+    from fmu.update import get_update_status, mark_update_notified
+
+    menubar = get_menubar_status()
+    upd = get_update_status()
+    if "--json" in argv:
+        payload = {
+            "version": __version__,
+            "menubar": menubar,
+            "daemon_running": can_connect_runtime_daemon(),
+            "update": upd.to_dict(),
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return
+
+    print(menubar)
+    latest_label = upd.latest_version or "unknown"
+    avail_label = str(upd.update_available).lower()
+    line = (
+        f'# fmu-update current="{upd.current_version}" latest="{latest_label}" '
+        f'available={avail_label} install="{upd.install_kind}"'
+    )
+    if upd.update_available:
+        line += f' upgrade="{upd.upgrade_command}"'
+    print(line)
+    if upd.should_notify and upd.latest_version:
+        mark_update_notified(upd.latest_version)
+
+
+def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
+    import argparse
+
+    from fmu.autofill_bridge import prepare_autofill_plan
+
+    parser = argparse.ArgumentParser(
+        prog="fmu autofill-plan",
+        description="Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff, and confirmation gate.",
+    )
+    src_group = parser.add_mutually_exclusive_group()
+    src_group.add_argument("--url", help="Open or reuse a live browser tab at URL and extract form metadata")
+    src_group.add_argument("--tab", help="Attach to an existing live tab handle, Chrome tab ID, or URL/title needle")
+    src_group.add_argument("--snapshot", help="Path to an @uid snapshot text file (or '-' for stdin)")
+    src_group.add_argument("--html", help="Path to an HTML form file (or '-' for stdin)")
+    parser.add_argument("--mode", choices=("chrome", "extension", "headless"), default="chrome", help="Browser mode when --url is used")
+    parser.add_argument("--purpose", default=None, help="Task purpose for Agent Autofill (e.g. checkout, signup, login)")
+    parser.add_argument("--target-origin", default=None, help="Explicit target origin override (e.g. https://shop.example.com)")
+    parser.add_argument("--selector", default="", help="Optional CSS selector scoping live DOM extraction")
+    parser.add_argument("--session-label", default=None, help="Optional Chrome Agent tab group label")
+    parser.add_argument("--fields-only", action="store_true", help="Output only the match_form_fields descriptor array")
+    args = parser.parse_args(argv)
+
+    def _read_text_arg(val: str) -> str:
+        if val == "-":
+            return sys.stdin.read()
+        p = Path(val).expanduser()
+        return p.read_text(encoding="utf-8")
+
+    if args.snapshot or args.html:
+        try:
+            raw_text = _read_text_arg(args.snapshot or args.html)
+        except OSError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if args.html and not raw_text.lstrip().startswith("<"):
+            raw_text = f"<form>{raw_text}</form>"
+        plan = prepare_autofill_plan(
+            raw_text,
+            target_origin=args.target_origin,
+            purpose=args.purpose,
+            selector=args.selector,
+        )
+        out_obj: Any = plan["fields"] if args.fields_only else plan
+        sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if not args.url and not args.tab:
+        if not sys.stdin.isatty():
+            stdin_text = sys.stdin.read()
+            if stdin_text.strip():
+                plan = prepare_autofill_plan(
+                    stdin_text,
+                    target_origin=args.target_origin,
+                    purpose=args.purpose,
+                    selector=args.selector,
+                )
+                out_obj = plan["fields"] if args.fields_only else plan
+                sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+                return 0
+        parser.error("Provide one of --url, --tab, --snapshot, or --html (or pipe a snapshot/HTML on stdin)")
+
+    spec: dict[str, Any] = {"mode": args.mode}
+    if args.url:
+        spec["url"] = args.url
+    if args.tab:
+        spec["tab"] = int(args.tab) if args.tab.strip().isdigit() else args.tab
+    if args.purpose:
+        spec["purpose"] = args.purpose
+    if args.target_origin:
+        spec["targetOrigin"] = args.target_origin
+    if args.selector:
+        spec["selector"] = args.selector
+    req_payload: dict[str, Any] = {"autofillPlan": spec}
+    if args.session_label:
+        req_payload["sessionLabel"] = args.session_label
+
+    entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+    out_str = execute_traced(req_payload, lambda r: execute_via_daemon(r, entry))
+    if out_str.startswith("Error:"):
+        sys.stderr.write(out_str + "\n")
+        return 1
+    if args.fields_only:
+        try:
+            parsed_plan = json.loads(out_str)
+            sys.stdout.write(json.dumps(parsed_plan.get("fields", []), ensure_ascii=False, indent=2) + "\n")
+            return 0
+        except ValueError:
+            pass
+    sys.stdout.write(out_str + "\n")
+    return 0
+
+
+def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split arbitrary --arg val flags into (action_args, runner_opts)."""
+    args: dict[str, Any] = {}
+    opts: dict[str, Any] = {"json": False, "raw": False, "confirm_write": False, "adapter": None}
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        if tok == "--json":
+            opts["json"] = True
+            i += 1
+        elif tok == "--raw":
+            opts["raw"] = True
+            i += 1
+        elif tok in ("--confirm-write", "--confirmWrite"):
+            opts["confirm_write"] = True
+            i += 1
+        elif tok == "--adapter" and i + 1 < len(extra):
+            opts["adapter"] = extra[i + 1]
+            i += 2
+        elif tok.startswith("--"):
+            key_raw = tok[2:]
+            if "=" in key_raw:
+                k, v_str = key_raw.split("=", 1)
+                i += 1
+            elif i + 1 < len(extra) and not extra[i + 1].startswith("--"):
+                k, v_str = key_raw, extra[i + 1]
+                i += 2
+            else:
+                k, v_str = key_raw, "true"
+                i += 1
+            k = k.replace("-", "_")
+            if v_str.isdigit():
+                args[k] = int(v_str)
+            elif v_str.lower() in ("true", "false"):
+                args[k] = v_str.lower() == "true"
+            else:
+                args[k] = v_str
+        else:
+            i += 1
+    return args, opts
+
+
+def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
+    usage = (
+        "Usage:\n"
+        "  fmu site list [--json]\n"
+        "  fmu site show <site> [--json]\n"
+        "  fmu site [run] <site> <action> [--arg val ...] [--adapter path] [--json] [--raw] [--confirm-write]\n"
+        "  fmu site export <site> [--format yaml|json] [-o file]\n"
+        "  fmu site import <file>\n"
+        "  fmu site delete <site>\n"
+    )
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        sys.stdout.write(usage)
+        return 0
+
+    sub = argv[0]
+    rest = argv[1:]
+
+    if sub == "list":
+        from fmu.headlessify import list_adapters
+
+        items = list_adapters()
+        if "--json" in rest:
+            sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        sys.stdout.write(f"# fmu-sites count={len(items)}\n")
+        for a in items:
+            acts = sorted((a.get("actions") or {}).keys())
+            auto_tag = " auto" if a.get("auto_learned") else ""
+            sys.stdout.write(f"- {a.get('site')} ({a.get('domain')}){auto_tag}: actions={json.dumps(acts)}\n")
+        return 0
+
+    if sub == "show":
+        from fmu.headlessify import export_adapter
+
+        if not rest:
+            sys.stderr.write("Usage: fmu site show <site> [--json]\n")
+            return 2
+        fmt = "json" if "--json" in rest else "yaml"
+        try:
+            sys.stdout.write(export_adapter(rest[0], fmt=fmt))
+            return 0
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+
+    if sub == "export":
+        from fmu.headlessify import export_adapter
+
+        if not rest:
+            sys.stderr.write("Usage: fmu site export <site> [--format yaml|json] [-o file]\n")
+            return 2
+        site_arg = rest[0]
+        fmt = "json" if ("--json" in rest or ("--format" in rest and rest[rest.index("--format") + 1] == "json")) else "yaml"
+        out_file = rest[rest.index("-o") + 1] if ("-o" in rest and rest.index("-o") + 1 < len(rest)) else None
+        try:
+            text = export_adapter(site_arg, fmt=fmt)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if out_file:
+            Path(out_file).expanduser().write_text(text, encoding="utf-8")
+            sys.stdout.write(f'# fmu-site exported site="{site_arg}" out="{out_file}"\n')
+        else:
+            sys.stdout.write(text)
+        return 0
+
+    if sub == "import":
+        from fmu.headlessify import import_adapter
+
+        if not rest:
+            sys.stderr.write("Usage: fmu site import <file>\n")
+            return 2
+        try:
+            saved = import_adapter(rest[0])
+            sys.stdout.write(f'# fmu-site imported path="{saved}"\n')
+            return 0
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+
+    if sub == "delete":
+        from fmu.headlessify import delete_adapter
+
+        if not rest:
+            sys.stderr.write("Usage: fmu site delete <site>\n")
+            return 2
+        ok = delete_adapter(rest[0])
+        sys.stdout.write(f'# fmu-site deleted site="{rest[0]}" ok={str(ok).lower()}\n')
+        return 0 if ok else 1
+
+    # Either `fmu site run <site> <action> ...` or shorthand `fmu site <site> <action> ...`
+    if sub == "run":
+        if len(rest) < 2:
+            sys.stderr.write("Usage: fmu site run <site> <action> [--arg val ...] [--json] [--confirm-write]\n")
+            return 2
+        site_name, action_name, flag_tokens = rest[0], rest[1], rest[2:]
+    else:
+        if len(rest) < 1:
+            sys.stderr.write(usage)
+            return 2
+        site_name, action_name, flag_tokens = sub, rest[0], rest[1:]
+
+    action_args, opts = _parse_kv_flags(flag_tokens)
+
+    # Fast path: when the warm daemon is already running (and no custom FMU_HOME/FMU_SITES_DIR override is set),
+    # forward directly without loading YAML/curl_cffi locally. Reuses mtime-cached adapters, HTTP/2 TLS pool, and MV3 WS.
+    custom_env = bool(os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
+    use_daemon = (not custom_env) and can_connect_runtime_daemon()
+    if not use_daemon:
+        from fmu.headlessify import _read_adapter_cached, load_adapter, run_site_action
+
+        adapter = None
+        if opts["adapter"]:
+            ap = Path(opts["adapter"]).expanduser()
+            if ap.is_file():
+                adapter = _read_adapter_cached(ap)
+        else:
+            adapter = load_adapter(site_name)
+
+        tier = ""
+        if adapter and isinstance((adapter.get("actions") or {}).get(action_name), dict):
+            tier = str(adapter["actions"][action_name].get("tier") or "http").lower()
+        use_daemon = tier in ("mv3_fetch", "page_fetch", "dom_macro")
+
+    if use_daemon:
+        entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+        req = {
+            "runSite": {
+                "site": site_name,
+                "action": action_name,
+                "args": action_args,
+                "confirmWrite": opts["confirm_write"],
+                "raw": opts["raw"],
+                "adapterPath": opts["adapter"],
+            }
+        }
+        out_str = execute_via_daemon(req, entry)
+        try:
+            result = json.loads(out_str)
+        except ValueError:
+            sys.stdout.write(out_str + "\n")
+            return 0 if not out_str.startswith("Error:") else 1
+    else:
+        result = run_site_action(
+            site_name,
+            action_name,
+            action_args,
+            confirm_write=opts["confirm_write"],
+            raw=opts["raw"],
+            adapter_path=opts["adapter"],
+        )
+
+    if opts["json"] or not result.get("ok"):
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0 if result.get("ok") else 1
+
+    sys.stdout.write(
+        f'# fmu-site domain="{result.get("domain")}" action="{action_name}" '
+        f'tier="{result.get("tier")}" status={result.get("status")} ms={result.get("ms")} tok~{result.get("est_tokens")}\n'
+    )
+    sys.stdout.write(json.dumps(result.get("data"), ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def _run_opencli_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
+    usage = (
+        "Usage:\n"
+        "  fmu opencli <site> <command> [args...] [--json] [--raw] [--timeout 60] [--keep-tab] [--tab-id <chromeTabId>]\n"
+        "  fmu opencli list\n"
+        "\n"
+        "Runs jackwener/OpenCLI adapters through FMU's existing MV3 Chrome extension via OPENCLI_CDP_ENDPOINT\n"
+        "(0 extra extension, 0 OpenCLI daemon, 0 tabs for public commands, auto-closed background Agent tab for auth).\n"
+    )
+    if not argv or (len(argv) == 1 and argv[0] in ("-h", "--help", "help")):
+        sys.stdout.write(usage)
+        return 0
+
+    pass_args: list[str] = []
+    want_json = False
+    want_raw = False
+    keep_tab = False
+    timeout = 60.0
+    tab_id: int | None = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("--fmu-json", "--json"):
+            want_json = True
+            i += 1
+            continue
+        if tok in ("--fmu-raw", "--raw"):
+            want_raw = True
+            i += 1
+            continue
+        if tok in ("--fmu-keep-tab", "--keep-tab"):
+            keep_tab = True
+            i += 1
+            continue
+        if tok in ("--fmu-timeout", "--timeout") and i + 1 < len(argv):
+            timeout = float(argv[i + 1])
+            i += 2
+            continue
+        if tok in ("--fmu-tab-id", "--tab-id") and i + 1 < len(argv):
+            tab_id = int(argv[i + 1])
+            i += 2
+            continue
+        pass_args.append(tok)
+        i += 1
+
+    if not pass_args:
+        sys.stderr.write(usage)
+        return 2
+
+    entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+    req: dict[str, Any] = {
+        "opencli": {
+            "args": pass_args,
+            "timeout": timeout,
+            "keepTab": keep_tab,
+            "raw": want_raw,
+        }
+    }
+    if tab_id is not None:
+        req["opencli"]["tabId"] = tab_id
+    out_str = execute_via_daemon(req, entry)
+    try:
+        result = json.loads(out_str)
+    except ValueError:
+        sys.stdout.write(out_str + "\n")
+        return 0 if not out_str.startswith("Error:") else 1
+
+    if want_json or not result.get("ok"):
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0 if result.get("ok") else 1
+
+    if "data" in result:
+        sys.stdout.write(
+            f'# fmu-opencli cmd="{" ".join(pass_args)}" '
+            f'tab_used={str(bool(result.get("tab_used"))).lower()} '
+            f'ms={result.get("ms")} tok~{result.get("est_tokens")}\n'
+        )
+        sys.stdout.write(json.dumps(result["data"], ensure_ascii=False, indent=2) + "\n")
+    else:
+        stdout_text = str(result.get("stdout") or "")
+        if stdout_text:
+            sys.stdout.write(stdout_text + "\n")
+    return 0
+
+
+def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
+    import argparse
+
+    from fmu.headlessify import (
+        format_suggest_report,
+        normalize_domain,
+        probe_and_verify_action,
+        save_adapter,
+        scaffold_site_skill,
+        suggest_headlessify_candidates,
+        synthesize_actions_from_trace,
+    )
+
+    usage = (
+        "Usage:\n"
+        "  fmu headlessify suggest [--days 14] [--min-sessions 3] [--min-calls 15] [--json]\n"
+        "  fmu headlessify probe <url> [--domain <dom>] [--action <name>] [--no-save] [--allow-sensitive] [--json]\n"
+        "  fmu headlessify watch [url_or_tab] [--mode chrome|headless] [--out trace.jsonl] [--no-save] [--json]\n"
+        "  fmu headlessify analyze <trace.jsonl> [--probe] [--save] [--allow-sensitive] [--json]\n"
+        "  fmu headlessify skill <domain> (--dest <dir> | --project <project-dir> | --global) [--name <skill-name>] [--dry-run] [--json]\n"
+        "  fmu headlessify heal <domain> [--json]\n"
+    )
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        sys.stdout.write(usage)
+        return 0
+
+    sub = argv[0]
+    rest = argv[1:]
+    entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+
+    if sub == "suggest":
+        p = argparse.ArgumentParser(prog="fmu headlessify suggest")
+        p.add_argument("--days", type=int, default=14)
+        p.add_argument("--min-sessions", type=int, default=3)
+        p.add_argument("--min-calls", type=int, default=15)
+        p.add_argument("--limit", type=int, default=15)
+        p.add_argument("--json", action="store_true", dest="json_output")
+        args = p.parse_args(rest)
+        cands = suggest_headlessify_candidates(
+            days=args.days,
+            min_sessions=args.min_sessions,
+            min_calls=args.min_calls,
+            limit=args.limit,
+        )
+        if args.json_output:
+            sys.stdout.write(json.dumps(cands, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(format_suggest_report(cands, days=args.days) + "\n")
+        return 0
+
+    if sub == "probe":
+        p = argparse.ArgumentParser(prog="fmu headlessify probe")
+        p.add_argument("url", help="Endpoint URL to probe across T1 (HTTP) -> T2 (MV3 fetch) -> T3 (tab fetch)")
+        p.add_argument("--domain", default=None)
+        p.add_argument("--action", default=None)
+        p.add_argument("--no-save", action="store_true")
+        p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        args = p.parse_args(rest)
+        req = {
+            "headlessify": {
+                "op": "probe",
+                "url": args.url,
+                "domain": args.domain or normalize_domain(args.url),
+                "action": args.action,
+                "save": not args.no_save,
+                "allowSensitive": args.allow_sensitive,
+            }
+        }
+        out_str = execute_via_daemon(req, entry)
+        try:
+            res = json.loads(out_str)
+        except ValueError:
+            sys.stdout.write(out_str + "\n")
+            return 1
+        if args.json_output or not res.get("ok"):
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0 if res.get("ok") else 1
+        bench = (res.get("action") or {}).get("bench") or {}
+        sys.stdout.write(
+            f'# fmu-headlessify verified tier="{res.get("tier")}" action="{res.get("action_name")}" '
+            f'ms={bench.get("ms")} tok~{bench.get("projected_tokens")} saved="{res.get("saved_path")}"\n'
+        )
+        return 0
+
+    if sub == "watch":
+        p = argparse.ArgumentParser(prog="fmu headlessify watch")
+        p.add_argument("target", nargs="?", default=None, help="URL to open or numeric Chrome tab ID to attach")
+        p.add_argument("--mode", choices=("chrome", "headless"), default="chrome")
+        p.add_argument("--out", default=None, help="Optional path to save captured trace JSONL")
+        p.add_argument("--no-save", action="store_true")
+        p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        args = p.parse_args(rest)
+        start_spec: dict[str, Any] = {"op": "startCapture", "mode": args.mode}
+        if args.target:
+            if str(args.target).isdigit():
+                start_spec["tab"] = int(args.target)
+            elif "://" in str(args.target) or "." in str(args.target):
+                start_spec["url"] = args.target if "://" in str(args.target) else f"https://{args.target}"
+            else:
+                start_spec["tabId"] = args.target
+        else:
+            start_spec["tabId"] = "t1"
+        started_raw = execute_via_daemon({"headlessify": start_spec}, entry)
+        started = json.loads(started_raw)
+        if not started.get("ok"):
+            sys.stderr.write(f"Error starting watch capture: {started}\n")
+            return 1
+        tab_id = str(started.get("tabId") or "t1")
+        sys.stderr.write(f'Watching network on tab "{tab_id}". Perform the workflow in Chrome, then press Enter to stop...\n')
+        sys.stderr.flush()
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+        stopped_raw = execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id}}, entry)
+        stopped = json.loads(stopped_raw)
+        records = stopped.get("records") or []
+        actions = stopped.get("actions") or []
+        if args.out:
+            out_p = Path(args.out).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            with out_p.open("w", encoding="utf-8") as fp:
+                for rec in records:
+                    fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        synthesized = synthesize_actions_from_trace(records, actions, allow_sensitive=args.allow_sensitive)
+        saved_paths: list[str] = []
+        if not args.no_save:
+            for dom, spec in synthesized.items():
+                verified_acts: dict[str, Any] = {}
+                for aname, acand in (spec.get("actions") or {}).items():
+                    if str(acand.get("side_effect") or "read") != "read":
+                        verified_acts[aname] = acand
+                        continue
+                    probe_raw = execute_via_daemon(
+                        {
+                            "headlessify": {
+                                "op": "probe",
+                                "url": (acand.get("request") or {}).get("url"),
+                                "domain": dom,
+                                "action": aname,
+                                "save": True,
+                                "allowSensitive": args.allow_sensitive,
+                            }
+                        },
+                        entry,
+                    )
+                    try:
+                        pres = json.loads(probe_raw)
+                        if pres.get("ok") and pres.get("saved_path"):
+                            saved_paths.append(str(pres["saved_path"]))
+                    except ValueError:
+                        pass
+        summary = {"ok": True, "captured_records": len(records), "domains": sorted(synthesized.keys()), "saved": sorted(set(saved_paths))}
+        sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if sub == "analyze":
+        p = argparse.ArgumentParser(prog="fmu headlessify analyze")
+        p.add_argument("trace", help="Path to captured JSONL or HAR file")
+        p.add_argument("--probe", action="store_true", help="Auto-probe synthesized read-only endpoints")
+        p.add_argument("--save", action="store_true", help="Save synthesized adapters to ~/.fmu/sites/")
+        p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        args = p.parse_args(rest)
+        src = Path(args.trace).expanduser()
+        raw_txt = src.read_text(encoding="utf-8")
+        events: list[dict[str, Any]] = []
+        parsed_whole: Any = None
+        try:
+            parsed_whole = json.loads(raw_txt)
+        except ValueError:
+            parsed_whole = None
+        if isinstance(parsed_whole, dict) and isinstance(parsed_whole.get("log"), dict) and isinstance(parsed_whole["log"].get("entries"), list):
+            for ent in parsed_whole["log"]["entries"]:
+                rq = ent.get("request") or {}
+                rs = ent.get("response") or {}
+                events.append(
+                    {
+                        "url": rq.get("url", ""),
+                        "method": rq.get("method", "GET"),
+                        "status": rs.get("status", 200),
+                        "mime_type": (rs.get("content") or {}).get("mimeType", ""),
+                        "resource_type": "fetch",
+                        "request_headers": {h["name"]: h["value"] for h in (rq.get("headers") or []) if "name" in h},
+                        "request_body": (rq.get("postData") or {}).get("text"),
+                        "response_body": (rs.get("content") or {}).get("text"),
+                    }
+                )
+        elif isinstance(parsed_whole, dict) and isinstance(parsed_whole.get("records"), list):
+            events = parsed_whole["records"]
+        elif isinstance(parsed_whole, dict) and parsed_whole.get("url"):
+            events = [parsed_whole]
+        elif isinstance(parsed_whole, list):
+            events = [x for x in parsed_whole if isinstance(x, dict)]
+        else:
+            for line in raw_txt.splitlines():
+                line = line.strip()
+                if line:
+                    try:
+                        rec = json.loads(line)
+                        if isinstance(rec, dict):
+                            events.append(rec)
+                    except ValueError:
+                        pass
+        synthesized = synthesize_actions_from_trace(events, allow_sensitive=args.allow_sensitive)
+        saved_paths: list[str] = []
+        for dom, spec in synthesized.items():
+            if args.probe:
+                for aname, acand in list((spec.get("actions") or {}).items()):
+                    if str(acand.get("side_effect") or "read") == "read":
+                        pr = probe_and_verify_action(dom, acand, allow_write=False)
+                        if pr.get("ok"):
+                            spec["actions"][aname] = pr["action"]
+            if args.save:
+                saved_paths.append(str(save_adapter(spec, merge=True)))
+        out_obj = {"ok": True, "events_in": len(events), "sites": synthesized, "saved": saved_paths}
+        sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if sub == "skill":
+        p = argparse.ArgumentParser(
+            prog="fmu headlessify skill",
+            description="Scaffold a portable Agent Skill from a verified site adapter (invoke only after user approval).",
+        )
+        p.add_argument("domain", help="Site slug or domain in ~/.fmu/sites/")
+        dest_grp = p.add_mutually_exclusive_group(required=True)
+        dest_grp.add_argument("--dest", help="Exact destination skill directory")
+        dest_grp.add_argument("--project", help="User's project directory (writes to <project>/.agents/skills/<name>)")
+        dest_grp.add_argument("--global", action="store_true", dest="is_global", help="Install into ~/.agents/skills/<name>")
+        p.add_argument("--name", default=None, help="Custom skill directory name (default: site-<slug>)")
+        p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        args = p.parse_args(rest)
+        try:
+            res = scaffold_site_skill(
+                args.domain,
+                dest_dir=args.dest,
+                project_dir=args.project,
+                is_global=args.is_global,
+                skill_name=args.name,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if args.json_output:
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        else:
+            verb = "planned" if res["dry_run"] else "created"
+            sys.stdout.write(f'# fmu-headlessify skill {verb} name="{res["skill_name"]}" dir="{res["target_dir"]}"\n')
+            for f in res["files"]:
+                sys.stdout.write(f"  - {f}\n")
+        return 0
+
+    if sub == "heal":
+        p = argparse.ArgumentParser(prog="fmu headlessify heal")
+        p.add_argument("domain", help="Site slug or domain to re-verify / heal")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        args = p.parse_args(rest)
+        out_str = execute_via_daemon({"headlessify": {"op": "heal", "domain": args.domain}}, entry)
+        sys.stdout.write(out_str + "\n")
+        try:
+            return 0 if json.loads(out_str).get("ok") else 1
+        except ValueError:
+            return 1
+
+    sys.stderr.write(f"Unknown headlessify subcommand: {sub}\n{usage}")
+    return 2
+
+
+def _dispatch_cli(bin_path: Path | None = None) -> int:
     if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE_TEXT)
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("-v", "--version", "version"):
         from fmu import ATTRIBUTION, __version__
 
         sys.stdout.write(f"faster-mac-use {__version__}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n")
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--status", "status", "--menubar"):
-        from fmu.stop_control import get_menubar_status
-
-        print(get_menubar_status())
-        return
+        _run_status_cli(sys.argv[2:])
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("update", "--update"):
+        return _run_update_cli(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("--highlight", "highlight"):
         from fmu.stop_control import highlight_target_window
 
         print(highlight_target_window())
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--stop", "stop"):
         from fmu.stop_control import engage_user_stop
 
         print(engage_user_stop())
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--resume", "resume"):
         from fmu.stop_control import clear_user_stop
 
         print(clear_user_stop())
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--live-view", "live-view"):
         if len(sys.argv) == 3 and sys.argv[2] in ("on", "off"):
             from fmu.platform import get_platform_backend
 
             print(get_platform_backend().desktop.execute({"liveView": sys.argv[2] == "on"}))
-            return
+            return 0
         if len(sys.argv) < 3:
             sys.stderr.write("Error: --live-view requires a value: expected 'on' or 'off'.\nUsage: fmu --live-view on|off\n")
         else:
@@ -396,27 +1472,27 @@ def main(bin_path: Path | None = None) -> None:
             sys.stderr.write(
                 f"Error: Invalid --live-view value {bad_val!r}: expected 'on' or 'off'.\nUsage: fmu --live-view on|off\n"
             )
-        sys.exit(2)
+        return 2
     if len(sys.argv) >= 2 and sys.argv[1] in ("--clear-logs", "clear-logs"):
         from fmu.telemetry import clear_perf_logs, get_log_dir
 
         removed = clear_perf_logs()
         sys.stdout.write(f'# fmu-perf cleared={removed} logs="{get_log_dir()}"\n')
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--perf", "--stats", "perf", "stats"):
         from fmu.telemetry import build_perf_report, clear_perf_logs, get_log_dir
 
         if "--clear" in sys.argv[2:] or "clear" in sys.argv[2:]:
             removed = clear_perf_logs()
             sys.stdout.write(f'# fmu-perf cleared={removed} logs="{get_log_dir()}"\n')
-            return
+            return 0
         days = 7
         fmt = "json" if "--json" in sys.argv[2:] else "markdown"
         for arg in sys.argv[2:]:
             if arg.isdigit():
                 days = max(1, int(arg))
         sys.stdout.write(build_perf_report(days=days, fmt=fmt) + "\n")
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("replay", "--replay", "trace-html"):
         args = sys.argv[2:]
         if any(a in ("-h", "--help", "help") for a in args):
@@ -425,7 +1501,7 @@ def main(bin_path: Path | None = None) -> None:
                 "  Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay\n"
                 "  with @uid bounds, +/~/- diff counts, and per-step ms HUD.\n"
             )
-            return
+            return 0
         from fmu.replay import render_trace
 
         out_path = None
@@ -435,32 +1511,53 @@ def main(bin_path: Path | None = None) -> None:
             args = args[:i] + args[i + 2 :]
         if len(args) != 1 or (("-o" in sys.argv[2:]) and not out_path):
             sys.stderr.write("Usage: fmu replay <trace.jsonl> [-o out.html|out.svg]\n")
-            sys.exit(2)
+            return 2
         try:
             dest = render_trace(args[0], out_path)
         except (OSError, ValueError) as exc:
             sys.stderr.write(f"Error: {exc}\n")
-            sys.exit(1)
+            return 1
         sys.stdout.write(f'# fmu-replay out="{dest}"\n')
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("setup", "install-skill", "--install-skill"):
         from fmu.setup_cmd import run_setup
 
-        sys.exit(run_setup(sys.argv[2:]))
+        return run_setup(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] in ("autofill-plan", "--autofill-plan"):
+        return _run_autofill_plan_cli(sys.argv[2:], bin_path=bin_path)
+    if len(sys.argv) >= 2 and sys.argv[1] in ("site", "--site"):
+        return _run_site_cli(sys.argv[2:], bin_path=bin_path)
+    if len(sys.argv) >= 2 and sys.argv[1] in ("opencli", "--opencli"):
+        return _run_opencli_cli(sys.argv[2:], bin_path=bin_path)
+    if len(sys.argv) >= 2 and sys.argv[1] in ("headlessify", "--headlessify"):
+        return _run_headlessify_cli(sys.argv[2:], bin_path=bin_path)
     if len(sys.argv) >= 2 and sys.argv[1] in ("mcp", "--mcp"):
         serve_mcp(bin_path)
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--daemon", "daemon"):
         from fmu.cua_runtime import serve_runtime_daemon
 
         sock = sys.argv[2] if len(sys.argv) >= 3 else None
         serve_runtime_daemon(sock)
-        return
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--reset", "reset"):
         from fmu.stop_control import clear_user_stop
 
         clear_user_stop()
         req: dict[str, object] = {"reset": True, "resume": True}
+    elif len(sys.argv) >= 2 and sys.argv[1] in ("--cleanup-tabs", "cleanup-tabs"):
+        flags = set(sys.argv[2:])
+        spec: dict[str, object] = {}
+        if "--dry-run" in flags or "-n" in flags:
+            spec["dryRun"] = True
+        if "--force" in flags or "--safe-reap" in flags:
+            spec["forceSafeReap"] = True
+        if "--json" in flags:
+            spec["format"] = "json"
+        req = {"cleanupTabs": spec or True}
+    elif len(sys.argv) >= 2 and sys.argv[1] in ("--reopen-tab", "reopen-tab"):
+        idx = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0
+        req = {"reopenClosedTab": {"index": idx, "active": True}}
     elif len(sys.argv) >= 2 and sys.argv[1] in ("--shutdown", "shutdown"):
         req = {"shutdown_daemon": True}
     elif len(sys.argv) >= 2:
@@ -468,24 +1565,24 @@ def main(bin_path: Path | None = None) -> None:
             req = json.loads(sys.argv[1])
         except ValueError as exc:
             sys.stderr.write(f"Error: Invalid JSON argument: {exc}\n{USAGE_TEXT}")
-            sys.exit(2)
+            return 2
     elif not sys.stdin.isatty():
         raw_stdin = sys.stdin.read().strip()
         if not raw_stdin:
             sys.stderr.write(USAGE_TEXT)
-            sys.exit(2)
+            return 2
         try:
             req = json.loads(raw_stdin)
         except ValueError as exc:
             sys.stderr.write(f"Error: Invalid JSON on stdin: {exc}\n{USAGE_TEXT}")
-            sys.exit(2)
+            return 2
     else:
         sys.stderr.write(USAGE_TEXT)
-        sys.exit(2)
+        return 2
 
     if not isinstance(req, dict):
         sys.stderr.write("Error: Request payload must be a JSON object.\n")
-        sys.exit(2)
+        return 2
 
     surface = req.get("surface") or ("app" if "app" in req else "web")
     if (
@@ -504,10 +1601,23 @@ def main(bin_path: Path | None = None) -> None:
         from fmu.platform import get_platform_backend
 
         print(execute_traced(req, get_platform_backend().desktop.execute))
-        return
+        return 0
 
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
     print(execute_traced(req, lambda r: execute_via_daemon(r, entry)))
+    return 0
+
+
+def main(bin_path: Path | None = None) -> None:
+    _ensure_utf8_stdio()
+    want_auto = _should_run_cli_auto_update(sys.argv)
+    want_notice = _should_emit_tty_update_notice(sys.argv)
+    bg_thread = _start_bg_update_check(run_sync=want_auto) if (want_auto or want_notice) else None
+    rc = _dispatch_cli(bin_path)
+    if want_notice and rc == 0:
+        _maybe_print_tty_update_notice(bg_thread)
+    if rc != 0:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

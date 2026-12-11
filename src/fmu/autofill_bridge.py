@@ -1,0 +1,587 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Atomic form-metadata extractor, OTP handoff planner, and confirmation-gated fill bridge for Agent Autofill."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fmu.autofill_extract import (
+    LIVE_DOM_EXTRACT_JS,
+    _CONSENT_TERMS,
+    _MATCH_FORM_FIELD_KEYS,
+    _ORIGIN_ATTR_RE,
+    _PUNCT_RE,
+    _REQUIRED_SUFFIX_RE,
+    _SELECT_PLACEHOLDER_VALUES,
+    _SKIP_INPUT_TYPES,
+    _SNAPSHOT_LINE_RE,
+    _SPACE_RE,
+    _SUBMIT_BUTTON_TERMS,
+    _UID_TOKEN_RE,
+    _VAL_ATTR_RE,
+    _VOID_HTML_TAGS,
+    _StaticFormHTMLParser,
+    _clean_text,
+    _detect_section_from_text,
+    _has_term,
+    _norm_tokens,
+    _parse_autocomplete_tokens,
+    _sanitize_descriptor,
+    extract_form_metadata_from_html,
+    extract_form_metadata_from_snapshot,
+    normalize_target_origin,
+)
+
+_OTP_TERMS = (
+    "one time password",
+    "one time code",
+    "verification code",
+    "security code",
+    "confirmation code",
+    "authenticator code",
+    "2fa code",
+    "mfa code",
+    "sms code",
+    "passcode",
+    "otp",
+    "2fa",
+)
+_CREDENTIAL_AUTOCOMPLETE = frozenset({"username", "current-password", "new-password"})
+_CREDENTIAL_TERMS = ("password", "passphrase", "username", "user name", "login")
+_FINANCIAL_AUTOCOMPLETE = frozenset(
+    {
+        "cc-name",
+        "cc-given-name",
+        "cc-additional-name",
+        "cc-family-name",
+        "cc-number",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
+        "cc-csc",
+        "cc-type",
+        "transaction-currency",
+        "transaction-amount",
+    }
+)
+_FINANCIAL_TERMS = (
+    "card number",
+    "credit card",
+    "debit card",
+    "cardholder",
+    "card holder",
+    "name on card",
+    "cvv",
+    "cvc",
+    "cid",
+    "card security code",
+    "expiration date",
+    "expiration month",
+    "expiration year",
+    "exp month",
+    "exp year",
+    "expiry",
+    "mm yy",
+    "routing number",
+    "bank routing",
+    "iban",
+    "bank account",
+    "swift code",
+    "sort code",
+)
+_PAYMENT_IFRAME_HOSTS = (
+    "stripe.com",
+    "stripecdn.com",
+    "braintreegateway.com",
+    "adyen.com",
+    "adyen",
+    "squareup.com",
+    "squarecdn.com",
+    "checkout.com",
+    "recurly.com",
+    "zuora.com",
+    "cybersource.com",
+    "worldpay.com",
+    "paypal.com",
+)
+
+
+class JsonDict(dict):
+    """Dict that renders as valid JSON when returned directly from cua_repl."""
+
+    def __str__(self) -> str:
+        return json.dumps(self, ensure_ascii=False)
+
+
+class JsonList(list):
+    """List that renders as valid JSON when returned directly from cua_repl."""
+
+    def __str__(self) -> str:
+        return json.dumps(self, ensure_ascii=False)
+
+
+def _is_otp_descriptor(field: dict[str, Any]) -> bool:
+    label = field.get("label", "")
+    placeholder = field.get("placeholder", "")
+    name = field.get("name", "")
+    _, ac_tok = _parse_autocomplete_tokens(field.get("autocomplete", ""))
+    if ac_tok == "one-time-code":
+        return True
+    for text in (label, placeholder, name, field.get("field_id", "")):
+        if _has_term(text, _OTP_TERMS):
+            return True
+    max_len = field.get("maxlength")
+    inputmode = field.get("inputmode", "").lower()
+    if isinstance(max_len, int) and 4 <= max_len <= 8 and inputmode in {"numeric", "decimal"}:
+        combined = f"{label} {placeholder} {name}"
+        if any(k in _norm_tokens(combined) for k in ("code", "verify", "digit", "pin", "token", "auth")):
+            return True
+    return False
+
+
+def _detect_split_otp_boxes(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect 4..8 consecutive maxlength=1 single-digit verification inputs."""
+    run: list[dict[str, Any]] = []
+    for f in fields:
+        is_single_box = (
+            f.get("maxlength") == 1
+            and f.get("type", "text").lower() in {"text", "tel", "number"}
+            and not f.get("consent")
+        )
+        if is_single_box:
+            run.append(f)
+        else:
+            if 4 <= len(run) <= 8:
+                return run
+            run = []
+    if 4 <= len(run) <= 8:
+        return run
+    return []
+
+
+def _is_credential_descriptor(field: dict[str, Any]) -> tuple[bool, bool]:
+    """Return (is_credential, is_signup_or_change)."""
+    input_type = field.get("type", "").lower()
+    _, ac_tok = _parse_autocomplete_tokens(field.get("autocomplete", ""))
+    label = field.get("label", "")
+    if ac_tok == "new-password" or _has_term(
+        label, ("new password", "confirm password", "create password", "repeat password")
+    ):
+        return True, True
+    if input_type == "password" or ac_tok in _CREDENTIAL_AUTOCOMPLETE or _has_term(label, _CREDENTIAL_TERMS):
+        return True, False
+    return False, False
+
+
+def _is_financial_descriptor(field: dict[str, Any]) -> bool:
+    _, ac_tok = _parse_autocomplete_tokens(field.get("autocomplete", ""))
+    if ac_tok in _FINANCIAL_AUTOCOMPLETE:
+        return True
+    for key in ("label", "placeholder", "group_legend", "name"):
+        if _has_term(field.get(key, ""), _FINANCIAL_TERMS):
+            return True
+    return False
+
+
+def _is_payment_iframe(iframe: dict[str, Any]) -> bool:
+    blob = f"{iframe.get('origin', '')} {iframe.get('label', '')}".lower()
+    if any(host in blob for host in _PAYMENT_IFRAME_HOSTS):
+        return True
+    return _has_term(iframe.get("label", ""), _FINANCIAL_TERMS)
+
+
+def _extract_raw_from_source(
+    source: Any,
+    *,
+    target_origin: str | None = None,
+    selector: str = "",
+) -> dict[str, Any]:
+    if hasattr(source, "evalValue") and callable(source.evalValue):
+        js_arg = json.dumps({"selector": selector or ""})
+        raw = source.evalValue(f"({LIVE_DOM_EXTRACT_JS})({js_arg})", maxChars=0)
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        if isinstance(raw, dict):
+            if not raw.get("url") and hasattr(source, "url"):
+                live_u = source.url() if callable(source.url) else str(source.url)
+                raw["url"] = live_u
+            return raw
+        raise RuntimeError(f"Unexpected form extraction response from tab: {type(raw).__name__}")
+
+    if isinstance(source, dict):
+        return dict(source)
+
+    if isinstance(source, list):
+        return {"fields": list(source), "url": target_origin or ""}
+
+    if isinstance(source, str):
+        stripped = source.lstrip()
+        if stripped.startswith("<") and any(
+            tag in stripped.lower() for tag in ("<form", "<input", "<select", "<textarea", "<fieldset", "<label")
+        ):
+            return extract_form_metadata_from_html(source, target_origin=target_origin)
+        return extract_form_metadata_from_snapshot(source, target_origin=target_origin)
+
+    raise TypeError("Expected a TabHandle, snapshot string, HTML string, or descriptor dict/list")
+
+
+def prepare_autofill_plan(
+    source: Any,
+    *,
+    target_origin: str | None = None,
+    purpose: str | None = None,
+    selector: str = "",
+) -> JsonDict:
+    """Extract structured form descriptors + OTP/credential/financial handoffs + confirmation gate."""
+    raw = _extract_raw_from_source(source, target_origin=target_origin, selector=selector)
+    raw_fields = raw.get("fields") or []
+    fields = JsonList()
+    for item in raw_fields:
+        if isinstance(item, dict):
+            cleaned = _sanitize_descriptor(item)
+            if cleaned:
+                fields.append(cleaned)
+
+    resolved_origin = normalize_target_origin(target_origin or raw.get("url"))
+    otp_fields: list[dict[str, Any]] = []
+    credential_fields: list[dict[str, Any]] = []
+    financial_fields: list[dict[str, Any]] = []
+    has_signup_or_change = False
+    ordinary_count = 0
+    consent_count = 0
+
+    for desc in fields:
+        if desc.get("consent"):
+            consent_count += 1
+            continue
+        if _is_financial_descriptor(desc):
+            financial_fields.append(
+                {k: desc[k] for k in ("uid", "field_id", "label", "autocomplete", "type") if k in desc}
+            )
+            continue
+        is_cred, is_signup = _is_credential_descriptor(desc)
+        if is_cred:
+            if is_signup:
+                has_signup_or_change = True
+            credential_fields.append(
+                {k: desc[k] for k in ("uid", "field_id", "label", "autocomplete", "type") if k in desc}
+            )
+            continue
+        if _is_otp_descriptor(desc):
+            otp_fields.append(
+                {k: desc[k] for k in ("uid", "field_id", "label", "autocomplete", "maxlength") if k in desc}
+            )
+            continue
+        ordinary_count += 1
+
+    split_otp_boxes: list[dict[str, Any]] = []
+    if not otp_fields:
+        split_otp_boxes = _detect_split_otp_boxes(fields)
+        if split_otp_boxes:
+            ordinary_count = max(0, ordinary_count - len(split_otp_boxes))
+            otp_fields = [
+                {k: b[k] for k in ("uid", "field_id", "label", "maxlength") if k in b}
+                for b in split_otp_boxes
+            ]
+
+    payment_iframes = [
+        {
+            "uid": str(ifr.get("uid") or ""),
+            "label": _clean_text(ifr.get("label"), 120),
+            "origin": str(ifr.get("origin") or ""),
+        }
+        for ifr in (raw.get("payment_iframes") or [])
+        if isinstance(ifr, dict) and _is_payment_iframe(ifr)
+    ]
+
+    submit_controls = [
+        {
+            "uid": str(btn.get("uid") or ""),
+            "label": _clean_text(btn.get("label"), 120),
+            "role": "button",
+        }
+        for btn in (raw.get("submit_controls") or [])
+        if isinstance(btn, dict) and btn.get("uid") and btn.get("label")
+    ]
+
+    has_financial = bool(financial_fields or payment_iframes)
+    explicit_purpose = _clean_text(purpose, 80) if purpose else ""
+    if explicit_purpose:
+        eff_purpose: str | None = explicit_purpose
+    elif has_financial:
+        eff_purpose = "checkout"
+    elif otp_fields and not ordinary_count and not credential_fields:
+        eff_purpose = "2fa_verification"
+    elif credential_fields and not ordinary_count and not has_signup_or_change:
+        eff_purpose = "login"
+    elif has_signup_or_change:
+        eff_purpose = "signup"
+    elif resolved_origin:
+        eff_purpose = "form_fill"
+    else:
+        eff_purpose = None
+
+    # Agent Autofill requires target_origin and purpose to be supplied together
+    match_args: dict[str, Any] = {"fields": list(fields)}
+    if resolved_origin and eff_purpose:
+        match_args["target_origin"] = resolved_origin
+        match_args["purpose"] = eff_purpose
+
+    otp_tool_args: dict[str, Any] = {"max_age_seconds": 300}
+    if resolved_origin:
+        otp_tool_args["target_origin"] = resolved_origin
+    if eff_purpose:
+        otp_tool_args["purpose"] = eff_purpose
+
+    otp_handoff: dict[str, Any] = {
+        "detected": bool(otp_fields),
+        "split_digits": bool(split_otp_boxes),
+        "fields": otp_fields,
+        "recommended_tools": (
+            ["request_messages_auth_code", "request_auth_code_for_recipient"]
+            if otp_fields
+            else []
+        ),
+        "tool_args": otp_tool_args if otp_fields else {},
+    }
+
+    credential_handoff: dict[str, Any] = {
+        "detected": bool(credential_fields),
+        "mode": "signup_or_change" if has_signup_or_change else ("login" if credential_fields else "none"),
+        "fields": credential_fields,
+        "recommended_tools": (
+            ["generate_and_store_password", "write_records"]
+            if has_signup_or_change
+            else (["match_credentials", "request_credential"] if credential_fields else [])
+        ),
+    }
+
+    financial_handoff: dict[str, Any] = {
+        "detected": has_financial,
+        "fields": financial_fields,
+        "hosted_iframes": payment_iframes,
+        "recommended_tools": (
+            ["match_financial_records", "request_financial_fields"] if has_financial else []
+        ),
+    }
+
+    purpose_low = (eff_purpose or "").lower()
+    routine_login_only = bool(
+        credential_fields
+        and not has_signup_or_change
+        and ordinary_count == 0
+        and consent_count == 0
+        and not has_financial
+        and purpose_low not in {"signup", "register", "checkout", "payment", "account_change", "password_change"}
+    )
+    gate_required = not routine_login_only
+    submit_uids = [c["uid"] for c in submit_controls if c.get("uid")]
+
+    confirmation_gate: dict[str, Any] = {
+        "required": gate_required,
+        "routine_login_only": routine_login_only,
+        "financial_confirmation_mandatory": has_financial,
+        "must_confirm_before_click": submit_uids if gate_required else [],
+        "policy": (
+            "Routine saved website sign-in is authorized by the user's request."
+            if routine_login_only
+            else "Stop immediately before clicking external submit/purchase/account-change controls; confirm exact target_origin, purpose, selected fields, and side effect with the user."
+        ),
+    }
+
+    return JsonDict(
+        {
+            "target_origin": resolved_origin,
+            "purpose": eff_purpose,
+            "fields": fields,
+            "match_form_fields_args": match_args,
+            "otp_handoff": otp_handoff,
+            "credential_handoff": credential_handoff,
+            "financial_handoff": financial_handoff,
+            "submit_controls": submit_controls,
+            "confirmation_gate": confirmation_gate,
+        }
+    )
+
+
+def extract_form_metadata(
+    source: Any,
+    *,
+    target_origin: str | None = None,
+    purpose: str | None = None,
+    selector: str = "",
+) -> JsonList:
+    """Return value-free field descriptors in the exact schema expected by match_form_fields."""
+    plan = prepare_autofill_plan(
+        source,
+        target_origin=target_origin,
+        purpose=purpose,
+        selector=selector,
+    )
+    return JsonList(plan["fields"])
+
+
+def _unwrap_autofill_value(raw_val: Any) -> str | None:
+    """Unwrap Agent Autofill scoped-read envelopes (`{"value": "..."}`) or scalar values."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, dict):
+        if "value" in raw_val:
+            inner = raw_val["value"]
+            return None if inner is None else str(inner)
+        if "code" in raw_val:
+            inner_c = raw_val["code"]
+            return None if inner_c is None else str(inner_c)
+    return str(raw_val)
+
+
+def build_autofill_steps(
+    rows_or_plan: dict[str, Any] | list[dict[str, Any]],
+    values: dict[str, Any] | None = None,
+    *,
+    otp_code: str | dict[str, Any] | None = None,
+    otp_uid: str | None = None,
+    submit_uids: set[str] | list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build batched fill/select steps from matched rows + values while refusing submit/consent clicks."""
+    raw_vals = dict(values or {})
+    if (
+        isinstance(raw_vals.get("fields"), dict)
+        and set(raw_vals.keys()) <= {"fields", "target_origin", "purpose", "group_id", "bundle_id"}
+    ):
+        val_map: dict[str, Any] = dict(raw_vals["fields"])
+    else:
+        val_map = raw_vals
+    blocked_submit_uids: set[str] = {str(u).lower() for u in (submit_uids or ())}
+
+    if isinstance(rows_or_plan, dict):
+        for ctrl in rows_or_plan.get("submit_controls") or ():
+            if isinstance(ctrl, dict) and ctrl.get("uid"):
+                blocked_submit_uids.add(str(ctrl["uid"]).lower())
+        for gate_uid in (rows_or_plan.get("confirmation_gate") or {}).get("must_confirm_before_click") or ():
+            blocked_submit_uids.add(str(gate_uid).lower())
+        rows: list[dict[str, Any]] = list(rows_or_plan.get("matched_rows") or rows_or_plan.get("fields") or [])
+        otp_info = rows_or_plan.get("otp_handoff") if isinstance(rows_or_plan.get("otp_handoff"), dict) else None
+    elif isinstance(rows_or_plan, list):
+        rows = list(rows_or_plan)
+        otp_info = None
+    else:
+        raise TypeError("rows_or_plan must be a prepareAutofill plan dict or match_form_fields list")
+
+    for raw_k in val_map:
+        if str(raw_k).strip().lower() in blocked_submit_uids:
+            raise ValueError(
+                f"Refusing to target submit control {raw_k!r} during autofill preparation; "
+                "pause for user confirmation before external submission."
+            )
+
+    steps: list[dict[str, Any]] = []
+    seen_uids: set[str] = set()
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        hints = row.get("locator_hints") if isinstance(row.get("locator_hints"), dict) else {}
+        raw_uid = row.get("uid") or hints.get("uid") or (
+            row.get("field_id") if _UID_TOKEN_RE.fullmatch(str(row.get("field_id") or "")) else ""
+        )
+        uid = str(raw_uid or "").strip().lower()
+        if not uid or not _UID_TOKEN_RE.fullmatch(uid) or uid in seen_uids:
+            continue
+        role_low = str(row.get("role") or hints.get("role") or "").lower()
+        type_low = str(row.get("type") or hints.get("type") or "").lower()
+        status_low = str(row.get("status") or "").lower()
+
+        matched_ids = row.get("matched_field_ids") if isinstance(row.get("matched_field_ids"), list) else []
+        lookup_keys: list[str] = []
+        for candidate_key in (
+            uid,
+            *(str(fid) for fid in matched_ids if fid),
+            str(row.get("field_id") or ""),
+            str(row.get("semantic") or ""),
+            str(row.get("name") or hints.get("name") or ""),
+        ):
+            if candidate_key and candidate_key not in lookup_keys:
+                lookup_keys.append(candidate_key)
+
+        is_targeted = any(k in val_map for k in lookup_keys)
+
+        if uid in blocked_submit_uids or role_low == "button" or type_low in {"submit", "button"}:
+            if is_targeted:
+                raise ValueError(
+                    f"Refusing to auto-trigger button/submit control {uid}; "
+                    "pause for user confirmation before external submission."
+                )
+            continue
+        if row.get("consent") is True or status_low == "consent":
+            if is_targeted:
+                raise ValueError(
+                    f"Refusing to auto-check consent control {uid}; consent requires explicit user decision."
+                )
+            continue
+
+        chosen_val: str | None = None
+        for k in lookup_keys:
+            if k in val_map:
+                unwrapped = _unwrap_autofill_value(val_map[k])
+                if unwrapped is not None:
+                    chosen_val = unwrapped
+                    break
+        if chosen_val is None:
+            continue
+
+        if type_low in {"checkbox", "radio"} or role_low in {"checkbox", "radio"}:
+            norm_choice = chosen_val.strip().lower()
+            if norm_choice in {"", "false", "0", "no", "off", "unchecked"}:
+                continue
+            steps.append({"op": "click", "uid": uid})
+            seen_uids.add(uid)
+            continue
+
+        op = "select" if (type_low == "select" or role_low in {"select", "combobox"}) else "fill"
+        steps.append({"op": op, "uid": uid, "value": chosen_val})
+        seen_uids.add(uid)
+
+    if otp_code is not None:
+        unwrapped_otp = _unwrap_autofill_value(otp_code)
+        clean_otp = (unwrapped_otp or "").strip()
+        if clean_otp:
+            if otp_uid:
+                norm_otp_uid = str(otp_uid).strip().lower()
+                if norm_otp_uid in blocked_submit_uids:
+                    raise ValueError(f"Refusing to target submit control {otp_uid!r} as otp_uid")
+                if norm_otp_uid and norm_otp_uid not in seen_uids:
+                    steps.append({"op": "fill", "uid": norm_otp_uid, "value": clean_otp})
+                    seen_uids.add(norm_otp_uid)
+                return steps
+            otp_fields = list((otp_info or {}).get("fields") or [])
+            split_digits = bool((otp_info or {}).get("split_digits"))
+            if not otp_fields:
+                merged_rows: list[dict[str, Any]] = []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    r_hints = r.get("locator_hints") if isinstance(r.get("locator_hints"), dict) else {}
+                    merged_r = {**r_hints, **r}
+                    merged_rows.append(merged_r)
+                    if str(r.get("status") or "").lower() == "transient" or _is_otp_descriptor(merged_r):
+                        otp_fields.append(merged_r)
+                split_boxes = _detect_split_otp_boxes(otp_fields) or _detect_split_otp_boxes(merged_rows)
+                if split_boxes:
+                    otp_fields = split_boxes
+                    split_digits = True
+            if split_digits and len(otp_fields) >= len(clean_otp):
+                for ch, box in zip(clean_otp, otp_fields):
+                    b_uid = str(box.get("uid") or "").lower()
+                    if b_uid and b_uid not in seen_uids:
+                        steps.append({"op": "fill", "uid": b_uid, "value": ch})
+                        seen_uids.add(b_uid)
+            elif otp_fields:
+                first_uid = str(otp_fields[0].get("uid") or "").lower()
+                if first_uid and first_uid not in seen_uids:
+                    steps.append({"op": "fill", "uid": first_uid, "value": clean_otp})
+                    seen_uids.add(first_uid)
+
+    return steps

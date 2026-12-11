@@ -1,0 +1,19 @@
+# Faster Mac Use (`fmu`)
+
+> Background-first, multi-cursor browser and native macOS computer-use engine for AI agents.
+
+## Links
+- GitHub: https://github.com/lifan-builds/faster-mac-use
+- Showcase: https://clifan.com/faster-mac-use/
+- License: MIT
+
+## Quick Start
+```bash
+uvx --from faster-mac-use fmu setup --antigravity
+```
+
+## Capabilities
+- Operates logged-in Chrome tabs in a dedicated background tab group without stealing mouse focus or clobbering the macOS clipboard.
+- Exposes compact accessibility-tree & DOM/CDP selectors alongside native macOS AX control (`cua` MCP server + `fmu` CLI).
+- Supports zero-tab site adapters (`fmu site`) for fast structured reads before opening a browser tab.
+- Ships default-on detached background auto-update (`DISABLE_AUTOUPDATER=1` to opt out).

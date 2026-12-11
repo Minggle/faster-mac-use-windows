@@ -21,6 +21,10 @@ os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-suite.sock")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "benchmarks"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bg_harness import EXT_LIB_DIR, run_bg_json, run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu.browser_engine import _build_inline_files_payload  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
@@ -44,13 +48,18 @@ class TestFasterMacUse(unittest.TestCase):
     rt: FasterMacUseRuntime
     _log_tmp: tempfile.TemporaryDirectory[str]
     _port_guard: Any = None
+    _calculator_was_running: bool = False
 
     @classmethod
     def setUpClass(cls) -> None:
         import socket
 
+        cls._calculator_was_running = (
+            subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True, check=False).returncode == 0
+        )
         cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-test-logs-")
         os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
+        os.environ["FMU_CLOSED_TABS_LOG"] = str(Path(cls._log_tmp.name) / "closed_tabs.jsonl")
         # Hold 127.0.0.1:19222 during the unit test suite if not already held by warm daemon,
         # so a live Chrome MV3 extension does not connect to the test suite's synthetic bridge.
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -69,6 +78,8 @@ class TestFasterMacUse(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.rt.shutdown()
         cls.server.stop()
+        if not cls._calculator_was_running:
+            subprocess.run(["pkill", "-x", "Calculator"], capture_output=True, check=False)
         if cls._port_guard is not None:
             try:
                 cls._port_guard.close()
@@ -202,7 +213,6 @@ class TestFasterMacUse(unittest.TestCase):
             })
             self.assertIn("42", calc_out)
 
-            # Unchanged diff check on Calculator
             unchanged = self.rt.execute({"surface": "app", "app": "Calculator", "diff": True})
             self.assertIn("= unchanged (crc=", unchanged)
 
@@ -1042,8 +1052,6 @@ class TestFasterMacUse(unittest.TestCase):
 
         # 4. Run real extension/background.js in Node against ExtensionWebSocketBridge to verify multi-window & upload
         port = self.rt.browser.bridge_port
-        bg_js_path = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js_path.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext")
 
         node_harness = f"""
 const state = {{
@@ -1167,16 +1175,8 @@ globalThis.chrome = {{
     onStartup: {{ addListener: () => {{}} }},
   }},
 }};
-
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", node_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(node_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             st_conn = self.rt.execute({"code": "return await cua.getBridgeStatus();"})
@@ -1327,8 +1327,6 @@ setInterval(() => {{}}, 1000);
         #    (c) TabHandle.url and TabHandle.title on MV3 extension tabs
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        bg_js_path = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js_path.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext")
 
         node_harness = f"""
 const state = {{
@@ -1418,16 +1416,8 @@ globalThis.chrome = {{
     onStartup: {{ addListener: () => {{}} }},
   }},
 }};
-
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", node_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(node_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             mv3_out = self.rt.execute(
@@ -2180,11 +2170,6 @@ setInterval(() => {{}}, 1000);
 
         # Also verify MV3 extension background.js handles CDP `-32000 Inspected target navigated or closed` cleanly
         bridge = self.rt.browser.ensure_bridge()
-        bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js_src.replace(
-            'ws://127.0.0.1:19222/ext',
-            f'ws://127.0.0.1:{bridge.port}/ext',
-        )
         mv3_nav_harness = f"""
 const navState = {{
   url: "https://shop.example.com/checkout",
@@ -2270,15 +2255,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_nav_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_nav_harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             mv3_nav_out = self.rt.execute(
@@ -2527,10 +2505,8 @@ setInterval(() => {{}}, 1000);
         # 7. Real MV3 background.js harness: cua.listTabs(), getTab(chromeTabId), bare-domain reuseExisting preservation,
         #    bare-domain navigation normalization, and 1-time runtimeJs caching across multiple batches!
         bridge = self.rt.browser.ensure_bridge()
-        bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
         mv3_tabs_harness = f"""
-const fs = require("fs");
+const fs = await import("node:fs");
 const state = {{
   tabs: [
     {{ id: 501, windowId: 88, groupId: 15, active: true, title: "Hertz Vehicle Selection", url: "https://www.hertz.com/us/en/book/vehicles", status: "complete" }},
@@ -2674,19 +2650,14 @@ global.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_tabs_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_tabs_harness, relay_port=bridge.port)
         try:
+            from fmu import __version__
+
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             bridge_st = self.rt.execute({"bridgeStatus": True})
-            self.assertIn('version="0.5.7"', bridge_st)
+            self.assertIn(f'version="{__version__}"', bridge_st)
 
             tabs_list = self.rt.execute({"code": 'return await cua.listTabs("hertz");'})
             self.assertIn('@tab id=501', tabs_list)
@@ -2863,6 +2834,9 @@ setInterval(() => {{}}, 1000);
             def poll(self) -> None:
                 return None
 
+            def wait(self) -> int:
+                return 0
+
         def _fake_popen(_cmd: list[str], **kwargs: Any) -> _FakeProc:
             captured.append(kwargs.get("env"))
             return _FakeProc()
@@ -2897,51 +2871,47 @@ setInterval(() => {{}}, 1000);
     def test_csp_host_persistence_idle_debugger_detach_and_cold_reconnect_grace(self) -> None:
         from fmu.browser_engine import BrowserEngine
 
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
         # 1. Verify strictCspHosts persistence & idle debugger detach directly in Node against background.js
-        node_script = f"""
+        preamble = r"""
 const detached = [];
-const stored = {{ fmuStrictCspHosts: ["x.com"] }};
-global.WebSocket = class {{ static OPEN = 1; constructor() {{ this.readyState = 3; }} close() {{}} }};
-global.chrome = {{
-  storage: {{
-    local: {{
-      async get(k) {{ return {{ [k]: stored[k] }}; }},
-      async set(o) {{ Object.assign(stored, o); }},
-    }},
-  }},
-  tabs: {{
-    onRemoved: {{ addListener() {{}} }},
-    onCreated: {{ addListener() {{}} }},
-    onUpdated: {{ addListener() {{}} }},
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    sendCommand: async () => ({{}}),
-    detach: async (t) => {{ detached.push(t.tabId); }},
-    onDetach: {{ addListener() {{}} }},
-  }},
-  alarms: {{ create() {{}}, onAlarm: {{ addListener() {{}} }} }},
-  runtime: {{ onStartup: {{ addListener() {{}} }}, onInstalled: {{ addListener() {{}} }} }},
-}};
-{bg_js}
-(async () => {{
-  await loadStrictCspHosts();
-  if (!strictCspHosts.has("x.com")) throw new Error("failed to hydrate persisted CSP host");
-  await rememberStrictCspHost("github.com");
-  if (!Array.isArray(stored.fmuStrictCspHosts) || !stored.fmuStrictCspHosts.includes("github.com")) {{
-    throw new Error("failed to persist new CSP host");
-  }}
-  await ensureDebuggerAndFocusEmulation(101);
-  await ensureDebuggerAndFocusEmulation(102);
-  debuggerLastUsedAt.set(101, Date.now() - IDLE_DEBUGGER_DETACH_MS - 1000);
-  const count = await detachIdleDebuggers(Date.now(), IDLE_DEBUGGER_DETACH_MS);
-  console.log(JSON.stringify({{ count, detached, attached: Array.from(attachedDebuggers), hosts: stored.fmuStrictCspHosts }}));
-  process.exit(0);
-}})().catch(err => {{ console.error(err); process.exit(1); }});
+const stored = { fmuStrictCspHosts: ["x.com"] };
+global.WebSocket = class { static OPEN = 1; constructor() { this.readyState = 3; } close() {} };
+global.chrome = {
+  storage: {
+    local: {
+      async get(k) { return { [k]: stored[k] }; },
+      async set(o) { Object.assign(stored, o); },
+    },
+  },
+  tabs: {
+    onRemoved: { addListener() {} },
+    onCreated: { addListener() {} },
+    onUpdated: { addListener() {} },
+  },
+  debugger: {
+    attach: async () => ({}),
+    sendCommand: async () => ({}),
+    detach: async (t) => { detached.push(t.tabId); },
+    onDetach: { addListener() {} },
+  },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
+};
 """
-        out = subprocess.check_output(["node", "-e", node_script], text=True)
-        res = json.loads(out.strip().splitlines()[-1])
+        body = r"""
+await loadStrictCspHosts();
+if (!strictCspHosts.has("x.com")) throw new Error("failed to hydrate persisted CSP host");
+await rememberStrictCspHost("github.com");
+if (!Array.isArray(stored.fmuStrictCspHosts) || !stored.fmuStrictCspHosts.includes("github.com")) {
+  throw new Error("failed to persist new CSP host");
+}
+await ensureDebuggerAndFocusEmulation(101);
+await ensureDebuggerAndFocusEmulation(102);
+debuggerLastUsedAt.set(101, Date.now() - IDLE_DEBUGGER_DETACH_MS - 1000);
+const count = await detachIdleDebuggers(Date.now(), IDLE_DEBUGGER_DETACH_MS);
+return { count, detached, attached: Array.from(attachedDebuggers), hosts: stored.fmuStrictCspHosts };
+"""
+        res = run_bg_json(preamble, body)
         self.assertEqual(res["count"], 1)
         self.assertEqual(res["detached"], [101])
         self.assertEqual(res["attached"], [102])
@@ -3066,6 +3036,46 @@ global.chrome = {{
         self.assertEqual(res, "# recovered")
         self.assertEqual(calls, 2)
         self.assertNotIn("t1", be._tabs)
+
+    def test_mac_screenshot_uses_selected_accessibility_window(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "main.swift"
+            app = Path(tmp) / f"FMUWindowFixture{os.getpid()}"
+            source.write_text("""
+import AppKit
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let windows = [360, 600].map { width in
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 300),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.title = "FMU Window " + String(width)
+    window.orderBack(nil)
+    return window
+}
+app.finishLaunching()
+FileHandle.standardOutput.write(Data("ready\\n".utf8))
+app.run()
+""")
+            subprocess.run(["swiftc", str(source), "-o", str(app)], check=True)
+            with subprocess.Popen([str(app)], stdout=subprocess.PIPE, text=True) as fixture:
+                try:
+                    self.assertEqual(fixture.stdout.readline().strip(), "ready")
+                    widths = []
+                    for width in (360, 600):
+                        shot = Path(tmp) / f"{width}.png"
+                        result = self.rt.execute({
+                            "app": app.name, "window": f"FMU Window {width}",
+                            "steps": [{"op": "screenshot", "value": str(shot)}],
+                        })
+                        if "Screen Recording permission not granted" in result:
+                            self.skipTest("Screen Recording permission required")
+                        self.assertTrue(shot.is_file(), result)
+                        widths.append(struct.unpack(">I", shot.read_bytes()[16:20])[0])
+                    self.assertLess(widths[0], widths[1])
+                finally:
+                    fixture.terminate()
 
     def test_31_qa_screenshot_viewport_and_runtime_errors(self) -> None:
         import struct
@@ -3483,7 +3493,7 @@ global.chrome = {{
                 )
                 bot_elapsed_s = time.perf_counter() - http_captcha_out_t0
                 self.assertLess(bot_elapsed_s, 1.5)
-                self.assertIn("bot/CAPTCHA interstitial detected", bot_out)
+                self.assertIn("CAPTCHA still unsolved", bot_out)
 
                 # Shorthand steps on macOS AX (Calculator)
                 ax_short_out = self.rt.execute(
@@ -3497,9 +3507,6 @@ global.chrome = {{
                 # 3. Real MV3 background.js harness: parallel concurrency, DOMContentLoaded fast-return, inline upload fallback, & strict-CSP host cache
                 self.rt.execute({"reset": True})
                 port = self.rt.browser.bridge_port
-                bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-                    "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext"
-                )
                 real_upload_file = tmp_path / "boarding_pass.txt"
                 real_upload_file.write_text("BOARDING_PASS_PAYLOAD_OK", encoding="utf-8")
 
@@ -3567,6 +3574,7 @@ globalThis.chrome = {{
             await new Promise(r => setTimeout(r, 380));
           }}
           const isCsp = expr.includes("CSP_HOST_TEST");
+          const isUpload = expr.includes('"upload"');
           if (isCsp) state.evalCount++;
           return {{
             result: {{
@@ -3580,7 +3588,9 @@ globalThis.chrome = {{
                 timings: {{ execMs: 5, settleMs: 0, snapMs: 2, totalInPageMs: 7 }},
                 errors: [],
                 evalOutputs: [],
-                escalations: isCsp ? [{{ step: 1, reason: "eval_csp", code: "return 'CSP_OK_' + (1 + 1);" }}] : [],
+                escalations: isCsp
+                  ? [{{ step: 1, reason: "eval_csp", code: "return 'CSP_OK_' + (1 + 1);" }}]
+                  : (isUpload ? [{{ step: 1, reason: "file_input", uid: "@u1" }}] : []),
                 lines: ['@u1 file "Attach receipt"'],
               }}
             }}
@@ -3599,16 +3609,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-
-{bg_js_src}
-setInterval(() => {{}}, 1000);
 """
-                node_proc = subprocess.Popen(
-                    ["node", "-e", mv3_harness],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                node_proc = spawn_bg_node(mv3_harness, relay_port=port)
                 try:
                     self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
 
@@ -3647,9 +3649,22 @@ setInterval(() => {{}}, 1000);
                     self.assertNotIn('Allow access to file URLs', up_ok)
                     self.assertNotIn("! errors:", up_ok)
 
+                    from fmu import ext_bridge as _eb_mod
+
                     big_upload_file = tmp_path / "too_big.bin"
                     big_upload_file.write_bytes(b"0" * 2048)
-                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)):
+                    # Exceeding single-shot inline cap (1024) succeeds via chunkedDataTransfer fallback
+                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_eb_mod, "UPLOAD_CHUNK_BYTES", 700):
+                        up_chunked_ok = self.rt.execute(
+                            {
+                                "mode": "chrome",
+                                "session": "t_up",
+                                "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
+                            }
+                        )
+                    self.assertNotIn("! errors:", up_chunked_ok)
+                    # Exceeding MAX_CHUNKED_UPLOAD_BYTES reports clear cap diagnostic
+                    with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_eb_mod, "MAX_CHUNKED_UPLOAD_BYTES", 1500):
                         up_big = self.rt.execute(
                             {
                                 "mode": "chrome",
@@ -3657,7 +3672,7 @@ setInterval(() => {{}}, 1000);
                                 "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
                             }
                         )
-                    self.assertIn("inline cap; upload in smaller batches", up_big)
+                    self.assertIn("chunked cap; upload in smaller batches", up_big)
 
                     # (d) Strict-CSP host cache: 1st eval escalates (eval_csp), 2nd eval pre-routes via CDP (eval_csp_cached)
                     csp1 = self.rt.execute(
@@ -3716,6 +3731,490 @@ setInterval(() => {{}}, 1000);
                 else:
                     os.environ["FMU_LOG_DIR"] = prev_log_dir
 
+    def test_33b_captcha_status_wait_clear_and_handoff_pin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fmu-captcha-hitl-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            cap_page = tmp_path / "captcha_widget.html"
+            cap_page.write_text(
+                """<!doctype html><html><head><title>Captcha Widget Fixture</title></head><body><main>
+<h1>Protected form</h1>
+<iframe src="./recaptcha/anchor" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" class="g-recaptcha-response" style="display:none"></textarea>
+<div id="ready"></div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="g-recaptcha-response"]').value = 'TEST_TOKEN_1234567890';
+  document.getElementById('ready').textContent = 'CAPTCHA_FIXTURE_CLEARED';
+}, 850);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            cap_url = cap_page.resolve().as_uri()
+            cap_out = self.rt.execute(
+                {
+                    "code": (
+                        f'let tab = await cua.createBrowserTab("headless", "{cap_url}");\n'
+                        'let before = await tab.captchaStatus();\n'
+                        'let waitOut = await tab.waitForCaptchaClear(2400).diff();\n'
+                        'let after = await tab.captchaStatus();\n'
+                        'return JSON.stringify({ before, after, waitErr: waitOut.includes("! errors:"), waitOut });'
+                    )
+                }
+            )
+            cap_data = json.loads(cap_out.splitlines()[-1])
+            before = cap_data["before"]
+            after = cap_data["after"]
+            self.assertTrue(before["detected"])
+            self.assertEqual(before["kind"], "recaptcha")
+            self.assertEqual(before["provider"], "recaptcha")
+            self.assertTrue(before["humanRequired"])
+            self.assertTrue(before["handoff"]["canResumeInSameTab"])
+            self.assertNotIn("instructions", before["handoff"])
+            self.assertNotIn("frameSrc", before)
+            self.assertFalse(cap_data["waitErr"])
+            self.assertIn("CAPTCHA_FIXTURE_CLEARED", cap_data["waitOut"])
+            self.assertTrue(after["solved"])
+            self.assertFalse(after["humanRequired"])
+            self.assertEqual(after["action"], "resume")
+
+            provider_cases = [
+                ("hcaptcha", "https://hcaptcha.com/captcha/v1/fixture", "hcaptcha", True),
+                ("turnstile", "https://challenges.cloudflare.com/turnstile/v0/fixture", "cloudflare_turnstile", True),
+                ("invisible_recaptcha", "https://www.google.com/recaptcha/api2/anchor?k=fixture&size=invisible", "", False),
+            ]
+            for name, frame_src, expected_kind, expected_detected in provider_cases:
+                case_page = tmp_path / f"captcha_{name}.html"
+                case_page.write_text(
+                    "<!doctype html><html><body>"
+                    f'<iframe src="{frame_src}" style="width:300px;height:72px;border:0"></iframe>'
+                    "</body></html>",
+                    encoding="utf-8",
+                )
+                case_out = self.rt.execute(
+                    {
+                        "mode": "headless",
+                        "url": case_page.resolve().as_uri(),
+                        "steps": [{"op": "captchaStatus"}],
+                    }
+                )
+                case_line = next((line[2:] for line in case_out.splitlines() if line.startswith("> {")), "")
+                case_status = json.loads(case_line)
+                self.assertEqual(case_status["detected"], expected_detected, f"{name}: {case_status}")
+                self.assertEqual(case_status["kind"], expected_kind, f"{name}: {case_status}")
+                self.assertNotIn("! captcha_handoff:", case_out)
+
+            negative_cases = {
+                "empty_recaptcha": '<div class="g-recaptcha" data-sitekey="fixture" style="width:304px;height:78px"></div>',
+                "article_mentions_captcha": '<article><p>Some sites ask users to verify you are human; this article explains why.</p><a href="/more">More</a><a href="/share">Share</a><a href="/comments">Comments</a></article>',
+            }
+            for name, body in negative_cases.items():
+                neg_page = tmp_path / f"captcha_negative_{name}.html"
+                neg_page.write_text(f"<!doctype html><html><body>{body}</body></html>", encoding="utf-8")
+                neg_out = self.rt.execute(
+                    {
+                        "mode": "headless",
+                        "url": neg_page.resolve().as_uri(),
+                        "steps": [{"op": "captchaStatus"}],
+                    }
+                )
+                neg_line = next((line[2:] for line in neg_out.splitlines() if line.startswith("> {")), "")
+                neg_status = json.loads(neg_line)
+                self.assertFalse(neg_status["detected"], f"{name}: {neg_status}")
+
+            auto_page = tmp_path / "captcha_auto_handoff.html"
+            auto_page.write_text(
+                """<!doctype html><html><body><main>
+<iframe src="./recaptcha/anchor" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" class="g-recaptcha-response" style="display:none"></textarea>
+<div id="ready"></div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="g-recaptcha-response"]').value = 'TEST_TOKEN_1234567890';
+  document.getElementById('ready').textContent = 'HUMAN_HANDOFF_RESUMED';
+}, 250);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            auto_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": auto_page.resolve().as_uri(),
+                    "steps": [
+                        {
+                            "op": "waitFor",
+                            "text": "HUMAN_HANDOFF_RESUMED",
+                            "timeoutMs": 1500,
+                            "captchaHandoff": True,
+                        }
+                    ],
+                }
+            )
+            self.assertNotIn("! errors:", auto_out)
+            self.assertIn("HUMAN_HANDOFF_RESUMED", auto_out)
+            self.assertNotIn("CAPTCHA still unsolved", auto_out)
+
+            turnstile_auto_page = tmp_path / "turnstile_auto_handoff.html"
+            turnstile_auto_page.write_text(
+                """<!doctype html><html><body><main>
+<iframe src="https://challenges.cloudflare.com/turnstile/v0/fixture" style="width:300px;height:65px;border:0"></iframe>
+<textarea name="cf-turnstile-response" style="display:none"></textarea>
+<div id="ready"></div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="cf-turnstile-response"]').value = 'TEST_TOKEN_1234567890';
+  document.getElementById('ready').textContent = 'TURNSTILE_HANDOFF_RESUMED';
+}, 180);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            turnstile_auto_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": turnstile_auto_page.resolve().as_uri(),
+                    "steps": [
+                        {
+                            "op": "waitFor",
+                            "text": "TURNSTILE_HANDOFF_RESUMED",
+                            "timeoutMs": 1500,
+                            "captchaHandoff": True,
+                        }
+                    ],
+                }
+            )
+            self.assertNotIn("! errors:", turnstile_auto_out)
+            self.assertIn("TURNSTILE_HANDOFF_RESUMED", turnstile_auto_out)
+
+            script_text_page = tmp_path / "script_text_negative.html"
+            script_text_page.write_text(
+                '<!doctype html><html><body><div>visible</div><script>const needle = "SCRIPT_ONLY_WAIT_NEEDLE";</script></body></html>',
+                encoding="utf-8",
+            )
+            script_text_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": script_text_page.resolve().as_uri(),
+                    "steps": [{"op": "waitFor", "text": "SCRIPT_ONLY_WAIT_NEEDLE", "timeoutMs": 120}],
+                }
+            )
+            self.assertIn("timed out", script_text_out)
+
+            block_page = tmp_path / "captcha_block.html"
+            block_page.write_text(
+                """<!doctype html><html><head><title>Captcha Block Fixture</title></head><body><main>
+<h1>Protected form</h1>
+<iframe src="./recaptcha/anchor" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" class="g-recaptcha-response" style="display:none"></textarea>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            block_url = block_page.resolve().as_uri()
+            handoff_out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": block_url,
+                    "steps": [{"op": "waitFor", "text": "Never appears", "timeoutMs": 5000}],
+                }
+            )
+            self.assertIn("CAPTCHA still unsolved", handoff_out)
+            self.assertIn("Stay autonomous before involving the user", handoff_out)
+            sess = self.rt.browser._tabs.get("t1")
+            self.assertIsNotNone(sess)
+            self.assertTrue(sess.keep)
+            self.assertEqual(sess.keep_reason, "captcha_handoff:recaptcha")
+
+    def test_33c_captcha_auto_handoff_default_visible_bridge(self) -> None:
+        class FakePage:
+            url = "https://example.com/"
+
+            def __init__(self) -> None:
+                self.calls = []
+
+            def evaluate(self, _script, payload):
+                self.calls.append(payload)
+                return {
+                    "url": self.url,
+                    "title": "x",
+                    "errors": [],
+                    "evalOutputs": [],
+                    "rawEvalValues": [],
+                    "escalations": [],
+                    "lines": [],
+                    "timings": {},
+                }
+
+            def is_closed(self) -> bool:
+                return False
+
+        class FakeSess:
+            def __init__(self, is_extension: bool) -> None:
+                self.is_extension = is_extension
+                self._raw_cdp = None
+                self._raw_page = FakePage()
+                self.last_url = self._raw_page.url
+                self.last_title = "x"
+
+        browser = self.rt.browser
+        prev_cdp = browser._is_cdp_chrome
+        try:
+            for is_extension, is_cdp, expected in ((True, False, True), (False, True, True), (False, False, None)):
+                browser._is_cdp_chrome = is_cdp
+                sess = FakeSess(is_extension)
+                browser._eval_batch_handling_navigation(sess, {"steps": []}, tab_id="fake-captcha-default")
+                self.assertIs(sess._raw_page.calls[0].get("defaultCaptchaHandoff"), expected)
+
+            browser._is_cdp_chrome = False
+            sess = FakeSess(True)
+            browser._eval_batch_handling_navigation(sess, {"steps": [], "defaultCaptchaHandoff": False}, tab_id="fake-captcha-optout")
+            self.assertFalse(sess._raw_page.calls[0]["defaultCaptchaHandoff"])
+        finally:
+            browser._is_cdp_chrome = prev_cdp
+
+    def test_33d_captcha_autonomous_solve_mechanics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cap_page = tmp_path / "captcha_solve.html"
+            cap_page.write_text(
+                """<!doctype html><html><body><main>
+<div class="g-recaptcha" data-sitekey="TESTKEY_ABC" data-callback="onCapDone"></div>
+<iframe src="https://www.google.com/recaptcha/api2/anchor?k=TESTKEY_ABC&size=explicit" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" style="display:none"></textarea>
+<div id="out">waiting</div>
+<script>
+window.onCapDone = (t) => { document.getElementById('out').textContent = 'CB_' + t.slice(0, 12); };
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": cap_page.resolve().as_uri(),
+                    "steps": [
+                        {
+                            "op": "evaluate",
+                            "code": "return JSON.stringify({click: window.__fmu.captchaClickTarget(window.__fmu.inspectCaptchaChallenge()), info: window.__fmu.extractCaptchaSolveInfo(window.__fmu.inspectCaptchaChallenge())});",
+                        }
+                    ],
+                }
+            )
+            self.assertIn('"click":{"x":38,"y":47}', out.replace(" ", ""))
+            self.assertIn('"sitekey":"TESTKEY_ABC"', out.replace(" ", ""))
+            self.assertIn('"dataCallback":"onCapDone"', out.replace(" ", ""))
+
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "steps": [
+                        {"op": "evaluate", "code": "return JSON.stringify(window.__fmu.injectCaptchaToken('recaptcha', 'TOK_1234567890ABCDEF'));"},
+                        {"op": "captchaStatus"},
+                    ],
+                }
+            )
+            self.assertIn('"fields":1', out.replace(" ", ""))
+            self.assertIn('"callback":true', out.replace(" ", ""))
+            self.assertIn('"solved":true', out.replace(" ", ""))
+
+            # waitFor click escalation loop: trusted CDP click fires (clicks=1), passive handoff
+            # resumes the same wait once the fixture self-solves.
+            auto_page = tmp_path / "captcha_auto_solve.html"
+            auto_page.write_text(
+                """<!doctype html><html><body><main>
+<iframe src="https://www.google.com/recaptcha/api2/anchor?k=K&size=explicit" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" style="display:none"></textarea>
+<div id="out">waiting</div>
+<script>
+setTimeout(() => {
+  document.querySelector('[name="g-recaptcha-response"]').value = 'SELFSOLVED_1234567890';
+  document.getElementById('out').textContent = 'AUTO_SOLVED_RESUME';
+}, 900);
+</script>
+</main></body></html>""",
+                encoding="utf-8",
+            )
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": auto_page.resolve().as_uri(),
+                    "steps": [
+                        {"op": "waitFor", "text": "AUTO_SOLVED_RESUME", "timeoutMs": 8000, "captchaHandoff": True, "captchaSolve": True},
+                        {"op": "evaluate", "code": "return 'lastClickAt=' + Math.round(window.__fmuStore.captchaLastClickAt || 0);"},
+                    ],
+                }
+            )
+            self.assertNotIn("! errors:", out)
+            self.assertIn("AUTO_SOLVED_RESUME", out)
+            self.assertNotIn("lastClickAt=0", out)
+
+            # solveCaptcha op: no-op when clear, solved report when blocking.
+            out = self.rt.execute({"mode": "headless", "steps": [{"op": "solveCaptcha"}]})
+            self.assertIn("solveCaptcha: no blocking challenge", out)
+            op_page = tmp_path / "captcha_op_solve.html"
+            op_page.write_text(auto_page.read_text(encoding="utf-8"), encoding="utf-8")
+            out = self.rt.execute(
+                {
+                    "mode": "headless",
+                    "url": op_page.resolve().as_uri(),
+                    "steps": [{"op": "solveCaptcha", "timeoutMs": 10000}],
+                }
+            )
+            self.assertNotIn("! errors:", out)
+            self.assertIn("solveCaptcha: solved via checkbox-click", out)
+
+            # repl primitive queues the same op
+            line = self.rt.execute_repl_code("t = cua.createBrowserTab('headless', 'about:blank'); t.solveCaptcha(5000).diff()")
+            self.assertNotIn("Traceback", line)
+
+    def test_33e_captcha_solver_service_client(self) -> None:
+        import http.server
+        import threading
+        from fmu import captcha_solver
+
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                calls.append((self.path, body[:300]))
+                if self.path == "/createTask":
+                    payload = json.dumps({"errorId": 0, "taskId": "task-1"}).encode()
+                else:
+                    payload = json.dumps({"errorId": 0, "status": "ready", "solution": {"gRecaptchaResponse": "TOKEN_SOLVED_ABCDEFGH123456"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host = f"http://127.0.0.1:{server.server_address[1]}"
+        old_hosts = dict(captcha_solver._API_HOSTS)
+        old_cache = captcha_solver._cached_config
+        old_env = {k: os.environ.get(k) for k in ("FMU_CAPTCHA_SOLVER", "CAPSOLVER_API_KEY")}
+        try:
+            captcha_solver._API_HOSTS["capsolver"] = host
+            captcha_solver._cached_config = {"provider": "capsolver", "api_key": "test-key"}
+            token = captcha_solver.solve_token("recaptcha", "SITEKEY_X", "https://example.com/form", timeout_s=8)
+            self.assertTrue(token.startswith("TOKEN_SOLVED_"))
+            create_bodies = [b for path, b in calls if path == "/createTask"]
+            self.assertTrue(create_bodies)
+            self.assertIn(b"ReCaptchaV2TaskProxyLess", create_bodies[0])
+            self.assertIn(b"SITEKEY_X", create_bodies[0])
+            self.assertIn(b"https://example.com/form", create_bodies[0])
+        finally:
+            captcha_solver._API_HOSTS.update(old_hosts)
+            captcha_solver._cached_config = old_cache
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            server.shutdown()
+
+        # config resolution: env key alone selects the provider
+        captcha_solver._cached_config = None
+        os.environ["CAPSOLVER_API_KEY"] = "env-key-1"
+        try:
+            cfg = captcha_solver.get_solver_config(refresh=True)
+            self.assertIsNotNone(cfg)
+            self.assertEqual(cfg["provider"], "capsolver")
+        finally:
+            os.environ.pop("CAPSOLVER_API_KEY", None)
+            captcha_solver._cached_config = None
+        old_reader = captcha_solver._read_config_file
+        captcha_solver._read_config_file = lambda: {}
+        try:
+            self.assertFalse(captcha_solver.solver_configured())
+        finally:
+            captcha_solver._read_config_file = old_reader
+            captcha_solver._cached_config = None
+
+    def test_33f_captcha_solver_service_end_to_end_waitfor(self) -> None:
+        import http.server
+        import threading
+        from fmu import captcha_solver
+
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                calls.append((self.path, body[:200]))
+                if self.path == "/createTask":
+                    payload = json.dumps({"errorId": 0, "taskId": "t1"}).encode()
+                else:
+                    payload = json.dumps({"errorId": 0, "status": "ready", "solution": {"gRecaptchaResponse": "SOLVERTOKEN_ABCDEFGHIJ1234567890"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host = f"http://127.0.0.1:{server.server_address[1]}"
+
+        old_cache = captcha_solver._cached_config
+        captcha_solver._cached_config = {"provider": "capsolver", "api_key": "test-key", "api_host": host}
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                page = Path(td) / "cap_e2e.html"
+                page.write_text(
+                    """<!doctype html><html><body><main>
+<div class="g-recaptcha" data-sitekey="E2EKEY" data-callback="onDone"></div>
+<iframe src="https://www.google.com/recaptcha/api2/anchor?k=E2EKEY&size=explicit" style="width:304px;height:78px;border:0"></iframe>
+<textarea name="g-recaptcha-response" style="display:none"></textarea>
+<div id="out">blocked</div>
+<script>
+window.onDone = (t) => { document.getElementById('out').textContent = 'SOLVER_RESUMED_' + t.slice(0, 12); };
+</script>
+</main></body></html>""",
+                    encoding="utf-8",
+                )
+                out = self.rt.execute(
+                    {
+                        "mode": "headless",
+                        "url": page.resolve().as_uri(),
+                        "defaultCaptchaHandoff": True,
+                        "steps": [
+                            {"op": "waitFor", "text": "SOLVER_RESUMED_", "timeoutMs": 25000, "captchaSolveGraceMs": 2000}
+                        ],
+                    }
+                )
+                self.assertNotIn("! errors:", out)
+                self.assertIn("SOLVER_RESUMED_SOLVERTOKEN_", out)
+                self.assertIn("solveCaptcha: solved via solver-service", out)
+                self.assertEqual(len([c for c in calls if c[0] == "/createTask"]), 1)
+                self.assertIn(b"E2EKEY", [c for c in calls if c[0] == "/createTask"][0][1])
+        finally:
+            captcha_solver._cached_config = old_cache
+            server.shutdown()
+
+    def test_33g_humanized_mouse_path_invariants(self) -> None:
+        import random
+
+        from fmu.browser_cdp import humanized_mouse_path
+
+        for seed in range(40):
+            rng = random.Random(seed)
+            pts = humanized_mouse_path(600.0, 500.0, 120.0, 220.0, rng)
+            self.assertGreaterEqual(len(pts), 6)
+            self.assertEqual(pts[-1][:2], (120.0, 220.0))
+            total_ms = sum(p[2] for p in pts)
+            self.assertGreater(total_ms, 100.0)
+            self.assertLess(total_ms, 1200.0)
+            self.assertTrue(all(p[2] >= 0 for p in pts))
+        # sub-threshold distance still lands exactly on target
+        pts = humanized_mouse_path(100.0, 100.0, 100.5, 100.5, random.Random(1))
+        self.assertEqual(pts[-1][:2], (100.5, 100.5))
+
     def test_34_trusted_cdp_click_istrusted_gated_submit_and_mv3_stepping(self) -> None:
         self.rt.execute({"reset": True})
         html = (
@@ -3765,9 +4264,6 @@ setInterval(() => {{}}, 1000);
 
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext"
-        )
         mv3_click_harness = f"""
 const mouseEvents = [];
 const tabObj = {{ id: 801, windowId: 800, groupId: -1, title: "Daily Quiz", url: "https://www.1point3acres.com/next/daily-question", status: "complete", active: false }};
@@ -3847,15 +4343,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_src}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_click_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_click_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             mv3_out = self.rt.execute(
@@ -3939,7 +4428,7 @@ setInterval(() => {{}}, 1000);
             spawn.return_value.poll.return_value = None
             with self.assertRaisesRegex(TimeoutError, "DAEMON_START_TIMEOUT"):
                 cli.execute_via_daemon({"listTabs": True}, ROOT / "bin/fmu", socket_path)
-            self.assertEqual(sleep.call_count, 80)
+            self.assertEqual(sleep.call_count, 334)
 
     def test_35_cross_origin_iframe_cdp_fill_key_and_sensitive_redaction(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4149,9 +4638,6 @@ setInterval(() => {{}}, 1000);
         # 2. Mock MV3 extension background.js cdpInput + scripting probe + safe error redaction
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        bg_js_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port}/ext"
-        )
         secret_sample = "4242424242424242"
         mv3_oopif_harness = f"""
 const cdpLog = [];
@@ -4277,15 +4763,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_src}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_oopif_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_oopif_harness, relay_port=port)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             ok_mv3 = self.rt.execute(
@@ -4336,9 +4815,6 @@ setInterval(() => {{}}, 1000);
         # 4. MV3 identical-origin sibling OOPIF disambiguation + viewport scroll/re-measure + discarded tab fast-fail
         self.rt.execute({"reset": True})
         port2 = self.rt.browser.bridge_port
-        bg_js_src2 = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{port2}/ext"
-        )
         mv3_sibling_harness = f"""
 const siblingCalls = [];
 const mousePoints = [];
@@ -4478,15 +4954,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js_src2}
-setInterval(() => {{}}, 1000);
 """
-        node_proc2 = subprocess.Popen(
-            ["node", "-e", mv3_sibling_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc2 = spawn_bg_node(mv3_sibling_harness, relay_port=port2)
         try:
             self.assertTrue(self.rt.browser.ensure_bridge().wait_connected(timeout=3.0))
             sib_out = self.rt.execute(
@@ -4535,9 +5004,6 @@ setInterval(() => {{}}, 1000);
 
         self.rt.execute({"reset": True})
         bridge = self.rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
-        )
         self_ext_id = "fmuextensionbridge00000000000001"
         mv3_mgmt_harness = f"""
 const state = {{
@@ -4639,15 +5105,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ id: "{self_ext_id}", onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
 }};
-{bg_js}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(
-            ["node", "-e", mv3_mgmt_harness],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        node_proc = spawn_bg_node(mv3_mgmt_harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
 
@@ -4962,6 +5421,81 @@ class TestTraceBoundsLive(unittest.TestCase):
 
 
 class TestReplTabErgonomics(unittest.TestCase):
+    def test_direct_mv3_error_and_pw_fallback_marshal_to_worker_thread(self) -> None:
+        import threading
+        from fmu.browser_engine import BrowserEngine
+
+        be = BrowserEngine()
+        be2 = BrowserEngine()
+        try:
+            worker_tid = be._run_sync(threading.get_ident)
+            self.assertNotEqual(worker_tid, threading.get_ident())
+
+            seen_tids: list[int] = []
+
+            class StrictWorkerBrowser:
+                def is_connected(self) -> bool:
+                    tid = threading.get_ident()
+                    seen_tids.append(tid)
+                    if tid != worker_tid:
+                        raise RuntimeError("Cannot switch to a different thread")
+                    return True
+
+            be._raw_browser = StrictWorkerBrowser()
+            calls = 0
+
+            def fail_mv3(_req: dict) -> str:
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("No Chrome tab found with tabId=563994161")
+
+            be._execute_batch_inner = fail_mv3  # type: ignore[method-assign]
+            with self.assertRaisesRegex(RuntimeError, "No Chrome tab found with tabId=563994161"):
+                be._execute_batch_with_retry({"session": "t1", "mode": "chrome", "chromeTabId": 563994161})
+            self.assertEqual(calls, 1)
+            self.assertTrue(seen_tids and all(t == worker_tid for t in seen_tids))
+
+            worker_tid2 = be2._run_sync(threading.get_ident)
+            session_tids: list[tuple[str, int]] = []
+
+            class FakePwSession:
+                is_extension = False
+                last_preview_path = None
+                last_vw = None
+                last_vh = None
+                _exec_lock = threading.RLock()
+
+                def stop_playwright_screencast(self) -> None:
+                    tid = threading.get_ident()
+                    session_tids.append(("stop_screencast", tid))
+                    if tid != worker_tid2:
+                        raise RuntimeError("Cannot switch to a different thread")
+
+            fake_sess = FakePwSession()
+
+            def fake_create_tab(**_kwargs: object) -> FakePwSession:
+                be2._tabs["t_fb"] = fake_sess  # type: ignore[assignment]
+                return fake_sess
+
+            def fake_exec_session(**_kwargs: object) -> str:
+                tid = threading.get_ident()
+                session_tids.append(("exec_session", tid))
+                if tid != worker_tid2:
+                    raise RuntimeError("Cannot switch to a different thread")
+                return "# ok"
+
+            be2._create_tab_inner = fake_create_tab  # type: ignore[method-assign]
+            be2._execute_batch_session = fake_exec_session  # type: ignore[method-assign]
+            out = be2._execute_batch_inner({"session": "t_fb", "mode": "chrome", "steps": [{"op": "snapshot"}]})
+            self.assertEqual(out, "# ok")
+            self.assertEqual(
+                session_tids,
+                [("exec_session", worker_tid2), ("stop_screencast", worker_tid2)],
+            )
+        finally:
+            be.shutdown()
+            be2.shutdown()
+
     def _make_mock_runtime(self) -> FasterMacUseRuntime:
         rt = FasterMacUseRuntime.__new__(FasterMacUseRuntime)
         import threading
@@ -5176,12 +5710,14 @@ class TestReplTabErgonomics(unittest.TestCase):
             tab._pending_steps.clear()
             tab.waitFor({"text": "Ready", "timeout": 15})
             tab.waitFor("Loaded", timeout=10)
+            tab.waitFor("Deploy45", timeout=45)
+            tab.waitFor({"text": "Deploy60", "timeout": 60})
             tab.waitFor("Done", timeout_s=8)
             tab.waitFor("Exact", timeoutMs=90)
             tab.waitFor("Large", timeout=4000)
             self.assertEqual(
                 [s["timeoutMs"] for s in tab._pending_steps],
-                [15000, 10000, 8000, 90, 4000],
+                [15000, 10000, 45000, 60000, 8000, 90, 4000],
             )
 
             # Raw JSON step normalization also converts small timeout (seconds) -> timeoutMs
@@ -5254,8 +5790,6 @@ class TestReplTabErgonomics(unittest.TestCase):
         self.enterContext(E2EEnv(env_overrides={'FMU_BRIDGE_PORT': '0'}))
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
 
         harness = f"""
 const state = {{
@@ -5381,11 +5915,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(node_command(self, harness), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+        node_proc = spawn_bg_node(harness, relay_port=bridge.port)
         try:
             if not bridge.wait_connected(timeout=3.0):
                 node_proc.terminate()
@@ -5555,8 +6086,6 @@ setInterval(() => {{}}, 1000);
         # 1. MV3 extension bridge: C1S affiliate interstitial redirecting client-side to ebay.com without an fmu batch in between
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (Path(__file__).resolve().parents[1] / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_patched = bg_js.replace("ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext")
         c1s_interstitial = "https://capitaloneshopping.com/s/ebay.com/coupon?aff=tok123"
         ebay_landed = "https://www.ebay.com/?mkevt=1&mkcid=1&campid=5338&customid=c1strip"
         ebay_search = "https://www.ebay.com/sch/i.html?_ssn=adidas_official&_nkw=evo+sl"
@@ -5663,11 +6192,8 @@ globalThis.chrome = {{
   alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
   runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
 }};
-{bg_js_patched}
-setInterval(() => {{}}, 1000);
 """
-        node_proc = subprocess.Popen(node_command(self, mv3_redirect_harness), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+        node_proc = spawn_bg_node(mv3_redirect_harness, relay_port=bridge.port)
         try:
             self.assertTrue(bridge.wait_connected(timeout=3.0))
             init_u = rt.execute({"code": "t = cua.getTab(chromeTabId=701)\nt.url()"})
@@ -5846,6 +6372,16 @@ setInterval(() => {{}}, 1000);
         self.assertNotIn("/Users/", skill_text)
         self.assertNotIn("gpt-delegate", skill_text)
         self.assertIn("name: browser-routing", skill_text)
+        self.assertIn("description:", skill_text)
+        self.assertLessEqual(len(skill_text.splitlines()), 60)
+
+        bundled_rule = (ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertNotIn("/Users/", bundled_rule)
+        self.assertLessEqual(len(bundled_rule.splitlines()), 15)
+
+        root_agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- lifan-builds:agent-notice -->", root_agents)
+        self.assertIn("<!-- /lifan-builds:agent-notice -->", root_agents)
 
         plugin_meta = json.loads((ANTIGRAVITY_SOURCE / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(plugin_meta["name"], "faster-mac-use")
@@ -5893,8 +6429,11 @@ setInterval(() => {{}}, 1000);
         self.assertIn("manifest.json", ext_data)
         self.assertIn("background.js", ext_data)
         self.assertIn("content.js", ext_data)
+        self.assertIn("lib/*.js", ext_data)
         self.assertTrue((ROOT / "extension" / "manifest.json").is_file())
         self.assertTrue((ROOT / "extension" / "background.js").is_file())
+        for mod_name in ("state.js", "downloads.js", "cdp_input.js", "tab_claims.js"):
+            self.assertTrue((EXT_LIB_DIR / mod_name).is_file())
 
         readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("chrome://extensions", readme_text)
@@ -5986,8 +6525,6 @@ setInterval(() => {{}}, 1000);
                     rt.shutdown()
 
     def test_mv3_iframe_probe_only_text_nav_fence_screencast_serialization_and_tab_cleanup(self) -> None:
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
-        bg_js_unit = bg_js.replace("connectRelay();", "// connectRelay disabled for unit harness")
         harness = r"""
 const events = {
   scriptCalls: [],
@@ -6154,15 +6691,15 @@ async function runScenario() {
   deferredAttach[201].resolve();
   await pA;
   out.screencast_reverse = {
-    activeTab: activeScreencastTabId,
+    activeTab: extState.activeScreencastTabId,
     cmds: events.screencastCmds.slice()
   };
 
   // 3b. Wrong-tab Page.screencastFrame is acked but NOT forwarded to ws
-  ws = { readyState: 1, send: (data) => events.wsSent.push(JSON.parse(data)) };
+  extState.ws = { readyState: 1, send: (data) => events.wsSent.push(JSON.parse(data)) };
   events.screencastCmds.length = 0;
   events.wsSent.length = 0;
-  lastScreencastPushAt = 0;
+  extState.lastScreencastPushAt = 0;
   for (const fn of listeners.onEvent) {
     fn({ tabId: 201 }, "Page.screencastFrame", { sessionId: 7, data: "WRONG_TAB_JPEG", metadata: { deviceWidth: 100, deviceHeight: 100 } });
     fn({ tabId: 202 }, "Page.screencastFrame", { sessionId: 8, data: "RIGHT_TAB_JPEG", metadata: { deviceWidth: 100, deviceHeight: 100 } });
@@ -6182,7 +6719,7 @@ async function runScenario() {
   globalThis.__deferStartScreencast[203].resolve();
   await Promise.all([pC, pStop]);
   out.screencast_stop_inflight = {
-    activeTab: activeScreencastTabId,
+    activeTab: extState.activeScreencastTabId,
     cmds: events.screencastCmds.slice()
   };
 
@@ -6191,16 +6728,16 @@ async function runScenario() {
   sessionTabs.set("sess-b", 902);
   pendingNetRequests.set("901:r1", { method: "GET", url: "https://a.test", type: "Fetch" });
   pendingNetRequests.set("902:r1", { method: "GET", url: "https://b.test", type: "Fetch" });
-  activeScreencastTabId = 901;
-  desiredScreencastTabId = 901;
+  extState.activeScreencastTabId = 901;
+  extState.desiredScreencastTabId = 901;
   for (const fn of listeners.onRemoved) await fn(901);
-  await screencastTransitionChain;
+  await extState.screencastTransitionChain;
   out.tab_removed_purge = {
     hasSessA: sessionTabs.has("sess-a"),
     hasSessB: sessionTabs.has("sess-b"),
     hasNet901: pendingNetRequests.has("901:r1"),
     hasNet902: pendingNetRequests.has("902:r1"),
-    activeScreencastTabId
+    activeScreencastTabId: extState.activeScreencastTabId
   };
 
   return out;
@@ -6213,13 +6750,7 @@ runScenario().then(res => {
   process.exit(1);
 });
 """
-        proc = subprocess.run(
-            node_command(self, harness + "\n" + bg_js_unit + "\n" + runner),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
-        )
+        proc = run_bg_node(harness, runner, timeout=15)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
         res = json.loads(proc.stdout)
 
@@ -6360,18 +6891,16 @@ runScenario().then(res => {
         self.enterContext(E2EEnv(env_overrides={'FMU_BRIDGE_PORT': '0'}))
         manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
         self.assertIn("downloads", manifest.get("permissions", []))
+        self.assertIn("downloads.ui", manifest.get("permissions", []))
 
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
-        bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8").replace(
-            "ws://127.0.0.1:19222/ext", f"ws://127.0.0.1:{bridge.port}/ext"
-        )
         prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
         node_proc = None
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                harness = f"""
+                preamble = f"""
 const state = {{
   tabs: [
     {{ id: 701, windowId: 77, groupId: 70, active: false, title: "Broker", url: "https://broker.example.com/positions", status: "complete", discarded: false }}
@@ -6441,9 +6970,10 @@ globalThis.chrome = {{
     onChanged: {{ addListener: (fn) => state.listeners.onChanged.push(fn) }}
   }}
 }};
-{bg_js}
+"""
+                body = f"""
 async function run() {{
-  for (let i = 0; i < 60 && (!ws || ws.readyState !== WebSocket.OPEN); i++) {{
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
     await new Promise(r => setTimeout(r, 25));
   }}
   rememberAgentTabUrl(701, "https://broker.example.com/positions");
@@ -6506,7 +7036,7 @@ async function run() {{
 
   // 5. Ending action + idle restore re-enables Chrome download UI
   endAgentDownloadAction(0);
-  downloadUiHoldUntil = 0;
+  extState.downloadUiHoldUntil = 0;
   restoreDownloadUiIfIdle();
 
   console.log("RESULT:" + JSON.stringify({{
@@ -6519,13 +7049,7 @@ async function run() {{
 }}
 run().catch(e => {{ console.error(e); process.exit(1); }});
 """
-                node_proc = subprocess.run(
-                    node_command(self, harness),
-                    capture_output=True,
-                    text=True,
-                    timeout=15.0,
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
-                )
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
                 res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
                 res = json.loads(res_line.split("RESULT:", 1)[1])
@@ -6551,6 +7075,1385 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
             else:
                 os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
             rt.shutdown()
+
+    def test_mv3_close_tab_and_navigate_bypass_beforeunload_confirmation(self) -> None:
+        preamble = f"""
+const state = {{
+  tabs: [
+    {{ id: 801, windowId: 80, groupId: 8, active: false, title: "Dirty Form", url: "https://app.example.com/form", status: "complete", discarded: false }},
+    {{ id: 802, windowId: 80, groupId: 8, active: false, title: "Dirty Form 2", url: "https://app.example.com/form2", status: "complete", discarded: false }},
+    {{ id: 803, windowId: 80, groupId: 8, active: false, title: "Blank", url: "about:blank", status: "complete", discarded: false }},
+    {{ id: 804, windowId: 80, groupId: 8, active: false, title: "Nav Tab", url: "https://app.example.com/edit", status: "complete", discarded: false }}
+  ],
+  groups: [{{ id: 8, windowId: 80, title: "Agent", collapsed: false }}],
+  storage: {{}},
+  cdpCalls: [],
+  removedViaTabsApi: [],
+  listeners: {{ onCreated: [], onUpdated: [], onRemoved: [], onEvent: [] }}
+}};
+globalThis.WebSocket = class {{
+  constructor() {{ this.readyState = 3; }}
+  send() {{}}
+  close() {{}}
+}};
+globalThis.WebSocket.OPEN = 1;
+globalThis.WebSocket.CONNECTING = 0;
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => {{
+      const found = state.tabs.find(t => t.id === id);
+      if (!found) throw new Error("No tab with id: " + id);
+      return found;
+    }},
+    update: async (id, opts) => {{
+      const t = state.tabs.find(x => x.id === id);
+      if (!t) throw new Error("No tab with id: " + id);
+      if (id === 804 && opts && opts.url) {{
+        for (const fn of state.listeners.onEvent) {{
+          fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "beforeunload", message: "Leave site?" }});
+        }}
+      }}
+      Object.assign(t, opts, {{ status: "complete" }});
+      return t;
+    }},
+    remove: async (id) => {{
+      state.removedViaTabsApi.push(id);
+      state.tabs = state.tabs.filter(t => t.id !== id);
+      for (const fn of state.listeners.onRemoved) fn(id);
+    }},
+    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
+    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
+    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
+  }},
+  tabGroups: {{
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups,
+    update: async (gid, opts) => Object.assign(state.groups[0], opts)
+  }},
+  windows: {{ getAll: async () => [{{ id: 80, focused: false }}] }},
+  debugger: {{
+    attach: async () => ({{}}),
+    detach: async () => ({{}}),
+    sendCommand: async (target, method, params) => {{
+      state.cdpCalls.push({{ tabId: target.tabId, method, params: params || {{}} }});
+      if (method === "Page.close") {{
+        state.tabs = state.tabs.filter(t => t.id !== target.tabId);
+        for (const fn of state.listeners.onRemoved) fn(target.tabId);
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
+  }}
+}};
+"""
+        body = f"""
+async function run() {{
+  await claimTab(801, "owner1", true, "a1");
+  await claimTab(802, "owner1", true, "a1");
+  await claimTab(803, "owner1", true, "a1");
+  await claimTab(804, "owner1", true, "a1");
+
+  // 1. Idle beforeunload/confirm event must NOT be auto-dismissed
+  for (const fn of state.listeners.onEvent) {{
+    fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "beforeunload", message: "Manual close?" }});
+    fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "confirm", message: "Delete item?" }});
+  }}
+  const idleDialogDismisses = state.cdpCalls.filter(c => c.method === "Page.handleJavaScriptDialog").length;
+
+  // 2. navigate() on dirty tab 804 arms Page.enable and auto-accepts beforeunload dialog
+  const navRes = await handleRpc({{ id: 1, method: "navigate", params: {{ tabId: 804, url: "https://app.example.com/done", skipPreview: true }} }});
+  const navBeforeUnloadAccepted = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.handleJavaScriptDialog" && c.params.accept === true);
+  const hasPageEnable = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.enable");
+  const hasBlobDeferScript = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.addScriptToEvaluateOnNewDocument" && String(c.params.source || "").includes("revokeObjectURL"));
+
+  // 3. closeTab() on dirty web tab 801 uses CDP Page.close (never chrome.tabs.remove)
+  const closeOne = await handleRpc({{ id: 2, method: "closeTab", params: {{ tabId: 801 }} }});
+
+  // 4. closeAgentTabs() closes dirty web tab 802 via Page.close and about:blank tab 803 via chrome.tabs.remove
+  const closeMany = await handleRpc({{ id: 3, method: "closeAgentTabs", params: {{ owner: "owner1", keepTabIds: [804] }} }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    idleDialogDismisses,
+    navRes: navRes.result,
+    navBeforeUnloadAccepted,
+    hasPageEnable,
+    hasBlobDeferScript,
+    closeOne: closeOne.result,
+    closeMany: closeMany.result,
+    pageClosedTabs: state.cdpCalls.filter(c => c.method === "Page.close").map(c => c.tabId),
+    removedViaTabsApi: state.removedViaTabsApi,
+    remainingTabIds: state.tabs.map(t => t.id)
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+        node_proc = run_bg_node(preamble, body, timeout=15.0)
+        self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+        res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+        res = json.loads(res_line.split("RESULT:", 1)[1])
+
+        self.assertEqual(res["idleDialogDismisses"], 0)
+        self.assertTrue(res["navBeforeUnloadAccepted"])
+        self.assertTrue(res["hasPageEnable"])
+        self.assertTrue(res["hasBlobDeferScript"])
+        self.assertEqual(res["closeOne"], {"closed": True})
+        self.assertEqual(res["closeMany"]["closedCount"], 2)
+        self.assertEqual(sorted(res["pageClosedTabs"]), [801, 802])
+        self.assertEqual(res["removedViaTabsApi"], [803])
+        self.assertEqual(res["remainingTabIds"], [804])
+
+    def test_mv3_hardened_downloads_cold_wake_cdn_popup_and_iframe_blob(self) -> None:
+        rt = FasterMacUseRuntime()
+        bridge = rt.browser.ensure_bridge()
+        prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dl:
+                os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
+                preamble = f"""
+const state = {{
+  tabs: [
+    {{ id: 901, windowId: 90, groupId: 9, active: false, title: "Flow", url: "https://flow.google.com/project/1", status: "complete", discarded: false }}
+  ],
+  groups: [{{ id: 9, windowId: 90, title: "poe2-closed-book", collapsed: false }}],
+  storage: {{
+    fmuAgentTabClaims: {{ "901": {{ owner: "o1", opened: true, agent: "antigravity" }} }}
+  }},
+  executeScriptCalls: [],
+  cancelledIds: [],
+  listeners: {{ onCreated: [], onUpdated: [], onRemoved: [], dlCreated: [], dlDet: [], dlChanged: [], onEvent: [] }}
+}};
+globalThis.fetch = async (url) => {{
+  const s = String(url);
+  if (s.includes("storage.googleapis.com/signed-video.mp4")) {{
+    const bytes = new TextEncoder().encode("CDN-VIDEO");
+    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
+  }}
+  if (s.includes("cdn.popup.example/report.csv")) {{
+    const bytes = new TextEncoder().encode("POPUP-CSV");
+    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
+  }}
+  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
+}};
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => state.tabs.find(t => t.id === id),
+    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
+    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
+    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
+  }},
+  tabGroups: {{
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups
+  }},
+  scripting: {{
+    executeScript: async ({{ target, args }}) => {{
+      state.executeScriptCalls.push({{ target, url: args && args[0] }});
+      const u = String((args && args[0]) || "");
+      if (u.startsWith("https://flow.google.com/api/same-origin.csv")) {{
+        return [{{ result: Buffer.from("SAME-ORIGIN-PAGE").toString("base64") }}];
+      }}
+      if (u.startsWith("blob:https://iframe.flow.google.com/")) {{
+        return [
+          {{ result: null }},
+          {{ result: Buffer.from("IFRAME-BLOB").toString("base64") }}
+        ];
+      }}
+      return [{{ result: null }}];
+    }}
+  }},
+  debugger: {{
+    attach: async () => ({{}}),
+    sendCommand: async () => ({{}}),
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
+  }},
+  downloads: {{
+    setUiOptions: async () => ({{}}),
+    cancel: async (id) => {{ state.cancelledIds.push(id); }},
+    erase: async () => ({{}}),
+    search: async () => [],
+    onCreated: {{ addListener: (fn) => state.listeners.dlCreated.push(fn) }},
+    onDeterminingFilename: {{ addListener: (fn) => state.listeners.dlDet.push(fn) }},
+    onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
+  }}
+}};
+"""
+                body = f"""
+async function run() {{
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
+    await new Promise(r => setTimeout(r, 25));
+  }}
+  const runDet = (item) => new Promise((resolve) => {{
+    let done = false;
+    const suggest = (arg) => {{ if (!done) {{ done = true; resolve(arg); }} }};
+    for (const fn of state.listeners.dlCreated) fn(item);
+    for (const fn of state.listeners.dlDet) fn(item, suggest);
+  }});
+
+  // 1. Cold SW wake-up: agentTabUrls is empty, custom group name "poe2-closed-book" is hydrated from session claims
+  //    AND same-origin HTTP fetch runs in MAIN world of tab 901 (not SW fetch which returns 404 here)
+  const s1 = await runDet({{
+    id: 201,
+    url: "https://flow.google.com/api/same-origin.csv",
+    referrer: "https://flow.google.com/project/1",
+    filename: "same_origin.csv"
+  }});
+
+  // 2. Cross-origin CDN redirect tracked via CDP Network.requestWillBeSent (even with different referrer)
+  for (const fn of state.listeners.onEvent) {{
+    fn({{ tabId: 901 }}, "Network.requestWillBeSent", {{
+      requestId: "net1",
+      type: "Document",
+      request: {{ method: "GET", url: "https://storage.googleapis.com/signed-video.mp4" }}
+    }});
+  }}
+  const s2 = await runDet({{
+    id: 202,
+    url: "https://storage.googleapis.com/signed-video.mp4",
+    referrer: "https://accounts.other-cdn.example/",
+    filename: "signed_video.mp4"
+  }});
+
+  // 3. Popup tab (target="_blank") auto-closed on Content-Disposition: attachment still matches via recentClosedAgentUrls
+  for (const fn of state.listeners.onCreated) {{
+    fn({{ id: 902, openerTabId: 901, pendingUrl: "https://cdn.popup.example/report.csv" }});
+  }}
+  await new Promise(r => setTimeout(r, 30));
+  for (const fn of state.listeners.onRemoved) fn(902);
+  const s3 = await runDet({{
+    id: 203,
+    url: "https://cdn.popup.example/report.csv",
+    referrer: "",
+    filename: "popup_report.csv"
+  }});
+
+  // 4. Cross-origin iframe blob download uses allFrames: true
+  const s4 = await runDet({{
+    id: 204,
+    url: "blob:https://iframe.flow.google.com/uuid-iframe",
+    referrer: "https://flow.google.com/project/1",
+    filename: "iframe_blob.txt"
+  }});
+
+  // 5. Concurrent user download on unrelated domain still passes through untouched
+  const s5 = await runDet({{
+    id: 205,
+    url: "https://unrelated-user-site.org/statement.pdf",
+    referrer: "https://unrelated-user-site.org/account",
+    filename: "statement.pdf"
+  }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    s1, s2, s3, s4, s5,
+    cancelledIds: state.cancelledIds,
+    blobAllFrames: state.executeScriptCalls.some(c => String(c.url || "").startsWith("blob:") && c.target && c.target.allFrames === true)
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
+                self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+                res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+                res = json.loads(res_line.split("RESULT:", 1)[1])
+
+                self.assertEqual((Path(tmp_dl) / "same_origin.csv").read_text(encoding="utf-8"), "SAME-ORIGIN-PAGE")
+                self.assertEqual((Path(tmp_dl) / "signed_video.mp4").read_text(encoding="utf-8"), "CDN-VIDEO")
+                self.assertEqual((Path(tmp_dl) / "popup_report.csv").read_text(encoding="utf-8"), "POPUP-CSV")
+                self.assertEqual((Path(tmp_dl) / "iframe_blob.txt").read_text(encoding="utf-8"), "IFRAME-BLOB")
+                self.assertEqual(res["cancelledIds"], [201, 202, 203, 204])
+                self.assertTrue(res["blobAllFrames"])
+                self.assertIsNone(res.get("s5"))
+        finally:
+            if prev_dl_dir is None:
+                os.environ.pop("FMU_DOWNLOAD_DIR", None)
+            else:
+                os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            rt.shutdown()
+
+    def test_mv3_cdp_fetch_post_attachment_and_chunked_streaming_downloads(self) -> None:
+        rt = FasterMacUseRuntime()
+        bridge = rt.browser.ensure_bridge()
+        prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dl:
+                os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
+                preamble = f"""
+const state = {{
+  tabs: [
+    {{ id: 951, windowId: 95, groupId: 9, active: false, title: "Agent Tab", url: "https://broker.example.com/export", status: "complete", discarded: false }},
+    {{ id: 952, windowId: 95, groupId: -1, active: true, title: "User Tab", url: "https://user.example.com/docs", status: "complete", discarded: false }}
+  ],
+  groups: [{{ id: 9, windowId: 95, title: "Agent", collapsed: false }}],
+  storage: {{}},
+  cdpCalls: [],
+  cancelledIds: [],
+  listeners: {{ onEvent: [], dlCreated: [], dlDet: [], dlChanged: [] }}
+}};
+const bigChunkA = new Uint8Array(2 * 1024 * 1024).fill(65);
+const bigChunkB = new Uint8Array(3 * 1024 * 1024).fill(66);
+globalThis.fetch = async (url) => {{
+  if (String(url).includes("stream-5mb.bin")) {{
+    let idx = 0;
+    const chunks = [bigChunkA, bigChunkB];
+    return {{
+      ok: true,
+      headers: {{ get: (k) => (String(k).toLowerCase() === "content-length" ? String(5 * 1024 * 1024) : null) }},
+      body: {{
+        getReader: () => ({{
+          read: async () => idx < chunks.length ? {{ done: false, value: chunks[idx++] }} : {{ done: true, value: undefined }},
+          cancel: async () => {{}}
+        }})
+      }}
+    }};
+  }}
+  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
+}};
+globalThis.chrome = {{
+  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
+  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
+  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
+  tabs: {{
+    query: async () => state.tabs.slice(),
+    get: async (id) => state.tabs.find(t => t.id === id),
+    onCreated: {{ addListener: () => {{}} }},
+    onUpdated: {{ addListener: () => {{}} }},
+    onRemoved: {{ addListener: () => {{}} }}
+  }},
+  tabGroups: {{ get: async (gid) => state.groups.find(g => g.id === gid), query: async () => state.groups }},
+  scripting: {{
+    executeScript: async ({{ args }}) => {{
+      const u = String((args && args[0]) || "");
+      if (u.startsWith("blob:https://broker.example.com/big-blob")) {{
+        if (args.length === 3 && typeof args[1] === "number" && typeof args[2] === "number" && args[1] < 6000000 && args[2] <= 6000000) {{
+          // Slice read: [u, start, end]
+          const len = args[2] - args[1];
+          return [{{ result: Buffer.alloc(len, 67).toString("base64") }}];
+        }}
+        // Initial probe returns tooLarge
+        return [{{ frameId: 0, result: {{ tooLarge: true, size: 5 * 1024 * 1024 }} }}];
+      }}
+      return [{{ result: null }}];
+    }}
+  }},
+  debugger: {{
+    attach: async () => ({{}}),
+    sendCommand: async (target, method, params) => {{
+      state.cdpCalls.push({{ tabId: target.tabId, method, params: params || {{}} }});
+      if (method === "Fetch.getResponseBody" && params && params.requestId === "req-post-1") {{
+        return {{ body: Buffer.from("post,captured,once\\n1,2,3\\n").toString("base64"), base64Encoded: true }};
+      }}
+      return {{}};
+    }},
+    onDetach: {{ addListener: () => {{}} }},
+    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
+  }},
+  downloads: {{
+    setUiOptions: async () => ({{}}),
+    cancel: async (id) => {{ state.cancelledIds.push(id); }},
+    erase: async () => ({{}}),
+    search: async () => [],
+    onCreated: {{ addListener: (fn) => state.listeners.dlCreated.push(fn) }},
+    onDeterminingFilename: {{ addListener: (fn) => state.listeners.dlDet.push(fn) }},
+    onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
+  }}
+}};
+"""
+                body = f"""
+async function run() {{
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
+    await new Promise(r => setTimeout(r, 25));
+  }}
+  await claimTab(951, "o1", true, "a1");
+  await claimTab(952, "o1", false, "a1");
+  rememberAgentTabUrl(951, "https://broker.example.com/export");
+
+  // 1. Agent POST attachment intercepted via CDP Fetch.requestPaused -> saved & Fetch.failRequest(Aborted)
+  for (const fn of state.listeners.onEvent) {{
+    fn({{ tabId: 951 }}, "Fetch.requestPaused", {{
+      requestId: "req-post-1",
+      request: {{ url: "https://broker.example.com/export-post", method: "POST" }},
+      responseStatusCode: 200,
+      responseHeaders: [
+        {{ name: "Content-Type", value: "text/csv" }},
+        {{ name: "Content-Disposition", value: "attachment; filename=\\"post_via_fetch.csv\\"" }}
+      ]
+    }});
+    // 2. Normal HTML document passes straight through via Fetch.continueResponse
+    fn({{ tabId: 951 }}, "Fetch.requestPaused", {{
+      requestId: "req-html-1",
+      request: {{ url: "https://broker.example.com/page", method: "GET" }},
+      responseStatusCode: 200,
+      responseHeaders: [{{ name: "Content-Type", value: "text/html; charset=utf-8" }}]
+    }});
+    // 3. Idle user-opened tab attachment is NOT hijacked (continues via Fetch.continueResponse)
+    fn({{ tabId: 952 }}, "Fetch.requestPaused", {{
+      requestId: "req-user-1",
+      request: {{ url: "https://user.example.com/manual.csv", method: "GET" }},
+      responseStatusCode: 200,
+      responseHeaders: [
+        {{ name: "Content-Type", value: "text/csv" }},
+        {{ name: "Content-Disposition", value: "attachment; filename=\\"manual.csv\\"" }}
+      ]
+    }});
+  }}
+  await new Promise(r => setTimeout(r, 250));
+
+  // 4. Streaming 5MB HTTP download via resp.body.getReader() -> chunked transfer
+  const runDet = (item) => new Promise((resolve) => {{
+    let done = false;
+    const suggest = (arg) => {{ if (!done) {{ done = true; resolve(arg); }} }};
+    for (const fn of state.listeners.dlCreated) fn(item);
+    for (const fn of state.listeners.dlDet) fn(item, suggest);
+  }});
+  await runDet({{
+    id: 301,
+    url: "https://cdn.example.com/stream-5mb.bin",
+    referrer: "https://broker.example.com/export",
+    filename: "stream_5mb.bin"
+  }});
+
+  // 5. Large 5MB blob download sliced via blob.slice() -> chunked transfer
+  await runDet({{
+    id: 302,
+    url: "blob:https://broker.example.com/big-blob",
+    referrer: "https://broker.example.com/export",
+    filename: "big_blob_5mb.bin"
+  }});
+
+  console.log("RESULT:" + JSON.stringify({{
+    cdpCalls: state.cdpCalls,
+    cancelledIds: state.cancelledIds
+  }}));
+  process.exit(0);
+}}
+run().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=20.0)
+                self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+                res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+                res = json.loads(res_line.split("RESULT:", 1)[1])
+
+                self.assertEqual((Path(tmp_dl) / "post_via_fetch.csv").read_text(encoding="utf-8"), "post,captured,once\n1,2,3\n")
+                self.assertFalse((Path(tmp_dl) / "manual.csv").exists())
+                stream_bytes = (Path(tmp_dl) / "stream_5mb.bin").read_bytes()
+                self.assertEqual(len(stream_bytes), 5 * 1024 * 1024)
+                self.assertEqual(stream_bytes[:4], b"AAAA")
+                self.assertEqual(stream_bytes[-4:], b"BBBB")
+                blob_bytes = (Path(tmp_dl) / "big_blob_5mb.bin").read_bytes()
+                self.assertEqual(len(blob_bytes), 5 * 1024 * 1024)
+                self.assertEqual(blob_bytes[:4], b"CCCC")
+                self.assertEqual(res["cancelledIds"], [301, 302])
+
+                cdp_calls = res["cdpCalls"]
+                self.assertTrue(any(c["method"] == "Fetch.failRequest" and c["params"].get("requestId") == "req-post-1" for c in cdp_calls))
+                self.assertTrue(any(c["method"] == "Fetch.continueResponse" and c["params"].get("requestId") == "req-html-1" for c in cdp_calls))
+                self.assertTrue(any(c["method"] == "Fetch.continueResponse" and c["params"].get("requestId") == "req-user-1" for c in cdp_calls))
+                self.assertEqual(len(bridge._download_transfers), 0)
+        finally:
+            if prev_dl_dir is None:
+                os.environ.pop("FMU_DOWNLOAD_DIR", None)
+            else:
+                os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            rt.shutdown()
+
+    def test_mv3_no_sticky_save_as_for_large_fetch_streams_sandbox_blobs_and_prompt_fallback(self) -> None:
+        rt = FasterMacUseRuntime()
+        bridge = rt.browser.ensure_bridge()
+        prev_dl_dir = os.environ.get("FMU_DOWNLOAD_DIR")
+        prev_prompt = os.environ.get("FMU_PROMPT_FOR_DOWNLOAD")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dl:
+                os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
+                os.environ["FMU_PROMPT_FOR_DOWNLOAD"] = "1"
+                preamble = """
+const state = {
+  tabs: [
+    { id: 970, windowId: 97, groupId: 7, active: false, title: "Blank", url: "about:blank", status: "complete", discarded: false },
+    { id: 971, windowId: 97, groupId: 7, active: false, title: "Colab", url: "https://colab.research.google.com/drive/1ABC", status: "complete", discarded: false },
+    { id: 972, windowId: 97, groupId: -1, active: true, title: "User Tab", url: "https://user-manual.example/page", status: "complete", discarded: false }
+  ],
+  groups: [{ id: 7, windowId: 97, title: "Agent", collapsed: false }],
+  storage: {},
+  timeline: [],
+  cdpCalls: [],
+  cancelledIds: [],
+  eraseCalls: [],
+  eraseReturnEmptyOnce: new Set([401, 403]),
+  ioReads: 0,
+  listeners: { onCreated: [], onDet: [], onChanged: [], onEvent: [], onDetach: [] }
+};
+globalThis.fetch = async () => ({ ok: false, headers: { get: () => "0" }, arrayBuffer: async () => new ArrayBuffer(0) });
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", getManifest: () => ({ version: "0.9.2" }), onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: {
+    local: { async get(k) { return {}; }, async set() {} },
+    session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } }
+  },
+  tabs: {
+    query: async () => state.tabs,
+    get: async (id) => state.tabs.find(t => t.id === id),
+    create: async (opts) => {
+      const nt = { id: 975, windowId: opts.windowId || 97, groupId: -1, active: false, title: "", url: opts.url || "about:blank", status: "complete", discarded: false };
+      state.tabs.push(nt);
+      state.timeline.push({ op: "tabs.create", id: nt.id, url: nt.url });
+      return nt;
+    },
+    update: async (id, opts) => {
+      const t = state.tabs.find(x => x.id === id);
+      if (t) Object.assign(t, opts);
+      state.timeline.push({ op: "tabs.update", id, url: opts.url });
+      return t;
+    },
+    group: async ({ tabIds, groupId }) => {
+      for (const tid of tabIds) { const t = state.tabs.find(x => x.id === tid); if (t) t.groupId = groupId || 7; }
+      return groupId || 7;
+    },
+    onCreated: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: () => {} }
+  },
+  tabGroups: {
+    get: async (gid) => state.groups.find(g => g.id === gid),
+    query: async () => state.groups,
+    update: async (gid, opts) => Object.assign(state.groups[0], opts)
+  },
+  windows: { getAll: async () => [{ id: 97, focused: false }] },
+  scripting: {
+    executeScript: async ({ target, args }) => {
+      const u = String((args && args[0]) || "");
+      // Delayed Colab cross-origin iframe blob after idle debugger detach (only exists in tab 971)
+      if (target && target.tabId === 971 && u === "blob:https://abc123-colab.googleusercontent.com/delayed-uuid") {
+        return [{ frameId: 9, result: Buffer.from("COLAB_DELAYED_BLOB_DATA").toString("base64") }];
+      }
+      return [{ frameId: 0, result: null }];
+    }
+  },
+  debugger: {
+    attach: async ({ tabId }) => { state.timeline.push({ op: "debugger.attach", id: tabId }); return {}; },
+    detach: async () => ({}),
+    sendCommand: async (target, method, params) => {
+      const tabId = target && target.tabId;
+      const sessionId = target && target.sessionId;
+      state.cdpCalls.push({ tabId, sessionId: sessionId || null, method, params });
+      if (method === "Fetch.enable") {
+        state.timeline.push({ op: "Fetch.enable", id: tabId });
+        return {};
+      }
+      if (method === "Fetch.takeResponseBodyAsStream" && params && params.requestId === "req-tar-76mb") {
+        return { stream: "stream-tar-1" };
+      }
+      if (method === "IO.read" && params && params.handle === "stream-tar-1") {
+        state.ioReads += 1;
+        if (state.ioReads === 1) return { data: Buffer.from("TAR_PART_1_").toString("base64"), base64Encoded: true, eof: false };
+        return { data: Buffer.from("TAR_PART_2").toString("base64"), base64Encoded: true, eof: true };
+      }
+      if (method === "IO.close") return {};
+      if (method === "Runtime.evaluate" && sessionId === "oopif-sess-1" && params && params.contextId === 88) {
+        const expr = String(params.expression || "");
+        if (expr.includes("blob:null/opaque-colab-uuid") && !expr.includes("__fmuReleaseBlob")) {
+          return { result: { value: { b64: Buffer.from("OPAQUE_SANDBOX_BLOB_BYTES").toString("base64"), size: 25 } } };
+        }
+        return { result: { value: null } };
+      }
+      return {};
+    },
+    onDetach: { addListener: (fn) => state.listeners.onDetach.push(fn) },
+    onEvent: { addListener: (fn) => state.listeners.onEvent.push(fn) }
+  },
+  downloads: {
+    setUiOptions: async () => ({}),
+    cancel: async (id) => { state.cancelledIds.push(id); },
+    erase: async (q) => {
+      const id = q && q.id;
+      state.eraseCalls.push(id);
+      if (state.eraseReturnEmptyOnce.has(id)) {
+        state.eraseReturnEmptyOnce.delete(id);
+        return [];
+      }
+      return [id];
+    },
+    search: async () => [],
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onDeterminingFilename: { addListener: (fn) => state.listeners.onDet.push(fn) },
+    onChanged: { addListener: (fn) => state.listeners.onChanged.push(fn) }
+  }
+};
+"""
+                body = """
+async function run() {
+  for (let i = 0; i < 80 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN || !extState.promptForDownload); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const promptSynced = extState.promptForDownload;
+
+  // 1. handleNavigate from about:blank pre-attaches debugger + Fetch.enable BEFORE tabs.update
+  await handleRpc({ id: 1, method: "navigate", params: { tabId: 970, url: "https://8774-gpu.colab.dev/v3_gate.zip?t=one-time", skipPreview: true, timeoutMs: 200 } });
+  const navUpdates = state.timeline.filter(e => e.id === 970);
+  const navFetchIdx = navUpdates.findIndex(e => e.op === "Fetch.enable");
+  const navUpdateIdx = navUpdates.findIndex(e => e.op === "tabs.update");
+
+  // 2. handleCreateBrowserTab on direct-download URL creates about:blank -> Fetch.enable -> tabs.update
+  await handleRpc({ id: 2, method: "createBrowserTab", params: { url: "https://8774-gpu.colab.dev/v13_rerenders.tar?t=tok2", recycle: false, skipPreview: true, timeoutMs: 200 } });
+  const createEvents = state.timeline.filter(e => e.id === 975);
+  const createUrl = createEvents.find(e => e.op === "tabs.create")?.url;
+  const createFetchIdx = createEvents.findIndex(e => e.op === "Fetch.enable");
+  const createUpdateIdx = createEvents.findIndex(e => e.op === "tabs.update");
+
+  // 3. >50MB CDP Fetch response (76MB application/x-tar) streams via Fetch.takeResponseBodyAsStream + IO.read (zero getResponseBody)
+  agentTabClaims.set(970, { owner: "agent:1", opened: true, agent: "a1" });
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 970 }, "Fetch.requestPaused", {
+      requestId: "req-tar-76mb",
+      responseStatusCode: 200,
+      request: { url: "https://18765-gpu.colab.dev/v13_rerenders.tar", method: "GET" },
+      responseHeaders: [
+        { name: "Content-Type", value: "application/x-tar" },
+        { name: "Content-Length", value: String(76 * 1024 * 1024) }
+      ]
+    });
+  }
+  await new Promise(r => setTimeout(r, 120));
+
+  // 4. Opaque sandboxed OOPIF iframe blob:null/... captured via Target.attachedToTarget + Runtime.bindingCalled + CDP sessionId/contextId
+  attachedDebuggers.add(971);
+  rememberAgentTabUrl(971, "https://colab.research.google.com/drive/1ABC");
+  extState.inFlightAgentDownloadActions = 0;
+  extState.downloadUiHoldUntil = 0;
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 971 }, "Target.attachedToTarget", {
+      sessionId: "oopif-sess-1",
+      targetInfo: { type: "iframe", url: "about:srcdoc" }
+    });
+    fn({ tabId: 971, sessionId: "oopif-sess-1" }, "Runtime.bindingCalled", {
+      name: "__fmuBlobCreated",
+      payload: "blob:null/opaque-colab-uuid",
+      executionContextId: 88
+    });
+  }
+  const runDet = (item) => new Promise((resolve) => {
+    let done = false;
+    const suggest = (arg) => { if (!done) { done = true; resolve(arg); } };
+    for (const fn of state.listeners.onCreated) fn(item);
+    for (const fn of state.listeners.onDet) fn(item, suggest);
+  });
+  const sBlobNull = await runDet({
+    id: 401,
+    url: "blob:null/opaque-colab-uuid",
+    referrer: "",
+    filename: "sandbox_export.tar"
+  });
+  // Trigger onChanged interrupted to verify erase retry when first erase returned []
+  for (const fn of state.listeners.onChanged) fn({ id: 401, state: { current: "interrupted" } });
+  await new Promise(r => setTimeout(r, 40));
+
+  // 5. Delayed Colab iframe blob AFTER idle debugger detach -> matched & saved via claimed-tab UUID probe
+  for (const fn of state.listeners.onDetach) fn({ tabId: 971 });
+  const sDelayedColab = await runDet({
+    id: 402,
+    url: "blob:https://abc123-colab.googleusercontent.com/delayed-uuid",
+    referrer: "",
+    filename: "delayed_colab.zip"
+  });
+
+  // 6. Uncapturable agent download with promptForDownload=true -> cancelled instead of opening sticky Save As!
+  rememberRecentPostUrl("https://colab.research.google.com/one-time-failed");
+  const sFailedPromptSuppressed = await runDet({
+    id: 403,
+    url: "https://colab.research.google.com/one-time-failed",
+    referrer: "https://colab.research.google.com/drive/1ABC",
+    filename: "cannot_refetch.zip"
+  });
+  for (const fn of state.listeners.onChanged) fn({ id: 403, state: { current: "interrupted" } });
+  await new Promise(r => setTimeout(r, 40));
+
+  // 7. Manual user blob: download on non-agent tab -> untouched (suggest() with undefined, NOT cancelled)
+  const sUserBlob = await runDet({
+    id: 404,
+    url: "blob:https://user-manual.example/manual-uuid",
+    referrer: "https://user-manual.example/page",
+    filename: "user_file.pdf"
+  });
+
+  console.log("RESULT:" + JSON.stringify({
+    promptSynced,
+    navFetchBeforeUpdate: navFetchIdx >= 0 && navUpdateIdx > navFetchIdx,
+    createUrl,
+    createFetchBeforeUpdate: createFetchIdx >= 0 && createUpdateIdx > createFetchIdx,
+    sBlobNull,
+    sDelayedColab,
+    sFailedPromptSuppressed,
+    sUserBlob,
+    cancelledIds: state.cancelledIds,
+    eraseCalls: state.eraseCalls,
+    cdpMethods: state.cdpCalls.map(c => c.method)
+  }));
+  process.exit(0);
+}
+run().catch(e => { console.error(e); process.exit(1); });
+"""
+                node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
+                self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
+                res_line = [ln for ln in node_proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+                res = json.loads(res_line.split("RESULT:", 1)[1])
+
+                self.assertTrue(res["promptSynced"])
+                self.assertTrue(res["navFetchBeforeUpdate"])
+                self.assertEqual(res["createUrl"], "about:blank")
+                self.assertTrue(res["createFetchBeforeUpdate"])
+                # 76MB tar streamed via Fetch.takeResponseBodyAsStream + IO.read (never Fetch.getResponseBody)
+                self.assertEqual((Path(tmp_dl) / "v13_rerenders.tar").read_text(encoding="utf-8"), "TAR_PART_1_TAR_PART_2")
+                self.assertNotIn("Fetch.getResponseBody", res["cdpMethods"])
+                self.assertIn("Fetch.takeResponseBodyAsStream", res["cdpMethods"])
+                self.assertIn("IO.read", res["cdpMethods"])
+                self.assertIn("IO.close", res["cdpMethods"])
+                self.assertIn("Fetch.failRequest", res["cdpMethods"])
+                # Sandboxed blob:null/... saved via CDP contextId=88
+                self.assertEqual((Path(tmp_dl) / "sandbox_export.tar").read_text(encoding="utf-8"), "OPAQUE_SANDBOX_BLOB_BYTES")
+                # Delayed Colab iframe blob after debugger detach saved silently
+                self.assertEqual((Path(tmp_dl) / "delayed_colab.zip").read_text(encoding="utf-8"), "COLAB_DELAYED_BLOB_DATA")
+                # Failed capture with promptForDownload=true cancelled (no suggest({conflictAction:"uniquify"})) and recorded
+                self.assertIsNone(res.get("sFailedPromptSuppressed"))
+                self.assertEqual(res["cancelledIds"], [401, 402, 403])
+                self.assertGreaterEqual(res["eraseCalls"].count(401), 2)
+                self.assertGreaterEqual(res["eraseCalls"].count(403), 2)
+                self.assertEqual(len(bridge.recent_download_failures), 1)
+                self.assertEqual(bridge.recent_download_failures[0]["filename"], "cannot_refetch.zip")
+                # Manual user blob download passed through untouched
+                self.assertIsNone(res.get("sUserBlob"))
+                self.assertNotIn(404, res["cancelledIds"])
+        finally:
+            if prev_dl_dir is None:
+                os.environ.pop("FMU_DOWNLOAD_DIR", None)
+            else:
+                os.environ["FMU_DOWNLOAD_DIR"] = prev_dl_dir
+            if prev_prompt is None:
+                os.environ.pop("FMU_PROMPT_FOR_DOWNLOAD", None)
+            else:
+                os.environ["FMU_PROMPT_FOR_DOWNLOAD"] = prev_prompt
+            rt.shutdown()
+
+    def test_perf_and_reliability_wave_lazy_fusion_csp_arrow_nav_fold_lit_fill_and_dsh_setup(self) -> None:
+        import re as _re
+        from fmu import __version__
+        from fmu.browser_engine import _FMU_RUNTIME_VERSION, normalize_step_dict
+        from fmu.sessions import HARNESS_NAMES
+        from fmu.setup_cmd import run_setup
+
+        # 1. Release version parity across pyproject.toml, __init__.py, server.json, manifest.json, plugin.json, Formula, and runtime JS
+        pyproj_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        pyproj_ver = _re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, _re.M).group(1)
+        manifest_ver = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"]
+        plugin_ver = json.loads((ROOT / "src" / "fmu" / "bundle" / "antigravity" / "plugin.json").read_text(encoding="utf-8"))["version"]
+        formula_ver = _re.search(r'^\s*version\s+"([^"]+)"', (ROOT / "Formula" / "faster-mac-use.rb").read_text(encoding="utf-8"), _re.M).group(1)
+        server_json = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, pyproj_ver)
+        self.assertEqual(manifest_ver, __version__)
+        self.assertEqual(plugin_ver, __version__)
+        self.assertEqual(formula_ver, __version__)
+        self.assertEqual(_FMU_RUNTIME_VERSION, __version__)
+        self.assertEqual(server_json["version"], __version__)
+        self.assertEqual(server_json["packages"][0]["version"], __version__)
+
+        # 2. DeepSeek Harness (dsh) setup (--dsh & --all) safely replaces standalone [] and is idempotent
+        self.assertEqual(HARNESS_NAMES.get("dsh"), "DeepSeek")
+        with tempfile.TemporaryDirectory() as tmp_home_str:
+            tmp_home = Path(tmp_home_str)
+            dsh_patch = tmp_home / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+            dsh_patch.parent.mkdir(parents=True, exist_ok=True)
+            dsh_patch.write_text("# default empty patch\n[]\n", encoding="utf-8")
+            rc = run_setup(["--dsh", "--home", str(tmp_home)])
+            self.assertEqual(rc, 0)
+            patched_txt = dsh_patch.read_text(encoding="utf-8")
+            self.assertNotIn("[]", patched_txt)
+            self.assertIn("# default empty patch", patched_txt)
+            self.assertEqual(patched_txt.count("id: mcp-faster-mac-use"), 1)
+            self.assertIn("@deepseek-ai/dsh-mcp-client", patched_txt)
+            self.assertTrue((tmp_home / ".agents" / "skills" / "browser-routing" / "SKILL.md").is_file())
+            # Idempotent re-run
+            run_setup(["--dsh", "--home", str(tmp_home)])
+            self.assertEqual(dsh_patch.read_text(encoding="utf-8").count("id: mcp-faster-mac-use"), 1)
+
+        # 3. Step aliases (click text=, eval js=, waitFor 45s/60s/120s)
+        self.assertEqual(
+            normalize_step_dict({"op": "click", "text": "faster-mac-use"})["target"],
+            "faster-mac-use",
+        )
+        self.assertEqual(
+            normalize_step_dict({"op": "eval", "js": "return 42"})["code"],
+            "return 42",
+        )
+        self.assertEqual(
+            normalize_step_dict({"op": "waitFor", "text": "Done", "timeout": 60})["timeoutMs"],
+            60000,
+        )
+        self.assertEqual(
+            normalize_step_dict({"waitFor": {"text": "Done", "timeout": 120}})["timeoutMs"],
+            120000,
+        )
+
+        # 4. Lazy TabHandle + fused evalValue (1 RPC, 0 wasted snapshot/diff) + repeat getApp diff=True
+        mock_rt = FasterMacUseRuntime()
+        mock_rt.browser = mock.MagicMock()
+        mock_rt.browser._tabs = {}
+        mock_rt.browser._tab_last_urls = {}
+        mock_rt.browser._tab_last_titles = {}
+        mock_rt.browser.group_title.return_value = "Agent"
+        mock_rt.browser.clients.lookup.return_value = (None, "")
+        mock_rt.browser.execute_batch.return_value = "# web tab=t1 els=1"
+        mock_rt.browser.evaluate_value.return_value = "FUSED_OK"
+        mock_rt.mac = mock.MagicMock()
+        mock_rt.mac.execute.return_value = '# app="Calculator" els=1'
+        try:
+            fused_out = mock_rt.execute(
+                {
+                    "code": (
+                        'const t = await cua.createBrowserTab("chrome", "https://example.com");\n'
+                        'await t.waitFor("Loaded", { timeout: 45 });\n'
+                        'return await t.eval("() => document.title");'
+                    )
+                }
+            )
+            self.assertEqual(fused_out, "FUSED_OK")
+            self.assertEqual(mock_rt.browser.execute_batch.call_count, 0)
+            self.assertEqual(mock_rt.browser.evaluate_value.call_count, 1)
+            ev_kw = mock_rt.browser.evaluate_value.call_args.kwargs
+            self.assertEqual(ev_kw["url"], "https://example.com")
+            self.assertEqual(ev_kw["pre_steps"], [{"op": "waitFor", "target": "Loaded", "timeoutMs": 45000}])
+
+            # Repeat cua.getApp() passes diff=True to leverage <1ms AXObserver diff
+            mock_rt.cua.getApp("Calculator")
+            self.assertNotIn("diff", mock_rt.mac.execute.call_args[0][0])
+            mock_rt.cua.getApp("Calculator")
+            self.assertIs(mock_rt.mac.execute.call_args[0][0].get("diff"), True)
+        finally:
+            mock_rt._pool.shutdown(wait=False)
+
+        # 5. Live headless + strict-CSP + <nav> folding + decorative <canvas> OCR skip + Lit shadow-host .fill() + evaluate_value cap
+        rt = FasterMacUseRuntime()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                rich_html = Path(td) / "rich_page.html"
+                nav_links = "\n".join(f'<a href="#n{i}">Sidebar Link {i}</a>' for i in range(1, 25))
+                main_btns = "\n".join(f'<button type="button">Main Action {i}</button>' for i in range(1, 12))
+                rich_html.write_text(
+                    f"""<!doctype html><html><head><title>Rich App</title></head><body>
+                    <aside>{nav_links}</aside>
+                    <main>
+                      <h1>Primary Workspace</h1>
+                      {main_btns}
+                      <canvas id="decor-chart" width="300" height="120"></canvas>
+                      <faceplate-textarea-input id="lit-host"></faceplate-textarea-input>
+                      <button id="submit-post" disabled>Post</button>
+                    </main>
+                    <script>
+                      const host = document.getElementById("lit-host");
+                      let hostVal = "";
+                      Object.defineProperty(host, "value", {{
+                        get() {{ return hostVal; }},
+                        set(v) {{ hostVal = String(v); }}
+                      }});
+                      const sr = host.attachShadow({{ mode: "open" }});
+                      const ta = document.createElement("textarea");
+                      ta.setAttribute("aria-label", "Post title");
+                      sr.appendChild(ta);
+                      host.addEventListener("input", () => {{
+                        if (host.value.length > 0) document.getElementById("submit-post").disabled = false;
+                      }});
+                    </script>
+                    </body></html>""",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(rt.browser, "_sync_canvas_ocr", wraps=rt.browser._sync_canvas_ocr) as spy_ocr:
+                    snap_out = rt.execute(
+                        {
+                            "mode": "headless",
+                            "url": rich_html.resolve().as_uri(),
+                            "diff": False,
+                            "steps": [
+                                {"op": "fill", "target": "Post title", "value": "Hello Lit Shadow"},
+                                {"op": "click", "text": "Main Action 3"},
+                                {"op": "eval", "js": "return JSON.stringify({hostVal: document.getElementById('lit-host').value, disabled: document.getElementById('submit-post').disabled})"},
+                            ],
+                        }
+                    )
+                    # Decorative <canvas> on a 35+ element DOM page must NOT trigger _sync_canvas_ocr automatically
+                    self.assertEqual(spy_ocr.call_count, 0)
+                self.assertIn("# nav: +16 items folded", snap_out)
+                self.assertIn("Main Action 11", snap_out)
+                self.assertIn('"hostVal":"Hello Lit Shadow"', snap_out)
+                self.assertIn('"disabled":false', snap_out)
+
+                # evaluate_value enforces FMU_MAX_EVAL_CHARS by default
+                capped_val = rt.browser.evaluate_value("'Z'.repeat(20000)", mode="headless")
+                self.assertIn("[truncated: showing 16000 of 20000 chars", capped_val)
+
+                # Strict-CSP quoted arrow callback ("() => document.title") invokes the function instead of stringifying it
+                csp_html = Path(td) / "strict_csp.html"
+                csp_html.write_text(
+                    '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src \'none\'"><title>Strict CSP App</title></head><body><p>Locked</p></body></html>',
+                    encoding="utf-8",
+                )
+                csp_url = f"file://{csp_html.resolve()}"
+                csp_arrow_out = rt.execute(
+                    {
+                        "code": (
+                            f'const ct = await cua.createBrowserTab("headless", "{csp_url}");\n'
+                            'const first = await ct.eval("() => document.title");\n'
+                            'const second = await ct.eval("() => document.title + \':cached\'");\n'
+                            "return JSON.stringify({ first, second });"
+                        )
+                    }
+                )
+                csp_parsed = json.loads(csp_arrow_out)
+                self.assertEqual(csp_parsed["first"], "Strict CSP App")
+                self.assertEqual(csp_parsed["second"], "Strict CSP App:cached")
+        finally:
+            rt.shutdown()
+
+
+class TestRelease0511Fixes(unittest.TestCase):
+    def test_estimate_tokens_allows_special_token_literals(self) -> None:
+        from fmu.cua_runtime import estimate_tokens
+
+        self.assertGreater(estimate_tokens("<|endoftext|>"), 0)
+        self.assertGreater(
+            estimate_tokens("page text with <|endoftext|> and <|endofprompt|> literals"),
+            0,
+        )
+
+    def test_parse_cdp_key_spec_shift_uppercase_js_and_python(self) -> None:
+        from fmu.browser_engine import _parse_cdp_key_spec
+
+        py_shift_a = _parse_cdp_key_spec("Shift+a")
+        self.assertEqual(py_shift_a["key"], "A")
+        self.assertEqual(py_shift_a["text"], "A")
+        self.assertEqual(py_shift_a["unmodifiedText"], "a")
+        self.assertEqual(py_shift_a["code"], "KeyA")
+        self.assertEqual(py_shift_a["vk"], 65)
+        self.assertEqual(py_shift_a["modifiers"], 8)
+
+        py_cmd_shift_a = _parse_cdp_key_spec("Cmd+Shift+a")
+        self.assertEqual(py_cmd_shift_a["key"], "A")
+        self.assertIsNone(py_cmd_shift_a["text"])
+        self.assertEqual(py_cmd_shift_a["modifiers"], 12)
+        self.assertEqual(py_cmd_shift_a["commands"], [])
+
+        py_cmd_a = _parse_cdp_key_spec("Cmd+a")
+        self.assertEqual(py_cmd_a["key"], "a")
+        self.assertEqual(py_cmd_a["commands"], ["selectAll"])
+
+        cdp_input_uri = json.dumps((EXT_LIB_DIR / "cdp_input.js").as_uri())
+        node_script = (
+            f"import {{ parseCdpKeySpec }} from {cdp_input_uri};\n"
+            + "const out = {\n"
+            + "  shiftA: parseCdpKeySpec('Shift+a'),\n"
+            + "  upperA: parseCdpKeySpec('A'),\n"
+            + "  cmdShiftA: parseCdpKeySpec('Cmd+Shift+a'),\n"
+            + "  cmdA: parseCdpKeySpec('Cmd+a'),\n"
+            + "  plainA: parseCdpKeySpec('a'),\n"
+            + "};\n"
+            + "process.stdout.write(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, check=True)
+        js_res = json.loads(proc.stdout)
+        self.assertEqual(js_res["shiftA"]["key"], "A")
+        self.assertEqual(js_res["shiftA"]["text"], "A")
+        self.assertEqual(js_res["shiftA"]["unmodifiedText"], "a")
+        self.assertEqual(js_res["shiftA"]["code"], "KeyA")
+        self.assertEqual(js_res["shiftA"]["vk"], 65)
+        self.assertEqual(js_res["shiftA"]["modifiers"], 8)
+        self.assertEqual(js_res["shiftA"], js_res["upperA"])
+        self.assertEqual(js_res["cmdShiftA"]["key"], "A")
+        self.assertIsNone(js_res["cmdShiftA"]["text"])
+        self.assertEqual(js_res["cmdShiftA"]["modifiers"], 12)
+        self.assertEqual(js_res["cmdShiftA"]["commands"], [])
+        self.assertEqual(js_res["cmdA"]["commands"], ["selectAll"])
+        self.assertEqual(js_res["plainA"]["key"], "a")
+        self.assertEqual(js_res["plainA"]["text"], "a")
+
+    def test_serve_mcp_validates_json_params_and_tool_name(self) -> None:
+        import io
+        from fmu import cli
+
+        lines = [
+            "null",
+            "[1, 2, 3]",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": None}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": "bad"}),
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "other_tool", "arguments": {}}}
+            ),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"arguments": {}}}),
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "cua", "arguments": "not-dict"}}
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "cua", "arguments": {"statusBar": True}},
+                }
+            ),
+        ]
+        fake_in = io.StringIO("\n".join(lines) + "\n")
+        fake_out = io.StringIO()
+        called_args: list[dict] = []
+
+        def fake_exec(req: dict, _entry: Path) -> str:
+            called_args.append(req)
+            return "# ok"
+
+        with (
+            mock.patch.object(sys, "stdin", fake_in),
+            mock.patch.object(sys, "stdout", fake_out),
+            mock.patch.object(cli, "execute_via_daemon", side_effect=fake_exec),
+        ):
+            cli.serve_mcp()
+
+        responses = [json.loads(line) for line in fake_out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(responses), 8)
+        self.assertEqual(responses[0]["error"]["code"], -32600)
+        self.assertEqual(responses[1]["error"]["code"], -32600)
+        for idx, req_id in ((2, 1), (3, 2), (4, 3), (5, 4), (6, 5)):
+            self.assertEqual(responses[idx]["id"], req_id)
+            self.assertEqual(responses[idx]["error"]["code"], -32602)
+        self.assertIn("Unknown tool", responses[4]["error"]["message"])
+        self.assertEqual(responses[7]["id"], 6)
+        self.assertEqual(responses[7]["result"]["content"][0]["text"], "# ok")
+        self.assertFalse(responses[7]["result"]["isError"])
+        self.assertEqual(called_args, [{"statusBar": True}])
+
+    def test_reap_process_in_background_prevents_zombies_and_no_child_created_hack(self) -> None:
+        from fmu.mac_engine import reap_process_in_background
+
+        for rel in ("src/fmu/cli.py", "src/fmu/mac_engine.py", "src/fmu/update.py"):
+            self.assertNotIn("_child_created", (ROOT / rel).read_text(encoding="utf-8"), rel)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(0.05)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        t = reap_process_in_background(proc, name="test-reaper")
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(proc.returncode, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(proc.pid, os.WNOHANG)
+
+    def test_continuity_hid_key_plan_and_stale_overlay_filtering(self) -> None:
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        self.assertIn("CGEventSource(stateID: .privateState)", swift_src)
+        self.assertNotIn("CGEventSource(stateID: .hidSystemState)", swift_src)
+
+        node_struct_start = swift_src.index("struct NodeRecord")
+        node_struct_end = swift_src.index("\n}\n", node_struct_start) + 3
+        helpers_start = swift_src.index("struct ContinuityKeyEventSpec: Equatable")
+        helpers_end = swift_src.index("final class ContinuityHIDSession", helpers_start)
+
+        harness = f"""
+import Cocoa
+import ApplicationServices
+import CoreGraphics
+
+{swift_src[node_struct_start:node_struct_end]}
+
+{swift_src[helpers_start:helpers_end]}
+
+// 1. Verify 'Secret2' Shift plan: 'S' presses/releases Shift, 'e'..'2' have flagsRaw == 0
+let keyMap: [String: CGKeyCode] = [
+    "s": 1, "e": 14, "c": 8, "r": 15, "t": 17, "2": 19, "v": 9
+]
+let word = "Secret2"
+var perCharPlans: [[ContinuityKeyEventSpec]] = []
+for ch in word {{
+    let kc = keyMap[String(ch).lowercased()]!
+    let flags: CGEventFlags = ch.isUppercase ? .maskShift : []
+    perCharPlans.append(buildContinuityKeyEventPlan(code: kc, flags: flags))
+}}
+let sPlan = perCharPlans[0]
+precondition(sPlan.count == 4, "Uppercase S should emit Shift flagsChanged down, keyDown, keyUp, Shift flagsChanged up")
+precondition(sPlan[0].isFlagsChanged && sPlan[0].isKeyDown && sPlan[0].virtualKey == 56)
+precondition((sPlan[0].flagsRaw & CGEventFlags.maskShift.rawValue) != 0 && (sPlan[0].flagsRaw & 0x02) != 0)
+precondition(!sPlan[1].isFlagsChanged && sPlan[1].isKeyDown && sPlan[1].virtualKey == 1 && sPlan[1].flagsRaw == sPlan[0].flagsRaw)
+precondition(!sPlan[2].isFlagsChanged && !sPlan[2].isKeyDown && sPlan[2].virtualKey == 1 && sPlan[2].flagsRaw == sPlan[0].flagsRaw)
+precondition(sPlan[3].isFlagsChanged && !sPlan[3].isKeyDown && sPlan[3].virtualKey == 56 && sPlan[3].flagsRaw == 0)
+for idx in 1..<perCharPlans.count {{
+    let p = perCharPlans[idx]
+    precondition(p.count == 2, "Unshifted char at index \\(idx) must emit only keyDown/keyUp")
+    precondition(p[0].flagsRaw == 0 && p[1].flagsRaw == 0, "Unshifted char at index \\(idx) must have zero modifier flags")
+}}
+
+// 2. Verify Cmd+V emits explicit Left Command (55) flagsChanged press/release around 'v' (9)
+let cmdV = buildContinuityKeyEventPlan(code: 9, flags: .maskCommand)
+precondition(cmdV.count == 4)
+precondition(cmdV[0].isFlagsChanged && cmdV[0].isKeyDown && cmdV[0].virtualKey == 55)
+precondition((cmdV[0].flagsRaw & CGEventFlags.maskCommand.rawValue) != 0 && (cmdV[0].flagsRaw & 0x08) != 0)
+precondition(!cmdV[1].isFlagsChanged && cmdV[1].isKeyDown && cmdV[1].virtualKey == 9 && cmdV[1].flagsRaw == cmdV[0].flagsRaw)
+precondition(!cmdV[2].isFlagsChanged && !cmdV[2].isKeyDown && cmdV[2].virtualKey == 9 && cmdV[2].flagsRaw == cmdV[0].flagsRaw)
+precondition(cmdV[3].isFlagsChanged && !cmdV[3].isKeyDown && cmdV[3].virtualKey == 55 && cmdV[3].flagsRaw == 0)
+
+// 3. Verify stale 'iPhone in Use' / 'Connect' AX overlay filtering
+let dummyEl = AXUIElementCreateSystemWide()
+let overlayNodes = [
+    NodeRecord(uid: "@a1", structKey: "k1", role: "statictext", label: "iPhone in Use", value: "", enabled: true, x: 10, y: 10, w: 100, h: 20),
+    NodeRecord(uid: "@a2", structKey: "k2", role: "button", label: "Connect", value: "", enabled: true, x: 10, y: 40, w: 80, h: 24),
+    NodeRecord(uid: "@a3", structKey: "k3", role: "button", label: "Close", value: "", enabled: true, x: 4, y: 4, w: 14, h: 14),
+]
+let els = [dummyEl, dummyEl, dummyEl]
+
+let activeFiltered = filterStaleContinuityOverlayNodes(
+    nodes: overlayNodes,
+    elements: els,
+    ocrTexts: ["9:41", "Messages", "Settings"]
+)
+precondition(activeFiltered.0.map {{ $0.label }} == ["Close"], "Stale overlay nodes must be filtered when live OCR shows active iOS UI")
+
+let realOverlayKept = filterStaleContinuityOverlayNodes(
+    nodes: overlayNodes,
+    elements: els,
+    ocrTexts: ["iPhone in Use", "Your iPhone is currently being used", "Connect"]
+)
+precondition(realOverlayKept.0.count == 3, "Overlay nodes must be kept when live OCR shows iPhone in Use")
+
+let emptyOCRKept = filterStaleContinuityOverlayNodes(
+    nodes: overlayNodes,
+    elements: els,
+    ocrTexts: []
+)
+precondition(emptyOCRKept.0.count == 3, "Overlay nodes must be kept when OCR has no live text")
+
+// 4. Verify quartzWindowInfo detects onscreen=false -> onscreen=true transition on a real AppKit window
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let win = NSWindow(
+    contentRect: NSRect(x: 40, y: 40, width: 220, height: 180),
+    styleMask: [.titled],
+    backing: .buffered,
+    defer: false
+)
+win.title = "FMUOnscreenProbe"
+app.finishLaunching()
+let wid = CGWindowID(win.windowNumber)
+let hiddenInfo = quartzWindowInfo(pid: getpid(), windowID: wid)
+precondition(!hiddenInfo.onscreen, "Ordered-out window must report onscreen=false")
+win.orderBack(nil)
+RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+let shownInfo = quartzWindowInfo(pid: getpid(), windowID: wid)
+precondition(shownInfo.onscreen, "Ordered window must report onscreen=true")
+win.orderOut(nil)
+print("OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "test_continuity.swift"
+            bin_path = Path(tmp) / "test_continuity"
+            src_path.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_app_handle_repl_aliases_scroll_and_ocr_value(self) -> None:
+        from fmu.cua_runtime import AppHandle, _rewrite_value_evals
+
+        captured_reqs: list[dict[str, object]] = []
+
+        class _FakeMac:
+            def execute(self, req: dict[str, object]) -> str:
+                captured_reqs.append(req)
+                return (
+                    '# app="iPhone Mirroring" pid=1 win="iPhone Mirroring" els=0 crc=00000000 obs=1 ms=10.0\n'
+                    "[ocr: 2 text blocks]\n"
+                    '@ocr text "Google One SKU 管理" (1466,354) [@o1]\n'
+                    '@ocr text "Settings" (1494,721) [@o2]'
+                )
+
+        class _FakeRuntime:
+            mac = _FakeMac()
+
+        app = AppHandle(_FakeRuntime(), "iPhone Mirroring", defer_init=True)
+        app.tap("@o2").fill("@o1", "Location Services").type(" extra").key("cmd+1").press("return")
+        app.scroll({"x": 1540, "y": 750, "dy": -400})
+        self.assertEqual(
+            app._pending_steps,
+            [
+                {"op": "click", "uid": "@o2"},
+                {"op": "set", "uid": "@o1", "value": "Location Services"},
+                {"op": "type", "value": " extra"},
+                {"op": "key", "name": "cmd+1"},
+                {"op": "key", "name": "return"},
+                {"op": "scroll", "dy": -400, "dx": 0, "x": 1540, "y": 750},
+            ],
+        )
+
+        ocr_val = app.ocrValue()
+        self.assertIn("Google One SKU 管理", ocr_val)
+        self.assertNotIn("AppHandle", ocr_val)
+        self.assertEqual(captured_reqs[-1]["steps"][-1], {"op": "ocr"})
+
+        # Value-returning REPL expressions rewrite .ocr() -> .ocrValue(), while fluent chains stay .ocr()
+        self.assertIn(".ocrValue()", _rewrite_value_evals("({ snap: app.snapshot(), ocr: app.ocr() })"))
+        self.assertIn(".ocrValue()", _rewrite_value_evals("const text = app.ocr()"))
+        self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.click(10, 20).ocr()"))
+        self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().wait(100)"))
+        self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().longPress('@o2')"))
+
+    def test_continuity_primitives_relative_coords_swipe_longpress_and_disconnect(self) -> None:
+        from fmu.browser_engine import normalize_step_dict
+        from fmu.cua_runtime import AppHandle
+
+        class _FakeMac:
+            def execute(self, req: dict[str, object]) -> str:
+                return (
+                    '# app="iPhone Mirroring" pid=1 win="iPhone Mirroring" els=0 crc=00000000 obs=1 ms=10.0 frame=-1590,217,418,920\n'
+                    '# continuity_status=disconnected reason="Lock your iPhone to connect."\n'
+                    "[ocr: 2 text blocks win=(-1590,217,418,920)]\n"
+                    '@ocr text "iPhone in Use" (-1450,500) [@o1]\n'
+                    '@ocr text "Lock your iPhone to connect." (-1450,540) [@o2]'
+                )
+
+        class _FakeRuntime:
+            mac = _FakeMac()
+
+        app = AppHandle(_FakeRuntime(), "iPhone Mirroring", defer_init=True)
+        app.clickRel(0.8, 0.9).longPress("@o2", ms=700).longPressRel(0.5, 0.5, ms=800)
+        app.swipe("left", distance=0.7, count=2, duration_ms=260).scroll("down", count=3, amount=720)
+        self.assertEqual(
+            app._pending_steps,
+            [
+                {"op": "click", "rx": 0.8, "ry": 0.9},
+                {"op": "longPress", "durationMs": 700, "uid": "@o2"},
+                {"op": "longPress", "durationMs": 800, "rx": 0.5, "ry": 0.5},
+                {"op": "drag", "direction": "left", "distance": 0.7, "count": 2, "durationMs": 260},
+                {"op": "scroll", "direction": "down", "dy": 720, "count": 3},
+            ],
+        )
+
+        self.assertEqual(normalize_step_dict({"longPress": "@o5", "ms": 750}), {"op": "longPress", "target": "@o5", "ms": 750})
+        self.assertEqual(normalize_step_dict({"swipe": "up", "count": 2}), {"op": "swipe", "direction": "up", "count": 2})
+
+        ocr_val = app.ocrValue()
+        self.assertIn('# continuity_status=disconnected reason="Lock your iPhone to connect."', ocr_val)
+        self.assertIn("win=(-1590,217,418,920)", ocr_val)
+
+        # Verify Swift helpers for disconnect reasons, relative point math, swipe geometry, and OCR diff summary
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        node_struct_start = swift_src.index("struct NodeRecord")
+        node_struct_end = swift_src.index("\n}\n", node_struct_start) + 3
+        helpers_start = swift_src.index("struct ContinuityKeyEventSpec: Equatable")
+        helpers_end = swift_src.index("final class ContinuityHIDSession", helpers_start)
+        harness = f"""
+import Cocoa
+import ApplicationServices
+import CoreGraphics
+
+{swift_src[node_struct_start:node_struct_end]}
+
+{swift_src[helpers_start:helpers_end]}
+
+precondition(continuityOverlayStatusReason(from: ["iPhone Mirroring ended due to iPhone use.", "Lock your iPhone to connect."]) != nil)
+precondition(continuityOverlayStatusReason(from: ["Lock your iPhone to connect."]) == "Lock your iPhone to connect.")
+precondition(continuityOverlayStatusReason(from: ["7:45", "Settings", "Shortcuts"]) == nil)
+precondition(ocrShowsContinuityStatusOverlay(["Lock your iPhone to connect."]))
+
+let negFrame = CGRect(x: -1600, y: 200, width: 400, height: 900)
+let relPt = resolveRelativePoint(frame: negFrame, rx: 0.8, ry: 0.9)
+precondition(relPt.x == -1280 && relPt.y == 1010, "Relative point must work on negative multi-monitor origins")
+let clampedPt = resolveRelativePoint(frame: negFrame, rx: 1.5, ry: -0.2)
+precondition(clampedPt.x == -1200 && clampedPt.y == 200)
+
+let upSwipe = computeSwipeEndpoints(frame: negFrame, direction: "up", distance: 0.5)!
+precondition(upSwipe.fromX == -1400 && upSwipe.toX == -1400 && upSwipe.fromY > upSwipe.toY)
+let leftSwipe = computeSwipeEndpoints(frame: negFrame, direction: "left", distance: 0.6)!
+precondition(leftSwipe.fromY == 650 && leftSwipe.toY == 650 && leftSwipe.fromX > leftSwipe.toX)
+precondition(computeSwipeEndpoints(frame: negFrame, direction: "diagonal") == nil)
+
+let sameDiff = formatOCRDiffSummary(oldTexts: ["A", "B"], newTexts: ["A", "B"])
+precondition(sameDiff.unchanged && sameDiff.added == 0 && sameDiff.removed == 0)
+let deltaDiff = formatOCRDiffSummary(oldTexts: ["A", "B"], newTexts: ["A", "C", "D"])
+precondition(!deltaDiff.unchanged && deltaDiff.added == 2 && deltaDiff.removed == 1)
+print("OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "test_continuity_new.swift"
+            bin_path = Path(tmp) / "test_continuity_new"
+            src_path.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_continuity_nav_menu_baseline_and_multilingual_ocr(self) -> None:
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        self.assertIn("continuityWindowIsFrontmost(pid: app.pid)", swift_src)
+        self.assertIn('hidSession.keyChord("cmd+a")', swift_src)
+        self.assertIn("req.automaticallyDetectsLanguage = true", swift_src)
+
+        nav_start = swift_src.index("func continuityNavigationMenuPath(")
+        nav_end = swift_src.index("struct ContinuityKeyEventSpec: Equatable", nav_start)
+        ocr_cfg_start = swift_src.index("func configureVisionTextRequest(")
+        ocr_cfg_end = swift_src.index("func performImageFileOCR(", ocr_cfg_start)
+
+        harness = f"""
+import Cocoa
+import Vision
+
+{swift_src[nav_start:nav_end]}
+
+{swift_src[ocr_cfg_start:ocr_cfg_end]}
+
+// 1. Navigation shortcuts map to iPhone Mirroring native View menu items
+precondition(continuityNavigationMenuPath(for: "cmd+1") == ["View", "Home Screen"])
+precondition(continuityNavigationMenuPath(for: "Command+2") == ["View", "App Switcher"])
+precondition(continuityNavigationMenuPath(for: "CMD+3") == ["View", "Spotlight"])
+precondition(continuityNavigationMenuPath(for: "home") == ["View", "Home Screen"])
+precondition(continuityNavigationMenuPath(for: "appswitcher") == ["View", "App Switcher"])
+precondition(continuityNavigationMenuPath(for: "spotlight") == ["View", "Spotlight"])
+precondition(continuityNavigationMenuPath(for: "cmd+a") == nil)
+precondition(continuityNavigationMenuPath(for: "cmd+v") == nil)
+
+// 2. Continuity empty-AX baseline updates when live OCR is present (prevents stale '- @a2' diff ghosts)
+precondition(shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: true, hasLiveOCR: true))
+precondition(!shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: false, hasLiveOCR: true))
+precondition(!shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: true, hasLiveOCR: false))
+precondition(!shouldUpdateWindowBaseline(hasQuery: true, currentNodesEmpty: false, continuityMode: true, hasLiveOCR: true))
+precondition(shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: false, continuityMode: false, hasLiveOCR: false))
+
+// 3. Vision OCR auto-detects language when accurate=true
+let accReq = VNRecognizeTextRequest()
+configureVisionTextRequest(accReq, accurate: true)
+precondition(accReq.recognitionLevel == .accurate)
+precondition(accReq.usesLanguageCorrection == true)
+if #available(macOS 13.0, *) {{
+    precondition(accReq.automaticallyDetectsLanguage == true)
+}}
+let fastReq = VNRecognizeTextRequest()
+configureVisionTextRequest(fastReq, accurate: false)
+precondition(fastReq.recognitionLevel == .fast)
+precondition(fastReq.usesLanguageCorrection == false)
+print("OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "test_continuity_improvements.swift"
+            bin_path = Path(tmp) / "test_continuity_improvements"
+            src_path.write_text(harness, encoding="utf-8")
+            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
+            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(res.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":

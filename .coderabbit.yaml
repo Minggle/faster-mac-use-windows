@@ -1,0 +1,77 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+enable_free_tier: true
+
+tone_instructions: >
+  Be concise and direct. Focus on real logic bugs, concurrency/race conditions,
+  CDP/MV3/AX routing regressions, latency or token regressions, and unwired
+  shims — skip style bikeshedding already handled by ruff.
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  in_progress_fortune: false
+  review_status: true
+  enable_prompt_for_ai_agents: true
+
+  slop_detection:
+    enabled: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!bin/fmu-ax"
+    - "!reports/**"
+    - "!build/**"
+    - "!CHANGELOG.md"
+
+  path_instructions:
+    - path: "src/fmu/**"
+      instructions: |
+        Audit browser/macOS automation runtime and protocol parity:
+        1. Focus on daemon/socket lifecycle, CDP/MV3/AX routing correctness,
+           timeout/error propagation, and race conditions across tabs or
+           concurrent agents.
+        2. Keep native AX (`src/fmu/native/fmu_ax.swift`), CLI, and MCP tool
+           schemas consistent, and reject defensive shims or silent fallbacks.
+
+    - path: "extension/**"
+      instructions: |
+        Audit Chrome MV3 service-worker modules (`extension/lib/**`,
+        `background.js`): check tab-claim isolation, debugger attach/detach
+        cleanup, CDP input/upload edge cases, and service-worker sleep/wake
+        recovery.
+
+    - path: "tests/**"
+      instructions: |
+        Verify tests remain runnable directly via `python3 tests/test_fmu.py`
+        without mutating live browser profiles or `~/.fmu/` runtime state.
+
+  tools:
+    ruff:
+      enabled: true
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+
+knowledge_base:
+  opt_out: false
+  web_search:
+    enabled: true
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+  learnings:
+    scope: "local"
+
+chat:
+  auto_reply: true

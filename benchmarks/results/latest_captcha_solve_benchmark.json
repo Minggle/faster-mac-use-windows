@@ -1,0 +1,70 @@
+{
+  "results": [
+    {
+      "scenario": "hcaptcha_testkey_alwayspass",
+      "trials": 3,
+      "passed": 3,
+      "pass_rate": 100.0,
+      "median_solve_ms": 2834.4,
+      "p90_solve_ms": 3254.0,
+      "methods": {
+        "checkbox-click": 3
+      },
+      "errors": [],
+      "trials_detail": [
+        {
+          "solved": true,
+          "wall_ms": 2418.1,
+          "method": "checkbox-click",
+          "error": ""
+        },
+        {
+          "solved": true,
+          "wall_ms": 2834.4,
+          "method": "checkbox-click",
+          "error": ""
+        },
+        {
+          "solved": true,
+          "wall_ms": 3254.0,
+          "method": "checkbox-click",
+          "error": ""
+        }
+      ]
+    },
+    {
+      "scenario": "testkey_alwayspass",
+      "trials": 3,
+      "passed": 3,
+      "pass_rate": 100.0,
+      "median_solve_ms": 6766.0,
+      "p90_solve_ms": 19057.3,
+      "methods": {
+        "late": 1,
+        "checkbox-click": 2
+      },
+      "errors": [],
+      "trials_detail": [
+        {
+          "solved": true,
+          "wall_ms": 19057.3,
+          "method": "late",
+          "error": ""
+        },
+        {
+          "solved": true,
+          "wall_ms": 4711.7,
+          "method": "checkbox-click",
+          "error": ""
+        },
+        {
+          "solved": true,
+          "wall_ms": 6766.0,
+          "method": "checkbox-click",
+          "error": ""
+        }
+      ]
+    }
+  ],
+  "ts": 1796527793.6160681
+}

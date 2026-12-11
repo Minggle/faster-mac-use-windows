@@ -50,7 +50,9 @@ _PATH_TOKEN_RE = re.compile(
     + r")*[\\/]?"
 )
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(cvv|cvc|password|passcode|pin|secret|token|otp)\b(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+    r"(?i)(?<![A-Za-z0-9])(cvv|cvc|password|passcode|pin|secret|token|otp)(?![A-Za-z0-9])"
+    r"((?:\\\"|\"|')?\s*[:=]\s*)"
+    r"(?:\\\"(?:\\.|[^\"])*\\\"|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|(?:Bearer\s+)?[^\s,;}\]&]+)"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 _SECRET_TOKEN_RE = re.compile(
@@ -70,17 +72,33 @@ _pruned_dirs: set[str] = set()
 _telemetry_ctx = threading.local()
 
 
-def set_telemetry_context(*, entrypoint: str | None = None, batch_id: str | None = None) -> tuple[str | None, str | None]:
-    """Attach caller entrypoint ('repl', 'parallel', 'steps') and batch_id to thread-local telemetry."""
+_UNSET = object()
+
+
+def set_telemetry_context(
+    *,
+    entrypoint: Any = _UNSET,
+    batch_id: Any = _UNSET,
+    project: Any = _UNSET,
+) -> tuple[str | None, str | None, str | None]:
+    """Attach caller entrypoint ('repl', 'parallel', 'steps'), batch_id, and project name to thread-local telemetry."""
     prev_ep = getattr(_telemetry_ctx, "entrypoint", None)
     prev_bid = getattr(_telemetry_ctx, "batch_id", None)
-    _telemetry_ctx.entrypoint = entrypoint
-    _telemetry_ctx.batch_id = batch_id
-    return prev_ep, prev_bid
+    prev_proj = getattr(_telemetry_ctx, "project", None)
+    if entrypoint is not _UNSET:
+        _telemetry_ctx.entrypoint = entrypoint
+    if batch_id is not _UNSET:
+        _telemetry_ctx.batch_id = batch_id
+    if project is not _UNSET:
+        _telemetry_ctx.project = project
+    return prev_ep, prev_bid, prev_proj
 
 
-def reset_telemetry_context(prev: tuple[str | None, str | None]) -> None:
-    _telemetry_ctx.entrypoint, _telemetry_ctx.batch_id = prev
+def reset_telemetry_context(prev: tuple[Any, ...]) -> None:
+    _telemetry_ctx.entrypoint = prev[0] if len(prev) > 0 else None
+    _telemetry_ctx.batch_id = prev[1] if len(prev) > 1 else None
+    if len(prev) > 2:
+        _telemetry_ctx.project = prev[2]
 
 
 def telemetry_enabled() -> bool:
@@ -190,8 +208,6 @@ def _is_luhn_payment_card(raw: str) -> bool:
 def sanitize_error(err: Any) -> str:
     """Strip local filesystem paths, payment cards, and secrets so logs never leak sensitive values."""
     msg = str(err or "").replace("\n", " ").strip()
-    msg = _QUOTED_PATH_RE.sub(lambda m: f"{m.group(0)[0]}<path>{m.group(0)[-1]}", msg)
-    msg = _PATH_TOKEN_RE.sub("<path>", msg)
     msg = _BEARER_TOKEN_RE.sub(r"\1<redacted-secret>", msg)
     msg = _SECRET_TOKEN_RE.sub("<redacted-secret>", msg)
     msg = _CARD_CANDIDATE_RE.sub(
@@ -199,6 +215,8 @@ def sanitize_error(err: Any) -> str:
         msg,
     )
     msg = _SENSITIVE_KV_RE.sub(r"\1\2<redacted>", msg)
+    msg = _QUOTED_PATH_RE.sub(lambda m: f"{m.group(0)[0]}<path>{m.group(0)[-1]}", msg)
+    msg = _PATH_TOKEN_RE.sub("<path>", msg)
     return msg[:220]
 
 
@@ -275,11 +293,14 @@ def record_perf_event(event: dict[str, Any], *, sync: bool = False) -> None:
         _prune_old_logs(log_dir)
         ctx_ep = getattr(_telemetry_ctx, "entrypoint", None)
         ctx_bid = getattr(_telemetry_ctx, "batch_id", None)
+        ctx_proj = getattr(_telemetry_ctx, "project", None)
         ctx_fields: dict[str, Any] = {}
         if ctx_ep and "entrypoint" not in event and event.get("surface") in ("web", "app"):
             ctx_fields["entrypoint"] = ctx_ep
         if ctx_bid and "batch_id" not in event and event.get("surface") in ("web", "app"):
             ctx_fields["batch_id"] = ctx_bid
+        if ctx_proj and "project" not in event and event.get("surface") in ("web", "app", "headlessify"):
+            ctx_fields["project"] = ctx_proj
         payload: dict[str, Any] = {
             "ts": now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             **ctx_fields,
@@ -353,8 +374,8 @@ def load_perf_events(days: int = 7, log_dir: Path | None = None) -> list[dict[st
             except ValueError:
                 pass
         try:
-            for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                raw_line = raw_line.strip()
+            for raw_line in p.read_text(encoding="utf-8", errors="replace").split("\n"):
+                raw_line = raw_line.strip(" \t\r")
                 if not raw_line:
                     continue
                 try:
@@ -515,7 +536,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         )
     if esc_counts.get("bot_challenge", 0) > 0:
         recommendations.append(
-            f"{esc_counts['bot_challenge']} bot/CAPTCHA interstitials aborted early — prefer mode='chrome' MV3 tabs over headless on anti-bot sites."
+            f"{esc_counts['bot_challenge']} CAPTCHA/bot challenges were detected — visible-Chrome waitFor and Submit clicks already solve them in place; when one still blocks, run tab.solveCaptcha() and answer image grids with tab.captchaTiles() before asking the user, keeping the same tab open instead of refreshing or replacing the browser."
         )
     if eval_truncations > 0:
         recommendations.append(
@@ -535,6 +556,44 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         )
     if not recommendations:
         recommendations.append("All latency phases and diff ratios are within healthy sub-50ms bounds.")
+
+    alerts: list[dict[str, Any]] = []
+    if total_calls >= 10:
+        err_rate = round(100.0 * error_calls / total_calls, 1)
+        if err_rate > 5.0:
+            alerts.append(
+                {
+                    "code": "high_error_rate",
+                    "severity": "critical" if err_rate >= 15.0 else "warning",
+                    "value": err_rate,
+                    "threshold": 5.0,
+                    "sample_size": total_calls,
+                    "message": f"fmu error rate {err_rate}% ({error_calls}/{total_calls}) exceeds 5% threshold.",
+                }
+            )
+    for sk, st in surfaces_summary.items():
+        if st["calls"] >= 5 and st["p95_ms"] > 3000:
+            alerts.append(
+                {
+                    "code": "high_p95_latency",
+                    "severity": "warning",
+                    "surface": sk,
+                    "value": st["p95_ms"],
+                    "threshold": 3000,
+                    "sample_size": st["calls"],
+                    "message": f"Surface {sk} p95 latency {st['p95_ms']}ms (n={st['calls']}) exceeds 3000ms threshold.",
+                }
+            )
+    if esc_counts.get("bot_challenge", 0) >= 3:
+        alerts.append(
+            {
+                "code": "bot_challenge_spike",
+                "severity": "warning",
+                "value": esc_counts["bot_challenge"],
+                "threshold": 3,
+                "message": f"{esc_counts['bot_challenge']} bot/CAPTCHA challenges triggered in window.",
+            }
+        )
 
     return {
         "window_days": days,
@@ -556,6 +615,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         "escalations": dict(esc_counts),
         "slowest_targets": slowest_targets[:8],
         "top_errors": [{"error": k, "count": v} for k, v in err_counts.most_common(6)],
+        "alerts": alerts,
         "recommendations": recommendations,
     }
 
@@ -603,10 +663,22 @@ def format_perf_report(summary: dict[str, Any], fmt: str = "markdown") -> str:
         lines.append("## Top Errors")
         for err in summary["top_errors"]:
             lines.append(f"- ({err['count']}x) {err['error']}")
+    if summary.get("alerts"):
+        lines.append(f"## Alerts ({len(summary['alerts'])} tripped)")
+        for al in summary["alerts"]:
+            lines.append(f"- [{str(al.get('severity', 'warning')).upper()}] {al.get('code')}: {al.get('message')}")
     if summary.get("recommendations"):
         lines.append("## Optimization Hints")
         for rec in summary["recommendations"]:
             lines.append(f"- {rec}")
+    if summary.get("headlessify_candidates"):
+        lines.append("## Headlessify Candidates (run `fmu headlessify suggest` for full list)")
+        for hc in summary["headlessify_candidates"][:3]:
+            status = f"adapter={len(hc.get('adapter_actions') or [])}" if hc.get("has_adapter") else "adapter=none"
+            lines.append(
+                f"- {hc['domain']}: calls={hc['calls']} sess={hc['sessions']} "
+                f"tokens={hc['est_tokens']} {status} suggest_skill={hc['recommended_skill_scope']}"
+            )
     return "\n".join(lines)
 
 
@@ -614,4 +686,13 @@ def build_perf_report(days: int = 7, fmt: str = "markdown", log_dir: Path | None
     flush_telemetry()
     events = load_perf_events(days=days, log_dir=log_dir)
     summary = summarize_perf_events(events, days=days, log_dir=log_dir)
+    if summary.get("total_calls", 0) >= 10:
+        try:
+            from fmu.headlessify import suggest_headlessify_candidates
+
+            summary["headlessify_candidates"] = suggest_headlessify_candidates(
+                days=days, min_sessions=3, min_calls=15, limit=5, log_dir=log_dir
+            )
+        except OSError:
+            pass
     return format_perf_report(summary, fmt=fmt)

@@ -1,0 +1,599 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Offline & headless tests for `fmu setup --with-autofill` and `fmu.autofill_bridge`."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import quote
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from fmu import autofill_bridge, setup_cmd  # noqa: E402
+from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
+
+
+def test_setup_with_autofill_antigravity_uvx_fallback_and_no_hard_fail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Simulate clean machine where agent-autofill is NOT installed locally, only uvx exists
+    def fake_which(cmd: str) -> str | None:
+        return "/usr/local/bin/uvx" if cmd == "uvx" else None
+
+    rc = setup_cmd.run_setup(
+        ["--antigravity", "--with-autofill", "--home", str(tmp_path)],
+        which_fn=fake_which,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "# fmu-setup mode=applied" in out
+    assert "auto-configured via uvx" in out
+
+    fmu_plugin = tmp_path / ".gemini" / "config" / "plugins" / "faster-mac-use"
+    af_plugin = tmp_path / ".gemini" / "config" / "plugins" / "agent-autofill"
+    assert (fmu_plugin / "mcp_config.json").is_file()
+    assert (af_plugin / "plugin.json").is_file()
+    assert (af_plugin / "rules" / "AGENTS.md").is_file()
+    assert (af_plugin / "skills" / "agent-autofill" / "SKILL.md").is_file()
+
+    af_mcp = json.loads((af_plugin / "mcp_config.json").read_text(encoding="utf-8"))
+    assert af_mcp["mcpServers"]["agent-autofill"] == {
+        "command": "uvx",
+        "args": ["--from", "agent-autofill", "agent-autofill-server", "--service", "antigravity"],
+    }
+
+
+def test_setup_with_autofill_use_installed_bin_present_vs_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Case A: --use-installed-bin when agent-autofill-server is missing falls back to uvx cleanly (rc=0)
+    home_missing = tmp_path / "missing_bin"
+    rc = setup_cmd.run_setup(
+        ["--antigravity", "--with-autofill", "--use-installed-bin", "--home", str(home_missing)],
+        which_fn=lambda _cmd: None,
+    )
+    assert rc == 0
+    out_missing = capsys.readouterr().out
+    assert "agent-autofill-server not found on PATH; auto-configured uvx fallback" in out_missing
+    assert "uv tool install agent-autofill" in out_missing
+    assert "pip install agent-autofill" in out_missing
+    af_cfg_fallback = json.loads(
+        (
+            home_missing
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "agent-autofill"
+            / "mcp_config.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert af_cfg_fallback["mcpServers"]["agent-autofill"]["command"] == "uvx"
+
+    # Case B: --use-installed-bin when agent-autofill-server IS installed points directly to binary
+    home_present = tmp_path / "present_bin"
+    rc2 = setup_cmd.run_setup(
+        ["--antigravity", "--with-autofill", "--use-installed-bin", "--home", str(home_present)],
+        which_fn=lambda cmd: f"/opt/bin/{cmd}" if cmd in {"agent-autofill-server", "agent-autofill"} else None,
+    )
+    assert rc2 == 0
+    out_present = capsys.readouterr().out
+    assert "Agent Hands + Vault bundle active" in out_present
+    af_cfg_bin = json.loads(
+        (
+            home_present
+            / ".gemini"
+            / "config"
+            / "plugins"
+            / "agent-autofill"
+            / "mcp_config.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert af_cfg_bin["mcpServers"]["agent-autofill"] == {
+        "command": "agent-autofill-server",
+        "args": ["--service", "antigravity"],
+    }
+
+
+def test_setup_with_autofill_preserves_existing_configs_and_skills(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Existing global ~/.gemini/config/mcp_config.json with agent-autofill -> verified without duplicating plugin
+    global_mcp = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    global_mcp.parent.mkdir(parents=True, exist_ok=True)
+    custom_global = {
+        "mcpServers": {
+            "agent-autofill": {
+                "command": "agent-autofill-server",
+                "args": ["--service", "antigravity", "--db", "/vault/custom.sqlite3"],
+            }
+        }
+    }
+    global_mcp.write_text(json.dumps(custom_global, indent=2) + "\n", encoding="utf-8")
+
+    rc = setup_cmd.run_setup(
+        ["--antigravity", "--with-autofill", "--home", str(tmp_path)],
+        which_fn=lambda _cmd: None,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Verified existing agent-autofill MCP entry" in out
+    assert not (tmp_path / ".gemini" / "config" / "plugins" / "agent-autofill").exists()
+    assert json.loads(global_mcp.read_text(encoding="utf-8")) == custom_global
+
+    # 2. Existing custom Cursor ~/.cursor/mcp.json + existing form-memory SKILL.md -> never clobbered
+    home2 = tmp_path / "cursor_home"
+    cursor_mcp = home2 / ".cursor" / "mcp.json"
+    cursor_mcp.parent.mkdir(parents=True, exist_ok=True)
+    cursor_mcp.write_text(
+        json.dumps(
+            {
+                "customTopKey": True,
+                "mcpServers": {
+                    "existing-other": {"command": "other-mcp"},
+                    "agent-autofill": {"command": "custom-af", "args": ["--db", "/my.db"]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    existing_skill = home2 / ".cursor" / "skills" / "agent-autofill" / "SKILL.md"
+    existing_skill.parent.mkdir(parents=True, exist_ok=True)
+    existing_skill.write_text("# Custom user form-memory skill\n", encoding="utf-8")
+
+    rc2 = setup_cmd.run_setup(
+        ["--cursor", "--claude", "--codex", "--dsh", "--with-autofill", "--home", str(home2)],
+        which_fn=lambda cmd: "/usr/bin/uvx" if cmd == "uvx" else None,
+    )
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "claude mcp add agent-autofill" in out2
+    assert "codex mcp add agent-autofill" in out2
+    assert existing_skill.read_text(encoding="utf-8") == "# Custom user form-memory skill\n"
+
+    merged_cursor = json.loads(cursor_mcp.read_text(encoding="utf-8"))
+    assert merged_cursor["customTopKey"] is True
+    assert merged_cursor["mcpServers"]["existing-other"] == {"command": "other-mcp"}
+    assert merged_cursor["mcpServers"]["agent-autofill"] == {
+        "command": "custom-af",
+        "args": ["--db", "/my.db"],
+    }
+    assert merged_cursor["mcpServers"]["faster-mac-use"]["command"] == "uvx"
+
+    # DSH cordis.patch.yml has both entries and is idempotent on second run
+    dsh_patch = home2 / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+    patch_text = dsh_patch.read_text(encoding="utf-8")
+    assert "mcp-faster-mac-use" in patch_text
+    assert "mcp-agent-autofill" in patch_text
+    assert setup_cmd.run_setup(["--dsh", "--with-autofill", "--home", str(home2)]) == 0
+    assert dsh_patch.read_text(encoding="utf-8") == patch_text
+
+
+def test_setup_generic_mcp_config_and_dry_run(tmp_path: Path) -> None:
+    generic_cfg = tmp_path / "generic_client" / "mcp.json"
+    assert (
+        setup_cmd.run_setup(
+            ["--mcp-config", str(generic_cfg), "--with-autofill", "--dry-run", "--home", str(tmp_path)],
+            which_fn=lambda _cmd: None,
+        )
+        == 0
+    )
+    assert not generic_cfg.exists()
+
+    assert (
+        setup_cmd.run_setup(
+            ["--mcp-config", str(generic_cfg), "--with-autofill", "--home", str(tmp_path)],
+            which_fn=lambda _cmd: None,
+        )
+        == 0
+    )
+    data = json.loads(generic_cfg.read_text(encoding="utf-8"))
+    assert "faster-mac-use" in data["mcpServers"]
+    assert "agent-autofill" in data["mcpServers"]
+
+
+def test_snapshot_extraction_strips_values_and_classifies_handoffs() -> None:
+    snapshot = "\n".join(
+        [
+            '# web tab=t1 group="Agent" els=9 crc=deadbeef seq=2 ms=41.2',
+            '@u1 heading "Shipping Address"',
+            '+ @u2 input:email "Email address *" val="prefilled-secret@example.com"',
+            '@u3 input:text "Street address *"',
+            '~ @u4 select "State" val="CA"',
+            '- @u5 input:text "Removed Old Field" val="old"',
+            '@u6 input:text "Disabled Field" [disabled]',
+            '@u7 input:text "6-digit SMS verification code"',
+            '@u8 checkbox "I agree to the Terms of Service"',
+            '@u9 iframe "Secure card input" origin="https://js.stripe.com"',
+            '@u10 button "Complete Purchase"',
+        ]
+    )
+
+    plan = autofill_bridge.prepare_autofill_plan(
+        snapshot,
+        target_origin="https://shop.example.com/checkout?session_token=SUPER_SECRET_QUERY",
+    )
+    serialized = json.dumps(plan)
+    assert "prefilled-secret@example.com" not in serialized
+    assert "SUPER_SECRET_QUERY" not in serialized
+
+    assert plan["target_origin"] == "https://shop.example.com"
+    assert plan["purpose"] == "checkout"
+    assert plan["match_form_fields_args"]["target_origin"] == "https://shop.example.com"
+    assert plan["match_form_fields_args"]["purpose"] == "checkout"
+
+    by_uid = {f["uid"]: f for f in plan["fields"]}
+    assert set(by_uid) == {"@u2", "@u3", "@u4", "@u7", "@u8"}
+    assert by_uid["@u2"]["required"] is True
+    assert by_uid["@u2"]["page_default"] is True
+    assert by_uid["@u2"]["value_state"] == "page_default"
+    assert by_uid["@u2"]["section"] == "shipping"
+    assert by_uid["@u4"]["type"] == "select"
+    assert by_uid["@u4"]["role"] == "combobox"
+    assert by_uid["@u8"]["consent"] is True
+
+    # OTP handoff + hosted Stripe iframe financial handoff + mandatory confirmation gate
+    assert plan["otp_handoff"]["detected"] is True
+    assert plan["otp_handoff"]["fields"][0]["uid"] == "@u7"
+    assert "request_messages_auth_code" in plan["otp_handoff"]["recommended_tools"]
+
+    assert plan["financial_handoff"]["detected"] is True
+    assert plan["financial_handoff"]["hosted_iframes"][0]["uid"] == "@u9"
+
+    gate = plan["confirmation_gate"]
+    assert gate["required"] is True
+    assert gate["routine_login_only"] is False
+    assert gate["financial_confirmation_mandatory"] is True
+    assert gate["must_confirm_before_click"] == ["@u10"]
+
+
+def test_routine_login_vs_signup_gate_and_split_otp_digits() -> None:
+    login_html = """
+    <form>
+      <label for="u">Username</label>
+      <input id="u" name="username" autocomplete="username" required>
+      <label for="p">Password</label>
+      <input id="p" name="password" type="password" autocomplete="current-password" value="never_echo_me" required>
+      <button type="submit">Sign in</button>
+    </form>
+    """
+    login_plan = autofill_bridge.prepare_autofill_plan(
+        login_html,
+        target_origin="https://app.example.com/login",
+    )
+    assert "never_echo_me" not in json.dumps(login_plan)
+    assert login_plan["purpose"] == "login"
+    assert login_plan["credential_handoff"]["detected"] is True
+    assert login_plan["credential_handoff"]["mode"] == "login"
+    assert login_plan["confirmation_gate"]["routine_login_only"] is True
+    assert login_plan["confirmation_gate"]["required"] is False
+
+    # Signup with new-password MUST require confirmation before submit
+    signup_html = """
+    <form>
+      <input name="email" type="email" placeholder="Email">
+      <input name="pw" type="password" autocomplete="new-password" placeholder="Create password">
+      <button type="submit">Create account</button>
+    </form>
+    """
+    signup_plan = autofill_bridge.prepare_autofill_plan(
+        signup_html,
+        target_origin="https://app.example.com/signup",
+    )
+    assert signup_plan["credential_handoff"]["mode"] == "signup_or_change"
+    assert signup_plan["confirmation_gate"]["routine_login_only"] is False
+    assert signup_plan["confirmation_gate"]["required"] is True
+    assert signup_plan["confirmation_gate"]["must_confirm_before_click"] == ["@u3"]
+
+    # 6-box split OTP verification form
+    otp_html = """
+    <form>
+      <input id="d1" maxlength="1" inputmode="numeric">
+      <input id="d2" maxlength="1" inputmode="numeric">
+      <input id="d3" maxlength="1" inputmode="numeric">
+      <input id="d4" maxlength="1" inputmode="numeric">
+      <input id="d5" maxlength="1" inputmode="numeric">
+      <input id="d6" maxlength="1" inputmode="numeric">
+      <button type="submit">Verify</button>
+    </form>
+    """
+    otp_plan = autofill_bridge.prepare_autofill_plan(
+        otp_html,
+        target_origin="https://auth.example.com",
+    )
+    assert otp_plan["purpose"] == "2fa_verification"
+    assert otp_plan["otp_handoff"]["detected"] is True
+    assert otp_plan["otp_handoff"]["split_digits"] is True
+    steps = autofill_bridge.build_autofill_steps(otp_plan, {}, otp_code="591024")
+    assert steps == [
+        {"op": "fill", "uid": f"@u{i}", "value": ch}
+        for i, ch in enumerate("591024", start=1)
+    ]
+
+
+def test_build_autofill_steps_maps_matched_rows_and_blocks_submit_and_consent() -> None:
+    matched_rows = [
+        {
+            "uid": "@u1",
+            "field_id": "ship_street",
+            "label": "Street address",
+            "status": "matched",
+            "matched_field_ids": ["home_street"],
+            "locator_hints": {"uid": "@u1", "type": "text"},
+        },
+        {
+            "uid": "@u2",
+            "field_id": "ship_state",
+            "label": "State",
+            "status": "matched",
+            "matched_field_ids": ["home_state"],
+            "locator_hints": {"uid": "@u2", "type": "select", "role": "combobox"},
+        },
+        {
+            "uid": "@u3",
+            "field_id": "tos",
+            "label": "I agree to Terms of Service",
+            "status": "consent",
+            "consent": True,
+        },
+    ]
+    steps = autofill_bridge.build_autofill_steps(
+        matched_rows,
+        {"home_street": "100 Maple Ave", "home_state": "CA"},
+        submit_uids=["@u9"],
+    )
+    assert steps == [
+        {"op": "fill", "uid": "@u1", "value": "100 Maple Ave"},
+        {"op": "select", "uid": "@u2", "value": "CA"},
+    ]
+
+    with pytest.raises(ValueError, match="submit control"):
+        autofill_bridge.build_autofill_steps(
+            matched_rows,
+            {"@u9": "click"},
+            submit_uids=["@u9"],
+        )
+
+    # Targeting consent checkbox raises ValueError
+    with pytest.raises(ValueError, match="consent control"):
+        autofill_bridge.build_autofill_steps(
+            matched_rows,
+            {"@u3": "true"},
+        )
+
+
+def test_cli_autofill_plan_snapshot_html_stdin_and_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fmu_bin = str(ROOT / "bin" / "fmu")
+
+    help_res = subprocess.run(
+        [sys.executable, fmu_bin, "autofill-plan", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_res.returncode == 0
+    assert "--snapshot" in help_res.stdout
+
+    snap_file = tmp_path / "page.snap"
+    snap_file.write_text(
+        '@u1 input:email "Work Email *"\n@u2 input:text "Postal Code"\n@u3 button "Continue"\n',
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            sys.executable,
+            fmu_bin,
+            "autofill-plan",
+            "--snapshot",
+            str(snap_file),
+            "--target-origin",
+            "https://acme.example.com",
+            "--purpose",
+            "signup",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0
+    parsed = json.loads(res.stdout)
+    assert parsed["target_origin"] == "https://acme.example.com"
+    assert parsed["purpose"] == "signup"
+    assert [f["uid"] for f in parsed["fields"]] == ["@u1", "@u2"]
+    assert parsed["confirmation_gate"]["must_confirm_before_click"] == ["@u3"]
+
+    # --fields-only via stdin HTML
+    from fmu.cli import _run_autofill_plan_cli
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO('<form><input id="zip" placeholder="ZIP code" autocomplete="postal-code"></form>'),
+    )
+    rc = _run_autofill_plan_cli(["--html", "-", "--fields-only"])
+    assert rc == 0
+    fields_only = json.loads(capsys.readouterr().out)
+    assert len(fields_only) == 1
+    assert fields_only[0]["uid"] == "@u1"
+    assert fields_only[0]["autocomplete"] == "postal-code"
+
+
+def test_runtime_repl_and_headless_live_dom_roundtrip() -> None:
+    html_doc = """<!doctype html>
+    <html><head><title>Checkout Test</title></head>
+    <body>
+      <form id="checkout-form" onsubmit="window.__submitted = true; return false;">
+        <fieldset>
+          <legend>Shipping Address</legend>
+          <label for="fn">First Name *</label>
+          <input id="fn" name="first_name" autocomplete="shipping given-name" required>
+          <label for="st">State</label>
+          <select id="st" name="state" autocomplete="shipping address-level1">
+            <option value="">Select...</option>
+            <option value="CA">CA</option>
+            <option value="NY">NY</option>
+          </select>
+        </fieldset>
+        <label for="otp">Verification Code</label>
+        <input id="otp" name="otp" autocomplete="one-time-code" maxlength="6" inputmode="numeric">
+        <button id="pay-btn" type="submit">Pay $42.00</button>
+      </form>
+    </body></html>
+    """
+    data_url = "data:text/html;charset=utf-8," + quote(html_doc)
+    rt = FasterMacUseRuntime()
+    rt._is_mcp_stdio = False
+    try:
+        # Turn 1: Fused createBrowserTab + prepareAutofill
+        raw_plan = rt.execute(
+            {
+                "code": (
+                    f'const tab = await cua.createBrowserTab("headless", {json.dumps(data_url)});\n'
+                    'return await tab.prepareAutofill({ purpose: "checkout", targetOrigin: "https://shop.example.test" });'
+                )
+            }
+        )
+        plan = json.loads(raw_plan)
+        assert plan["target_origin"] == "https://shop.example.test"
+        assert plan["purpose"] == "checkout"
+        fields = plan["fields"]
+        assert len(fields) == 3
+        fn_field, st_field, otp_field = fields
+        assert fn_field["section"] == "shipping"
+        assert fn_field["autocomplete"] == "shipping given-name"
+        assert st_field["type"] == "select"
+        assert plan["otp_handoff"]["detected"] is True
+        assert plan["otp_handoff"]["fields"][0]["uid"] == otp_field["uid"]
+        assert len(plan["submit_controls"]) == 1
+        pay_uid = plan["submit_controls"][0]["uid"]
+        assert plan["confirmation_gate"]["must_confirm_before_click"] == [pay_uid]
+
+        # Turn 2: Batch-fill via tab.applyAutofill(...) + otpCode (with realistic transient row from match_form_fields)
+        matched_rows = [
+            {
+                "uid": fn_field["uid"],
+                "field_id": "fn",
+                "status": "matched",
+                "matched_field_ids": ["home_first_name"],
+                "locator_hints": {"uid": fn_field["uid"], "type": "text"},
+            },
+            {
+                "uid": st_field["uid"],
+                "field_id": "st",
+                "status": "matched",
+                "matched_field_ids": ["home_state"],
+                "locator_hints": {"uid": st_field["uid"], "type": "select", "role": "combobox"},
+            },
+            {
+                "uid": otp_field["uid"],
+                "field_id": "otp",
+                "label": "Verification Code",
+                "status": "transient",
+                "locator_hints": {"uid": otp_field["uid"], "autocomplete": "one-time-code", "type": "text"},
+            },
+        ]
+        vals = {"home_first_name": "Ada", "home_state": "CA"}
+        diff_out = rt.execute(
+            {
+                "code": (
+                    'const tab = await cua.getTab("t1");\n'
+                    f"return await tab.applyAutofill({json.dumps(matched_rows)}, {json.dumps(vals)}, {{ otpCode: '839201', submitUids: [{json.dumps(pay_uid)}] }}).diff();"
+                )
+            }
+        )
+        assert "Ada" in diff_out
+        assert "CA" in diff_out
+
+        verify_json = rt.execute(
+            {
+                "code": (
+                    'const tab = await cua.getTab("t1");\n'
+                    "return JSON.stringify(await tab.eval(() => ({\n"
+                    "  fn: document.getElementById('fn').value,\n"
+                    "  st: document.getElementById('st').value,\n"
+                    "  otp: document.getElementById('otp').value,\n"
+                    "  submitted: Boolean(window.__submitted)\n"
+                    "})));"
+                )
+            }
+        )
+        dom_state = json.loads(verify_json)
+        assert dom_state == {
+            "fn": "Ada",
+            "st": "CA",
+            "otp": "839201",
+            "submitted": False,
+        }
+    finally:
+        rt.shutdown()
+
+
+def test_cross_repo_contract_with_agent_autofill_broker_when_available() -> None:
+    sibling = ROOT.parent / "agent-autofill"
+    if sibling.is_dir() and str(sibling) not in sys.path:
+        sys.path.insert(0, str(sibling))
+    af_service = pytest.importorskip("agent_autofill.service")
+    af_storage = pytest.importorskip("agent_autofill.storage")
+
+    broker = af_service.Broker(af_storage.Store(":memory:", key=b"k" * 32))
+    broker.create_agent("service:antigravity")
+    broker.enable_trusted_local("service:antigravity")
+    prov = {
+        "source": "chrome-structured-address",
+        "source_profile_id": "default",
+        "source_guid_hash": "home",
+        "group_label": "Home",
+        "is_primary": True,
+    }
+    broker.put_profile("h_email", "contact", "Email address", "ada@example.test", provenance={**prov, "field_type": "email"})
+    broker.put_profile("h_street", "address", "Street address", "100 Analytical Way", provenance={**prov, "field_type": "street"})
+    broker.put_profile("h_zip", "address", "Postal code", "94041", provenance={**prov, "field_type": "postcode"})
+
+    html = """
+    <form>
+      <label for="em">Email address *</label><input id="em" name="email" type="email" autocomplete="email" required>
+      <label for="st">Shipping Street Address *</label><input id="st" name="street" autocomplete="shipping address-line1" required>
+      <label for="zp">Shipping ZIP *</label><input id="zp" name="zip" autocomplete="shipping postal-code" required>
+      <label for="otp">Verification Code</label><input id="otp" name="otp" autocomplete="one-time-code" maxlength="6">
+      <button type="submit">Place Order</button>
+    </form>
+    """
+    plan = autofill_bridge.prepare_autofill_plan(
+        html,
+        target_origin="https://merchant.example.test/checkout",
+        purpose="checkout",
+    )
+    matched_rows = broker.match_form_fields(**plan["match_form_fields_args"])
+    assert [r["uid"] for r in matched_rows] == ["@u1", "@u2", "@u3", "@u4"]
+    assert [r["status"] for r in matched_rows] == ["matched", "matched", "matched", "transient"]
+
+    fids = [r["matched_field_ids"][0] for r in matched_rows if r["status"] == "matched"]
+    approved_vals = broker.request_profile_fields(
+        "service:antigravity",
+        fids,
+        target_origin=plan["target_origin"],
+        purpose=plan["purpose"],
+    )
+    steps = autofill_bridge.build_autofill_steps(
+        matched_rows,
+        approved_vals,
+        otp_code={"code": "774109", "source_id": "messages"},
+        submit_uids=plan["confirmation_gate"]["must_confirm_before_click"],
+    )
+    assert steps == [
+        {"op": "fill", "uid": "@u1", "value": "ada@example.test"},
+        {"op": "fill", "uid": "@u2", "value": "100 Analytical Way"},
+        {"op": "fill", "uid": "@u3", "value": "94041"},
+        {"op": "fill", "uid": "@u4", "value": "774109"},
+    ]
+

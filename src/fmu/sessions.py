@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 import zlib
@@ -22,6 +23,7 @@ HARNESS_NAMES = {
     "agy": "Antigravity",
     "gemini": "Gemini",
     "cursor-agent": "Cursor",
+    "dsh": "DeepSeek",
     "opencode": "OpenCode",
     "goose": "Goose",
     "amp": "Amp",
@@ -61,14 +63,64 @@ def _normalize_proc_name(name: str) -> str:
     return low
 
 
-def project_name(cwd: str) -> str | None:
-    if not cwd or cwd in ("/", str(Path.home())):
+_NON_WORKSPACE_MARKERS = (
+    "/.gemini/config/plugins/",
+    "/.claude/plugins/",
+    "/.codex/",
+    "/.agents/",
+    "/site-packages/",
+    "/node_modules/",
+    "/gpt-delegate-",
+)
+
+
+def is_non_workspace_path(path: Path | str | None) -> bool:
+    s = str(path or "").strip()
+    if not s:
+        return True
+    try:
+        p = Path(s).expanduser().resolve()
+    except OSError:
+        p = Path(s)
+    if p in (Path("/"), Path.home().resolve()):
+        return True
+    norm = p.as_posix().rstrip("/") + "/"
+    return any(marker in norm for marker in _NON_WORKSPACE_MARKERS)
+
+
+def _is_temp_path(p: Path) -> bool:
+    norm = p.as_posix().rstrip("/") + "/"
+    if norm.startswith(("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")):
+        return True
+    try:
+        tmp_norm = Path(tempfile.gettempdir()).resolve().as_posix().rstrip("/") + "/"
+        if norm.startswith(tmp_norm):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def project_root(cwd: str) -> Path | None:
+    if not cwd:
         return None
-    p = Path(cwd)
+    try:
+        p = Path(cwd).resolve()
+    except OSError:
+        p = Path(cwd)
+    if is_non_workspace_path(p):
+        return None
     for cand in (p, *p.parents):
         if (cand / ".git").exists():
-            return cand.name
-    return p.name
+            return None if is_non_workspace_path(cand) else cand
+    if _is_temp_path(p):
+        return None
+    return p
+
+
+def project_name(cwd: str) -> str | None:
+    root = project_root(cwd)
+    return root.name if root is not None else None
 
 
 @dataclass(frozen=True)
@@ -77,10 +129,12 @@ class CallerIdentity:
     host_pid: int
     host_start: float | int
     project: str | None
+    project_path: str | None = None
 
     @property
     def owner(self) -> str:
-        return f"{self.harness.lower()}:{self.host_pid}:{self.host_start}:{self.project or ''}"
+        scope = self.project_path if self.project_path is not None else (self.project or "")
+        return f"{self.harness.lower()}:{self.host_pid}:{self.host_start}:{scope}"
 
 
 def resolve_caller(pid: int | None, label: str | None = None) -> CallerIdentity | None:
@@ -100,10 +154,17 @@ def resolve_caller(pid: int | None, label: str | None = None) -> CallerIdentity 
         if harness:
             if label:
                 project: str | None = label
+                project_path: str | None = None
             else:
                 peer_cwd = proc_cwd(pid)
-                project = project_name(peer_cwd) if (peer_cwd and peer_cwd != proc_cwd(cur.pid)) else None
-            return CallerIdentity(harness, cur.pid, cur.start, project)
+                if peer_cwd and peer_cwd != proc_cwd(cur.pid):
+                    root = project_root(peer_cwd)
+                    project = root.name if root is not None else None
+                    project_path = str(root) if root is not None else None
+                else:
+                    project = None
+                    project_path = None
+            return CallerIdentity(harness, cur.pid, cur.start, project, project_path)
         if cur.ppid <= 1:
             return None
         cur = proc_info(cur.ppid)
@@ -139,6 +200,7 @@ class SessionRegistry:
         self._by_short: dict[str, AgentClient] = {}
         self._counters: dict[str, int] = {}
         self._last_prune = 0.0
+        self._last_idle_prune = 0.0
 
     def client_for(self, ident: CallerIdentity) -> AgentClient:
         with self._lock:
@@ -190,3 +252,33 @@ class SessionRegistry:
                 self._by_owner.pop(c.owner, None)
                 self._by_short.pop(c.short_id, None)
             return dead
+
+    def take_idle(
+        self,
+        idle_sec: float,
+        busy_short_ids: set[str] | None = None,
+        *,
+        min_interval_s: float = 10.0,
+        now: float | None = None,
+    ) -> list[AgentClient]:
+        if idle_sec <= 0:
+            return []
+        cur_now = time.time() if now is None else float(now)
+        busy = busy_short_ids or set()
+        with self._lock:
+            if cur_now - self._last_idle_prune < min_interval_s:
+                return []
+            self._last_idle_prune = cur_now
+            idle = [
+                c
+                for c in self._by_owner.values()
+                if c.short_id not in busy and (cur_now - c.last_active) >= idle_sec
+            ]
+            for c in idle:
+                self._by_owner.pop(c.owner, None)
+                self._by_short.pop(c.short_id, None)
+            return idle
+
+    def owner_activity_ms(self) -> dict[str, int]:
+        with self._lock:
+            return {c.owner: int(c.last_active * 1000) for c in self._by_owner.values()}

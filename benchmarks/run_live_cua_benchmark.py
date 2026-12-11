@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """Run a real live public-web CUA benchmark + live Clearcut retailer gap audit via gpt-delegate cua."""
 
 from __future__ import annotations
@@ -142,7 +144,7 @@ def main() -> int:
     ret_res = sorted([r for r in results if r["kind"] == "retailer"], key=lambda x: x["id"])
 
     if bench_res:
-        out_dir = Path("/Users/lfan/Project/faster-mac-use/benchmarks/results")
+        out_dir = Path(__file__).resolve().parent / "results"
         out_dir.mkdir(parents=True, exist_ok=True)
         passed_n = sum(1 for r in bench_res if r["passed"])
         blocked_n = sum(1 for r in bench_res if r["status"] == "blocked")

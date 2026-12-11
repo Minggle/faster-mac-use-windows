@@ -1,0 +1,34 @@
+{
+  "name": "faster-mac-use",
+  "version": "0.9.3",
+  "description": "Background-first Chrome and native macOS computer-use engine bundled with the browser-routing skill. Replaces slow built-in browser subagents with 49-145ms background execution, 0px cursor drift, and 5-lane tool routing.",
+  "author": {
+    "name": "lifan-builds",
+    "url": "https://github.com/lifan-builds"
+  },
+  "homepage": "https://clifan.com/faster-mac-use/",
+  "repository": "https://github.com/lifan-builds/faster-mac-use",
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "macos",
+    "browser-automation",
+    "cua",
+    "browser-routing"
+  ],
+  "skills": [
+    "./.agents/skills/browser-routing"
+  ],
+  "mcpServers": {
+    "faster-mac-use": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "faster-mac-use",
+        "fmu",
+        "mcp"
+      ]
+    }
+  }
+}
