@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 (2026-12-13)
+
+- Include PyYAML in the default install so the CLI and daemon can read YAML site adapters and explicit `--adapter` files.
+- Find installed YAML, YML and JSON adapters by domain or slug even when the `site` field is missing. Resolve relative adapter paths from the caller's working directory.
+- Run the Python and TypeScript MCP cookbook examples offline with the installed `faster-mac-use` executable.
+
 ## 1.0.0 (2026-12-13)
 
 - Start the same CLI or stdio server through `fmu` and `faster-mac-use`, including `uvx faster-mac-use mcp`.

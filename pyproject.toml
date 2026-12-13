@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faster-mac-use"
-version = "1.0.0"
+version = "1.0.1"
 description = "Building the most reliable and fastest token-saving computer-use harness for Mac — background Chrome and native macOS automation via CLI and MCP"
 readme = "README.md"
 license = "AGPL-3.0-only"
