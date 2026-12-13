@@ -7960,12 +7960,17 @@ run().catch(e => { console.error(e); process.exit(1); });
         pyproj_ver = _re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, _re.M).group(1)
         manifest_ver = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"]
         plugin_ver = json.loads((ROOT / "src" / "fmu" / "bundle" / "antigravity" / "plugin.json").read_text(encoding="utf-8"))["version"]
-        formula_ver = _re.search(r'^\s*version\s+"([^"]+)"', (ROOT / "Formula" / "faster-mac-use.rb").read_text(encoding="utf-8"), _re.M).group(1)
+        formula = (ROOT / "Formula" / "faster-mac-use.rb").read_text(encoding="utf-8")
         server_json = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
         self.assertEqual(__version__, pyproj_ver)
         self.assertEqual(manifest_ver, __version__)
         self.assertEqual(plugin_ver, __version__)
-        self.assertEqual(formula_ver, __version__)
+        # Homebrew infers the version from the pinned PyPI source archive.
+        self.assertRegex(
+            formula,
+            rf'(?m)^  url "https://files\.pythonhosted\.org/packages/[^"]+/faster_mac_use-{_re.escape(__version__)}\.tar\.gz"\n'
+            r'  sha256 "[0-9a-f]{64}"$',
+        )
         self.assertEqual(_FMU_RUNTIME_VERSION, __version__)
         self.assertEqual(server_json["version"], __version__)
         self.assertEqual(server_json["packages"][0]["version"], __version__)
