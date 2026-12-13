@@ -626,6 +626,8 @@ class TestMultiProfileBridge(unittest.TestCase):
         res_reconn = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
         self.assertEqual(res_reconn["profile"], "Profile 5 Reconn")
 
+    # Keep browser RPCs from launching a native menu bar worker during the daemon lock tests.
+    @mock.patch.dict(os.environ, {"FMU_MENUBAR": "0"})
     def test_two_real_background_js_nodes_end_to_end(self) -> None:
         def _preamble(profile_name: str, win_id: int, tab_id: int, url: str, title: str, extra_ext: str) -> str:
             return f"""
