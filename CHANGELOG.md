@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.4 (2026-12-12)
+
+### Fixed
+- Reject autofill requests when the supplied target origin conflicts with the live tab.
+- Prevent side effects from `--help` and `--dry-run` and avoid replaying non-idempotent browser actions during navigation.
+- Route shared browser bridge calls correctly and handle short-lived upload controls, waits, and fetch attribution.
+- Target scrolling to the selected accessibility pane and distinguish full snapshots, OCR fallback text, and Chrome IDs.
+
 ## 0.9.3 (2026-12-09)
 
 ### Added
