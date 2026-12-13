@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 const dir = mkdtempSync("/tmp/fmu-mcp-");
 const env = { ...process.env, FMU_RUNTIME_SOCK: dir + "/f.sock", FMU_LOG_DIR: dir,
   FMU_MENUBAR: "0", FMU_BRIDGE_PORT: "0", FMU_NO_AUTO_UPDATE: "1", FMU_NO_UPDATE_CHECK: "1" };
-const server = spawn("uvx", ["faster-mac-use", "mcp"], { env, stdio: ["pipe", "pipe", "inherit"] });
+const server = spawn("faster-mac-use", ["mcp"], { env, stdio: ["pipe", "pipe", "inherit"] });
 const closed = once(server, "close");
 const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
 let id = 0;
@@ -62,6 +62,6 @@ try {
 } finally {
   server.stdin.end();
   await closed;
-  execFileSync("uvx", ["faster-mac-use", "--shutdown"], { env });
+  execFileSync("faster-mac-use", ["--shutdown"], { env });
   rmSync(dir, { recursive: true, force: true });
 }

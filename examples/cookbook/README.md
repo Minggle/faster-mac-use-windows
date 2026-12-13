@@ -1,6 +1,6 @@
 # Three local recipes
 
-Run from a checkout on macOS with Python 3.10+, [uv](https://docs.astral.sh/uv/) and Chrome. Install the CLI with `uv tool install faster-mac-use`. The examples use synthetic data, temporary sockets and disposable tabs. The first install and first `uvx` resolution can need a network connection. See [route permissions and fixes](../../docs/routes.md).
+Run from a checkout on macOS with Python 3.10+, [uv](https://docs.astral.sh/uv/) and Chrome. Install the CLI with `uv tool install faster-mac-use`. The examples use synthetic data, temporary sockets and disposable tabs. Once the CLI and browser are installed, these examples run offline. See [route permissions and fixes](../../docs/routes.md).
 
 ## Read again after closing the tab
 
@@ -35,7 +35,7 @@ python3 examples/cookbook/client.py
 node --experimental-strip-types examples/cookbook/client.mts
 ```
 
-Use Node 22.6+ for [TypeScript](client.mts). Both it and [Python](client.py) launch `uvx faster-mac-use mcp`, initialize stdio, discover `cua` and open [a tiny page](replace.html) that replaces Review with Confirm. The deliberate stale click is safe only on this synthetic page. Each client requests a fresh snapshot, resolves Confirm by name, checks for Saved, closes the tab and stdin, waits for the server and shuts down its private daemon. Look for `Recovered @u1 → @u2 Saved` and `closed`. IDs may vary. In a real workflow, verify whether the original action succeeded before repeating a write.
+Use Node 22.6+ for [TypeScript](client.mts). Both it and [Python](client.py) launch `faster-mac-use mcp`, initialize stdio, discover `cua` and open [a tiny page](replace.html) that replaces Review with Confirm. The deliberate stale click is safe only on this synthetic page. Each client requests a fresh snapshot, resolves Confirm by name, checks for Saved, closes the tab and stdin, waits for the server and shuts down its private daemon. Look for `Recovered @u1 → @u2 Saved` and `closed`. IDs may vary. In a real workflow, verify whether the original action succeeded before repeating a write.
 
 ## Share a recipe
 

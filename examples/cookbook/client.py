@@ -61,9 +61,8 @@ def connect(command, env):
 def demo():
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         env = environment(Path(tmp))
-        command = ["uvx", "faster-mac-use"]
         try:
-            with connect([*command, "mcp"], env) as (request, info, tools):
+            with connect(["faster-mac-use", "mcp"], env) as (request, info, tools):
                 assert any(t["name"] == "cua" for t in tools)
                 print(info["name"], info["version"], "cua")
 
@@ -96,7 +95,7 @@ def demo():
                 finally:
                     print(run("return tab.close()"))
         finally:
-            subprocess.run([*command, "--shutdown"], env=env, check=True)
+            subprocess.run(["faster-mac-use", "--shutdown"], env=env, check=True)
 
 
 if __name__ == "__main__":
