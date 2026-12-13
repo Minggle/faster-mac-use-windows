@@ -6314,7 +6314,6 @@ globalThis.chrome = {{
 
         # 2. Live headless Playwright: async setTimeout location.replace + history.replaceState updates tab.url() & tab.title()
         import http.server
-        import socketserver
         import threading
 
         class _RedirectHandler(http.server.BaseHTTPRequestHandler):
@@ -6334,7 +6333,8 @@ globalThis.chrome = {{
                         b"<title>Evo Sl | eBay</title><script>setTimeout(()=>{history.replaceState(null,'','/ebay/itm/123?mkevt=1&mkcid=1')},50)</script>Shop"
                     )
 
-        redir_srv = socketserver.TCPServer(("127.0.0.1", 0), _RedirectHandler)
+        # Chromium may preconnect and leave a socket idle while navigating on another.
+        redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
         redir_port = redir_srv.server_address[1]
         threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
         rt_pw = FasterMacUseRuntime()
@@ -6358,7 +6358,6 @@ globalThis.chrome = {{
     def test_playwright_pseudo_selectors_and_step_target_aliases(self) -> None:
         """resolveEl() supports Playwright :visible/:has-text()/text= selectors, and step targetRef accepts css/id/label/locator."""
         import http.server
-        import socketserver
         import threading
 
         html = (
@@ -6381,7 +6380,7 @@ globalThis.chrome = {{
                 self.end_headers()
                 self.wfile.write(html)
 
-        srv = socketserver.TCPServer(("127.0.0.1", 0), _SelHandler)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SelHandler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         rt = FasterMacUseRuntime()
