@@ -3,10 +3,9 @@ class FasterMacUse < Formula
 
   desc "Background browser and native macOS automation for AI agents"
   homepage "https://clifan.com/faster-mac-use/"
-  url "https://files.pythonhosted.org/packages/ab/65/f7e7b57c43f585f03ba6267fff598d7e1419af64a6aa7d69953db60b7293/faster_mac_use-1.0.0.tar.gz"
-  sha256 "00e3eb2024b271c824e555f95d9f3ab93c3d1e01017647264bf1bebc26103490"
+  url "https://files.pythonhosted.org/packages/28/d1/db235446f142efe622b24fc89b70d8f881054c1aa98888bf340819f3a180/faster_mac_use-1.0.1.tar.gz"
+  sha256 "4852083532d1f0f4f52817165736e6bfaa95cc03574e11296c1fb55d9da5373e"
   license "AGPL-3.0-only"
-  revision 1
   head "https://github.com/lifan-builds/faster-mac-use.git", branch: "main"
 
   depends_on :macos
