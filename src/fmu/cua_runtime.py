@@ -5080,7 +5080,7 @@ class FasterMacUseRuntime:
             return self.mac.execute({"dumpUiSnapshots": str(req["dumpUiSnapshots"])})
 
         if req.get("bridgeStatus"):
-            return self.browser.execute_batch({"bridgeStatus": True})
+            return self.browser.execute_batch(req)
 
         if req.get("agentSessions"):
             sessions = self.browser.agent_sessions()
@@ -5479,6 +5479,12 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
 
 
 MCP_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "Faster Mac Use",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "openWorldHint": True,
+    },
     "name": "cua",
     "description": (
         "Computer-Use Agent (cua): Background Chrome ('Agent' Tab Group) & macOS Accessibility control with multi-cursor isolation, stateful REPL (`code`), "

@@ -526,6 +526,15 @@ def serve_mcp(bin_path: Path | None = None) -> None:
 
 
 USAGE_TEXT = """Usage:
+  fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
+  fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
+  fmu click TARGET        Click an @uid or label
+  fmu fill TARGET VALUE   Fill a field by @uid or label
+  fmu diff                Show changes since the last action or snapshot
+  fmu close               Close the shell tab, leaving user tabs alone
+  fmu app APP click TARGET [TARGET ...]  Click native controls in sequence
+  fmu doctor [--json] [--fix]            Check local components and permissions
+  fmu extension install   Set up the Chrome bridge in ~/.fmu/extension
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
@@ -1425,9 +1434,66 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
     return 2
 
 
+_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close")
+
+
+def _run_shell(command: str, args: list[str], entry: Path) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog=f"fmu {command}", allow_abbrev=False)
+    req: dict[str, Any] = {"session": "shell", "mode": "current"}
+    if command == "open":
+        parser.add_argument("url")
+        target = parser.add_mutually_exclusive_group()
+        target.add_argument("--chrome", action="store_true", help="Use logged-in Chrome via the extension")
+        target.add_argument("--headless", action="store_true", help="Use isolated Chromium (default)")
+        opts = parser.parse_args(args)
+        from fmu.browser_cdp import _normalize_nav_url
+
+        req.update(url=_normalize_nav_url(opts.url), mode="extension" if opts.chrome else "headless", diff=False)
+    elif command == "app":
+        parser.add_argument("app")
+        parser.add_argument("action", choices=["click"])
+        parser.add_argument("targets", nargs="+")
+        opts = parser.parse_args(args)
+        req = {"surface": "app", "app": opts.app, "steps": [
+            {"op": "click", "name": target} for target in opts.targets
+        ]}
+    elif command in ("snap", "snapshot", "diff"):
+        if command != "diff":
+            parser.add_argument("-i", action="store_true", help="Only show interactive elements")
+        opts = parser.parse_args(args)
+        req["diff"] = command == "diff"
+    elif command == "close":
+        parser.parse_args(args)
+        req["steps"] = [{"op": "close"}]
+    else:
+        parser.add_argument("target", help="@uid or visible label")
+        if command == "fill":
+            parser.add_argument("value")
+        opts = parser.parse_args(args)
+        req["steps"] = [{"op": command, **vars(opts)}]
+
+    out = execute_traced(req, lambda r: execute_via_daemon(r, entry))
+    if out.startswith("Error:") or "! errors:" in out:
+        print(out, file=sys.stderr)
+        return 1
+    if command in ("snap", "snapshot") and opts.i:
+        out = "\n".join(line for line in out.splitlines()
+                        if re.match(r"^@u\d+ (?!heading|row |text |canvas|iframe)", line))
+    print(out)
+    return 0
+
+
 def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     args = ["--help"] if help_requested else sys.argv[2:]
+    if command in _SHELL_VERBS:
+        return _run_shell(command, args, bin_path or Path(__file__).resolve())
+    if command in ("doctor", "extension"):
+        from fmu.onboarding import run_onboarding
+
+        return run_onboarding(command, args, bin_path or Path(__file__).resolve())
     if command in ("update", "--update"):
         return _run_update_cli(args)
     if command in ("setup", "install-skill", "--install-skill"):

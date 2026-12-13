@@ -644,6 +644,12 @@ def _resync_installed_setup(home: Path) -> dict[str, Any]:
     if targets["shared_skill"]:
         synced_names.append("shared_skill")
 
+    if (home / ".fmu" / "extension" / "manifest.json").is_file():
+        from fmu.onboarding import copy_extension
+
+        copy_extension(home)
+        synced_names.append("extension")
+
     if not synced_names:
         return {
             "step": "resync_setup",

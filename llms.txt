@@ -5,11 +5,13 @@
 ## Links
 - GitHub: https://github.com/lifan-builds/faster-mac-use
 - Showcase: https://clifan.com/faster-mac-use/
-- License: MIT
+- License: AGPL-3.0-only (core engine), MIT (browser-routing skill)
 
 ## Quick Start
 ```bash
-uvx --from faster-mac-use fmu setup --antigravity
+uvx faster-mac-use mcp
+uvx faster-mac-use doctor
+uvx faster-mac-use extension install
 ```
 
 ## Capabilities

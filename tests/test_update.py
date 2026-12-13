@@ -1382,7 +1382,7 @@ def test_claude_plugin_manifests_valid_and_offline_safe() -> None:
     assert plugin["version"] == __version__
     assert plugin["mcpServers"]["faster-mac-use"] == {
         "command": "uvx",
-        "args": ["--from", "faster-mac-use", "fmu", "mcp"],
+        "args": ["faster-mac-use", "mcp"],
     }
     assert "@latest" not in json.dumps(plugin["mcpServers"])
     for skill_rel in plugin["skills"]:

@@ -256,7 +256,7 @@ def _build_dsh_entry(use_installed_bin: bool) -> str:
     if use_installed_bin:
         cmd_block = '        command: "fmu"\n        args: [ "mcp" ]'
     else:
-        cmd_block = '        command: "uvx"\n        args: [ "--from", "faster-mac-use", "fmu", "mcp" ]'
+        cmd_block = '        command: "uvx"\n        args: [ "faster-mac-use", "mcp" ]'
     return (
         "- insert:\n"
         "    - id: mcp-faster-mac-use\n"
@@ -417,6 +417,12 @@ def run_setup(
     written: list[str] = []
     notes: list[str] = []
 
+    if args.all or not explicit:
+        from fmu.onboarding import copy_extension
+
+        written.append(str(copy_extension(home, dry_run=args.dry_run)))
+        notes.append("For logged-in Chrome, run fmu extension install.")
+
     if do_shared:
         written.append(install_skill(home / ".agents" / "skills", dry_run=args.dry_run))
         if args.with_autofill:
@@ -447,7 +453,7 @@ def run_setup(
 
     if do_claude:
         written.append(install_skill(home / ".claude" / "skills", dry_run=args.dry_run))
-        notes.append("Claude Code MCP: claude mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp")
+        notes.append("Claude Code MCP: claude mcp add faster-mac-use -- uvx faster-mac-use mcp")
         if args.with_autofill:
             af_claude = install_autofill_skill_if_missing(home / ".claude" / "skills", dry_run=args.dry_run)
             if af_claude:
@@ -461,7 +467,7 @@ def run_setup(
 
     if do_codex:
         written.append(install_skill(home / ".codex" / "skills", dry_run=args.dry_run))
-        notes.append("Codex MCP: codex mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp")
+        notes.append("Codex MCP: codex mcp add faster-mac-use -- uvx faster-mac-use mcp")
         if args.with_autofill:
             af_codex = install_autofill_skill_if_missing(home / ".codex" / "skills", dry_run=args.dry_run)
             if af_codex:

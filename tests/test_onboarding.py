@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Onboarding, daemon request and console script contracts."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+import pytest
+
+from fmu import __version__, cli, onboarding, setup_cmd, update
+
+
+@pytest.mark.parametrize("name", ["fmu", "faster-mac-use"])
+def test_installed_commands(name):
+    executable = Path(sys.executable).with_name(name)
+    result = subprocess.check_output([executable, "--help"], text=True)
+    assert "fmu doctor" in result and "fmu open" in result
+    request = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+    response = subprocess.check_output([executable, "mcp"], input=request, text=True)
+    assert json.loads(response)["result"]["serverInfo"]["version"] == __version__
+
+
+def test_shell_flow(tmp_path, request):
+    # macOS limits Unix socket paths to 103 bytes, shorter than many pytest temp roots.
+    scratch = tempfile.TemporaryDirectory(dir="/tmp")
+    request.addfinalizer(scratch.cleanup)
+    env = dict(
+        os.environ,
+        FMU_RUNTIME_SOCK=str(Path(scratch.name) / "cli.sock"),
+        FMU_BRIDGE_PORT="0",
+        FMU_LOG_DIR=str(tmp_path / "logs"),
+        FMU_NO_UPDATE_CHECK="1",
+    )
+    binary = Path(__file__).resolve().parents[1] / "bin" / "fmu"
+
+    def run(*args, rc=0):
+        result = subprocess.run(
+            [sys.executable, binary, *args],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        assert result.returncode == rc, result.stdout + result.stderr
+        return result.stderr if rc else result.stdout
+
+    try:
+        page = 'data:text/html,<h1>Queue</h1><input placeholder="Query"><button onclick="this.innerText=42">Run</button>'
+        assert "Queue" in run("open", page, "--headless")
+        snapshot = run("snapshot")
+        assert "Run" in snapshot and "Queue" in snapshot
+        controls = run("snap", "-i")
+        assert "Queue" not in controls and "Query" in controls
+        uid = next(line.split()[0] for line in controls.splitlines() if "Query" in line)
+        assert "abc" in run("fill", uid, "abc")
+        assert "42" in run("click", "Run")
+        assert "unchanged" in run("diff")
+        assert "not found" in run("click", "missing", rc=1)
+        assert "closed" in run("close")
+        assert "fmu open" in run("snapshot", rc=1)
+    finally:
+        run("--shutdown")
+
+
+def test_shell_native_batch_and_chrome():
+    entry = Path("fmu")
+    with patch.object(cli, "execute_via_daemon", return_value="ok") as execute:
+        cli._run_shell(
+            "app", ["Calculator", "click", "7", "Multiply", "6", "Equals"], entry
+        )
+        request = execute.call_args.args[0]
+        assert request["app"] == "Calculator"
+        assert [s["name"] for s in request["steps"]] == ["7", "Multiply", "6", "Equals"]
+        cli._run_shell("open", ["https://example.com", "--chrome"], entry)
+        assert execute.call_args.args[0]["mode"] == "extension"
+        with pytest.raises(SystemExit) as err:
+            cli._run_shell("fill", ["@u1"], entry)
+        assert err.value.code == 2 and execute.call_count == 2
+
+
+def test_extension_setup_and_resync(tmp_path):
+    manifest = tmp_path / ".fmu" / "extension" / "manifest.json"
+    args = ["--all", "--home", str(tmp_path)]
+    assert setup_cmd.run_setup([*args, "--dry-run"]) == 0
+    assert not manifest.exists()
+    assert setup_cmd.run_setup(args) == 0
+    assert (manifest.parent / "lib" / "state.js").is_file()
+    manifest.write_text("{}")
+    assert "extension" in update._resync_installed_setup(tmp_path)["targets"]
+    assert json.loads(manifest.read_text())["version"] == __version__
+
+
+def test_extension_waits_for_bridge(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    status = {
+        "connected": True,
+        "clients": [
+            {"isDefault": True, "profileLabel": "Work", "version": __version__}
+        ],
+        "wsUrl": "ws://127.0.0.1:19222/ext",
+    }
+    with (
+        patch.object(onboarding, "_bridge", side_effect=[{"connected": False}, status]),
+        patch.object(subprocess, "run") as launch,
+    ):
+        assert onboarding.run_onboarding("extension", ["install"], Path("fmu")) == 0
+    assert launch.call_args_list[0].args[0][-1] == "chrome://extensions"
+    assert launch.call_args_list[1].args[0] == [
+        "open",
+        "-R",
+        str(tmp_path / ".fmu" / "extension"),
+    ]
+    assert "Work" in capsys.readouterr().out
+
+
+def test_doctor_json_and_fix(capsys, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    status = {"connected": False, "runtimeVersion": __version__}
+    with (
+        patch.object(onboarding, "_bridge", return_value=status),
+        patch("fmu.mac_engine.get_menubar_status", return_value="axTrusted=false"),
+        patch("playwright.sync_api.sync_playwright") as pw,
+        patch.object(subprocess, "run") as launch,
+    ):
+        pw.return_value.__enter__.return_value.chromium.launch.return_value.version = (
+            "test"
+        )
+        assert (
+            onboarding.run_onboarding("doctor", ["--json", "--fix"], Path("fmu")) == 0
+        )
+        assert "Privacy_Accessibility" in launch.call_args.args[0][-1]
+    result = json.loads(capsys.readouterr().out)
+    assert result["checks"]["Runtime"]["ok"]
+    assert not result["checks"]["Chrome MV3"]["ok"]
+    assert not result["checks"]["Accessibility"]["ok"]

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0 (2026-12-13)
+
+- Start the same CLI or stdio server through `fmu` and `faster-mac-use`, including `uvx faster-mac-use mcp`.
+- Use `open`, `snapshot` / `snap`, `click`, `fill`, `diff`, `close` and `app … click` alongside existing JSON requests.
+- Check local components with `doctor`. Load the Chrome extension from a stable folder with `extension install`.
+- Add MCP tool annotations and bilingual setup instructions with a measured background replay.
+
 ## 0.9.4 (2026-12-12)
 
 ### Fixed

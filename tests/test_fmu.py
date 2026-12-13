@@ -289,7 +289,7 @@ class TestFasterMacUse(unittest.TestCase):
 
         subprocess.run([fmu_bin, json.dumps({"shutdown_daemon": True})], capture_output=True, text=True, timeout=10)
 
-    def test_09_crash_recovery_browser_and_mac_app_kill_mid_session(self) -> None:
+    def test_09_browser_crash_recovery(self) -> None:
         url = f"{self.server.base_url}/pricing"
         snap1 = self.rt.execute({"surface": "web", "url": url, "session": "t1"})
         self.assertIn("Generate Quote Token", snap1)
@@ -303,7 +303,10 @@ class TestFasterMacUse(unittest.TestCase):
         })
         self.assertIn("ENT-1000-OK", out_web)
 
-        # Now test macOS Calculator force-kill (killall -9) mid-session + @a UID persistence
+    def test_09_calculator_crash_recovery(self) -> None:
+        if self._calculator_was_running:
+            self.skipTest("Never force-quit a Calculator session that predates the suite")
+        # Force-kill the suite's Calculator to check @a UID persistence.
         self.rt.execute({"reset": True})
         self.rt.execute({"surface": "app", "app": "Calculator", "steps": [{"action": "key", "key": "escape"}]})
         c_snap = self.rt.execute({"surface": "app", "app": "Calculator", "diff": False})
@@ -1030,7 +1033,7 @@ class TestFasterMacUse(unittest.TestCase):
         # 1. Bridge status when disconnected
         st_disc = self.rt.execute({"bridgeStatus": True})
         self.assertIn("# fmu-web bridge connected=false", st_disc)
-        self.assertIn("preferredPort=19222", st_disc)
+        self.assertIn(f'preferredPort={os.environ.get("FMU_BRIDGE_PORT", "19222")}', st_disc)
 
         # 2. Default mode="chrome" on external URL (or surface="browser") fails fast instead of silent headless fallback
         with self.assertRaises(RuntimeError) as ctx_ext_url:
@@ -6507,7 +6510,7 @@ globalThis.chrome = {{
         readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("chrome://extensions", readme_text)
         self.assertIn("Load unpacked", readme_text)
-        self.assertIn("fmu.extension", readme_text)
+        self.assertIn("~/.fmu/extension", readme_text)
 
         # 2. Top-level --help synopsis includes --cursor
         help_proc = subprocess.run([fmu_bin, "--help"], capture_output=True, text=True, check=False)

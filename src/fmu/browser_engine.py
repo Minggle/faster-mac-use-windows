@@ -99,6 +99,20 @@ from fmu.browser_session import (
 )
 
 
+def headless_executable() -> str | None:
+    headless_shells = sorted(
+        (Path.home() / "Library" / "Caches" / "ms-playwright").glob(
+            "chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"
+        )
+    )
+    chrome_bin = (
+        str(headless_shells[-1])
+        if headless_shells
+        else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    )
+    return chrome_bin if Path(chrome_bin).is_file() else None
+
+
 class BrowserEngine:
     bounds_agents: set[str] | frozenset[str] = frozenset()
 
@@ -832,16 +846,7 @@ class BrowserEngine:
                     return self._raw_browser
                 except _BROWSER_OPS_ERRORS:
                     pass
-        headless_shells = sorted(
-            (Path.home() / "Library" / "Caches" / "ms-playwright").glob(
-                "chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"
-            )
-        )
-        chrome_bin = (
-            str(headless_shells[-1])
-            if headless_shells
-            else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-        )
+        chrome_bin = headless_executable()
         launch_kwargs: dict[str, Any] = {
             "headless": True,
             "args": [
@@ -852,7 +857,7 @@ class BrowserEngine:
                 "--mute-audio",
             ],
         }
-        if Path(chrome_bin).is_file():
+        if chrome_bin:
             launch_kwargs["executable_path"] = chrome_bin
         self._raw_browser = self._pw.chromium.launch(**launch_kwargs)
         self._context = self._raw_browser.new_context(viewport={"width": 1280, "height": 800})
@@ -949,7 +954,6 @@ class BrowserEngine:
         return self._run_sync(fn)
 
     def _extension_diagnostic_error(self) -> str:
-        ext_dir = Path(__file__).resolve().parents[2] / "extension"
         bridge = self._ext_bridge
         port_note = ""
         if bridge.port_fallback_reason:
@@ -964,7 +968,7 @@ class BrowserEngine:
             )
         return (
             f"MV3 extension not connected on ws://127.0.0.1:{bridge.preferred_port}/ext{port_note}; "
-            f"load {ext_dir} in Chrome or pass mode='headless'"
+            "run `fmu extension install` to load ~/.fmu/extension in Chrome or pass mode='headless'"
         )
 
     def _should_use_extension_bridge(
@@ -4225,6 +4229,10 @@ class BrowserEngine:
 
         if req.get("bridgeStatus"):
             st = self._ext_bridge.get_status()
+            if req.get("format") == "json":
+                from fmu import __version__
+
+                return json.dumps({"runtimeVersion": __version__, **st})
             fb = f' fallbackReason="{st["portFallbackReason"]}"' if st.get("portFallbackReason") else ""
             cli_info = st.get("client") if isinstance(st.get("client"), dict) else {}
             ver = f' version="{cli_info.get("version")}"' if cli_info.get("version") else ""
@@ -4470,6 +4478,11 @@ class BrowserEngine:
         if any((s.get("op") or s.get("action")) == "close" for s in steps) and len(steps) == 1:
             return self._close_tab_inner(tab_id)
 
+        if mode == "current":
+            if tab_id not in self._tabs:
+                return "Error: No open shell tab. Run fmu open URL first."
+            mode = "extension" if self._tabs[tab_id].is_extension else "headless"
+
         while steps and (steps[0].get("op") or steps[0].get("action")) in ("open", "goto", "navigate"):
             step_url = str(steps[0].get("url") or steps[0].get("value") or "").strip()
             if step_url:
@@ -4591,6 +4604,8 @@ class BrowserEngine:
             and tab_id not in self._tab_last_urls
             and (steps or req.get("diff") is not None or req.get("query"))
         )
+        if mode == "headless" and tab_id in self._tabs and self._tabs[tab_id].is_extension:
+            self._close_tab_inner(tab_id)
         if (
             tab_id not in self._tabs
             or not self._is_session_alive(self._tabs[tab_id])

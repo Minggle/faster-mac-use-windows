@@ -54,6 +54,9 @@ jobs:
       - name: Run offline and headless unit tests
         run: |
           pytest -v \
+            tests/test_onboarding.py \
+            tests/test_multiprofile_bridge.py \
+            tests/test_opencli_relay.py \
             tests/test_update.py \
             tests/test_audit_fixes.py \
             tests/test_adversarial_fixtures.py \
@@ -85,12 +88,18 @@ jobs:
           import fmu.update
           print('imported fmu', fmu.__version__)
           "
+          uv venv --python 3.12 "${RUNNER_TEMP}/wheel"
+          uv pip install --python "${RUNNER_TEMP}/wheel/bin/python" "${RUNNER_TEMP}"/dist/*.whl
+          export PATH="${RUNNER_TEMP}/wheel/bin:$PATH"
           fmu --version
           fmu --help >/dev/null
+          faster-mac-use --help >/dev/null
+          faster-mac-use setup --home "${RUNNER_TEMP}/clean-home" --all
+          test -f "${RUNNER_TEMP}/clean-home/.fmu/extension/manifest.json"
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-          | fmu mcp \
+          | faster-mac-use mcp \
           | python3 -c "
           import json, sys
           replies = [json.loads(line) for line in sys.stdin if line.strip()]
