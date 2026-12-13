@@ -22,6 +22,8 @@ uvx faster-mac-use mcp
 
 [回放说明](docs/background-demo.md) · [试用命令行](#试用命令行) · [接入客户端](#接入客户端) · [工具对比](#工具对比)
 
+[四条路径与权限](docs/routes.zh-CN.md) · [关掉标签页再查一次](examples/cookbook/README.md) · [FMU 与 Cua Driver 配对实测](benchmarks/paired/README.md)
+
 ## 试用命令行
 
 装有 Chrome 的 Mac 可以直接运行下面几条命令。默认使用独立的无头浏览器，无需扩展或登录。

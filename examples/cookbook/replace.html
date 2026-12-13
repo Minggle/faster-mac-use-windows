@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Replacement control</title>
+<button onclick="this.replaceWith(confirmButton)">Review</button>
+<script>
+const confirmButton = document.createElement("button");
+confirmButton.textContent = "Confirm";
+confirmButton.onclick = () => confirmButton.textContent = "Saved";
+</script>

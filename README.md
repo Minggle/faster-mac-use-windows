@@ -22,6 +22,8 @@ uvx faster-mac-use mcp
 
 [Replay notes](docs/background-demo.md) · [CLI](#try-the-cli) · [Connect an agent](#connect-an-agent) · [Compare tools](#compare-tools) · [Benchmarks](#benchmarks)
 
+[Route matrix](docs/routes.md) · [Read again after closing the tab](examples/cookbook/README.md) · [FMU vs Cua Driver](benchmarks/paired/README.md)
+
 ## Try the CLI
 
 On a Mac with Chrome installed, this opens an isolated headless tab. No extension or account is needed.

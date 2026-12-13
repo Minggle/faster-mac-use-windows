@@ -54,6 +54,7 @@ jobs:
       - name: Run offline and headless unit tests
         run: |
           pytest -v \
+            tests/test_paired.py \
             tests/test_onboarding.py \
             tests/test_multiprofile_bridge.py \
             tests/test_opencli_relay.py \
@@ -108,3 +109,18 @@ jobs:
           assert replies[1]['result']['tools'][0]['name'] == 'cua'
           print('mcp smoke ok:', replies[0]['result']['serverInfo']['version'])
           "
+
+      - name: Run cookbook against the built wheel
+        run: |
+          export PATH="${RUNNER_TEMP}/wheel/bin:$PATH"
+          export UV_TOOL_DIR="${RUNNER_TEMP}/tools" UV_TOOL_BIN_DIR="${RUNNER_TEMP}/bin"
+          uv tool install --python 3.12 "${RUNNER_TEMP}"/dist/*.whl
+          export UV_OFFLINE=1
+          python3 examples/cookbook/orders.py
+          python3 examples/cookbook/client.py
+          node --experimental-strip-types examples/cookbook/client.mts
+          swiftc benchmarks/paired/Sentinel.swift -o "${RUNNER_TEMP}/sentinel"
+          # Exercise the real app's Save action without requesting Accessibility on CI.
+          swiftc -D SELF_TEST examples/cookbook/Orders.swift -o "${RUNNER_TEMP}/orders"
+          "${RUNNER_TEMP}/orders" "${RUNNER_TEMP}/receipt"
+          test "$(cat "${RUNNER_TEMP}/receipt")" = T42
