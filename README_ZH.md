@@ -4,13 +4,21 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use)
 
-**让 Claude Code、Codex、Cursor、Windsurf、OpenClaw 和 Antigravity 在后台操作已登录的 Chrome 和原生 macOS 应用。** 你可以继续打字，直接在终端用 `fmu`，也可以用 [uv](https://docs.astral.sh/uv/) 启动 MCP 服务。
+**我们想把 `fmu` 做成 Mac 上最稳定、最快、最省 Token 的 Computer Use 套件。**
+
+Claude Code、Codex、Cursor、Windsurf、OpenClaw 和 Antigravity 可以在后台操作已登录的 Chrome 和原生 Mac 应用，你可以继续打字。
+
+- **稳定** — 用 Chrome MV3 桥接网页 DOM，通过 macOS 辅助功能（AX）访问原生应用，按稳定编号定位控件。[五组实测](benchmarks/results/latest_benchmark.md)中，鼠标偏移 **0.0 px**，前台焦点切换 **0 次**。
+- **快** — 用一段 `cua` 脚本批量执行操作。[单次调用的中位耗时](#工具对比)为无头 Chromium **84.5 ms**、原生应用 **137.8 ms**、已登录 Chrome **540 ms**。
+- **省 Token** — 七天内的 23,186 次调用，平均每次输出约 **404.3 token**。同一项[十步网页任务](benchmarks/results/latest_benchmark.md)中，FMU 的 DOM 增量更新比 agent-browser 快照少用 **78%** 的累计输入 token。
+
+用 [uv](https://docs.astral.sh/uv/) 启动 MCP 服务。
 
 ```sh
 uvx faster-mac-use mcp
 ```
 
-[![本地实测回放，增量读取 2.0 ms，HTTP 请求零标签页，鼠标偏移 0.0 px](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](docs/background-demo.md)
+[![本地实测回放，增量读取 2.0 ms，订单数据约 8 token，鼠标偏移 0.0 px](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](docs/background-demo.md)
 
 [回放说明](docs/background-demo.md) · [试用命令行](#试用命令行) · [接入客户端](#接入客户端) · [工具对比](#工具对比)
 
@@ -55,7 +63,7 @@ fmu close
 
 | 工具 | 常见用途 | FMU 的做法 |
 | --- | --- | --- |
-| **Faster Mac Use** | 同一会话操作已登录的 Chrome DOM 和 macOS 辅助功能（AX） | [后台实测](docs/background-demo.md)鼠标偏移 **0.0 px**，前台焦点切换 **0 次**。 |
+| **Faster Mac Use** | 同一会话操作已登录的 Chrome DOM 和 macOS 辅助功能（AX） | [本地回放](docs/background-demo.md)中鼠标偏移 **0.0 px**，增量读取耗时 **2.0 ms**，HTTP 返回的订单数据约 **8 token**。 |
 | [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) | 用 DevTools 检查运行中的浏览器 | MV3 扩展主动连接本机，Chrome 144 远程调试授权弹窗 **0 次**。 |
 | [agent-browser](https://github.com/vercel-labs/agent-browser) | 通过终端操作带编号的网页元素 | `snapshot` 和 `diff` 共用编号，实测平均每次调用约 **404.3 token**。 |
 | [Playwright MCP](https://github.com/microsoft/playwright-mcp) | 通过无障碍树快照操作页面 | 首次快照后只读变化的行。参见[十步任务对比](README.md#benchmarks)。 |

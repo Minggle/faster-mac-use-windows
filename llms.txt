@@ -1,6 +1,11 @@
 # Faster Mac Use (`fmu`)
 
-> Background-first, multi-cursor browser and native macOS computer-use engine for AI agents.
+> Building the most reliable and fastest token-saving computer-use harness for Mac — background Chrome and native macOS automation via CLI and MCP.
+
+- Reliability — Stable DOM and AX references, with 0.0 px cursor drift and zero focus changes across five local workloads.
+- Speed — Batch actions in one cua script. Median calls took 84.5 ms in headless Chromium, 137.8 ms in native apps and 540.0 ms in signed-in Chrome.
+- Token use — FMU averaged 404.3 estimated output tokens per call across all 23,186 calls in the seven-day sample ending December 13, 2026.
+- Measurements: https://github.com/lifan-builds/faster-mac-use#compare-tools
 
 ## Links
 - GitHub: https://github.com/lifan-builds/faster-mac-use

@@ -4,13 +4,21 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-**Give Claude Code, Codex, Cursor, Windsurf, OpenClaw, or Antigravity access to logged-in Chrome and native macOS apps while you keep typing.** Use the CLI from a shell or start the MCP server with [uv](https://docs.astral.sh/uv/).
+**We’re building the most reliable and fastest token-saving computer-use harness for Mac.**
+
+Claude Code, Codex, Cursor, Windsurf, OpenClaw and Antigravity can use `fmu` to work in logged-in Chrome and native Mac apps while you keep typing.
+
+- **Reliability** — Stable DOM and Accessibility (AX) IDs let agents target controls directly through Chrome’s MV3 bridge or macOS. Across [five workloads](#benchmarks), we measured **0.0 px cursor drift and zero focus changes**.
+- **Speed** — Batch actions in one `cua` script. [Median calls](#compare-tools) took **84.5 ms** in headless Chromium, **137.8 ms** in native apps and **540 ms** in signed-in Chrome.
+- **Token savings** — FMU averaged **404.3 estimated output tokens per call** over seven days and 23,186 calls. In a [10-step web task](#benchmarks), FMU with DOM diffs used **78% fewer cumulative input tokens** than agent-browser with snapshots.
+
+Start the MCP server with [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uvx faster-mac-use mcp
 ```
 
-[![Local replay showing a 2.0 ms warm diff, a zero-tab HTTP read and 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](docs/background-demo.md)
+[![Local replay showing a 2.0 ms warm diff, an eight-token order and 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](docs/background-demo.md)
 
 [Replay notes](docs/background-demo.md) · [CLI](#try-the-cli) · [Connect an agent](#connect-an-agent) · [Compare tools](#compare-tools) · [Benchmarks](#benchmarks)
 
@@ -55,7 +63,7 @@ For the bundled [browser-routing skill](.agents/skills/browser-routing/SKILL.md)
 
 | Tool | Typical workflow | What changes with FMU |
 | --- | --- | --- |
-| **Faster Mac Use** | Logged-in Chrome DOM and native macOS Accessibility (AX) in one session | The outbound extension avoids Chrome 144's stacked remote-debugging prompts. The [background test](docs/background-demo.md) measured **0.0 px** of cursor movement. |
+| **Faster Mac Use** | Logged-in Chrome DOM and native macOS Accessibility (AX) in one session | The [local replay](docs/background-demo.md) shows **0.0 px** cursor drift, a **2.0 ms** warm diff and an HTTP result of **~8 tokens**. |
 | [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) | Inspect a live browser with DevTools | Use the outbound MV3 bridge for **zero Chrome 144 remote-debugging consent popups** on that path. |
 | [agent-browser](https://github.com/vercel-labs/agent-browser) | Act on accessibility references from the shell | `snapshot` and `diff` share stable IDs. The field sample averaged **404.3 estimated tokens/call**. |
 | [Playwright MCP](https://github.com/microsoft/playwright-mcp) | Navigate with accessibility snapshots | Request only changed rows after the first snapshot. See the [10-operation comparison](#benchmarks). |

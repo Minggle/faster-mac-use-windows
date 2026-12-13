@@ -14,6 +14,6 @@ The [20-second replay](assets/fmu-background.webp) shows a local run on December
 
 [BackgroundIntrusionGuard](../src/fmu/guard.py) sampled the physical pointer and frontmost application during the commands. At a target rate of 50 Hz, it recorded 44 samples, 0.0 px maximum drift, zero focus changes and zero failed focus probes.
 
-The site command used a previously learned read-only adapter for `GET /api/orders`. The [field sample](../README.md#compare-tools) measured 300.2 ms median over 146 HTTP reads and 375.0 ms over 93 extension fetches. Network, site and cache conditions affect those numbers.
+The site command estimated eight tokens for the returned order data, excluding the CLI envelope. It used a previously learned read-only adapter for `GET /api/orders`. The [field sample](../README.md#compare-tools) measured 300.2 ms median over 146 HTTP reads and 375.0 ms over 93 extension fetches. Network, site and cache conditions affect those numbers.
 
 For a repeatable local exercise, see the [shell test](../tests/test_onboarding.py) and the [site adapter test](../tests/test_headlessify.py). For native apps and combined workloads, see the [benchmark report](architecture_and_benchmarks.md).
