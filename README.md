@@ -34,6 +34,8 @@ fmu diff
 fmu close
 ```
 
+For [Homebrew](https://github.com/lifan-builds/homebrew-tap), replace the first line with `brew install lifan-builds/tap/fmu`. Homebrew 7 requires you to review and trust the [full formula](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb) first with `brew trust --formula lifan-builds/tap/faster-mac-use`.
+
 Use the IDs from **your** snapshot for actions such as `fmu click @u2` or `fmu fill @u3 "Seattle"`. A label works too. Actions return changes immediately, so the next `diff` may say `unchanged`.
 
 - **Signed-in Chrome** — Run `fmu extension install`. In `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the revealed `~/.fmu/extension` folder. Then run `fmu open https://example.com --chrome`.

@@ -34,6 +34,8 @@ fmu diff
 fmu close
 ```
 
+用 [Homebrew](https://github.com/lifan-builds/homebrew-tap) 安装时，把第一行换成 `brew install lifan-builds/tap/fmu`。Homebrew 7 需要先查看[配方](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb)，确认后运行 `brew trust --formula lifan-builds/tap/faster-mac-use`。
+
 按实际快照中的编号操作，例如 `fmu click @u2` 或 `fmu fill @u3 "上海"`。也可以直接写按钮或输入框的名称。每次操作都会返回变化，所以紧接着运行 `diff` 可能显示 `unchanged`。
 
 - **已登录的 Chrome** — 运行 `fmu extension install`。在 `chrome://extensions` 开启开发者模式，点「加载已解压的扩展程序」，选择 Finder 中显示的 `~/.fmu/extension` 文件夹。然后运行 `fmu open https://example.com --chrome`。

@@ -1,11 +1,10 @@
 class FasterMacUse < Formula
   include Language::Python::Virtualenv
 
-  desc "Background-first, multi-cursor browser & macOS Accessibility engine for AI agents"
+  desc "Background browser and native macOS automation for AI agents"
   homepage "https://clifan.com/faster-mac-use/"
-  url "https://github.com/lifan-builds/faster-mac-use/archive/d12142bf12cfaef7a53a8a9cb59764fccad45128.tar.gz"
-  sha256 "27d559055ea7779084f74d0abf530af5f1dfbe2407ed3a2a9d61417658af78f9"
-  version "1.0.0"
+  url "https://files.pythonhosted.org/packages/ab/65/f7e7b57c43f585f03ba6267fff598d7e1419af64a6aa7d69953db60b7293/faster_mac_use-1.0.0.tar.gz"
+  sha256 "00e3eb2024b271c824e555f95d9f3ab93c3d1e01017647264bf1bebc26103490"
   license "AGPL-3.0-only"
   head "https://github.com/lifan-builds/faster-mac-use.git", branch: "main"
 
@@ -23,8 +22,8 @@ class FasterMacUse < Formula
   end
 
   def install
-    system "swiftc", "-O", "src/fmu/native/fmu_ax.swift", "-o", "bin/fmu-ax"
-    bin.install "bin/fmu-ax"
+    system "swiftc", "-O", "src/fmu/native/fmu_ax.swift", "-o", "fmu-ax"
+    bin.install "fmu-ax"
     venv = virtualenv_create(libexec, "python3.12")
     resources.each do |wheel|
       wheel.stage { venv.pip_install Pathname.pwd/wheel.downloader.basename }
