@@ -225,7 +225,11 @@ class TestFasterMacUse(unittest.TestCase):
                 "steps": [{"op": "ocr"}],
             })
             self.assertIn("[ocr:", ocr_out)
-            self.assertIn("@ocr text", ocr_out)
+            if "source=AX fallback (partial)" in ocr_out:
+                self.assertIn("@ax-text ", ocr_out)
+                self.assertNotIn("@ocr text", ocr_out)
+            else:
+                self.assertIn("@ocr text", ocr_out)
 
         rep = guard.stop()
         self.assertTrue(rep.passed_background_invariant, f"Intrusion detected: {rep}")
@@ -5523,6 +5527,85 @@ class TestReplTabErgonomics(unittest.TestCase):
         rt._repl_env = default_sess.repl_env
         return rt
 
+    def test_app_snapshot_reused_handle_and_explicit_delta(self) -> None:
+        rt = self._make_mock_runtime()
+        self.addCleanup(rt._pool.shutdown, wait=False)
+        full = '# app="Pane" els=1\n@a1 button "Next"'
+        delta = '# app="Pane" els=1\n= unchanged (crc=abc)'
+        rt.mac.execute.side_effect = lambda req: delta if req.get("diff") else full
+        read = 'app = cua.getApp("Pane")\napp.snapshot()'
+        self.assertEqual(rt.execute({"code": read}), full)
+        self.assertEqual(rt.execute({"code": 'app = cua.getApp("Pane")'}), delta)
+        rt.mac.execute.reset_mock()
+        self.assertEqual(rt.execute({"code": read}), full)
+        rt.mac.execute.assert_called_once()
+        self.assertIs(rt.mac.execute.call_args.args[0]["diff"], False)
+        self.assertEqual(rt.execute({"code": 'app.diff()'}), delta)
+        self.assertEqual(rt.cua.getApp("Pane").snapshot(), full)
+        self.assertEqual(rt.execute({"code": 'app.scroll("down", rx=0.8, ry=0.5, amount=240).snapshot()'}), full)
+        req = rt.mac.execute.call_args.args[0]
+        self.assertIs(req["diff"], False)
+        self.assertEqual(req["steps"], [{"op": "scroll", "direction": "down", "dy": 240, "rx": 0.8, "ry": 0.5}])
+
+    def test_app_ocr_value_preserves_fallback_source(self) -> None:
+        rt = self._make_mock_runtime()
+        self.addCleanup(rt._pool.shutdown, wait=False)
+        fallback = '[ocr: 0 pixel text blocks, source=AX fallback (partial), labels=1. Screen Recording denied]\n@ax-text "Next" (5,6)'
+        rt.mac.execute.return_value = '# app="Pane" els=1\n' + fallback + '\n= unchanged'
+        self.assertEqual(rt.execute({"code": 'app = cua.getApp("Pane")\ntext = app.ocr()\ntext'}), fallback)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Swift fixture")
+    def test_native_scroll_progress_and_ocr_provenance(self) -> None:
+        src = (ROOT / "src/fmu/native/fmu_ax.swift").read_text()
+        def section(start: str, end: str) -> str:
+            return src[src.index(start):src.index(end, src.index(start))]
+
+        swift = "\n".join([
+            "import Cocoa",
+            section("struct NodeRecord", "enum WindowSpec"),
+            section("struct VirtualCursorState", "struct TargetApp"),
+            section("func resolveRelativePoint", "func computeSwipeEndpoints"),
+            section("struct FastAXAttrs", "func cleanText"),
+            section("func scrollPoint", "func settleAndWalkAXTree"),
+            section("func axTextFallback", "func performWindowOCRDetailed"),
+            r"""
+let frame = CGRect(x: -900, y: 80, width: 800, height: 400)
+let cursor = VirtualCursorState(agent: "test", app: "Pane", window: "win", uid: "@xy",
+                               label: "", x: -210, y: 200, lastOp: "move")
+func point(_ json: String, _ cur: VirtualCursorState? = cursor) -> (Int, Int) {
+    let step = try! JSONDecoder().decode(StepSpec.self, from: Data(json.utf8))
+    return scrollPoint(step, frame: frame, cursor: cur)
+}
+precondition(point("{}", nil) == (-500, 280))
+precondition(point("{}") == (-210, 200))
+precondition(point(#"{"rx":0.25,"ry":0.5}"#) == (-700, 280))
+precondition(point(#"{"x":-130,"y":190}"#) == (-130, 190))
+func row(_ y: Int) -> NodeRecord {
+    NodeRecord(uid: "@a1", structKey: "row", role: "row", label: "Next", value: "",
+               enabled: true, x: -250, y: y, w: 100, h: 40)
+}
+let pane = FastAXAttrs(y: 100, w: 300, h: 400)
+let rows = [FastAXAttrs(y: 100, w: 0, h: 1), FastAXAttrs(y: 100, w: 300, h: 60),
+            FastAXAttrs(y: 450, w: 300, h: 50), FastAXAttrs(y: 500, w: 0, h: 0)]
+func next(_ from: Int, _ dy: Int) -> Int? {
+    clippedRow(from: from, count: rows.count, pane: pane, dy: dy) { rows[$0] }
+}
+precondition(next(1, -240) == 3 && next(2, 240) == 0)
+precondition(next(3, -240) == nil && next(0, 240) == nil)
+let denied = axTextFallback(nodes: [row(200)], captured: false, permitted: false)
+precondition(denied[0].contains("Screen Recording") && denied[0].contains("AX fallback (partial)"))
+precondition(denied[1].hasPrefix("@ax-text ") && denied[1].contains("Next"))
+let unavailable = axTextFallback(nodes: [], captured: false, permitted: true)
+precondition(unavailable[0].contains("source=none") && unavailable[0].contains("capture unavailable"))
+let empty = axTextFallback(nodes: [row(200)], captured: true, permitted: true)
+precondition(empty[0].contains("Vision returned no text") && !empty[0].contains("Screen Recording"))
+"""])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "probe.swift"
+            path.write_text(swift)
+            subprocess.run(["swiftc", str(path), "-o", str(path.with_suffix(""))], check=True)
+            subprocess.run([str(path.with_suffix(""))], check=True, timeout=10)
+
     def test_multiline_python_control_flow_and_trailing_expr(self) -> None:
         rt = self._make_mock_runtime()
         try:
@@ -5604,6 +5687,7 @@ class TestReplTabErgonomics(unittest.TestCase):
         try:
             h1 = rt.cua.createBrowserTab("headless", "https://example.com")
             self.assertEqual(h1.id, "t1")
+            self.assertIsNone(h1.chromeTabId)
 
             h_custom = rt.cua.createBrowserTab({"tabId": "custom-tab", "url": "https://example.com"})
             self.assertEqual(h_custom.id, "custom-tab")
@@ -5618,6 +5702,17 @@ class TestReplTabErgonomics(unittest.TestCase):
             rt.browser._tabs["ext-live"] = ext_sess
             h_ext = rt.cua.createBrowserTab({"tabId": "ext-live", "mode": "extension", "url": "https://example.com"})
             self.assertEqual(h_ext.id, 777)
+            self.assertEqual(h_ext.chromeTabId, 777)
+            with self.assertRaisesRegex(SyntaxError, "Python control flow"):
+                rt.execute({"code": "for (const tab of tabs) { console.log(tab.chromeTabId); }"})
+            out = rt.execute({"code": """
+                ids = []
+                for tid in [501, 502]:
+                    tab = cua.createBrowserTab({"chromeTabId": tid})
+                    ids.append(tab.chromeTabId)
+                ids
+            """})
+            self.assertEqual(json.loads(out), [501, 502])
         finally:
             rt._pool.shutdown(wait=False)
 

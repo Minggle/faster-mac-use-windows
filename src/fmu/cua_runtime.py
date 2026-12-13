@@ -440,7 +440,7 @@ class AppHandle:
         ocr_lines = [
             line
             for line in out.splitlines()
-            if line.startswith(("[ocr:", "@ocr", "# continuity_status=", "! errors:"))
+            if line.startswith(("[ocr:", "@ocr", "@ax-text ", "# continuity_status=", "! errors:"))
         ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
@@ -500,7 +500,7 @@ class AppHandle:
         return self.flush(diff=True)
 
     def snapshot(self) -> str:
-        if self._fresh and not self._pending_steps:
+        if self._fresh and not self._prefer_diff and not self._pending_steps:
             self._fresh = False
             return self.initial_state
         return self.flush(diff=False)
@@ -646,6 +646,12 @@ class TabHandle:
 
     @property
     def id(self) -> int | str:
+        chrome_id = self.chromeTabId
+        return chrome_id if chrome_id is not None else self.tab_id
+
+    @property
+    def chromeTabId(self) -> int | None:
+        """Numeric Chrome ID for MV3 attachment, absent for non-Chrome tabs."""
         if self.chrome_tab_id is not None:
             return self.chrome_tab_id
         if self._uninitialized and self.tab_id not in self.runtime.browser._tabs:
@@ -655,7 +661,7 @@ class TabHandle:
             ctid = getattr(sess._raw_page, "chrome_tab_id", None)
             if ctid is not None:
                 return int(ctid)
-        return self.tab_id
+        return None
 
     def _flush_pending_for_read(self) -> None:
         if self.has_pending():
@@ -5486,7 +5492,7 @@ MCP_TOOL_SCHEMA = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "Stateful JS/Python REPL script driving cua.createBrowserTab / cua.getTab / cua.getApp"},
+            "code": {"type": "string", "description": "Use indented Python for loops and control flow. Run page JavaScript in tab.evalValue(...). tab.id identifies any tab, tab.chromeTabId is numeric or None. app.snapshot() reads the full AX tree, app.diff() returns changes."},
             "agent": {"type": "string", "description": "Optional sub-agent cursor ID"},
             "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
             "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},

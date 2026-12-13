@@ -2501,6 +2501,24 @@ func saveAppWindowScreenshot(
     }
 }
 
+func axTextFallback(nodes: [NodeRecord], captured: Bool, permitted: Bool) -> [String] {
+    let reason: String
+    if captured {
+        reason = "Vision returned no text"
+    } else if !permitted {
+        reason = "Screen Recording denied. Allow the host process in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the host"
+    } else {
+        reason = "window capture unavailable"
+    }
+    let lines = nodes.prefix(60).compactMap { n -> String? in
+        let text = n.label.isEmpty ? n.value : n.label
+        guard !text.isEmpty, n.w > 0, n.h > 0 else { return nil }
+        return "@ax-text \"\(text)\" (\(n.x + n.w / 2),\(n.y + n.h / 2))"
+    }
+    let source = lines.isEmpty ? "none" : "AX fallback (partial)"
+    return ["[ocr: 0 pixel text blocks, source=\(source), labels=\(lines.count). \(reason)]"] + lines
+}
+
 func performWindowOCRDetailed(
     app: TargetApp,
     winKey: String? = nil,
@@ -2562,21 +2580,13 @@ func performWindowOCRDetailed(
             EngineState.shared.lastReportedWinOrigin[wk] = (x: Int(winFrame.origin.x), y: Int(winFrame.origin.y))
             EngineState.shared.lastReportedWinFrame[wk] = winFrame
         }
-        if !ocrRecords.isEmpty {
-            EngineState.shared.latestOCRRecords[wk] = ocrRecords
-        }
+        EngineState.shared.latestOCRRecords[wk] = ocrRecords
     }
     let liveTexts = ocrRecords.map { $0.label }
     let disconnectReason = useAccurate ? continuityOverlayStatusReason(from: liveTexts) : nil
-    if ocrLines.isEmpty && !fallbackNodes.isEmpty {
-        for n in fallbackNodes.prefix(60) {
-            let text = !n.label.isEmpty ? n.label : n.value
-            if !text.isEmpty && n.w > 0 && n.h > 0 {
-                let cx = n.x + n.w / 2
-                let cy = n.y + n.h / 2
-                ocrLines.append("@ocr text \"\(text)\" (\(cx),\(cy))")
-            }
-        }
+    if ocrLines.isEmpty {
+        let fallback = axTextFallback(nodes: fallbackNodes, captured: cgImage != nil, permitted: CGPreflightScreenCaptureAccess())
+        return (fallback, [], winFrame, nil, capturedPair)
     }
     let winTag = winFrame.width > 0
         ? " win=(\(Int(winFrame.origin.x)),\(Int(winFrame.origin.y)),\(Int(winFrame.width)),\(Int(winFrame.height)))"
@@ -5135,6 +5145,86 @@ func interruptibleSleep(ms: Int) -> Bool {
     return !MenuBarController.shared.checkStopped()
 }
 
+func scrollAXPane(app: TargetApp, root: AXUIElement, point: (x: Int, y: Int), dy: Int) -> (() -> Bool)? {
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(app.pid), Float(point.x), Float(point.y), &hit) == .success,
+          var node = hit else { return nil }
+    var window: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(node, kAXWindowAttribute as CFString, &window) == .success,
+          let window, CFEqual(window, root) else { return nil }
+    var child: AXUIElement?
+    for _ in 0..<64 {
+        if CFEqual(node, root) { break }
+        var barRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(node, kAXVerticalScrollBarAttribute as CFString, &barRef) == .success,
+           let barRef, CFGetTypeID(barRef) == AXUIElementGetTypeID() {
+            let bar = barRef as! AXUIElement
+            var sizeRef: CFTypeRef?
+            var size = CGSize.zero
+            if AXUIElementCopyAttributeValue(node, "AXContentSize" as CFString, &sizeRef) == .success,
+               let sizeRef, CFGetTypeID(sizeRef) == AXValueGetTypeID(),
+               AXValueGetValue(sizeRef as! AXValue, .cgSize, &size),
+               let value = Double(axString(bar, kAXValueAttribute)) {
+                let height = readBatchedAttrs(node).h
+                if height > 0, size.height > CGFloat(height) {
+                    let next = min(1, max(0, value - Double(dy) / (size.height - CGFloat(height))))
+                    if AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, next as CFNumber) == .success {
+                        return {
+                            guard let now = Double(axString(bar, kAXValueAttribute)) else { return false }
+                            return dy < 0 ? now > value : now < value
+                        }
+                    }
+                }
+            }
+        }
+        // Chromium clips offscreen siblings to zero-size boxes at the pane edge.
+        if let child, axString(node, kAXRoleAttribute) == "AXGroup" {
+            let rows = axChildren(node)
+            if let index = rows.firstIndex(of: child) {
+                let pane = readBatchedAttrs(node)
+                if let i = clippedRow(from: index, count: rows.count, pane: pane, dy: dy, bounds: { readBatchedAttrs(rows[$0]) }) {
+                    let target = rows[i]
+                    guard AXUIElementPerformAction(target, "AXScrollToVisible" as CFString) == .success else { return nil }
+                    return {
+                        let row = readBatchedAttrs(target)
+                        return row.w > 0 && row.h > 1 && row.y < pane.y + pane.h && row.y + row.h > pane.y
+                    }
+                }
+            }
+        }
+        child = node
+        var parent: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success,
+              let parent else { break }
+        node = parent as! AXUIElement
+    }
+    return nil
+}
+
+func scrollPoint(_ step: StepSpec, frame: CGRect, cursor: VirtualCursorState?) -> (x: Int, y: Int) {
+    if let rx = step.rx, let ry = step.ry {
+        return resolveRelativePoint(frame: frame, rx: rx, ry: ry)
+    }
+    if step.x == nil, step.y == nil, let cursor, cursor.lastOp == "move",
+       frame.contains(CGPoint(x: cursor.x, y: cursor.y)) {
+        return (cursor.x, cursor.y)
+    }
+    return (step.x ?? Int(frame.midX.rounded()), step.y ?? Int(frame.midY.rounded()))
+}
+
+func clippedRow(from index: Int, count: Int, pane: FastAXAttrs, dy: Int, bounds: (Int) -> FastAXAttrs) -> Int? {
+    let stride = dy < 0 ? 1 : -1
+    var i = index + stride
+    while (0..<count).contains(i) {
+        let row = bounds(i)
+        if row.h <= 1 && (row.w == 0 || row.h == 0) && row.y == (dy < 0 ? pane.y + pane.h : pane.y) {
+            return i
+        }
+        i += stride
+    }
+    return nil
+}
+
 func settleAndWalkAXTree(
     root: AXUIElement,
     winKey: String,
@@ -5466,6 +5556,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     var ocrOutput: [String] = []
     var latestLiveOCRTexts: [String] = []
     var cachedCapture: (CGImage, CGRect)? = nil
+    var scrollProbe: (point: (x: Int, y: Int), moved: (() -> Bool)?)?
     var didMutate = false
     let continuityMode = isContinuityStreamApp(app)
     var continuityDisconnectedReason: String? = nil
@@ -5597,16 +5688,12 @@ func executeRequest(_ req: BatchRequest) -> String {
                     continuityDisconnectedReason = reason
                 }
             case "scroll":
-                let frame = currentWindowFrame()
-                let resolvedPt: (x: Int, y: Int)
-                if let rx = step.rx, let ry = step.ry {
-                    resolvedPt = resolveRelativePoint(frame: frame, rx: rx, ry: ry)
-                } else {
-                    resolvedPt = (
-                        step.x ?? Int((frame.origin.x + frame.width * 0.5).rounded()),
-                        step.y ?? Int((frame.origin.y + frame.height * 0.5).rounded())
-                    )
-                }
+                let frame = continuityMode ? currentWindowFrame() : CGRect(
+                    x: initRootAttrs.x, y: initRootAttrs.y, width: initRootAttrs.w, height: initRootAttrs.h
+                )
+                let cursor = state.agentCursors[agentId]
+                let sameWindow = cursor?.app == app.name && cursor?.window == winTitle
+                let resolvedPt = scrollPoint(step, frame: frame, cursor: sameWindow ? cursor : nil)
                 let dir = (step.direction ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 var dx = step.dx ?? 0
                 var dy = step.dy ?? (dir.isEmpty ? -320 : 0)
@@ -5626,9 +5713,13 @@ func executeRequest(_ req: BatchRequest) -> String {
                 for rep in 0..<repeatCount {
                     if continuityMode {
                         hidSession.scroll(x: resolvedPt.x, y: resolvedPt.y, dx: dx, dy: dy)
-                    } else if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
-                        ev.location = CGPoint(x: Double(resolvedPt.x), y: Double(resolvedPt.y))
-                        ev.postToPid(app.pid)
+                    } else {
+                        let moved = dx == 0 && dy != 0 ? scrollAXPane(app: app, root: root, point: resolvedPt, dy: dy) : nil
+                        scrollProbe = (resolvedPt, moved)
+                        if moved == nil, let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
+                            ev.location = CGPoint(x: resolvedPt.x, y: resolvedPt.y)
+                            ev.postToPid(app.pid)
+                        }
                     }
                     if rep + 1 < repeatCount {
                         _ = interruptibleSleep(ms: 120)
@@ -6338,7 +6429,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         header += " frame=\(Int(headerFrame.minX)),\(Int(headerFrame.minY)),\(Int(headerFrame.width)),\(Int(headerFrame.height))"
     }
     if isFirstDoc || (req.showDocs == true) {
-        header += "\n# api: click(uid|name|x,y|rx=,ry=), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,dx?,count?), swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(), screenshot(path?)"
+        header += "\n# api: click(uid|name|x,y|rx=,ry=), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,x=,y= or rx=,ry=,count?), snapshot() for full AX, diff() for changes, swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(), screenshot(path?)"
     }
     out.append(header)
     if skipWebArea && state.prunedWebAreaWindows.contains(winKey) {
@@ -6347,6 +6438,10 @@ func executeRequest(_ req: BatchRequest) -> String {
 
     if !stepErrors.isEmpty {
         out.append("! errors: \(stepErrors.joined(separator: "; "))")
+    }
+    if let probe = scrollProbe {
+        let status = probe.moved?() == true ? "AX movement observed" : "AX movement unconfirmed. Target the pane with rx,ry or x,y and check app.snapshot()"
+        out.append("# scroll at=(\(probe.point.x),\(probe.point.y)) \(status)")
     }
     if !ocrOutput.isEmpty {
         out.append(contentsOf: ocrOutput)
