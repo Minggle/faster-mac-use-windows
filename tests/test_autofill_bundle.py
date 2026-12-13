@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
-from urllib.parse import quote
+from threading import Thread
 
 import pytest
 
@@ -428,7 +431,8 @@ def test_cli_autofill_plan_snapshot_html_stdin_and_help(
     assert fields_only[0]["autocomplete"] == "postal-code"
 
 
-def test_runtime_repl_and_headless_live_dom_roundtrip() -> None:
+@pytest.fixture
+def checkout_origin(tmp_path: Path) -> Iterator[str]:
     html_doc = """<!doctype html>
     <html><head><title>Checkout Test</title></head>
     <body>
@@ -450,7 +454,20 @@ def test_runtime_repl_and_headless_live_dom_roundtrip() -> None:
       </form>
     </body></html>
     """
-    data_url = "data:text/html;charset=utf-8," + quote(html_doc)
+    (tmp_path / "checkout.html").write_text(html_doc, encoding="utf-8")
+    handler = partial(SimpleHTTPRequestHandler, directory=tmp_path)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_runtime_repl_and_headless_live_dom_roundtrip(checkout_origin: str) -> None:
+    checkout_url = f"{checkout_origin}/checkout.html"
     rt = FasterMacUseRuntime()
     rt._is_mcp_stdio = False
     try:
@@ -458,13 +475,14 @@ def test_runtime_repl_and_headless_live_dom_roundtrip() -> None:
         raw_plan = rt.execute(
             {
                 "code": (
-                    f'const tab = await cua.createBrowserTab("headless", {json.dumps(data_url)});\n'
-                    'return await tab.prepareAutofill({ purpose: "checkout", targetOrigin: "https://shop.example.test" });'
+                    f'const tab = await cua.createBrowserTab("headless", {json.dumps(checkout_url)});\n'
+                    f'return await tab.prepareAutofill({{ purpose: "checkout", targetOrigin: {json.dumps(checkout_origin)} }});'
                 )
             }
         )
         plan = json.loads(raw_plan)
-        assert plan["target_origin"] == "https://shop.example.test"
+        assert plan["target_origin"] == checkout_origin
+        assert plan["match_form_fields_args"]["target_origin"] == checkout_origin
         assert plan["purpose"] == "checkout"
         fields = plan["fields"]
         assert len(fields) == 3
@@ -534,6 +552,16 @@ def test_runtime_repl_and_headless_live_dom_roundtrip() -> None:
             "otp": "839201",
             "submitted": False,
         }
+
+        with pytest.raises(ValueError, match="Requested target_origin does not match the live tab origin"):
+            rt.execute(
+                {
+                    "code": (
+                        'const tab = await cua.getTab("t1");\n'
+                        'return await tab.prepareAutofill({ targetOrigin: "https://shop.example.test" });'
+                    )
+                }
+            )
     finally:
         rt.shutdown()
 
