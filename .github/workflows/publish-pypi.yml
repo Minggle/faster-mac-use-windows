@@ -34,3 +34,6 @@ jobs:
 
       - name: Publish distributions with PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A release can follow a verified manual publish of the same tag.
+          skip-existing: ${{ github.event_name == 'release' }}
