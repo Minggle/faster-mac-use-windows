@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
-from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _normalize_nav_url, _url_matches_target
+from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _url_matches_target
 from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
 from .mac_engine import (
     USER_STOPPED_ERROR,
@@ -80,7 +80,7 @@ class ContextWindowTracker:
 
     def record_turn(self, surface: str, output: str) -> TurnRecord:
         lines = output.splitlines()
-        is_full = any(l.startswith("@u") or l.startswith("@a") or l.startswith("[") for l in lines[1:])
+        is_full = any(line.startswith("@u") or line.startswith("@a") or line.startswith("[") for line in lines[1:])
         rec = TurnRecord(
             turn_id=len(self.turns) + 1,
             surface=surface,
@@ -4043,7 +4043,7 @@ class FasterMacUseRuntime:
         mac_lines: list[str] = []
         try:
             mac_raw = self.mac.execute({"getCursors": True})
-            mac_lines = [l for l in mac_raw.splitlines() if l.startswith("@cursor ")]
+            mac_lines = [line for line in mac_raw.splitlines() if line.startswith("@cursor ")]
         except (OSError, RuntimeError, TimeoutError):
             mac_lines = []
         out_lines: list[str] = []

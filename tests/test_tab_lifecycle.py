@@ -197,8 +197,8 @@ class TabLifecycleTests(unittest.TestCase):
             try:
                 bridge = rt.browser.ensure_bridge()
 
-                harness = f"""
-const state = {{
+                harness = """
+const state = {
   nextId: 710,
   nextGroupId: 40,
   createCalls: 0,
@@ -208,37 +208,37 @@ const state = {{
   collapsedGroups: [],
   dirtyTabIds: [],
   tabs: [
-    {{ id: 701, windowId: 90, groupId: -1, active: true, pinned: false, audible: false, discarded: false, title: "User Mail", url: "https://mail.example.com/inbox", status: "complete" }}
+    { id: 701, windowId: 90, groupId: -1, active: true, pinned: false, audible: false, discarded: false, title: "User Mail", url: "https://mail.example.com/inbox", status: "complete" }
   ],
   groups: [],
-  storage: {{}},
+  storage: {},
   onCreated: [],
   onRemoved: [],
   onActivated: [],
   onUpdated: []
-}};
-globalThis.chrome = {{
-  storage: {{
-    session: {{
-      get: async (k) => ({{ [k]: state.storage[k] }}),
-      set: async (obj) => {{ Object.assign(state.storage, obj); }}
-    }},
-    local: {{
-      get: async (k) => ({{ [k]: state.storage[k] }}),
-      set: async (obj) => {{ Object.assign(state.storage, obj); }}
-    }}
-  }},
-  tabs: {{
+};
+globalThis.chrome = {
+  storage: {
+    session: {
+      get: async (k) => ({ [k]: state.storage[k] }),
+      set: async (obj) => { Object.assign(state.storage, obj); }
+    },
+    local: {
+      get: async (k) => ({ [k]: state.storage[k] }),
+      set: async (obj) => { Object.assign(state.storage, obj); }
+    }
+  },
+  tabs: {
     query: async (q) => state.tabs.filter(t => (!q || q.groupId === undefined || t.groupId === q.groupId)),
-    get: async (id) => {{
+    get: async (id) => {
       const f = state.tabs.find(t => t.id === id);
       if (!f) throw new Error("No tab: " + id);
       return f;
-    }},
-    create: async (opts) => {{
+    },
+    create: async (opts) => {
       state.createCalls += 1;
       const id = state.nextId++;
-      const nt = {{
+      const nt = {
         id,
         windowId: opts.windowId || 90,
         groupId: -1,
@@ -249,124 +249,124 @@ globalThis.chrome = {{
         title: opts.url === "https://login.example.com/signin" ? "Sign in to Account" : String(opts.url || ""),
         url: String(opts.url || "about:blank"),
         status: "complete"
-      }};
+      };
       state.tabs.push(nt);
       for (const fn of state.onCreated) fn(nt);
       return nt;
-    }},
-    update: async (id, opts) => {{
+    },
+    update: async (id, opts) => {
       state.updateCalls += 1;
       const f = state.tabs.find(t => t.id === id);
-      if (f && opts && opts.url) {{
+      if (f && opts && opts.url) {
         f.url = opts.url;
         f.title = opts.url;
-      }}
-      return f || {{ id, windowId: 90, url: (opts && opts.url) || "", status: "complete" }};
-    }},
-    discard: async (id) => {{
+      }
+      return f || { id, windowId: 90, url: (opts && opts.url) || "", status: "complete" };
+    },
+    discard: async (id) => {
       const f = state.tabs.find(t => t.id === id);
       if (!f) throw new Error("No tab: " + id);
       f.discarded = true;
       state.discardedIds.push(id);
       return f;
-    }},
-    group: async (opts) => {{
+    },
+    group: async (opts) => {
       let gid = (opts && opts.groupId !== undefined) ? opts.groupId : state.nextGroupId++;
-      if (!state.groups.some(g => g.id === gid)) {{
-        state.groups.push({{ id: gid, windowId: 90, title: "", collapsed: false }});
-      }}
+      if (!state.groups.some(g => g.id === gid)) {
+        state.groups.push({ id: gid, windowId: 90, title: "", collapsed: false });
+      }
       const ids = Array.isArray(opts && opts.tabIds) ? opts.tabIds : [opts.tabIds];
-      for (const tid of ids) {{
+      for (const tid of ids) {
         const f = state.tabs.find(t => t.id === tid);
-        if (f) {{
+        if (f) {
           f.groupId = gid;
-          for (const fn of state.onUpdated) fn(tid, {{ groupId: gid }}, f);
-        }}
-      }}
+          for (const fn of state.onUpdated) fn(tid, { groupId: gid }, f);
+        }
+      }
       return gid;
-    }},
-    ungroup: async (tabIds) => {{
+    },
+    ungroup: async (tabIds) => {
       const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
-      for (const tid of ids) {{
+      for (const tid of ids) {
         const f = state.tabs.find(t => t.id === tid);
-        if (f) {{
+        if (f) {
           f.groupId = -1;
-          for (const fn of state.onUpdated) fn(tid, {{ groupId: -1 }}, f);
-        }}
-      }}
-    }},
-    remove: async (id) => {{
+          for (const fn of state.onUpdated) fn(tid, { groupId: -1 }, f);
+        }
+      }
+    },
+    remove: async (id) => {
       if (!state.tabs.some(t => t.id === id)) throw new Error("No tab: " + id);
       state.removedIds.push(id);
       state.tabs = state.tabs.filter(t => t.id !== id);
       for (const fn of state.onRemoved) fn(id);
-    }},
-    onCreated: {{ addListener: (fn) => state.onCreated.push(fn) }},
-    onUpdated: {{ addListener: (fn) => state.onUpdated.push(fn) }},
-    onActivated: {{ addListener: (fn) => state.onActivated.push(fn) }},
-    onRemoved: {{ addListener: (fn) => state.onRemoved.push(fn) }}
-  }},
-  tabGroups: {{
-    get: async (gid) => state.groups.find(g => g.id === gid) || {{ id: gid, windowId: 90, title: "" }},
+    },
+    onCreated: { addListener: (fn) => state.onCreated.push(fn) },
+    onUpdated: { addListener: (fn) => state.onUpdated.push(fn) },
+    onActivated: { addListener: (fn) => state.onActivated.push(fn) },
+    onRemoved: { addListener: (fn) => state.onRemoved.push(fn) }
+  },
+  tabGroups: {
+    get: async (gid) => state.groups.find(g => g.id === gid) || { id: gid, windowId: 90, title: "" },
     query: async (q) => state.groups.filter(g => (!q || q.title === undefined || g.title === q.title) && (!q || q.windowId === undefined || g.windowId === q.windowId)),
-    update: async (gid, opts) => {{
+    update: async (gid, opts) => {
       const g = state.groups.find(x => x.id === gid);
-      if (g && opts) {{
+      if (g && opts) {
         Object.assign(g, opts);
         if (opts.collapsed) state.collapsedGroups.push(gid);
-      }}
-      return g || {{ id: gid, windowId: 90 }};
-    }}
-  }},
-  windows: {{ getAll: async () => [{{ id: 90, focused: false }}] }},
-  scripting: {{
-    executeScript: async (opts) => {{
+      }
+      return g || { id: gid, windowId: 90 };
+    }
+  },
+  windows: { getAll: async () => [{ id: 90, focused: false }] },
+  scripting: {
+    executeScript: async (opts) => {
       const tid = opts && opts.target ? opts.target.tabId : null;
-      if (state.dirtyTabIds.includes(tid)) {{
-        return [{{ result: {{ safe: false, reason: "dirty-textarea" }} }}];
-      }}
-      return [{{ result: {{ safe: true, reason: "clean" }} }}];
-    }}
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    detach: async () => ({{}}),
-    sendCommand: async (_target, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+      if (state.dirtyTabIds.includes(tid)) {
+        return [{ result: { safe: false, reason: "dirty-textarea" } }];
+      }
+      return [{ result: { safe: true, reason: "clean" } }];
+    }
+  },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async (_target, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr.includes("FMU_RUNTIME_VERSION")) return {{ result: {{ value: true }} }};
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
-          if (expr.includes("__SIMULATE_USER_EVENTS__")) {{
+        if (expr.includes("FMU_RUNTIME_VERSION")) return { result: { value: true } };
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
+          if (expr.includes("__SIMULATE_USER_EVENTS__")) {
             const m = expr.match(/__SIMULATE_USER_EVENTS__:([^"']+)/);
-            if (m) {{
+            if (m) {
               const parts = m[1].split(",");
               const touchedId = Number(parts[0]);
               const ungroupedId = Number(parts[1]);
               const dirtyId = Number(parts[2]);
               const removedId = Number(parts[3]);
-              if (touchedId) {{
-                for (const fn of state.onActivated) fn({{ tabId: touchedId, windowId: 90 }});
-              }}
-              if (ungroupedId) {{
+              if (touchedId) {
+                for (const fn of state.onActivated) fn({ tabId: touchedId, windowId: 90 });
+              }
+              if (ungroupedId) {
                 const uf = state.tabs.find(t => t.id === ungroupedId);
-                if (uf) {{
+                if (uf) {
                   fmuGroupingUntil.delete(ungroupedId);
                   uf.groupId = -1;
-                  for (const fn of state.onUpdated) fn(ungroupedId, {{ groupId: -1 }}, uf);
-                }}
-              }}
-              if (dirtyId) {{
+                  for (const fn of state.onUpdated) fn(ungroupedId, { groupId: -1 }, uf);
+                }
+              }
+              if (dirtyId) {
                 state.dirtyTabIds.push(dirtyId);
-              }}
-              if (removedId) {{
+              }
+              if (removedId) {
                 state.tabs = state.tabs.filter(t => t.id !== removedId);
                 for (const fn of state.onRemoved) fn(removedId);
-              }}
-            }}
-          }}
-          return {{
-            result: {{
-              value: {{
+              }
+            }
+          }
+          return {
+            result: {
+              value: {
                 url: "https://example.com",
                 title: "Page",
                 vw: 1280,
@@ -379,23 +379,23 @@ globalThis.chrome = {{
                 webMcpTools: [],
                 canvases: [],
                 errors: [],
-                evalOutputs: [JSON.stringify({{ createCalls: state.createCalls, updateCalls: state.updateCalls, discardedIds: state.discardedIds, removedIds: state.removedIds, tabUrls: state.tabs.map(t => ({{ id: t.id, url: t.url, discarded: t.discarded, groupId: t.groupId }})), groups: state.groups }})],
-                rawEvalValues: [JSON.stringify({{ createCalls: state.createCalls, updateCalls: state.updateCalls, discardedIds: state.discardedIds, removedIds: state.removedIds, tabUrls: state.tabs.map(t => ({{ id: t.id, url: t.url, discarded: t.discarded, groupId: t.groupId }})), groups: state.groups }})],
+                evalOutputs: [JSON.stringify({ createCalls: state.createCalls, updateCalls: state.updateCalls, discardedIds: state.discardedIds, removedIds: state.removedIds, tabUrls: state.tabs.map(t => ({ id: t.id, url: t.url, discarded: t.discarded, groupId: t.groupId })), groups: state.groups })],
+                rawEvalValues: [JSON.stringify({ createCalls: state.createCalls, updateCalls: state.updateCalls, discardedIds: state.discardedIds, removedIds: state.removedIds, tabUrls: state.tabs.map(t => ({ id: t.id, url: t.url, discarded: t.discarded, groupId: t.groupId })), groups: state.groups })],
                 escalations: [],
                 lines: ['@u1 link "Ok"']
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: false }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }}
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: false } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} }
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } }
+};
 """
                 node_proc = spawn_bg_node(harness, relay_port=bridge.port)
                 self.assertTrue(bridge.wait_connected(timeout=3.0))
@@ -573,123 +573,123 @@ globalThis.chrome = {{
 
     def test_mv3_close_agent_tabs_and_oncreated_protect_user_watching_tabs(self) -> None:
         """closeAgentTabs/closeTab protect active/audible/pinned/userTouched/keep/playing-media tabs and onCreated avoids claiming user child tabs."""
-        preamble = f"""
-const state = {{
+        preamble = """
+const state = {
   tabs: [
-    {{ id: 901, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Clean Agent Tab", url: "https://work.example.com/1", status: "complete" }},
-    {{ id: 902, windowId: 90, groupId: 9, active: true, pinned: false, audible: false, discarded: false, title: "Active Video", url: "https://video.example.com/active", status: "complete" }},
-    {{ id: 903, windowId: 90, groupId: 9, active: false, pinned: false, audible: true, discarded: false, title: "Audible Video", url: "https://video.example.com/audible", status: "complete" }},
-    {{ id: 904, windowId: 90, groupId: 9, active: false, pinned: true, audible: false, discarded: false, title: "Pinned Tab", url: "https://video.example.com/pinned", status: "complete" }},
-    {{ id: 905, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "User Touched Video", url: "https://video.example.com/touched", status: "complete" }},
-    {{ id: 906, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Kept Handoff", url: "https://video.example.com/kept", status: "complete" }},
-    {{ id: 907, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Muted Playing Video", url: "https://video.example.com/muted-playing", status: "complete" }},
-    {{ id: 908, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Reopened Tab", url: "https://video.example.com/reopened", status: "complete" }},
-    {{ id: 909, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Untouched Opener", url: "https://work.example.com/opener", status: "complete" }}
+    { id: 901, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Clean Agent Tab", url: "https://work.example.com/1", status: "complete" },
+    { id: 902, windowId: 90, groupId: 9, active: true, pinned: false, audible: false, discarded: false, title: "Active Video", url: "https://video.example.com/active", status: "complete" },
+    { id: 903, windowId: 90, groupId: 9, active: false, pinned: false, audible: true, discarded: false, title: "Audible Video", url: "https://video.example.com/audible", status: "complete" },
+    { id: 904, windowId: 90, groupId: 9, active: false, pinned: true, audible: false, discarded: false, title: "Pinned Tab", url: "https://video.example.com/pinned", status: "complete" },
+    { id: 905, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "User Touched Video", url: "https://video.example.com/touched", status: "complete" },
+    { id: 906, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Kept Handoff", url: "https://video.example.com/kept", status: "complete" },
+    { id: 907, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Muted Playing Video", url: "https://video.example.com/muted-playing", status: "complete" },
+    { id: 908, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Reopened Tab", url: "https://video.example.com/reopened", status: "complete" },
+    { id: 909, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Untouched Opener", url: "https://work.example.com/opener", status: "complete" }
   ],
-  groups: [{{ id: 9, windowId: 90, title: "Antigravity · test-sess", collapsed: false }}],
-  storage: {{}},
+  groups: [{ id: 9, windowId: 90, title: "Antigravity · test-sess", collapsed: false }],
+  storage: {},
   playingMediaTabIds: [907],
   removedIds: [],
   ungroupedIds: [],
   bridgeEvents: [],
-  listeners: {{ onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }}
-}};
-globalThis.WebSocket = class {{
-  constructor() {{ this.readyState = 1; }}
-  send(msg) {{ state.bridgeEvents.push(JSON.parse(msg)); }}
-  close() {{}}
-}};
+  listeners: { onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }
+};
+globalThis.WebSocket = class {
+  constructor() { this.readyState = 1; }
+  send(msg) { state.bridgeEvents.push(JSON.parse(msg)); }
+  close() {}
+};
 globalThis.WebSocket.OPEN = 1;
 globalThis.WebSocket.CONNECTING = 0;
-globalThis.chrome = {{
-  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
-  tabs: {{
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: { session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } } },
+  tabs: {
     query: async () => state.tabs.slice(),
-    get: async (id) => {{
+    get: async (id) => {
       const found = state.tabs.find(t => t.id === id);
       if (!found) throw new Error("No tab with id: " + id);
       return found;
-    }},
-    ungroup: async (tabIds) => {{
+    },
+    ungroup: async (tabIds) => {
       const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
-      for (const tid of ids) {{
+      for (const tid of ids) {
         state.ungroupedIds.push(tid);
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = -1;
-      }}
-    }},
-    remove: async (id) => {{
+      }
+    },
+    remove: async (id) => {
       state.removedIds.push(id);
       state.tabs = state.tabs.filter(t => t.id !== id);
       for (const fn of state.listeners.onRemoved) fn(id);
-    }},
-    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
-    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
-    onActivated: {{ addListener: (fn) => state.listeners.onActivated.push(fn) }},
-    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
-  }},
-  tabGroups: {{
+    },
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onUpdated: { addListener: (fn) => state.listeners.onUpdated.push(fn) },
+    onActivated: { addListener: (fn) => state.listeners.onActivated.push(fn) },
+    onRemoved: { addListener: (fn) => state.listeners.onRemoved.push(fn) }
+  },
+  tabGroups: {
     get: async (gid) => state.groups.find(g => g.id === gid),
     query: async () => state.groups,
     update: async (gid, opts) => Object.assign(state.groups[0], opts)
-  }},
-  windows: {{ getAll: async () => [{{ id: 90, focused: false }}] }},
-  scripting: {{
-    executeScript: async (opts) => {{
+  },
+  windows: { getAll: async () => [{ id: 90, focused: false }] },
+  scripting: {
+    executeScript: async (opts) => {
       const tid = opts && opts.target ? opts.target.tabId : null;
-      return [{{ result: state.playingMediaTabIds.includes(tid) }}];
-    }}
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    detach: async () => ({{}}),
-    sendCommand: async (target, method) => {{
-      if (method === "Page.close") {{
+      return [{ result: state.playingMediaTabIds.includes(tid) }];
+    }
+  },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async (target, method) => {
+      if (method === "Page.close") {
         state.removedIds.push(target.tabId);
         state.tabs = state.tabs.filter(t => t.id !== target.tabId);
         for (const fn of state.listeners.onRemoved) fn(target.tabId);
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }}
-  }}
-}};
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} }
+  }
+};
 """
-        body = f"""
-async function run() {{
+        body = """
+async function run() {
   const owner = "antigravity:123:456:test-sess";
   await claimTab(901, owner, true, "antigravity1");
   await claimTab(902, owner, true, "antigravity1");
   await claimTab(903, owner, true, "antigravity1");
   await claimTab(904, owner, true, "antigravity1");
-  await claimTab(905, owner, true, "antigravity1", {{ userTouched: true }});
-  await claimTab(906, owner, true, "antigravity1", {{ keep: true, keepReason: "handoff" }});
+  await claimTab(905, owner, true, "antigravity1", { userTouched: true });
+  await claimTab(906, owner, true, "antigravity1", { keep: true, keepReason: "handoff" });
   await claimTab(907, owner, true, "antigravity1");
-  await claimTab(908, "", false, "", {{ userTouched: true, keep: true, keepReason: "reopened" }});
+  await claimTab(908, "", false, "", { userTouched: true, keep: true, keepReason: "reopened" });
   await claimTab(909, owner, true, "antigravity1");
 
   // Child A (910): foreground user click from untouched agent tab 909 (not in-flight) -> must NOT become opened:true
-  const childFg = {{ id: 910, windowId: 90, groupId: -1, openerTabId: 909, active: true, pinned: false, audible: false, discarded: false, title: "User Clicked Video", url: "https://video.example.com/child-fg", status: "complete" }};
+  const childFg = { id: 910, windowId: 90, groupId: -1, openerTabId: 909, active: true, pinned: false, audible: false, discarded: false, title: "User Clicked Video", url: "https://video.example.com/child-fg", status: "complete" };
   state.tabs.push(childFg);
   for (const fn of state.listeners.onCreated) fn(childFg);
-  for (const fn of state.listeners.onActivated) fn({{ tabId: 910, windowId: 90 }});
+  for (const fn of state.listeners.onActivated) fn({ tabId: 910, windowId: 90 });
 
   // Child B (911): Cmd+click background tab from userTouched tab 905 -> must NOT become opened:true
-  const childFromTouched = {{ id: 911, windowId: 90, groupId: -1, openerTabId: 905, active: false, pinned: false, audible: false, discarded: false, title: "Cmd+Click Video", url: "https://video.example.com/child-bg-touched", status: "complete" }};
+  const childFromTouched = { id: 911, windowId: 90, groupId: -1, openerTabId: 905, active: false, pinned: false, audible: false, discarded: false, title: "Cmd+Click Video", url: "https://video.example.com/child-bg-touched", status: "complete" };
   state.tabs.push(childFromTouched);
   for (const fn of state.listeners.onCreated) fn(childFromTouched);
 
   // Child C (912): race where tab created active:false, then immediately activated before onCreated async finishes
-  const childRace = {{ id: 912, windowId: 90, groupId: 9, openerTabId: 909, active: false, pinned: false, audible: false, discarded: false, title: "Race Activated Video", url: "https://video.example.com/child-race", status: "complete" }};
+  const childRace = { id: 912, windowId: 90, groupId: 9, openerTabId: 909, active: false, pinned: false, audible: false, discarded: false, title: "Race Activated Video", url: "https://video.example.com/child-race", status: "complete" };
   state.tabs.push(childRace);
   for (const fn of state.listeners.onCreated) fn(childRace);
-  for (const fn of state.listeners.onActivated) fn({{ tabId: 912, windowId: 90 }});
+  for (const fn of state.listeners.onActivated) fn({ tabId: 912, windowId: 90 });
 
   // Child D (913): true background popup from untouched agent tab 909 -> SHOULD be claimed & closed
-  const childPopup = {{ id: 913, windowId: 90, groupId: 9, openerTabId: 909, active: false, pinned: false, audible: false, discarded: false, title: "Ad Popup", url: "https://ads.example.com/pop", status: "complete" }};
+  const childPopup = { id: 913, windowId: 90, groupId: 9, openerTabId: 909, active: false, pinned: false, audible: false, discarded: false, title: "Ad Popup", url: "https://ads.example.com/pop", status: "complete" };
   state.tabs.push(childPopup);
   for (const fn of state.listeners.onCreated) fn(childPopup);
 
@@ -699,20 +699,20 @@ async function run() {{
   childRace.active = false;
 
   // 1. closeTab without force must protect audible (903), userTouched (905), and playing-media (907)
-  const ctAudible = await handleRpc({{ id: 1, method: "closeTab", params: {{ tabId: 903 }} }});
-  const ctTouched = await handleRpc({{ id: 2, method: "closeTab", params: {{ tabId: 905 }} }});
-  const ctMedia = await handleRpc({{ id: 3, method: "closeTab", params: {{ tabId: 907 }} }});
+  const ctAudible = await handleRpc({ id: 1, method: "closeTab", params: { tabId: 903 } });
+  const ctTouched = await handleRpc({ id: 2, method: "closeTab", params: { tabId: 905 } });
+  const ctMedia = await handleRpc({ id: 3, method: "closeTab", params: { tabId: 907 } });
 
   // 2. closeAgentTabs for owner closes ONLY clean background agent tabs (901, 909, 913)
-  const closeScoped = await handleRpc({{ id: 4, method: "closeAgentTabs", params: {{ owner, groupTitle: "Antigravity · test-sess" }} }});
+  const closeScoped = await handleRpc({ id: 4, method: "closeAgentTabs", params: { owner, groupTitle: "Antigravity · test-sess" } });
 
   // 3. closeAgentTabs(all: true) still protects 902..908, 910, 911, 912!
-  const closeAll = await handleRpc({{ id: 5, method: "closeAgentTabs", params: {{}} }});
+  const closeAll = await handleRpc({ id: 5, method: "closeAgentTabs", params: {} });
 
   // 4. closeTab with force: true still closes explicitly forced tab 907
-  const ctForce = await handleRpc({{ id: 6, method: "closeTab", params: {{ tabId: 907, force: true }} }});
+  const ctForce = await handleRpc({ id: 6, method: "closeTab", params: { tabId: 907, force: true } });
 
-  console.log("RESULT:" + JSON.stringify({{
+  console.log("RESULT:" + JSON.stringify({
     ctAudible: ctAudible.result,
     ctTouched: ctTouched.result,
     ctMedia: ctMedia.result,
@@ -722,10 +722,10 @@ async function run() {{
     removedIds: state.removedIds,
     remainingTabIds: state.tabs.map(t => t.id),
     reapedEvents: state.bridgeEvents.filter(e => e.type === "tabsReaped")
-  }}));
+  }));
   process.exit(0);
-}}
-run().catch(e => {{ console.error(e); process.exit(1); }});
+}
+run().catch(e => { console.error(e); process.exit(1); });
 """
         proc = run_bg_node(preamble, body, timeout=15.0)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
@@ -751,143 +751,143 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
 
     def test_mv3_custom_group_persistence_forced_menubar_close_and_focus_guards(self) -> None:
         """Persisted custom group titles survive claim loss; force:true closes protected agent tabs while keeping user tabs; in-flight popups & file choosers do not steal focus."""
-        preamble = f"""
-const localStore = {{}};
-const state = {{
+        preamble = """
+const localStore = {};
+const state = {
   tabs: [
-    {{ id: 1001, windowId: 100, groupId: -1, active: true, pinned: false, audible: false, discarded: false, title: "User Tab", url: "https://user.example.com/", status: "complete" }},
-    {{ id: 1002, windowId: 100, groupId: 20, active: false, pinned: false, audible: false, discarded: true, title: "Custom Group Orphan", url: "https://book.cathaypacific.com/", status: "complete" }},
-    {{ id: 1003, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "Kept Custom Tab", url: "https://www.1point3acres.com/next/daily-question", status: "complete" }},
-    {{ id: 1004, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "User Reopened Tab", url: "https://user.example.com/reopened", status: "complete" }},
-    {{ id: 1005, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "Agent Opener Tab", url: "https://app.example.com/oauth", status: "complete" }}
+    { id: 1001, windowId: 100, groupId: -1, active: true, pinned: false, audible: false, discarded: false, title: "User Tab", url: "https://user.example.com/", status: "complete" },
+    { id: 1002, windowId: 100, groupId: 20, active: false, pinned: false, audible: false, discarded: true, title: "Custom Group Orphan", url: "https://book.cathaypacific.com/", status: "complete" },
+    { id: 1003, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "Kept Custom Tab", url: "https://www.1point3acres.com/next/daily-question", status: "complete" },
+    { id: 1004, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "User Reopened Tab", url: "https://user.example.com/reopened", status: "complete" },
+    { id: 1005, windowId: 100, groupId: 21, active: false, pinned: false, audible: false, discarded: false, title: "Agent Opener Tab", url: "https://app.example.com/oauth", status: "complete" }
   ],
   groups: [
-    {{ id: 20, windowId: 100, title: "rf-cx-1796539545614", collapsed: false }},
-    {{ id: 21, windowId: 100, title: "1point3acres", collapsed: false }}
+    { id: 20, windowId: 100, title: "rf-cx-1796539545614", collapsed: false },
+    { id: 21, windowId: 100, title: "1point3acres", collapsed: false }
   ],
   removedIds: [],
   movedCalls: [],
   updatedCalls: [],
   groupedCalls: [],
   cdpCommands: [],
-  listeners: {{ onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }}
-}};
-globalThis.WebSocket = class {{
-  constructor() {{ this.readyState = 1; }}
-  send() {{}}
-  close() {{}}
-}};
+  listeners: { onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }
+};
+globalThis.WebSocket = class {
+  constructor() { this.readyState = 1; }
+  send() {}
+  close() {}
+};
 globalThis.WebSocket.OPEN = 1;
 globalThis.WebSocket.CONNECTING = 0;
-globalThis.chrome = {{
-  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  storage: {{
-    local: {{
-      async get(k) {{ return {{ [k]: localStore[k] }}; }},
-      async set(o) {{ Object.assign(localStore, o); }}
-    }},
-    session: {{
-      async get() {{ return {{}}; }},
-      async set() {{}}
-    }}
-  }},
-  tabs: {{
-    query: async (q = {{}}) => state.tabs.filter(t => (q.windowId === undefined || t.windowId === q.windowId) && (q.active === undefined || t.active === q.active)),
-    get: async (id) => {{
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: {
+    local: {
+      async get(k) { return { [k]: localStore[k] }; },
+      async set(o) { Object.assign(localStore, o); }
+    },
+    session: {
+      async get() { return {}; },
+      async set() {}
+    }
+  },
+  tabs: {
+    query: async (q = {}) => state.tabs.filter(t => (q.windowId === undefined || t.windowId === q.windowId) && (q.active === undefined || t.active === q.active)),
+    get: async (id) => {
       const found = state.tabs.find(t => t.id === id);
       if (!found) throw new Error("No tab with id: " + id);
       return found;
-    }},
-    update: async (id, opts) => {{
-      state.updatedCalls.push({{ id, opts }});
+    },
+    update: async (id, opts) => {
+      state.updatedCalls.push({ id, opts });
       const found = state.tabs.find(t => t.id === id);
-      if (found && opts.active) {{
+      if (found && opts.active) {
         for (const t of state.tabs) if (t.windowId === found.windowId) t.active = (t.id === id);
-        for (const fn of state.listeners.onActivated) fn({{ tabId: id, windowId: found.windowId }});
-      }}
+        for (const fn of state.listeners.onActivated) fn({ tabId: id, windowId: found.windowId });
+      }
       return found;
-    }},
-    move: async (id, opts) => {{
-      state.movedCalls.push({{ id, opts }});
+    },
+    move: async (id, opts) => {
+      state.movedCalls.push({ id, opts });
       const found = state.tabs.find(t => t.id === id);
       if (found && opts.windowId !== undefined) found.windowId = opts.windowId;
       return found;
-    }},
-    group: async (opts) => {{
+    },
+    group: async (opts) => {
       state.groupedCalls.push(opts);
       const gid = opts.groupId !== undefined ? opts.groupId : 21;
-      for (const tid of opts.tabIds || []) {{
+      for (const tid of opts.tabIds || []) {
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = gid;
-      }}
+      }
       return gid;
-    }},
-    ungroup: async (tabIds) => {{
-      for (const tid of Array.isArray(tabIds) ? tabIds : [tabIds]) {{
+    },
+    ungroup: async (tabIds) => {
+      for (const tid of Array.isArray(tabIds) ? tabIds : [tabIds]) {
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = -1;
-      }}
-    }},
-    remove: async (id) => {{
+      }
+    },
+    remove: async (id) => {
       state.removedIds.push(id);
       state.tabs = state.tabs.filter(t => t.id !== id);
       for (const fn of state.listeners.onRemoved) fn(id);
-    }},
-    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
-    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
-    onActivated: {{ addListener: (fn) => state.listeners.onActivated.push(fn) }},
-    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
-  }},
-  tabGroups: {{
+    },
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onUpdated: { addListener: (fn) => state.listeners.onUpdated.push(fn) },
+    onActivated: { addListener: (fn) => state.listeners.onActivated.push(fn) },
+    onRemoved: { addListener: (fn) => state.listeners.onRemoved.push(fn) }
+  },
+  tabGroups: {
     get: async (gid) => state.groups.find(g => g.id === gid),
     query: async () => state.groups,
-    update: async (gid, opts) => {{
+    update: async (gid, opts) => {
       const g = state.groups.find(x => x.id === gid);
       if (g) Object.assign(g, opts);
       return g;
-    }}
-  }},
-  windows: {{
-    getAll: async () => [{{ id: 100, focused: true }}],
-    update: async () => ({{}})
-  }},
-  scripting: {{ executeScript: async () => [{{ result: false }}] }},
-  debugger: {{
-    attach: async () => ({{}}),
-    detach: async () => ({{}}),
-    sendCommand: async (target, method, params) => {{
-      state.cdpCommands.push({{ tabId: target.tabId, method, params }});
-      if (method === "Page.close") {{
+    }
+  },
+  windows: {
+    getAll: async () => [{ id: 100, focused: true }],
+    update: async () => ({})
+  },
+  scripting: { executeScript: async () => [{ result: false }] },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async (target, method, params) => {
+      state.cdpCommands.push({ tabId: target.tabId, method, params });
+      if (method === "Page.close") {
         state.removedIds.push(target.tabId);
         state.tabs = state.tabs.filter(t => t.id !== target.tabId);
         for (const fn of state.listeners.onRemoved) fn(target.tabId);
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }}
-  }}
-}};
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} }
+  }
+};
 """
-        body = f"""
-async function run() {{
+        body = """
+async function run() {
   // 1. Remember custom group titles in persistent chrome.storage.local (even if tab 1002 has no claim)
   await rememberAgentGroupTitle("rf-cx-1796539545614");
   await rememberAgentGroupTitle("1point3acres");
-  await claimTab(1003, "antigravity:1:2:1point3acres", true, "antigravity18", {{ keep: true, keepReason: "Daily question follow-up" }});
-  await claimTab(1004, "", false, "", {{ userTouched: true, keep: true, keepReason: "reopened" }});
+  await claimTab(1003, "antigravity:1:2:1point3acres", true, "antigravity18", { keep: true, keepReason: "Daily question follow-up" });
+  await claimTab(1004, "", false, "", { userTouched: true, keep: true, keepReason: "reopened" });
   await claimTab(1005, "antigravity:1:2:1point3acres", true, "antigravity18");
 
   // 2. Simulate in-flight agent action on 1005 spawning a foreground same-window tab (1006) and a separate popup window tab (1007)
   agentActionRestoreTab.set(100, 1001);
   inFlightRpcCounts.set(1005, 1);
-  const tabSameWin = {{ id: 1006, windowId: 100, groupId: -1, openerTabId: 1005, active: true, pinned: false, audible: false, discarded: false, title: "Target Blank", url: "https://target.example.com/blank", status: "complete" }};
+  const tabSameWin = { id: 1006, windowId: 100, groupId: -1, openerTabId: 1005, active: true, pinned: false, audible: false, discarded: false, title: "Target Blank", url: "https://target.example.com/blank", status: "complete" };
   state.tabs.push(tabSameWin);
   for (const fn of state.listeners.onCreated) fn(tabSameWin);
-  for (const fn of state.listeners.onActivated) fn({{ tabId: 1006, windowId: 100 }});
+  for (const fn of state.listeners.onActivated) fn({ tabId: 1006, windowId: 100 });
 
-  const tabPopupWin = {{ id: 1007, windowId: 200, groupId: -1, openerTabId: 1005, active: true, pinned: false, audible: false, discarded: false, title: "OAuth Popup", url: "https://accounts.google.com/o/oauth2", status: "complete" }};
+  const tabPopupWin = { id: 1007, windowId: 200, groupId: -1, openerTabId: 1005, active: true, pinned: false, audible: false, discarded: false, title: "OAuth Popup", url: "https://accounts.google.com/o/oauth2", status: "complete" };
   state.tabs.push(tabPopupWin);
   for (const fn of state.listeners.onCreated) fn(tabPopupWin);
   await new Promise(r => setTimeout(r, 40));
@@ -899,9 +899,9 @@ async function run() {{
   const customGroupRecognized = await isAgentGroupId(20);
 
   // 3. Forced menu-bar closeAgentTabs closes custom-group orphan (1002), kept agent tab (1003), opener (1005), and agent popups (1006, 1007), while keeping user tab (1001) and reopened user tab (1004)
-  const forcedClose = await handleRpc({{ id: 10, method: "closeAgentTabs", params: {{ force: true }} }});
+  const forcedClose = await handleRpc({ id: 10, method: "closeAgentTabs", params: { force: true } });
 
-  console.log("RESULT:" + JSON.stringify({{
+  console.log("RESULT:" + JSON.stringify({
     storedGroupTitles: localStore[AGENT_GROUP_TITLES_KEY],
     customGroupRecognized,
     activeAfterPopups,
@@ -910,10 +910,10 @@ async function run() {{
     movedIds: state.movedCalls.map(m => m.id),
     forcedClosedIds: forcedClose.result.tabIds,
     remainingTabIds: state.tabs.map(t => t.id)
-  }}));
+  }));
   process.exit(0);
-}}
-run().catch(e => {{ console.error(e); process.exit(1); }});
+}
+run().catch(e => { console.error(e); process.exit(1); });
 """
         proc = run_bg_node(preamble, body, timeout=15.0)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")

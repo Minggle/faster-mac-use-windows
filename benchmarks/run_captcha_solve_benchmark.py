@@ -66,7 +66,6 @@ function onDone(t) {{
 
 class _FixtureServer:
     def __init__(self) -> None:
-        outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:

@@ -124,8 +124,8 @@ def measure_live_mcp_schema_tokens(cmd: list[str]) -> int:
 def _legacy_agy_cua_diff_lines(old: list[str], new: list[str]) -> list[str]:
     old_set = set(old)
     new_set = set(new)
-    out = [f"- {l}" for l in old if l not in new_set]
-    out.extend(f"+ {l}" for l in new if l not in old_set)
+    out = [f"- {line}" for line in old if line not in new_set]
+    out.extend(f"+ {line}" for line in new if line not in old_set)
     return out
 
 
@@ -156,7 +156,7 @@ def _run_legacy_agy_cua_web_v0(orders_url: str) -> tuple[list[str], list[str], f
     t0 = time.perf_counter()
     subprocess.run([ab, "--session", session, "open", orders_url], capture_output=True, text=True, timeout=20)
     s1 = subprocess.run([ab, "--session", session, "snapshot", "-c"], capture_output=True, text=True, timeout=15)
-    lines1 = [l for l in s1.stdout.splitlines() if l.strip()]
+    lines1 = [line for line in s1.stdout.splitlines() if line.strip()]
     o1 = f"# web session={session} mode=headless lines={len(lines1)}\n" + "\n".join(lines1)
 
     for cmd in [
@@ -168,7 +168,7 @@ def _run_legacy_agy_cua_web_v0(orders_url: str) -> tuple[list[str], list[str], f
     ]:
         subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     s2 = subprocess.run([ab, "--session", session, "snapshot", "-c"], capture_output=True, text=True, timeout=15)
-    lines2 = [l for l in s2.stdout.splitlines() if l.strip()]
+    lines2 = [line for line in s2.stdout.splitlines() if line.strip()]
     d2 = _legacy_agy_cua_diff_lines(lines1, lines2)
     o2 = f"# web session={session} mode=headless lines={len(lines2)}\n" + "\n".join(d2)
 
@@ -179,7 +179,7 @@ def _run_legacy_agy_cua_web_v0(orders_url: str) -> tuple[list[str], list[str], f
     ]:
         subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     s3 = subprocess.run([ab, "--session", session, "snapshot", "-c"], capture_output=True, text=True, timeout=15)
-    lines3 = [l for l in s3.stdout.splitlines() if l.strip()]
+    lines3 = [line for line in s3.stdout.splitlines() if line.strip()]
     d3 = _legacy_agy_cua_diff_lines(lines2, lines3)
     o3 = f"# web session={session} mode=headless lines={len(lines3)}\n" + "\n".join(d3)
 

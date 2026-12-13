@@ -11,10 +11,10 @@ import queue
 import re
 import threading
 import time
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 from typing import Any, Callable
 
-from fmu.prefs import get_tab_cleanup_policy, load_prefs
+from fmu.prefs import get_tab_cleanup_policy
 from fmu.sessions import SessionRegistry
 from fmu.mac_engine import (
     USER_STOPPED_ERROR,
@@ -34,40 +34,40 @@ from fmu.telemetry import (
 from fmu.browser_runtime_js import (
     IN_PAGE_RUNTIME_JS,
     _FMU_RUNTIME_VERSION,
-    _IFRAME_PROBE_JS,
-    _UID_BOXES_JS,
+    _IFRAME_PROBE_JS as _IFRAME_PROBE_JS,
+    _UID_BOXES_JS as _UID_BOXES_JS,
 )
 from fmu.browser_cdp import (
     DEFAULT_MAX_EVAL_CHARS,
     _BROWSER_OPS_ERRORS,
-    _CDP_CHAR_KEYS,
-    _CDP_SPECIAL_KEYS,
+    _CDP_CHAR_KEYS as _CDP_CHAR_KEYS,
+    _CDP_SPECIAL_KEYS as _CDP_SPECIAL_KEYS,
     _GROUP_COLORS,
     _HAS_SCHEME_RE,
-    _JS_NON_EXPR_STMT_RE,
-    _LINE_UID_RE,
+    _JS_NON_EXPR_STMT_RE as _JS_NON_EXPR_STMT_RE,
+    _LINE_UID_RE as _LINE_UID_RE,
     _OCR_LINE_RE,
-    _PREVIEW_FILE_LOCK,
-    _PREVIEW_SEQ,
+    _PREVIEW_FILE_LOCK as _PREVIEW_FILE_LOCK,
+    _PREVIEW_SEQ as _PREVIEW_SEQ,
     _PlaywrightError,
-    _SCREENSHOT_SEQ,
-    _SHORTHAND_STEP_VERBS,
-    _build_js_eval_candidates,
-    _fnv1a32,
-    _format_eval_output,
+    _SCREENSHOT_SEQ as _SCREENSHOT_SEQ,
+    _SHORTHAND_STEP_VERBS as _SHORTHAND_STEP_VERBS,
+    _build_js_eval_candidates as _build_js_eval_candidates,
+    _fnv1a32 as _fnv1a32,
+    _format_eval_output as _format_eval_output,
     _format_eval_output_with_flag,
     _is_navigation_error,
-    _normalize_field_value,
+    _normalize_field_value as _normalize_field_value,
     _normalize_nav_url,
-    _normalize_step_aliases,
-    _normalize_waitfor_timeout_fields,
-    _parse_cdp_key_spec,
+    _normalize_step_aliases as _normalize_step_aliases,
+    _normalize_waitfor_timeout_fields as _normalize_waitfor_timeout_fields,
+    _parse_cdp_key_spec as _parse_cdp_key_spec,
     _preview_enabled,
     _same_origin_and_path,
-    _scan_js_top_level_py,
+    _scan_js_top_level_py as _scan_js_top_level_py,
     _short_menubar_target,
     _url_matches_target,
-    _utf16_length,
+    _utf16_length as _utf16_length,
     _write_web_preview_b64,
     clear_cdp_focused_input,
     dispatch_cdp_input,
@@ -82,15 +82,15 @@ from fmu.browser_cdp import (
     probe_playwright_iframe,
 )
 from fmu.ext_bridge import (
-    MAX_CHUNKED_UPLOAD_BYTES,
-    MAX_INLINE_UPLOAD_BYTES,
-    UPLOAD_CHUNK_BYTES,
-    UPLOAD_STREAM_CHUNK_BYTES,
+    MAX_CHUNKED_UPLOAD_BYTES as MAX_CHUNKED_UPLOAD_BYTES,
+    MAX_INLINE_UPLOAD_BYTES as MAX_INLINE_UPLOAD_BYTES,
+    UPLOAD_CHUNK_BYTES as UPLOAD_CHUNK_BYTES,
+    UPLOAD_STREAM_CHUNK_BYTES as UPLOAD_STREAM_CHUNK_BYTES,
     ExtensionWebSocketBridge,
     _ExtensionCdpAdapter,
     _ExtensionPageAdapter,
-    _WS_GUID,
-    _build_inline_files_payload,
+    _WS_GUID as _WS_GUID,
+    _build_inline_files_payload as _build_inline_files_payload,
 )
 from fmu.browser_session import (
     BrowserTabSession,
@@ -930,18 +930,20 @@ class BrowserEngine:
         reuse_existing: bool = False,
         require_extension: bool = False,
     ) -> BrowserTabSession:
-        fn = lambda: self._create_tab_inner(
-            url,
-            mode,
-            session_name,
-            tab_id,
-            group_color,
-            window=window,
-            window_id=window_id,
-            chrome_tab_id=chrome_tab_id,
-            reuse_existing=reuse_existing,
-            require_extension=require_extension,
-        )
+        def fn():
+            return self._create_tab_inner(
+                url,
+                mode,
+                session_name,
+                tab_id,
+                group_color,
+                window=window,
+                window_id=window_id,
+                chrome_tab_id=chrome_tab_id,
+                reuse_existing=reuse_existing,
+                require_extension=require_extension,
+            )
+
         if self._can_run_direct_mv3(mode=mode, tab_id=tab_id):
             return fn()
         return self._run_sync(fn)
@@ -1324,16 +1326,18 @@ class BrowserEngine:
         group_color: str = "blue",
         scope: str | None = None,
     ) -> BrowserTabSession | None:
-        fn = lambda: self._attach_existing_tab_inner(
-            tab_id=tab_id,
-            chrome_tab_id=chrome_tab_id,
-            url_pattern=url_pattern,
-            window=window,
-            window_id=window_id,
-            session_name=session_name,
-            group_color=group_color,
-            scope=scope,
-        )
+        def fn():
+            return self._attach_existing_tab_inner(
+                tab_id=tab_id,
+                chrome_tab_id=chrome_tab_id,
+                url_pattern=url_pattern,
+                window=window,
+                window_id=window_id,
+                session_name=session_name,
+                group_color=group_color,
+                scope=scope,
+            )
+
         if self._can_run_direct_mv3(tab_id=tab_id):
             return fn()
         return self._run_sync(fn)
@@ -5593,7 +5597,7 @@ class BrowserEngine:
         out.extend(res_lines)
         final_out = "\n".join(out)
 
-        if res.get("unchanged") or any(isinstance(l, str) and l.startswith("= unchanged") for l in res_lines):
+        if res.get("unchanged") or any(isinstance(line, str) and line.startswith("= unchanged") for line in res_lines):
             mode_out = "unchanged"
         elif res.get("useDiff"):
             mode_out = "diff"

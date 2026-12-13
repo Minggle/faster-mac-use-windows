@@ -706,7 +706,6 @@ def humanized_mouse_path(
     total_ms = max(180.0, min(900.0, total_ms))
     steps = max(6, min(48, int(total_ms / rng.uniform(9.0, 13.0))))
     # control points bow the path off the straight line like a real wrist arc
-    mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
     nx, ny = (-dy / dist, dx / dist) if dist else (0.0, 0.0)
     bow = rng.uniform(-0.28, 0.28) * dist
     along1 = rng.uniform(0.2, 0.4)

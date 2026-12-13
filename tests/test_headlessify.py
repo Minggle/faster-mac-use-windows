@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -25,8 +26,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from _bg_harness import spawn_bg_node  # noqa: E402
 
-from fmu.browser_engine import ExtensionWebSocketBridge
-from fmu.headlessify import (
+from fmu.browser_engine import ExtensionWebSocketBridge  # noqa: E402
+from fmu.headlessify import (  # noqa: E402
     AutoHeadlessifier,
     audit_adapter_for_secrets,
     export_adapter,
@@ -45,7 +46,7 @@ from fmu.headlessify import (
     suggest_headlessify_candidates,
     synthesize_actions_from_trace,
 )
-from fmu.telemetry import flush_telemetry, record_perf_event
+from fmu.telemetry import flush_telemetry, record_perf_event  # noqa: E402
 
 
 class _MockApiHandler(BaseHTTPRequestHandler):

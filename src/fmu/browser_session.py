@@ -10,7 +10,7 @@ import re
 import struct
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, TYPE_CHECKING
 
 from fmu import browser_cdp as _browser_cdp
 from fmu.browser_cdp import (
@@ -23,6 +23,10 @@ from fmu.browser_cdp import (
     _write_web_preview_b64,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _UID_BOXES_JS
+
+if TYPE_CHECKING:
+    from fmu.browser_engine import BrowserEngine
+
 
 class _ThreadProxy:
     """Forwards Playwright object attribute/method access onto the dedicated Playwright worker thread."""

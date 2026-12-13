@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -26,7 +25,7 @@ if str(ROOT / "src") not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _bg_harness import BG_JS_PATH, run_bg_json
+from _bg_harness import run_bg_json  # noqa: E402
 
 
 def _run_bg_node_script(preamble: str, body: str) -> dict[str, Any]:

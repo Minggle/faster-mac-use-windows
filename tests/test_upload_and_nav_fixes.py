@@ -624,27 +624,27 @@ globalThis.chrome = {
 
     def test_mv3_shadow_dom_upload_and_stream_timeout_chunked_fallback(self) -> None:
         """Shadow DOM <input type=file> resolves via deep lookup; stalled HTTP stream falls back to chunked upload."""
-        harness = f"""
-globalThis.chrome = {{
-  extension: {{ isAllowedFileSchemeAccess: async () => false }},
-  scripting: {{
-    executeScript: async () => {{
+        harness = """
+globalThis.chrome = {
+  extension: { isAllowedFileSchemeAccess: async () => false },
+  scripting: {
+    executeScript: async () => {
       // Simulate stalled / blocked loopback fetch returning fetchError -> triggers chunked fallback
-      return [{{ result: {{ found: true, fileCount: 0, fetchError: "AbortError: signal aborted" }} }}];
-    }}
-  }},
-  tabs: {{
-    query: async () => [{{ id: 504, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }}],
-    get: async (id) => ({{ id, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }}),
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{ query: async () => [], update: async () => ({{}}) }},
-  windows: {{ getAll: async () => [{{ id: 50, focused: false, type: "normal" }}] }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (_t, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+      return [{ result: { found: true, fileCount: 0, fetchError: "AbortError: signal aborted" } }];
+    }
+  },
+  tabs: {
+    query: async () => [{ id: 504, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }],
+    get: async (id) => ({ id, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }),
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async () => ({}) },
+  windows: { getAll: async () => [{ id: 50, focused: false, type: "normal" }] },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_t, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
         const prevDoc = globalThis.document;
         const prevWin = globalThis.window;
@@ -654,58 +654,58 @@ globalThis.chrome = {{
         const prevBlob = globalThis.Blob;
         globalThis.__shadowEvents = globalThis.__shadowEvents || [];
         globalThis.__shadowFiles = globalThis.__shadowFiles || [];
-        const shadowInput = {{
+        const shadowInput = {
           tagName: "INPUT",
           type: "file",
           files: [],
           dispatchEvent: (ev) => globalThis.__shadowEvents.push(ev.type),
-        }};
-        const shadowRoot = {{
+        };
+        const shadowRoot = {
           querySelector: (sel) => (sel.includes('@u51') ? shadowInput : null),
           querySelectorAll: () => [],
-        }};
-        const hostEl = {{ tagName: "YTCP-UPLOADS-FILE-PICKER", shadowRoot }};
+        };
+        const hostEl = { tagName: "YTCP-UPLOADS-FILE-PICKER", shadowRoot };
         globalThis.window = globalThis;
-        globalThis.document = {{
+        globalThis.document = {
           querySelector: () => null,
           querySelectorAll: () => [hostEl],
-        }};
-        globalThis.Event = class Event {{ constructor(t) {{ this.type = t; }} }};
-        globalThis.Blob = class Blob {{
-          constructor(parts) {{ this.parts = parts; this.size = parts.reduce((a, p) => a + (p.byteLength || p.size || 0), 0); }}
-        }};
-        globalThis.File = class File {{
-          constructor(parts, name, opts) {{ this.parts = parts; this.name = name; this.type = (opts && opts.type) || ""; }}
-        }};
-        globalThis.DataTransfer = class DataTransfer {{
-          constructor() {{ this.files = []; this.items = {{ add: (f) => this.files.push(f) }}; }}
-        }};
-        try {{
+        };
+        globalThis.Event = class Event { constructor(t) { this.type = t; } };
+        globalThis.Blob = class Blob {
+          constructor(parts) { this.parts = parts; this.size = parts.reduce((a, p) => a + (p.byteLength || p.size || 0), 0); }
+        };
+        globalThis.File = class File {
+          constructor(parts, name, opts) { this.parts = parts; this.name = name; this.type = (opts && opts.type) || ""; }
+        };
+        globalThis.DataTransfer = class DataTransfer {
+          constructor() { this.files = []; this.items = { add: (f) => this.files.push(f) }; }
+        };
+        try {
           const val = eval(expr);
-          if (shadowInput.files && shadowInput.files.length) {{
+          if (shadowInput.files && shadowInput.files.length) {
             globalThis.__shadowFiles = shadowInput.files.map(f => f.name);
-          }}
-          if (expr.includes("__getShadowState")) {{
-            return {{ result: {{ value: {{ files: globalThis.__shadowFiles, events: globalThis.__shadowEvents }} }} }};
-          }}
-          return {{ result: {{ value: val }} }};
-        }} finally {{
+          }
+          if (expr.includes("__getShadowState")) {
+            return { result: { value: { files: globalThis.__shadowFiles, events: globalThis.__shadowEvents } } };
+          }
+          return { result: { value: val } };
+        } finally {
           globalThis.document = prevDoc;
           globalThis.window = prevWin;
           globalThis.DataTransfer = prevDT;
           globalThis.File = prevFile;
           globalThis.Event = prevEvent;
           globalThis.Blob = prevBlob;
-        }}
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+        }
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         proc = self._spawn_mv3_node(harness)
         try:
