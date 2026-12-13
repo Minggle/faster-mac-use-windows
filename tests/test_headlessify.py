@@ -574,6 +574,46 @@ class TestHeadlessifyCore(unittest.TestCase):
         )
         self.assertTrue(cands_after[0]["skill_exists"])
 
+    def test_installed_site_by_slug_and_domain(self) -> None:
+        sites = self.tmp / ".fmu" / "sites"
+        sites.mkdir(parents=True)
+        os.environ.pop("FMU_SITES_DIR")
+        os.environ["FMU_HOME"] = str(sites.parent)
+        # Unrelated malformed files must not prevent slug discovery.
+        (sites / "a.yaml").write_text("actions: [", encoding="utf-8")
+        for suffix in ("yaml", "yml", "json"):
+            with self.subTest(suffix=suffix):
+                path = sites / f"api.bilibili.com.{suffix}"
+                actions = {"msg_replies": {"tier": "mv3_fetch"}, "custom": {"description": "保留"}}
+                spec = {"domain": "api.bilibili.com", "actions": actions}
+                raw = json.dumps(spec) if suffix == "json" else (
+                    "domain: api.bilibili.com\nactions:\n"
+                    "  msg_replies: {tier: mv3_fetch}\n  custom: {description: 保留}\n"
+                )
+                path.write_bytes(raw.encode())
+                for name in ("api-bilibili-com", "api.bilibili.com"):
+                    self.assertEqual(load_adapter(name), {**spec, "_path": str(path)})
+                self.assertEqual(path.read_bytes(), raw.encode())
+                path.unlink()
+
+    def test_cli_explicit_yaml_adapter(self) -> None:
+        path = self.tmp / "custom.yaml"
+        raw = (
+            "site: api-bilibili-com\ndomain: api.bilibili.com\nactions:\n"
+            "  msg_replies: {tier: mv3_fetch}\n"
+            "  custom_read:\n"
+            f"    request: {{method: GET, url: 'http://127.0.0.1:{self.port}/api/topics'}}\n"
+        ).encode()
+        path.write_bytes(raw)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "bin/fmu"), "site", "run", "api-bilibili-com",
+             "custom_read", "--adapter", str(path), "--json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(json.loads(result.stdout)["status"], 200)
+        self.assertEqual(path.read_bytes(), raw)
+
     def test_cli_site_and_headlessify_end_to_end(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(SRC)

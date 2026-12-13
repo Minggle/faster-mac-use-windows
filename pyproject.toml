@@ -14,6 +14,7 @@ authors = [{ name = "lifan-builds" }]
 keywords = ["mcp", "computer-use", "macos", "accessibility", "browser-automation", "cua", "ai-agents", "webmcp"]
 dependencies = [
   "playwright>=1.40.0",
+  "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -22,7 +23,6 @@ benchmarks = [
 ]
 headlessify = [
   "curl-cffi>=0.7.0",
-  "pyyaml>=6.0",
 ]
 
 [project.urls]

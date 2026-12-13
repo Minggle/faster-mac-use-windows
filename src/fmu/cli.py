@@ -885,7 +885,8 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
             opts["confirm_write"] = True
             i += 1
         elif tok == "--adapter" and i + 1 < len(extra):
-            opts["adapter"] = extra[i + 1]
+            # The warm daemon may have a different working directory.
+            opts["adapter"] = str(Path(extra[i + 1]).expanduser().absolute())
             i += 2
         elif tok.startswith("--"):
             key_raw = tok[2:]
