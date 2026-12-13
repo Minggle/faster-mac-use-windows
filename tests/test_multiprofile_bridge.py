@@ -11,11 +11,13 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,7 @@ for p in (SRC, TESTS_DIR):
 
 from _bg_harness import spawn_bg_node, stop_bg_node  # noqa: E402
 from fmu.browser_engine import BrowserEngine  # noqa: E402
+from fmu.cli import can_connect_runtime_daemon  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
 from fmu.ext_bridge import ExtensionWebSocketBridge  # noqa: E402
 
@@ -281,6 +284,67 @@ class _MockMv3ProfileClient:
         if method == "ping":
             return {"pong": True, "attachedTabs": [t["tabId"] for t in self.tabs], "allowFileSchemeAccess": self.allow_file_access}
         raise RuntimeError(f"Unknown method {method}")
+
+
+class TestBridgePortConflict(unittest.TestCase):
+    def test_unidentified_listener_is_not_reported_as_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with mock.patch.dict(os.environ, {"FMU_RUNTIME_SOCK": f"{tmp}/absent.sock"}):
+                engine = BrowserEngine()
+                self.addCleanup(engine.shutdown)
+                engine._ext_bridge_inst = ExtensionWebSocketBridge(preferred_port=port)
+                self.assertNotEqual(engine.bridge_port, port)
+                with self.assertRaises(RuntimeError) as error:
+                    engine._should_use_extension_bridge("extension")
+                self.assertIn(f"port {port} held by an unidentified listener", str(error.exception))
+                self.assertNotIn("daemon", str(error.exception))
+
+    def test_route_to_runtime_only_when_it_owns_the_conflicting_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            with socket.socket() as reserved:
+                reserved.bind(("127.0.0.1", 0))
+                port = reserved.getsockname()[1]
+            path = f"{tmp}/runtime.sock"
+            env = {"FMU_RUNTIME_SOCK": path, "FMU_BRIDGE_PORT": str(port), "FMU_LOG_DIR": tmp}
+            with mock.patch.dict(os.environ, env), subprocess.Popen(
+                [sys.executable, str(ROOT / "bin/fmu"), "--daemon", path]
+            ) as daemon:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not can_connect_runtime_daemon(path) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    # The daemon listens on its Unix socket before binding the bridge.
+                    # A status response confirms it has acquired the intended TCP port.
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(5)
+                        probe.connect(path)
+                        probe.sendall(b'{"bridgeStatus":true}\n')
+                        with probe.makefile("r", encoding="utf-8") as reply:
+                            self.assertIn(f"connected=false port={port} ", reply.readline())
+                    engine = BrowserEngine()
+                    self.addCleanup(engine.shutdown)
+                    bridge = engine.ensure_bridge()
+                    self.assertNotEqual(bridge.port, port)
+                    self.assertIs(bridge.daemon_bridge_status(), False)
+                    self.assertIn("FMU runtime daemon", engine._extension_diagnostic_error())
+                    client = _MockMv3ProfileClient(port, name="Live", profile_id="live", window_id=15, tabs=[])
+                    client.connect()
+                    self.addCleanup(client.close)
+                    self.assertTrue(engine._should_use_extension_bridge("extension"))
+                    response = engine.bg_fetch("https://example.test/data", {"profile": "live"})
+                    self.assertEqual(response["profile"], "Live", response)
+                    self.assertEqual([method for method, params in client.calls], ["bgFetch"])
+                    unrelated = ExtensionWebSocketBridge(preferred_port=other.getsockname()[1])
+                    self.addCleanup(unrelated.shutdown)
+                    self.assertIsNone(unrelated.daemon_bridge_status())
+                    self.assertFalse(unrelated.is_connected())
+                finally:
+                    daemon.terminate()
 
 
 class TestMultiProfileBridge(unittest.TestCase):

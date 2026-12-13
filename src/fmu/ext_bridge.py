@@ -25,7 +25,9 @@ from fmu.browser_cdp import (
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
+from fmu.cli import DEFAULT_RUNTIME_SOCK
 from fmu.prefs import get_profile_prefs
+from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
 MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -187,7 +189,7 @@ class ExtensionWebSocketBridge:
         t.start()
 
     def ensure_preferred_port(self) -> None:
-        if self._stopped or self.preferred_port == 0 or self.port == self.preferred_port or self.is_connected():
+        if self._stopped or self.preferred_port == 0 or self.port == self.preferred_port or self._ready_event.is_set():
             return
         test_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -209,9 +211,32 @@ class ExtensionWebSocketBridge:
         t = threading.Thread(target=self._accept_loop, name="fmu-ext-ws-bridge", daemon=True)
         t.start()
 
+    def _daemon_request(self, request: dict[str, Any], timeout: float) -> str:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(os.environ.get("FMU_RUNTIME_SOCK", DEFAULT_RUNTIME_SOCK))
+            if peer_pid(conn) == os.getpid():
+                raise ConnectionError("Local runtime owns this socket")
+            conn.sendall((json.dumps(request) + "\n").encode())
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile("r", encoding="utf-8") as response:
+                return response.read().strip()
+
+    def daemon_bridge_status(self) -> bool | None:
+        """Only a runtime reporting the actual bound port can own this bridge."""
+        if not self.port_fallback_reason or self._stopped or self._ready_event.is_set():
+            return None
+        try:
+            reply = self._daemon_request({"bridgeStatus": True}, 0.5)
+        except (OSError, UnicodeError):
+            return None
+        match = re.match(r"# fmu-web bridge connected=(true|false) port=(\d+) ", reply)
+        if not match or int(match[2]) != self.preferred_port:
+            return None
+        return match[1] == "true"
+
     def is_connected(self) -> bool:
-        with self._client_lock:
-            return bool(self._clients) and self._ready_event.is_set()
+        return self._ready_event.is_set() or self.daemon_bridge_status() is True
 
     def connected_client_count(self) -> int:
         with self._client_lock:
@@ -229,7 +254,7 @@ class ExtensionWebSocketBridge:
 
     def wait_connected(self, timeout: float = 2.0) -> bool:
         self.ensure_preferred_port()
-        return self._ready_event.wait(timeout=timeout) and self.is_connected()
+        return self._ready_event.wait(timeout=timeout) or self.daemon_bridge_status() is True
 
     def _window_ids_by_client(self) -> dict[str, list[int]]:
         by_cid: dict[str, list[int]] = {}
@@ -1517,6 +1542,15 @@ class ExtensionWebSocketBridge:
         check_stopped: bool = True,
         client_id: str | None = None,
     ) -> Any:
+        if self.daemon_bridge_status() is True:
+            request = {"_bridgeRpc": {
+                "port": self.preferred_port, "method": method, "params": params,
+                "timeout": timeout, "client_id": client_id,
+            }}
+            reply = self._daemon_request(request, timeout)
+            if reply.startswith("Error: "):
+                raise RuntimeError(reply[7:])
+            return json.loads(reply)
         p = dict(params) if params else {}
         profile_sel = str(p.pop("profile", "") or "").strip()
         if client_id is not None:

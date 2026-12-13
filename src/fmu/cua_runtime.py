@@ -1350,7 +1350,7 @@ class TabHandle:
         """Tier 3 in-page authenticated fetch inheriting Origin/Referer/CSRF/cookies without DOM clicks."""
         self._fresh = False
         self._flush_pending_for_read()
-        return self.runtime.browser.tab_fetch(self.tab_id, str(url), opts)
+        return self.runtime.browser.tab_fetch(self.tab_id, str(url), opts, agent=self.agent_id)
 
     def startCapture(self, opts: dict[str, Any] | None = None) -> dict[str, Any]:
         self._fresh = False

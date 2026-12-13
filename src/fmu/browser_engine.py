@@ -948,15 +948,20 @@ class BrowserEngine:
 
     def _extension_diagnostic_error(self) -> str:
         ext_dir = Path(__file__).resolve().parents[2] / "extension"
+        bridge = self._ext_bridge
         port_note = ""
-        if self._ext_bridge.port != self._ext_bridge.preferred_port:
-            reason = self._ext_bridge.port_fallback_reason or "port in use"
+        if bridge.port_fallback_reason:
+            connected = bridge.daemon_bridge_status()
+            if connected is None:
+                owner = "an unidentified listener"
+            else:
+                owner = f"the FMU runtime daemon (extension connected={str(connected).lower()})"
             port_note = (
-                f" (port {self._ext_bridge.preferred_port} already held by warm daemon: {reason}; "
-                f"this instance fell back to port {self._ext_bridge.port} — route calls through the warm daemon socket)"
+                f" (port {bridge.preferred_port} held by {owner}, local fallback port {bridge.port}, "
+                f"{bridge.port_fallback_reason})"
             )
         return (
-            f"MV3 extension not connected on ws://127.0.0.1:{self._ext_bridge.preferred_port}/ext{port_note}; "
+            f"MV3 extension not connected on ws://127.0.0.1:{bridge.preferred_port}/ext{port_note}; "
             f"load {ext_dir} in Chrome or pass mode='headless'"
         )
 
@@ -3920,7 +3925,9 @@ class BrowserEngine:
                 return s
         return None
 
-    def tab_fetch(self, tab_or_domain: str, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+    def tab_fetch(
+        self, tab_or_domain: str, url: str, opts: dict[str, Any] | None = None, *, agent: str = "default"
+    ) -> dict[str, Any]:
         """Tier 3 in-page authenticated fetch inheriting Origin/Referer/CSRF and cookies without DOM clicks."""
         sess = self._find_session_for_tab_or_domain(tab_or_domain)
         if sess is None:
@@ -3971,6 +3978,7 @@ class BrowserEngine:
         try:
             res = self.evaluate_value(
                 expr,
+                agent=agent,
                 session=sess.tab_id,
                 mode="chrome" if sess.is_extension else "headless",
                 max_chars=0,
@@ -4126,6 +4134,14 @@ class BrowserEngine:
             for k in ("reset", "bridgeStatus", "listTabs", "listExtensions")
         ) and not is_self_reload_ext and is_user_stopped():
             return USER_STOPPED_ERROR
+        if "_bridgeRpc" in req:
+            rpc = req["_bridgeRpc"]
+            bridge = self._ext_bridge
+            if bridge.port != rpc["port"]:
+                raise ConnectionError("FMU runtime no longer owns the requested bridge port")
+            return json.dumps(bridge.call_rpc(
+                rpc["method"], rpc["params"], timeout=rpc["timeout"], client_id=rpc["client_id"]
+            ))
         if is_list_ext or is_set_ext or is_install_ext or is_trigger_ext or is_cdp_reload_ext:
             return self._execute_batch_inner(req)
         if req.get("bridgeStatus") or is_self_reload_ext:

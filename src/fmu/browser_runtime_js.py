@@ -1902,13 +1902,13 @@ IN_PAGE_RUNTIME_JS = r"""
   function matchSingleSelectorOrUid(sel, requireVisible = true) {
     const s = String(sel || "").trim();
     if (!s) return false;
-    if (s.startsWith("@")) {
-      const el = resolveEl(s);
-      return Boolean(el && (!requireVisible || isVisible(el)));
+    if (!s.startsWith("@")) {
+      try {
+        const matches = queryAllDeep(s);
+        if (matches.length) return !requireVisible || Array.prototype.some.call(matches, isVisible);
+      } catch (_) {}
     }
-    let el = null;
-    try { el = queryOneDeep(s); } catch (_) {}
-    if (!el) el = resolveEl(s);
+    const el = resolveEl(s);
     return Boolean(el && (!requireVisible || isVisible(el)));
   }
 
@@ -3135,6 +3135,47 @@ IN_PAGE_RUNTIME_JS = r"""
     }
   }
 
+  function uploadDialog(el) {
+    for (let node = el; node; node = node.getRootNode().host) {
+      const dialog = node.closest("[role='dialog'], [aria-modal='true'], dialog");
+      if (dialog) return dialog;
+    }
+    return null;
+  }
+
+  async function captureUploadInput(trigger, dialog) {
+    const proto = HTMLInputElement.prototype;
+    const original = proto.click;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "click");
+    const clicked = new Set();
+    const before = new Set(queryAllDeep("input[type='file']"));
+    proto.click = function(...args) {
+      if (this.type !== "file") return original.apply(this, args);
+      if (!this.isConnected || uploadDialog(this) === dialog) clicked.add(this);
+    };
+    try {
+      trigger.click();
+      if (!clicked.size) await new Promise(resolve => setTimeout(resolve, 0));
+    } finally {
+      if (descriptor) Object.defineProperty(proto, "click", descriptor);
+      else delete proto.click;
+    }
+    const candidates = clicked.size ? [...clicked] : Array.from(queryAllDeep("input[type='file']"))
+      .filter(input => !before.has(input) && uploadDialog(input) === dialog);
+    if (candidates.length !== 1) return null;
+    const input = candidates[0];
+    if (!input.isConnected) {
+      // Keep the original element and its page listeners reachable by Playwright and MV3.
+      const mount = document.createElement("div");
+      mount.hidden = true;
+      mount.setAttribute("data-fmu-upload-mount", "");
+      mount.append(input);
+      (dialog && dialog.isConnected ? dialog : document.body).append(mount);
+      input.addEventListener("change", () => mount.remove(), { once: true, capture: true });
+    }
+    return input;
+  }
+
   const VALID_WEB_OPS = new Set([
     "click", "upload", "fill", "set", "type", "select", "move",
     "press", "key", "wait", "sleep", "delay", "settle",
@@ -3538,6 +3579,7 @@ IN_PAGE_RUNTIME_JS = r"""
     }
 
     if (steps.length > 0) {
+      for (const mount of queryAllDeep("[data-fmu-upload-mount]")) mount.remove();
       for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
         old.removeAttribute("data-fmu-upload-uid");
       }
@@ -3841,12 +3883,11 @@ IN_PAGE_RUNTIME_JS = r"""
         } else if (op === "click" || op === "upload") {
           let fileEl = (tagOf(el) === "input" && String(el.type || "").toLowerCase() === "file") ? el : null;
           if (!fileEl && (s.files || op === "upload")) {
-            const dialogScope = el.closest && el.closest("[role='dialog'], [aria-modal='true'], dialog");
+            const dialogScope = uploadDialog(el);
             const findScopedFileInput = (root) => {
               if (!root || !root.querySelectorAll) return null;
               const matches = Array.from(queryAllDeep("input[type='file']", root)).filter((inp) => {
-                const inpDialog = inp.closest && inp.closest("[role='dialog'], [aria-modal='true'], dialog");
-                return inpDialog === dialogScope;
+                return uploadDialog(inp) === dialogScope;
               });
               return matches.length === 1 ? matches[0] : null;
             };
@@ -3858,7 +3899,7 @@ IN_PAGE_RUNTIME_JS = r"""
                 if (!fileEl && lbl.htmlFor) {
                   const lblRoot = lbl.getRootNode ? lbl.getRootNode() : document;
                   const forEl = (lblRoot && lblRoot.getElementById ? lblRoot.getElementById(lbl.htmlFor) : null) || document.getElementById(lbl.htmlFor);
-                  if (forEl && tagOf(forEl) === "input" && String(forEl.type || "").toLowerCase() === "file") {
+                  if (forEl && tagOf(forEl) === "input" && forEl.type === "file" && uploadDialog(forEl) === dialogScope) {
                     fileEl = forEl;
                   }
                 }
@@ -3888,15 +3929,19 @@ IN_PAGE_RUNTIME_JS = r"""
             if (!fileEl && dialogScope) {
               fileEl = findScopedFileInput(dialogScope);
             }
+            if (!fileEl) {
+              const controls = Array.from(queryAllDeep("button, [role='button'], [role='menuitem']", el))
+                .filter(node => uploadDialog(node) === dialogScope && isVisible(node)
+                  && getCandidateAliases(node).includes(String(targetRef).toLowerCase()));
+              fileEl = await captureUploadInput(controls.length === 1 ? controls[0] : el, dialogScope);
+            }
           }
           if (fileEl || s.files || op === "upload") {
             if (!fileEl) {
               const elLabel = (el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("title"))) || (el.textContent || "").trim().slice(0, 60) || targetRef || tagOf(el);
               errors.push(
                 `step ${stepNum} (upload): no <input type="file"> associated with target "${elLabel}" (<${tagOf(el)}> ${getUid(el)}); ` +
-                `target likely uses a detached JS file input (e.g. document.createElement('input')) or custom chooser. ` +
-                `Refusing to fall back to an unrelated page input[type="file"]. ` +
-                `Intercept the detached input via tab.eval() (e.g. hook HTMLInputElement.prototype.click / document.createElement) or invoke the page upload API directly.`
+                `Refusing to fall back to an unrelated page input[type="file"].`
               );
               escalations.push({ step: stepNum, reason: "file_input_missing", uid: getUid(el), handled: true });
               continue;

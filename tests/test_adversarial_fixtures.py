@@ -150,6 +150,32 @@ class TestAdversarialRedirectsAndStrictCsp(unittest.TestCase):
     def setUp(self) -> None:
         self.rt.execute({"reset": True, "resume": True})
 
+    def test_wait_for_visibility_across_light_and_shadow_dom(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("""() => {
+          document.body.innerHTML = `
+            <button class="mixed" hidden>First</button><button class="mixed">Second</button>
+            <button class="none" hidden>Hidden</button><button class="none" style="opacity:0">Transparent</button>
+            <button class="deep" hidden>Light</button><div id="host"></div>`;
+          document.querySelector('#host').attachShadow({mode:'open'}).innerHTML =
+            '<button class="deep" hidden>Shadow one</button><button class="deep">Shadow two</button>';
+        }""")
+        tab.flush()
+        uid = tab.evalValue("window.__fmuStore.elToUid.get(document.querySelector('.mixed:not([hidden])'))")
+        self.assertTrue(uid.startswith("@u"))
+        for selector, state, found in [
+            (".mixed", "visible", True), (".mixed", "hidden", False),
+            (".none", "visible", False), (".none", "attached", True),
+            (".none", "hidden", True), (".deep", "visible", True),
+            (uid, "visible", True),
+        ]:
+            with self.subTest(selector=selector, state=state):
+                out = tab.waitFor(selector=selector, state=state, timeoutMs=50).flush()
+                self.assertEqual("timed out" in out, not found, out)
+        tab.evalValue("document.querySelector('.mixed:not([hidden])').hidden = true")
+        self.assertIn("timed out", tab.waitFor(selector=uid, timeoutMs=50).flush())
+        self.assertNotIn("! errors:", tab.waitFor(selector=uid, state="attached", timeoutMs=50).flush())
+
     def test_a1_client_side_redirects_meta_chain_pushstate_and_double_replacestate(self) -> None:
         cases = [
             {

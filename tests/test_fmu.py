@@ -78,6 +78,20 @@ class TestFasterMacUse(unittest.TestCase):
     def setUp(self) -> None:
         self.rt.execute({"reset": True, "resume": True})
 
+    def test_tab_fetch_watchdog_agent_and_batch_count(self) -> None:
+        browser = self.rt.browser
+        url = f"{self.server.base_url}/orders"
+        caller = self.rt._get_agent_session("audit.worker").cua
+        tab = caller.createBrowserTab("headless", url, tabId="custom-tab")
+        with (
+            mock.patch.object(browser, "evaluate_value", wraps=browser.evaluate_value) as watchdog,
+            mock.patch.object(browser, "_eval_batch_handling_navigation", wraps=browser._eval_batch_handling_navigation) as batches,
+        ):
+            self.assertEqual(tab.fetch(url)["status"], 200)
+            self.assertEqual(browser.tab_fetch(tab.tab_id, url, agent="second")["status"], 200)
+        self.assertEqual([call.kwargs["agent"] for call in watchdog.call_args_list], ["audit.worker", "second"])
+        self.assertEqual([call.args[1]["agent"] for call in batches.call_args_list], ["audit.worker", "second"])
+
     def test_01_web_uid_stability_and_top_banner_no_avalanche(self) -> None:
         url = f"{self.server.base_url}/orders"
         with BackgroundIntrusionGuard() as guard:
@@ -1146,6 +1160,7 @@ globalThis.chrome = {{
         if (expr.includes("collectSnapshot('', 180, true).canvases")) {{
           return {{ result: {{ value: [] }} }};
         }}
+        if (expr.includes("fileCount")) return {{ result: {{ value: {{ found: true, fileCount: 1 }} }} }};
         return {{ result: {{ value: true }} }};
       }}
       return {{}};

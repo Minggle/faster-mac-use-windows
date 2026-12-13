@@ -259,7 +259,7 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     if (allowed === false) {
       if (hasInline) {
         const inlineRes = await injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles);
-        if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
+        if (inlineRes && inlineRes.found && inlineRes.fileCount === fileList.length) {
           return { ok: true, files: fileList, via: "inlineDataTransfer" };
         }
         if (inlineRes && !inlineRes.found) {
@@ -315,59 +315,41 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
   const dispatchSels = matchedSel ? [matchedSel, ...candidateSelectors.filter(s => s !== matchedSel)] : candidateSelectors;
-  const uploadStateKey = `u_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const uploadStateKey = JSON.stringify(`__fmuUpload_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  let checkRes;
+  let assigned = false;
   try {
-    await evalInTab(
-      tabId,
-      `((sels, key) => {
-        ${FIND_FILE_INPUT_DEEP_JS}
-        const el = __findFileInputDeep(sels);
-        if (!el) return false;
-        window.__fmuUploadChangeFired = window.__fmuUploadChangeFired || {};
-        window.__fmuUploadChangeFired[key] = false;
-        el.__fmuUploadChangeFired = false;
-        el.addEventListener("change", () => {
-          el.__fmuUploadChangeFired = true;
-          if (window.__fmuUploadChangeFired) window.__fmuUploadChangeFired[key] = true;
-        }, { once: true, capture: true });
-        return true;
-      })(${JSON.stringify(dispatchSels)}, ${JSON.stringify(uploadStateKey)})`,
-      false
-    );
-  } catch (err) {
-    console.warn("[fmu] upload change-listener hook failed:", err && err.message ? err.message : err);
-  }
-  try {
-    await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
-      nodeId,
-      files: fileList
-    });
+    // Keep the exact input alive even when a page removes it during the change event.
+    await evalInTab(tabId, `(() => {
+      ${FIND_FILE_INPUT_DEEP_JS}
+      const el = __findFileInputDeep(${JSON.stringify(dispatchSels)});
+      if (!el) return false;
+      const state = { el, changed: false };
+      state.onChange = () => { state.changed = true; };
+      el.addEventListener("change", state.onChange, { once: true, capture: true });
+      window[${uploadStateKey}] = state;
+      return true;
+    })()`, false);
+    await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", { nodeId, files: fileList });
+    assigned = true;
   } finally {
     if (deepObjectId) {
       try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (err) { console.warn("[fmu] releaseObject failed:", err && err.message ? err.message : err); }
     }
-  }
-  const dispatchExpr = `((sels, key) => {
-    ${FIND_FILE_INPUT_DEEP_JS}
-    const stateMap = window.__fmuUploadChangeFired;
-    const windowChangeFired = Boolean(stateMap && stateMap[key]);
-    if (stateMap && Object.prototype.hasOwnProperty.call(stateMap, key)) {
-      try { delete stateMap[key]; } catch (_) {}
-    }
-    const el = __findFileInputDeep(sels);
-    if (el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
-      const count = el.files ? el.files.length : 0;
-      const changeFiredByCdp = Boolean(el.__fmuUploadChangeFired || windowChangeFired);
-      try { delete el.__fmuUploadChangeFired; } catch (_) {}
-      if (!changeFiredByCdp && (count > 0 || ${fileList.length === 0 ? "true" : "false"})) {
+    checkRes = await evalInTab(tabId, `(() => {
+      const state = window[${uploadStateKey}];
+      if (!state) return { found: false, fileCount: 0 };
+      delete window[${uploadStateKey}];
+      const { el, changed, onChange } = state;
+      el.removeEventListener("change", onChange, true);
+      const count = el.files.length;
+      if (${assigned} && !changed && count === ${fileList.length}) {
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      return { found: true, fileCount: count, changeFiredByCdp };
-    }
-    return { found: false, fileCount: 0, changeFiredByCdp: windowChangeFired };
-  })(${JSON.stringify(dispatchSels)}, ${JSON.stringify(uploadStateKey)})`;
-  const checkRes = await evalInTab(tabId, dispatchExpr, false);
+      return { found: true, fileCount: count, changeFiredByCdp: changed };
+    })()`, false);
+  }
   if (checkRes && typeof checkRes === "object" && checkRes.changeFiredByCdp === true) {
     return {
       ok: true,
@@ -378,15 +360,14 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
   }
   if (
     fileList.length > 0
-    && checkRes !== true
-    && (!checkRes || typeof checkRes !== "object" || Number(checkRes.fileCount || 0) === 0)
+    && checkRes?.fileCount !== fileList.length
   ) {
     if (checkRes && typeof checkRes === "object" && checkRes.found === false) {
       throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
     }
     if (hasInline) {
       const inlineRes = await injectInlineFilesOnTab(tabId, [matchedSel, ...candidateSelectors], inlineFiles);
-      if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
+      if (inlineRes && inlineRes.found && inlineRes.fileCount === fileList.length) {
         return { ok: true, files: fileList, via: "inlineDataTransfer" };
       }
     }
@@ -495,7 +476,7 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
   if (first.fetchError) {
     return { ok: false, unsupported: true, error: String(first.fetchError) };
   }
-  if (Number(first.fileCount || 0) === 0) {
+  if (first.fileCount !== fileSpecs.length) {
     throw new Error(`Streaming upload failed to bind <input type="file"> matching ${rawSel}`);
   }
   return { ok: true, fileCount: Number(first.fileCount), totalBytes: Number(first.totalBytes || 0), via: "httpStreamBlob" };
