@@ -18,7 +18,10 @@
     "browser-routing"
   ],
   "skills": [
-    "./.agents/skills/browser-routing"
+    "./skills/browser-routing",
+    "./skills/mac-background-use",
+    "./skills/website-to-cli",
+    "./skills/zero-token-web-qa"
   ],
   "mcpServers": {
     "faster-mac-use": {

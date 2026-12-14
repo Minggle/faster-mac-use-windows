@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: reddit-com
+domain: www.reddit.com
+shareable: true
+rate_limit_ms: 1500
+auto_learned: false
+actions:
+  subreddit:
+    description: Read top/hot posts from a subreddit via zero-tab MV3 fetch
+    side_effect: read
+    tier: mv3_fetch
+    args:
+      sub:
+        type: string
+        default: LocalLLaMA
+      sort:
+        type: string
+        default: hot
+      limit:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://www.reddit.com/r/{{sub}}/{{sort}}.json
+      query:
+        limit: '{{limit}}'
+      auth:
+        kind: chrome_session
+    extract:
+      items: data.children
+      fields: [data.id, data.title, data.score, data.num_comments, data.permalink]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [data.children]
+      min_items: 1
+    fallback: browser

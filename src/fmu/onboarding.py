@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 from importlib.util import find_spec
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +16,47 @@ import time
 
 from fmu import __version__
 from fmu.cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+
+STAR_HINT_LINE = (
+    "★ Saved you a focus steal? Star & grab 186 site recipes: "
+    "https://github.com/lifan-builds/faster-mac-use"
+)
+_STAR_HINT_SUPPRESS_ENVS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "BUILDKITE",
+    "JENKINS_URL",
+    "FMU_NO_STAR_HINT",
+)
+
+
+def maybe_print_star_hint(
+    home: Path | None = None,
+    *,
+    is_json: bool = False,
+    dry_run: bool = False,
+) -> bool:
+    """Print a one-time GitHub star hint only on interactive human TTY runs."""
+    if is_json or dry_run:
+        return False
+    if any(os.environ.get(k, "").strip() not in ("", "0", "false", "False") for k in _STAR_HINT_SUPPRESS_ENVS):
+        return False
+    try:
+        if not (sys.stdout.isatty() and sys.stdin.isatty()):
+            return False
+    except (OSError, ValueError):
+        return False
+    base = (home or Path.home()) / ".fmu"
+    marker = base / ".star_hint_shown"
+    if marker.exists():
+        return False
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{__version__}\n", encoding="utf-8")
+    except OSError:
+        return False
+    print(STAR_HINT_LINE)
+    return True
 
 
 def copy_extension(home: Path, *, dry_run: bool = False) -> Path:
@@ -175,6 +217,8 @@ def _doctor(entry: Path, args: argparse.Namespace) -> int:
             "Skills and plugins  "
             + (", ".join(installed) or "none detected · fmu setup --all")
         )
+        if checks["Runtime"]["ok"]:
+            maybe_print_star_hint(home=home, is_json=False)
     return 0 if checks["Runtime"]["ok"] else 1
 
 

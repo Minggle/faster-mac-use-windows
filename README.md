@@ -4,45 +4,50 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-**We’re building the most reliable and fastest token-saving computer-use harness for Mac.**
-
-Claude Code, Codex, Cursor, Windsurf, OpenClaw and Antigravity can use `fmu` to work in logged-in Chrome and native Mac apps while you keep typing.
-
-- **Reliability** — Stable DOM and Accessibility (AX) IDs let agents target controls directly through Chrome’s MV3 bridge or macOS. Across [five workloads](#benchmarks), we measured **0.0 px cursor drift and zero focus changes**.
-- **Speed** — Batch actions in one `cua` script. [Median calls](#compare-tools) took **84.5 ms** in headless Chromium, **137.8 ms** in native apps and **540 ms** in signed-in Chrome.
-- **Token savings** — FMU averaged **404.3 estimated output tokens per call** over seven days and 23,186 calls. In a [10-step web task](#benchmarks), FMU with DOM diffs used **78% fewer cumulative input tokens** than agent-browser with snapshots.
-
-Start the MCP server with [uv](https://docs.astral.sh/uv/).
+**Drive signed-in Chrome, 171+ zero-tab site CLIs, and native macOS apps in the background while you keep typing — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens.**
 
 ```sh
-uvx faster-mac-use mcp
+npx skills add lifan-builds/faster-mac-use   # 4 MIT agent skills for Claude Code, Cursor, Codex, OpenClaw
+uvx faster-mac-use mcp                       # start stdio MCP server (or: brew install lifan-builds/tap/fmu)
 ```
 
-[![Local replay showing a 2.0 ms warm diff, an eight-token order and 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](docs/background-demo.md)
+> **Copy Prompt for Claude Code / Cursor / Codex / Any Agent:**
+> `Install faster-mac-use (npx skills add lifan-builds/faster-mac-use and uvx faster-mac-use mcp), verify with fmu doctor, and use fmu for background Chrome, zero-tab site CLIs, and native Mac apps.`
 
-[Replay notes](docs/background-demo.md) · [CLI](#try-the-cli) · [Connect an agent](#connect-an-agent) · [Compare tools](#compare-tools) · [Benchmarks](#benchmarks)
+**[▶ Watch 4-Way Live Race & Explore 186 Site CLIs (Zero Install) → clifan.com/faster-mac-use](https://clifan.com/faster-mac-use/)**
 
-[Route matrix](docs/routes.md) · [Read again after closing the tab](examples/cookbook/README.md) · [FMU vs Cua Driver](benchmarks/paired/README.md)
+[![Real 1×-speed Mac split-screen capture: live coding on the left while fmu drives signed-in Chrome and native macOS apps in the background with 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
+
+> Local-tool AGPL note: running `fmu` locally as a CLI or MCP server [does not apply AGPL to your proprietary code](https://www.gnu.org/licenses/agpl-3.0.html#section2). Top-level [`skills/`](skills/), [`sites/*.yaml`](sites/), and the [`npx` launcher](npm/faster-mac-use/) are **MIT** and exempt from `CLA.md`.
+
+- **Zero intrusion** — Outbound Chrome MV3 `"Agent"` tab groups + warm Swift `AXObserver` daemon. Across [five workloads](#benchmarks), we measured **0.0 px cursor drift and zero focus steals** with **zero Chrome 144 consent popups**.
+- **Zero-tab speed** — Batch actions in one `cua` script or graduate repeated sites to `fmu site` / `fmu opencli` (`171+` adapters). [Median calls](#compare-tools): **84.5 ms** headless, **137.8 ms** native AX, **300.2 ms** zero-tab HTTP, **540 ms** signed-in Chrome.
+- **78%–94% fewer tokens** — **404.3 avg tokens/call** across 23,186 field calls; **5,161 tok** vs. `agent-browser` (`23,288`) and `Playwright MCP` (`231,305`) on the [10-step web benchmark](#benchmarks).
+
+[Live Playground](https://clifan.com/faster-mac-use/) · [3-Line Recipes](#try-the-cli) · [4 MIT Skills](skills/) · [Starter Sites](sites/) · [Connect an Agent](#connect-an-agent) · [Benchmarks](#benchmarks)
+
+[Route matrix](docs/routes.md) · [Background demo notes](docs/background-demo.md) · [FMU vs Cua Driver](benchmarks/paired/README.md)
 
 ## Try the CLI
 
-On a Mac with Chrome installed, this opens an isolated headless tab. No extension or account is needed.
+Install permanently (`uv tool install faster-mac-use`, `brew install lifan-builds/tap/fmu`, or run via `npx -y faster-mac-use` / `uvx faster-mac-use`) and run three real recipes:
 
 ```sh
-uv tool install faster-mac-use
-fmu open https://example.com
-fmu snapshot -i
-fmu diff
-fmu close
+# 1. Run 171+ popular sites (HN, Bilibili, Reddit, XHS, V2EX) in 1 line — 0 extra extensions or daemons
+fmu opencli hackernews top --limit 5
+
+# 2. Turn any repeated URL into a 0-tab, ~300 ms CLI adapter (or import starter sites/*.yaml)
+fmu headlessify probe https://linux.do/latest.json && fmu site linux-do latest --limit 5
+
+# 3. Drive native Mac apps + verify signed-in Chrome & AX in the background at 0.0 px cursor drift
+fmu app Calculator click 7 Multiply 6 Equals && fmu doctor
 ```
 
-For [Homebrew](https://github.com/lifan-builds/homebrew-tap), replace the first line with `brew install lifan-builds/tap/fmu`. Homebrew 7 requires you to review and trust the [full formula](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb) first with `brew trust --formula lifan-builds/tap/faster-mac-use`.
+For headless browser interaction (`fmu open <url>`, `fmu snapshot -i`, `fmu click @u2`, `fmu diff`, `fmu close`), actions return `+/~/-` deltas immediately so consecutive `diff` calls return `unchanged` in `~2 ms`. Homebrew 7 requires reviewing and trusting the [full formula](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb) once with `brew trust --formula lifan-builds/tap/faster-mac-use`.
 
-Use the IDs from **your** snapshot for actions such as `fmu click @u2` or `fmu fill @u3 "Seattle"`. A label works too. Actions return changes immediately, so the next `diff` may say `unchanged`.
-
-- **Signed-in Chrome** — Run `fmu extension install`. In `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the revealed `~/.fmu/extension` folder. Then run `fmu open https://example.com --chrome`.
-- **Native apps** — With Calculator open and cleared, try `fmu app Calculator click 7 Multiply 6 Equals`. Grant Accessibility access when prompted. The first native run needs the Xcode Command Line Tools.
-- **Check your setup** — Run `fmu doctor` or `fmu doctor --json`. Use `fmu doctor --fix` to open Accessibility settings if access is missing. If you have neither Chrome nor Chromium, run `uvx playwright install chromium`.
+- **Signed-in Chrome** — Run `fmu extension install`. In `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select `~/.fmu/extension`. Then run `fmu open https://github.com --chrome`.
+- **Native apps** — Grant Accessibility access when prompted (`fmu doctor --fix` opens Privacy & Security settings). First native run compiles the universal2 Swift helper with Xcode Command Line Tools.
+- **Check your setup** — Run `fmu doctor` or `fmu doctor --json`. If neither Chrome nor Chromium is installed, run `uvx playwright install chromium`.
 
 ## Connect an agent
 
@@ -291,7 +296,7 @@ Thanks to the [LINUX DO](https://linux.do) open-source developer community for d
 
 Running `fmu` locally as a CLI or MCP server [does not by itself apply the AGPL to your proprietary repositories](https://www.gnu.org/licenses/agpl-3.0.html#section2).
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/faster-mac-use/blob/main/ATTRIBUTION.md), summary notices in [NOTICE](https://github.com/lifan-builds/faster-mac-use/blob/main/NOTICE), and trademark rules in [TRADEMARKS.md](https://github.com/lifan-builds/faster-mac-use/blob/main/TRADEMARKS.md). Under AGPL-3.0 Section 13, anyone modifying or hosting this software for remote network interaction (including Remote MCP endpoints or cloud browser services) must prominently offer users the Complete Corresponding Source under `AGPL-3.0-only`. The standalone `browser-routing` skill documentation (`src/fmu/bundle/skills/browser-routing/` and `.agents/skills/browser-routing/`) is separately licensed under `MIT`. Copies and modified versions must keep this credit in their README and `--version`, About, or MCP `serverInfo` output, mark their changes, and may not use the `Faster Mac Use`, `faster-mac-use`, `fmu`, or `lifan-builds` marks without written permission:
+Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/faster-mac-use/blob/main/ATTRIBUTION.md), summary notices in [NOTICE](https://github.com/lifan-builds/faster-mac-use/blob/main/NOTICE), and trademark rules in [TRADEMARKS.md](https://github.com/lifan-builds/faster-mac-use/blob/main/TRADEMARKS.md). Under AGPL-3.0 Section 13, anyone modifying or hosting this software for remote network interaction (including Remote MCP endpoints or cloud browser services) must prominently offer users the Complete Corresponding Source under `AGPL-3.0-only`. Top-level agent skills (`skills/**`, `src/fmu/bundle/skills/browser-routing/`, `.agents/skills/browser-routing/`), the thin `npx` launcher (`npm/faster-mac-use/`), and community site adapters (`sites/*.yaml`) are separately licensed under **`MIT`** and **exempt from `CLA.md`**. Copies and modified versions must keep this credit in their README and `--version`, About, or MCP `serverInfo` output, mark their changes, and may not use the `Faster Mac Use`, `faster-mac-use`, `fmu`, or `lifan-builds` marks without written permission:
 
 > Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)
 

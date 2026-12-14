@@ -39,3 +39,10 @@ including commercial licenses.
 6. **Signing.** You sign by commenting `I have read the CLA Document and I hereby sign the CLA` on your pull request when the CLA
    Assistant bot asks. Your GitHub username, the date, and the pull request are recorded in
    `signatures/cla.json`.
+
+7. **Exemptions (MIT community surfaces & docs).** Pull requests that modify **only** MIT-licensed
+   community site adapters (`sites/*.yaml`, `sites/README.md`), agent skills (`skills/**`), the thin
+   `npx` launcher (`npm/**`), or documentation (`docs/**`, `README.md`, `README_ZH.md`) do **not**
+   require signing this CLA and are accepted under inbound=outbound MIT / documentation terms. The
+   CLA applies to core engine, daemon, native Swift AX, and MV3 extension code (`src/`, `extension/`,
+   `bin/`, `scripts/`, `tests/`).

@@ -1,0 +1,35 @@
+---
+name: mac-background-use
+description: Drive signed-in Chrome tabs and native macOS apps in the background with 0.0 px cursor drift, zero focus steals, and zero Chrome 144 consent popups using faster-mac-use (fmu).
+license: MIT
+---
+
+# Mac background use (`fmu`)
+
+Automate logged-in Chrome and native macOS apps while the user keeps typing. Never hijack the physical cursor, foreground focus, or `NSPasteboard`.
+
+## Setup check
+
+- Verify `fmu doctor` (or `cua.getBridgeStatus()` in MCP).
+- Missing Chrome bridge: run `fmu extension install` and load unpacked `~/.fmu/extension`.
+- Missing Accessibility permission: run `fmu doctor --fix`.
+
+## Signed-in Chrome (0 popups, `"Agent"` tab group)
+
+- Open or reuse an unfocused tab via MV3 (`ws://127.0.0.1:19222/ext`):
+  `tab = cua.createBrowserTab("chrome", url, sessionLabel="Task")`
+- Prefer `tab.snapshot()` once, then `tab.click("@u1").fill("@u2", "val").waitFor("Saved").diff()` so only `+/~/-` changes enter context.
+- For CAPTCHA/login gates, let `waitFor` soft-solve in-page or pin with `tab.keep("human verification")` and wait via `tab.waitForCaptchaClear(120000)`.
+- Clean up agent-opened tabs with `cua.closeMyTabs()`; user tabs are never closed unless explicitly forced.
+
+## Native macOS apps (`fmu-ax` Swift daemon)
+
+- Shell one-liner: `fmu app Calculator click 7 Multiply 6 Equals`
+- REPL / MCP: `app = cua.getApp("Notes")`, inspect once with `app.snapshot()`, act by stable `@aN` IDs or labels, and read incremental deltas via `app.diff()` (`<1 ms` dirty subtree updates).
+- For `<canvas>` or custom-rendered views, call `app.ocr()` (Apple Silicon `Vision.framework`, zero image tokens) and target `@ocr1..@ocrN`.
+- Run Chrome + native apps simultaneously in one turn with `{"parallel": [...]}` and isolate each agent's virtual cursor.
+
+## Safety rules
+
+- Never focus-steal, move the OS pointer, or read Chrome's remote debugging port file.
+- Stop before irreversible writes, form submissions, or payments unless explicitly approved.

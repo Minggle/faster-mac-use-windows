@@ -572,4 +572,8 @@ def run_setup(
         sys.stdout.write(f"- {action}: {path}\n")
     for note in notes:
         sys.stdout.write(f"Note: {note}\n")
+    if not args.dry_run:
+        from fmu.onboarding import maybe_print_star_hint
+
+        maybe_print_star_hint(home=home, dry_run=False)
     return 0

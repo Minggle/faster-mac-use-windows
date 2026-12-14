@@ -29,11 +29,27 @@ REQUIRED_LEGAL_FILES = (
     "Dockerfile",
     "src/fmu/bundle/skills/browser-routing/LICENSE",
     ".agents/skills/browser-routing/LICENSE",
+    "skills/browser-routing/LICENSE",
+    "skills/mac-background-use/LICENSE",
+    "skills/website-to-cli/LICENSE",
+    "skills/zero-token-web-qa/LICENSE",
+    "npm/faster-mac-use/LICENSE",
+    "npm/faster-mac-use/package.json",
+    "sites/LICENSE",
 )
 
 SKILL_PATHS = (
     "src/fmu/bundle/skills/browser-routing",
     ".agents/skills/browser-routing",
+    "skills/browser-routing",
+    "skills/mac-background-use",
+    "skills/website-to-cli",
+    "skills/zero-token-web-qa",
+)
+
+MIT_EXTRA_LICENSES = (
+    "npm/faster-mac-use/LICENSE",
+    "sites/LICENSE",
 )
 
 SOURCE_EXTENSIONS = {".py", ".swift", ".js", ".ts", ".sh"}
@@ -94,8 +110,19 @@ def main() -> int:
         skill_md = ROOT / rel_dir / "SKILL.md"
         if not skill_md.is_file() or not _has_mit_frontmatter(skill_md):
             errors.append(f"Missing `license: MIT` frontmatter: {rel_dir}/SKILL.md")
-    if len(skill_licenses) == 2 and skill_licenses[0] != skill_licenses[1]:
-        errors.append("Skill LICENSE files differ between bundle and .agents/skills")
+    if len(skill_licenses) >= 2 and any(lic != skill_licenses[0] for lic in skill_licenses[1:]):
+        errors.append("Skill LICENSE files differ across skill directories")
+
+    for rel_lic in MIT_EXTRA_LICENSES:
+        lic_path = ROOT / rel_lic
+        if lic_path.is_file() and b"MIT License" not in lic_path.read_bytes():
+            errors.append(f"Expected MIT License in {rel_lic}")
+
+    npm_pkg_path = ROOT / "npm" / "faster-mac-use" / "package.json"
+    if npm_pkg_path.is_file():
+        npm_pkg = json.loads(npm_pkg_path.read_text(encoding="utf-8"))
+        if npm_pkg.get("license") != "MIT":
+            errors.append(f"npm/faster-mac-use/package.json license must be MIT (got {npm_pkg.get('license')!r})")
 
     checked_files = 0
     for subdir in ("src", "extension"):

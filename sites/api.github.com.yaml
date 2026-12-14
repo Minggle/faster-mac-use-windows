@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: github-api
+domain: api.github.com
+shareable: true
+rate_limit_ms: 500
+auto_learned: false
+actions:
+  repo:
+    description: Fetch public GitHub repository metadata
+    side_effect: read
+    tier: http
+    args:
+      owner:
+        type: string
+        required: true
+      repo:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://api.github.com/repos/{{owner}}/{{repo}}
+      auth:
+        kind: public
+      headers:
+        Accept: application/vnd.github+json
+    extract:
+      fields: [full_name, description, stargazers_count, forks_count, open_issues_count, license.spdx_id, pushed_at]
+    contract:
+      status: 200
+      content_type: json
+    fallback: browser
+  releases:
+    description: List recent releases for a GitHub repository
+    side_effect: read
+    tier: http
+    args:
+      owner:
+        type: string
+        required: true
+      repo:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://api.github.com/repos/{{owner}}/{{repo}}/releases
+      auth:
+        kind: public
+      headers:
+        Accept: application/vnd.github+json
+    extract:
+      items: $
+      fields: [tag_name, name, published_at, html_url]
+    contract:
+      status: 200
+      content_type: json
+    fallback: browser

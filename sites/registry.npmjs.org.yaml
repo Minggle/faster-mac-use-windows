@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: npmjs-org
+domain: registry.npmjs.org
+shareable: true
+rate_limit_ms: 300
+auto_learned: false
+actions:
+  package:
+    description: Fetch latest npm package metadata
+    side_effect: read
+    tier: http
+    args:
+      name:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://registry.npmjs.org/{{name}}/latest
+      auth:
+        kind: public
+    extract:
+      fields: [name, version, description, license, homepage]
+    contract:
+      status: 200
+      content_type: json
+    fallback: browser

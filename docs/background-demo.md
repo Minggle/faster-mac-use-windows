@@ -1,6 +1,12 @@
 # Background demo
 
-The [20-second replay](assets/fmu-background.webp) shows a local run on December 13, 2026, slowed down for reading. The left side shows excerpts from the CLI. The right side summarizes the whole run. The page and its JSON endpoint ran on the same Mac.
+The [16-second real-screen capture](assets/fmu-background.webp) shows a live 1×-speed macOS split-screen run on December 13, 2026: continuous foreground coding on the left while `fmu` drives signed-in Chrome (`"Agent"` tab group via MV3) and native macOS `Calculator.app` (`7 × 6 = 42`, `+ 8 = 50`) in the background on the right, closing its agent tab with `cua.closeMyTabs()`.
+
+During the live native + Chrome capture, [`BackgroundIntrusionGuard`](../src/fmu/guard.py) sampled the physical pointer and frontmost application at 50 Hz across **1,260 samples** and verified **0.0 px cursor drift**, **0 focus changes**, and **0 probe failures**.
+
+The [paired local CLI & zero-tab run](assets/fmu-zero-tab-cli.webp) also shows `fmu headlessify probe`, closing all Chrome tabs (`0 tabs open`), and running `fmu site` + `fmu opencli` (`171+` adapters) over FMU's existing MV3 extension.
+
+Measured local fixture timings from the paired shell/site run:
 
 | Command | Recorded result | Engine time | Shell wall time |
 | --- | --- | ---: | ---: |

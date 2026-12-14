@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: v2ex-com
+domain: www.v2ex.com
+shareable: true
+rate_limit_ms: 500
+auto_learned: false
+actions:
+  hot:
+    description: Hot topics on V2EX
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://www.v2ex.com/api/topics/hot.json
+      auth:
+        kind: public
+    extract:
+      items: $
+      fields: [id, title, url, replies, last_reply_by, created]
+    contract:
+      status: 200
+      content_type: json
+      min_items: 1
+    fallback: browser
+  latest:
+    description: Latest topics on V2EX
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://www.v2ex.com/api/topics/latest.json
+      auth:
+        kind: public
+    extract:
+      items: $
+      fields: [id, title, url, replies, last_reply_by, created]
+    contract:
+      status: 200
+      content_type: json
+      min_items: 1
+    fallback: browser
