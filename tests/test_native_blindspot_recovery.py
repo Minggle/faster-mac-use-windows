@@ -301,7 +301,7 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
         exec_body = swift_src[exec_idx:]
         self.assertIn("var stepDispatchedMutation = false", exec_body)
         self.assertNotIn("stepRefusedAction", exec_body)
-        self.assertIn("freshOCRDisprovedPriorSnapshot(", exec_body)
+        self.assertIn("gate.disprovedPriorSnapshot", exec_body)
 
         # B4: Continuity pre-check and named OCR honor req.ocr != false; settle checks Stop before post-settle OCR
         cont_start = exec_body.index("if continuityMode && hasSteps && !hasQuery")
@@ -413,10 +413,23 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
         swift = "\n".join(
             [
                 "import Cocoa",
-                section("struct NodeRecord", "func parseNormalizedAxUid"),
+                section("struct NodeRecord", "enum WindowSpec"),
                 section("// MARK: - AX Blind-Spot & OCR Recovery", "func invokeMenuBar("),
                 r"""
 let winFrame = CGRect(x: 100, y: 100, width: 800, height: 600)
+
+// R1: decode actual StepSpec values, including conflicting fallback targets.
+let save = try JSONDecoder().decode(StepSpec.self, from: Data(#"{"op":"click","ref":" Save "}"#.utf8))
+precondition(save.explicitUidTarget == nil && save.effectiveName == "Save")
+for field in ["uid", "ref"] {
+    for token in ["@bad", "@a99999", "@o99999"] {
+        let data = try JSONSerialization.data(withJSONObject: [field: " \(token) ", "name": "Save"])
+        let step = try JSONDecoder().decode(StepSpec.self, from: data)
+        precondition(step.explicitUidTarget == token && step.effectiveUid == parseNormalizedAxUid(token))
+    }
+}
+let malformed = try JSONDecoder().decode(StepSpec.self, from: Data(#"{"uid":"bad","name":"@a1"}"#.utf8))
+precondition(malformed.effectiveUid == nil && malformed.explicitUidTarget == "bad")
 
 // --- B1: Per-window identity includes PID + real windowID ---
 let wk1 = makeWindowIdentityKey(appName: "CanvasApp", pid: 100, windowID: 501, winTitle: "Shared", skipWebArea: false)
@@ -551,12 +564,38 @@ precondition(
 // Unknown windowID consistency (REPRO4) & cleared title detection (REPRO5)
 let nullMeta = OCRSnapshotMeta(pid: 50, windowID: kCGNullWindowID, winTitle: "Doc A", frame: winFrame, mutatedSinceCapture: false)
 precondition(
-    evaluateOCRCacheFreshness(meta: nullMeta, currentPid: 50, liveWindowID: kCGNullWindowID, liveTitle: "Doc A", liveFrame: winFrame, hasRecords: true, requireWindowID: true) == .stale(reason: "window_identity_changed")
-)
-precondition(
-    evaluateOCRCacheFreshness(meta: nullMeta, currentPid: 50, liveWindowID: kCGNullWindowID, liveTitle: "Doc A", liveFrame: winFrame, hasRecords: true, requireWindowID: false) == .fresh
+    evaluateOCRCacheFreshness(meta: nullMeta, currentPid: 50, liveWindowID: kCGNullWindowID, liveTitle: "Doc A", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_identity_changed")
 )
 let validMeta = OCRSnapshotMeta(pid: 50, windowID: 101, winTitle: "Doc A", frame: winFrame, mutatedSinceCapture: false)
+// R2: synthetic Quartz dictionaries are the only source of non-AX window evidence.
+func window(_ id: CGWindowID, pid: pid_t = 50, title: String = "Doc A", frame: CGRect = winFrame, visible: Bool = true) -> [String: Any] {
+    [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: 0,
+     kCGWindowIsOnscreen as String: visible, kCGWindowName as String: title,
+     kCGWindowBounds as String: frame.dictionaryRepresentation]
+}
+func checkIdentity(_ windows: [[String: Any]], ax: CGWindowID = 0, continuity: Bool = true,
+                   explicit: Bool = false, alive: Bool = true, meta: OCRSnapshotMeta = validMeta) -> OCRCacheStatus {
+    let id = liveOCRWindowID(pid: 50, live: (ax, "Doc A", winFrame, alive), continuityMode: continuity,
+                             hasExplicitWindowSelector: explicit, windowInfo: { windows })
+    return evaluateOCRCacheFreshness(meta: meta, currentPid: 50, liveWindowID: id, liveTitle: "Doc A",
+                                     liveFrame: winFrame, hasRecords: true)
+}
+let changed = OCRCacheStatus.stale(reason: "window_identity_changed")
+let unique = [window(101), window(102, pid: 99)]
+precondition(checkIdentity(unique) == .fresh)
+precondition(checkIdentity([], ax: 101) == .fresh)
+precondition(checkIdentity(unique, ax: 102) == changed)
+precondition(checkIdentity(unique, continuity: false) == changed)
+precondition(checkIdentity(unique, explicit: true) == changed)
+precondition(checkIdentity(unique, alive: false) == changed)
+precondition(checkIdentity(unique, meta: nullMeta) == changed)
+precondition(checkIdentity([]) == changed)
+precondition(checkIdentity([window(102)]) == changed)
+precondition(checkIdentity([window(101, pid: 99)]) == changed)
+precondition(checkIdentity([window(101), window(102)]) == changed)
+precondition(checkIdentity([window(101, title: "Doc B")]) == changed)
+precondition(checkIdentity([window(101, frame: winFrame.offsetBy(dx: 20, dy: 0))]) == changed)
+precondition(checkIdentity([window(101, visible: false)]) == changed)
 precondition(
     evaluateOCRCacheFreshness(meta: validMeta, currentPid: 50, liveWindowID: 101, liveTitle: "", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_title_changed"),
     "Cleared title must invalidate OCR cache"
@@ -633,11 +672,13 @@ var liveCalls = 0
 let resBefore = evaluateFreshBlindSpotClick(
     rawName: "Export Canvas",
     expectedTitle: "Canvas",
+    priorRecords: priorSnap,
     isStopped: isStoppedFromFile,
     performFreshCapture: { capCalls += 1; return (ocrRecs, winFrame, 101, true) },
     readLiveIdentity: { liveCalls += 1; return (101, "Canvas", winFrame, true) }
 )
 precondition(resBefore.result == .stopped && capCalls == 0 && liveCalls == 0)
+precondition(!resBefore.disprovedPriorSnapshot)
 try? FileManager.default.removeItem(at: tmpStop)
 
 // 2. Stop AFTER capture before live check/dispatch -> 1 capture, 0 live checks, .stopped
@@ -645,6 +686,7 @@ capCalls = 0; liveCalls = 0
 let resAfterCap = evaluateFreshBlindSpotClick(
     rawName: "Export Canvas",
     expectedTitle: "Canvas",
+    priorRecords: priorSnap,
     isStopped: isStoppedFromFile,
     performFreshCapture: {
         capCalls += 1
@@ -654,6 +696,7 @@ let resAfterCap = evaluateFreshBlindSpotClick(
     readLiveIdentity: { liveCalls += 1; return (101, "Canvas", winFrame, true) }
 )
 precondition(resAfterCap.result == .stopped && capCalls == 1 && liveCalls == 0)
+precondition(resAfterCap.disprovedPriorSnapshot, "A completed capture still disproves the old snapshot")
 try? FileManager.default.removeItem(at: tmpStop)
 
 // 3. Stop IMMEDIATELY before dispatch (during live identity recheck) -> .stopped
@@ -661,6 +704,7 @@ capCalls = 0; liveCalls = 0
 let resPreDispatch = evaluateFreshBlindSpotClick(
     rawName: "Export Canvas",
     expectedTitle: "Canvas",
+    priorRecords: priorSnap,
     isStopped: isStoppedFromFile,
     performFreshCapture: { capCalls += 1; return (ocrRecs, winFrame, 101, true) },
     readLiveIdentity: {
@@ -676,6 +720,7 @@ try? FileManager.default.removeItem(at: tmpStop)
 let resMoved = evaluateFreshBlindSpotClick(
     rawName: "Export Canvas",
     expectedTitle: "Canvas",
+    priorRecords: priorSnap,
     isStopped: isStoppedFromFile,
     performFreshCapture: { (ocrRecs, winFrame, 101, true) },
     readLiveIdentity: { (101, "Canvas", CGRect(x: 160, y: 100, width: 800, height: 600), true) }
@@ -685,6 +730,7 @@ precondition(resMoved.result == .liveRecheckFailed(reason: "window_frame_changed
 let resVanished = evaluateFreshBlindSpotClick(
     rawName: "Export Canvas",
     expectedTitle: "Canvas",
+    priorRecords: priorSnap,
     isStopped: isStoppedFromFile,
     performFreshCapture: { (ocrRecs, winFrame, 101, true) },
     readLiveIdentity: { (kCGNullWindowID, "Canvas", .zero, true) }
@@ -695,6 +741,7 @@ precondition(resVanished.result == .liveRecheckFailed(reason: "window_identity_c
 let resClean = evaluateFreshBlindSpotClick(
     rawName: "Export Canvas",
     expectedTitle: "Canvas",
+    priorRecords: priorSnap,
     isStopped: isStoppedFromFile,
     performFreshCapture: { (ocrRecs, winFrame, 101, true) },
     readLiveIdentity: { (101, "Canvas", winFrame, true) }
@@ -758,6 +805,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 "FMU_LOG_DIR": str(tmp_path / "logs"),
                 "FMU_STOP_FILE": str(stop_file),
                 "FMU_MENUBAR": "0",
+                "FMU_PREVIEW": "0",
             }
             Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
             Path(env["FMU_HOME"]).mkdir(parents=True, exist_ok=True)
@@ -839,6 +887,34 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             orders_diff = _send_ax_json(sock_path, {"app": "FmuOrdersFixture", "diff": True})
             self.assertIn("= unchanged", orders_diff)
             self.assertNotIn("# ax_blind", orders_diff)
+
+            # R1: stale/malformed references must never press the supplied Save label.
+            receipt = tmp_path / "receipt.txt"
+            for field, token in (
+                ("uid", "bad"), ("ref", "@bad"), ("uid", "@a99999"),
+                ("ref", "@a99999"), ("uid", "@o99999"), ("ref", "@o99999"),
+            ):
+                refused = _send_ax_json(sock_path, {
+                    "app": "FmuOrdersFixture",
+                    "steps": [{"op": "click", field: f" {token} ", "name": "Save"}],
+                })
+                error = f"stale OCR target {token}" if token.startswith("@o") else f"target not found ({token})"
+                self.assertIn(error, refused)
+                self.assertNotIn("# ocr_recovery", refused)
+                self.assertFalse(receipt.exists(), refused)
+
+            missing = _send_ax_json(sock_path, {
+                "app": "FmuOrdersFixture",
+                "steps": [{"op": "click", "ref": "Save", "name": "Missing"}],
+            })
+            self.assertIn("target not found (Missing)", missing)
+            self.assertFalse(receipt.exists())
+            saved = _send_ax_json(sock_path, {
+                "app": "FmuOrdersFixture",
+                "steps": [{"op": "set", "name": "Ticket", "value": "T42"}, {"op": "click", "ref": "Save"}],
+            })
+            self.assertNotIn("target not found", saved)
+            self.assertEqual(receipt.read_text(), "T42")
 
             # 2. Read-only chrome-only canvas: first read has screen_recording=not_checked + concise hint;
             #    second read omits repeated hint (compact warm read), ZERO OCR capture!
@@ -939,6 +1015,15 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             h_b = _send_ax_json(sock_path, {"app": "FmuCanvasFixture", "windowIndex": mixed_indices["healthy"], "diff": False})
             self.assertIn('button "Export"', h_b)
             self.assertNotIn("# ax_blind", h_b)
+            export_uid = re.search(r'(@a\d+) button "Export"', h_b)
+            self.assertIsNotNone(export_uid, h_b)
+            sibling = _send_ax_json(sock_path, {
+                "app": "FmuCanvasFixture",
+                "windowIndex": mixed_indices["blind"],
+                "steps": [{"op": "click", "ref": export_uid[1], "name": "Export"}],
+            })
+            self.assertIn(f"target not found ({export_uid[1]})", sibling)
+            self.assertEqual(events(), [])
             click_h = _send_ax_json(
                 sock_path,
                 {
@@ -1043,7 +1128,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             )
             self.assertIn('ambiguous OCR target "duplicate"', ambig)
             self.assertNotIn("Unrelated Secret Banner", ambig)
-            self.assertEqual(len(events()), 0)
+            self.assertEqual(events(), [])
 
             # 2. B3: Refused non-main `type` in same batch MUST NOT reset blindSpotFailed (duplicate capture still suppressed)
             dup_batch = _send_ax_json(
@@ -1254,7 +1339,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 {
                     "app": "FmuCanvasFixture",
                     "window": "FmuCanvasFixture",
-                    "steps": [{"op": "click", "uid": pre_swap_uid}],
+                    "steps": [{"op": "click", "uid": pre_swap_uid, "name": "Swapped Label"}],
                 },
             )
             self.assertIn("mutated_since_ocr", stale_uid_after_swap)
@@ -1275,7 +1360,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 {
                     "app": "FmuCanvasFixture",
                     "window": "FmuCanvasFixture",
-                    "steps": [{"op": "click", "uid": swapped_uid}],
+                    "steps": [{"op": "click", "ref": swapped_uid, "name": "Swapped Label"}],
                 },
             )
             self.assertIn("window_frame_changed", moved_uid_click)

@@ -344,13 +344,25 @@ struct StepSpec: Codable {
         return durationMs ?? ms
     }
 
-    var effectiveUid: String? {
-        for cand in [uid, ref, target, selector, name, label] {
+    // Keep malformed explicit references authoritative, including in diagnostics.
+    // A plain ref such as "Save" is a label.
+    var explicitUidTarget: String? {
+        if let token = uid?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            return token
+        }
+        if let token = ref?.trimmingCharacters(in: .whitespacesAndNewlines), token.hasPrefix("@") {
+            return token
+        }
+        for cand in [target, selector, name, label] {
             if let norm = parseNormalizedAxUid(cand) {
                 return norm
             }
         }
         return nil
+    }
+
+    var effectiveUid: String? {
+        parseNormalizedAxUid(explicitUidTarget)
     }
 
     var effectiveName: String? {
@@ -2994,14 +3006,41 @@ func windowTitleChanged(expected: String, live: String) -> Bool {
     return exp != cur
 }
 
+// AX can omit the Mirroring window number. Never substitute the first/largest
+// sibling: require one visible, normal window for this PID at the live AX frame.
+func liveOCRWindowID(
+    pid: pid_t,
+    live: (windowID: CGWindowID, title: String, frame: CGRect, alive: Bool),
+    continuityMode: Bool,
+    hasExplicitWindowSelector: Bool,
+    windowInfo: () -> [[String: Any]]
+) -> CGWindowID {
+    guard live.alive else { return kCGNullWindowID }
+    if live.windowID != kCGNullWindowID { return live.windowID }
+    guard continuityMode, !hasExplicitWindowSelector, live.frame.width > 40, live.frame.height > 40 else {
+        return kCGNullWindowID
+    }
+    let windows = windowInfo().filter {
+        $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0
+    }
+    guard windows.count == 1, let window = windows.first,
+          window[kCGWindowIsOnscreen as String] as? Bool == true,
+          let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+          CGRect(dictionaryRepresentation: bounds) == live.frame,
+          let wid = window[kCGWindowNumber as String] as? CGWindowID else { return kCGNullWindowID }
+    if let title = window[kCGWindowName as String] as? String, windowTitleChanged(expected: live.title, live: title) {
+        return kCGNullWindowID
+    }
+    return wid
+}
+
 func evaluateOCRCacheFreshness(
     meta: OCRSnapshotMeta?,
     currentPid: pid_t,
     liveWindowID: CGWindowID,
     liveTitle: String,
     liveFrame: CGRect,
-    hasRecords: Bool,
-    requireWindowID: Bool = true
+    hasRecords: Bool
 ) -> OCRCacheStatus {
     guard let meta, hasRecords else {
         return .missing
@@ -3009,11 +3048,7 @@ func evaluateOCRCacheFreshness(
     if meta.pid != currentPid {
         return .stale(reason: "app_restarted")
     }
-    if requireWindowID {
-        if meta.windowID == kCGNullWindowID || liveWindowID == kCGNullWindowID || meta.windowID != liveWindowID {
-            return .stale(reason: "window_identity_changed")
-        }
-    } else if meta.windowID != kCGNullWindowID && (liveWindowID == kCGNullWindowID || meta.windowID != liveWindowID) {
+    if meta.windowID == kCGNullWindowID || meta.windowID != liveWindowID {
         return .stale(reason: "window_identity_changed")
     }
     if windowTitleChanged(expected: meta.winTitle, live: liveTitle) {
@@ -3145,16 +3180,22 @@ enum BlindSpotClickGateResult: Equatable {
 func evaluateFreshBlindSpotClick(
     rawName: String,
     expectedTitle: String,
+    priorRecords: [NodeRecord],
     isStopped: () -> Bool,
     performFreshCapture: () -> (records: [NodeRecord], winFrame: CGRect, capturedWindowID: CGWindowID, captured: Bool),
     readLiveIdentity: () -> (windowID: CGWindowID, title: String, frame: CGRect, alive: Bool)
-) -> (result: BlindSpotClickGateResult, freshRecords: [NodeRecord], captureSucceeded: Bool) {
+) -> (result: BlindSpotClickGateResult, disprovedPriorSnapshot: Bool) {
     if isStopped() {
-        return (.stopped, [], false)
+        return (.stopped, false)
     }
     let fresh = performFreshCapture()
-    if isStopped() {
-        return (.stopped, fresh.records, fresh.captured)
+    let stopped = isStopped()
+    if stopped && !fresh.captured { return (.stopped, false) }
+    let disproved = freshOCRDisprovedPriorSnapshot(
+        priorRecords: priorRecords, freshRecords: fresh.records, freshCaptureSucceeded: fresh.captured
+    )
+    if stopped {
+        return (.stopped, disproved)
     }
     switch matchOCRTargetSafely(
         records: fresh.records,
@@ -3177,16 +3218,16 @@ func evaluateFreshBlindSpotClick(
             liveFrame: postId.frame,
             clickPoint: CGPoint(x: vx, y: vy)
         ) {
-            return (.liveRecheckFailed(reason: recheckErr), fresh.records, fresh.captured)
+            return (.liveRecheckFailed(reason: recheckErr), disproved)
         }
         if isStopped() {
-            return (.stopped, fresh.records, fresh.captured)
+            return (.stopped, disproved)
         }
-        return (.matched(rec, capturedWindowID: fresh.capturedWindowID, capturedFrame: fresh.winFrame), fresh.records, fresh.captured)
+        return (.matched(rec, capturedWindowID: fresh.capturedWindowID, capturedFrame: fresh.winFrame), disproved)
     case .ambiguous(let query, let matches):
-        return (.ambiguous(query: query, matches: matches), fresh.records, fresh.captured)
+        return (.ambiguous(query: query, matches: matches), disproved)
     case .outOfBounds(let rec):
-        return (.outOfBounds(rec), fresh.records, fresh.captured)
+        return (.outOfBounds(rec), disproved)
     case .notFound:
         let cause: BlindSpotFailureCause
         if !fresh.captured {
@@ -3196,7 +3237,7 @@ func evaluateFreshBlindSpotClick(
         } else {
             cause = .ocrTargetNotFound
         }
-        return (.notFound(cause: cause, ocrCount: fresh.records.count), fresh.records, fresh.captured)
+        return (.notFound(cause: cause, ocrCount: fresh.records.count), disproved)
     }
 }
 
@@ -6193,7 +6234,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     let hasKnownWindowID = (app.windowID != kCGNullWindowID)
     let canPersistWindowState = hasKnownWindowID || continuityMode
     let hasExplicitWindowSelector = (req.effectiveWindowFilter != nil || req.effectiveWindowIndex != nil || req.effectiveUrlFilter != nil)
-    let requireExactCapture = !continuityMode && (hasKnownWindowID || hasExplicitWindowSelector)
+    let requireExactCapture = hasKnownWindowID || hasExplicitWindowSelector
     let appNameKey = app.name.lowercased()
     let winKey = makeWindowIdentityKey(
         appName: app.name,
@@ -6420,9 +6461,11 @@ func executeRequest(_ req: BatchRequest) -> String {
         state.agentCursorWinKey[agentId] = winKey
     }
     if continuityMode && hasSteps && !hasQuery && req.ocr != false {
+        // A status probe must not reassign an explicit @oN to a new capture.
+        let probeWinKey = stepsList.contains { $0.effectiveUid?.hasPrefix("@o") == true } ? nil : stateWinKey
         func isContinuityReconnectStep(_ s: StepSpec) -> Bool {
             guard s.effectiveOp == "click" else { return false }
-            if let nm = s.effectiveName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            if s.explicitUidTarget == nil, let nm = s.effectiveName?.lowercased(),
                continuityOverlayActionLabels.contains(nm) {
                 return true
             }
@@ -6448,7 +6491,7 @@ func executeRequest(_ req: BatchRequest) -> String {
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
             }
-            let preOCR = performWindowOCRDetailed(app: app, winKey: stateWinKey, winTitle: winTitle, fallbackNodes: currentNodes, baselineKey: stateBaselineKey, requireExactWindow: requireExactCapture)
+            let preOCR = performWindowOCRDetailed(app: app, winKey: probeWinKey, winTitle: winTitle, fallbackNodes: currentNodes, baselineKey: stateBaselineKey, requireExactWindow: requireExactCapture)
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
             }
@@ -6471,7 +6514,7 @@ func executeRequest(_ req: BatchRequest) -> String {
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
             }
-            let preOCR = performWindowOCRDetailed(app: app, winKey: stateWinKey, winTitle: winTitle, fallbackNodes: currentNodes, baselineKey: stateBaselineKey, requireExactWindow: requireExactCapture)
+            let preOCR = performWindowOCRDetailed(app: app, winKey: probeWinKey, winTitle: winTitle, fallbackNodes: currentNodes, baselineKey: stateBaselineKey, requireExactWindow: requireExactCapture)
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
             }
@@ -6798,6 +6841,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                     stepErrors.append("step \(i+1): menu not found")
                 }
             case "click", "longPress", "set", "move":
+                let stepHasExplicitUid = step.explicitUidTarget != nil
                 let coordPoint: (x: Int, y: Int)?
                 if let rx = step.rx, let ry = step.ry {
                     coordPoint = resolveRelativePoint(frame: currentWindowFrame(), rx: rx, ry: ry)
@@ -6806,7 +6850,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                 } else {
                     coordPoint = nil
                 }
-                if let pt = coordPoint, (op == "click" || op == "longPress" || op == "move") {
+                if !stepHasExplicitUid, let pt = coordPoint, (op == "click" || op == "longPress" || op == "move") {
                     if MenuBarController.shared.checkStopped() {
                         return userStoppedErrorMessage
                     }
@@ -6866,16 +6910,16 @@ func executeRequest(_ req: BatchRequest) -> String {
                 }
                 var targetEl: AXUIElement?
                 var targetNode: NodeRecord?
-                let stepHasExplicitUid = step.effectiveUid != nil
-                    || !(step.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !(step.ref ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if let uid = step.effectiveUid {
-                    targetEl = state.uidToElement[uid]
-                    targetNode = state.uidToRecord[uid]
-                    if targetEl == nil {
+                if let uid = step.effectiveUid, uid.hasPrefix("@a") {
+                    // The global UID table can still hold elements from a sibling window.
+                    var pos = currentNodes.firstIndex(where: { $0.uid == uid })
+                    if pos == nil {
                         runWalkAX()
-                        targetEl = state.uidToElement[uid]
-                        targetNode = state.uidToRecord[uid]
+                        pos = currentNodes.firstIndex(where: { $0.uid == uid })
+                    }
+                    if let pos {
+                        targetEl = currentElements[pos]
+                        targetNode = currentNodes[pos]
                     }
                 } else if !stepHasExplicitUid, let idx = step.index, idx >= 1 {
                     if idx > currentElements.count {
@@ -7022,14 +7066,18 @@ func executeRequest(_ req: BatchRequest) -> String {
                     }
 
                     let existingRecs = canPersistWindowState ? (state.latestOCRRecords[winKey] ?? []) : []
+                    let ocrWindowID = liveOCRWindowID(
+                        pid: app.pid, live: liveId, continuityMode: continuityMode,
+                        hasExplicitWindowSelector: hasExplicitWindowSelector,
+                        windowInfo: { CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [] }
+                    )
                     let cacheStatus = evaluateOCRCacheFreshness(
                         meta: canPersistWindowState ? state.latestOCRMeta[winKey] : nil,
                         currentPid: app.pid,
-                        liveWindowID: liveId.windowID,
+                        liveWindowID: ocrWindowID,
                         liveTitle: liveId.title,
                         liveFrame: liveFrame,
-                        hasRecords: !existingRecs.isEmpty,
-                        requireWindowID: !continuityMode
+                        hasRecords: !existingRecs.isEmpty
                     )
 
                     if isExplicitOCRUid, let uid = step.effectiveUid {
@@ -7037,13 +7085,13 @@ func executeRequest(_ req: BatchRequest) -> String {
                         case .fresh:
                             switch matchOCRTargetSafely(records: existingRecs, uid: uid, name: nil, liveFrame: liveFrame, allowSubstring: false) {
                             case .matched(let rec):
-                                if !continuityMode, canPersistWindowState, let meta = state.latestOCRMeta[winKey] {
+                                if let meta = state.latestOCRMeta[winKey] {
                                     let vx = rec.x + rec.w / 2
                                     let vy = rec.y + rec.h / 2
                                     if let recheckErr = verifyLiveWindowBeforeDispatch(
                                         processAlive: liveId.alive,
                                         capturedWindowID: meta.windowID,
-                                        liveWindowID: liveId.windowID,
+                                        liveWindowID: ocrWindowID,
                                         expectedTitle: meta.winTitle,
                                         liveTitle: liveId.title,
                                         capturedFrame: meta.frame,
@@ -7057,8 +7105,6 @@ func executeRequest(_ req: BatchRequest) -> String {
                                     } else {
                                         matchedOCRRec = rec
                                     }
-                                } else {
-                                    matchedOCRRec = rec
                                 }
                             case .ambiguous(let query, let matches):
                                 ocrHandledError = true
@@ -7112,13 +7158,13 @@ func executeRequest(_ req: BatchRequest) -> String {
                                 return userStoppedErrorMessage
                             }
                             let refreshedOCR = performWindowOCRDetailed(
-                                app: app,
+                                app: TargetApp(pid: app.pid, name: app.name, windowID: ocrWindowID),
                                 winKey: stateWinKey,
                                 winTitle: winTitle,
                                 fallbackNodes: currentNodes,
                                 baselineKey: stateBaselineKey,
                                 preCaptured: cachedCapture,
-                                requireExactWindow: requireExactCapture
+                                requireExactWindow: true
                             )
                             if let cap = refreshedOCR.captured {
                                 cachedCapture = cap
@@ -7234,6 +7280,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                                 let gate = evaluateFreshBlindSpotClick(
                                     rawName: rawName,
                                     expectedTitle: winTitle,
+                                    priorRecords: existingRecs,
                                     isStopped: { MenuBarController.shared.checkStopped() },
                                     performFreshCapture: {
                                         let refreshedOCR = performWindowOCRDetailed(
@@ -7256,11 +7303,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                                     },
                                     readLiveIdentity: { liveWindowIdentity() }
                                 )
-                                if canPersistWindowState && freshOCRDisprovedPriorSnapshot(
-                                    priorRecords: existingRecs,
-                                    freshRecords: gate.freshRecords,
-                                    freshCaptureSucceeded: gate.captureSucceeded
-                                ) {
+                                if canPersistWindowState && gate.disprovedPriorSnapshot {
                                     state.latestOCRMeta[winKey]?.mutatedSinceCapture = true
                                 }
                                 switch gate.result {
@@ -7339,11 +7382,9 @@ func executeRequest(_ req: BatchRequest) -> String {
 
                 guard var el = targetEl else {
                     if !(step.optional ?? false) {
-                        let requestedTarget = step.effectiveUid
-                            ?? (step.uid?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? step.uid! : nil)
-                            ?? (step.ref?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? step.ref! : nil)
-                            ?? step.effectiveName
-                            ?? (step.index != nil ? String(step.index!) : "")
+                        let requestedTarget = step.explicitUidTarget
+                            ?? step.index.map(String.init)
+                            ?? step.effectiveName ?? ""
                         if requestedTarget.isEmpty {
                             stepErrors.append("step \(i+1) (\(op)): missing target (uid, name, or target)")
                         } else if skipWebArea && currentPrunedWebArea {
@@ -7353,6 +7394,18 @@ func executeRequest(_ req: BatchRequest) -> String {
                         }
                     }
                     continue
+                }
+                func refreshAXTarget() -> Bool {
+                    runWalkAX()
+                    guard let uid = targetNode?.uid, let pos = currentNodes.firstIndex(where: { $0.uid == uid }) else {
+                        if !(step.optional ?? false) {
+                            stepErrors.append("step \(i+1): target not found (\(targetNode?.uid ?? ""))")
+                        }
+                        return false
+                    }
+                    el = currentElements[pos]
+                    targetNode = currentNodes[pos]
+                    return true
                 }
                 if op == "longPress" {
                     if MenuBarController.shared.checkStopped() {
@@ -7398,18 +7451,14 @@ func executeRequest(_ req: BatchRequest) -> String {
                     }
                     var err = AXUIElementPerformAction(el, kAXPressAction as CFString)
                     if err == .invalidUIElement || err == .cannotComplete {
-                        runWalkAX()
-                        if let uid = step.effectiveUid ?? targetNode?.uid, let refreshed = state.uidToElement[uid] {
-                            el = refreshed
-                            targetNode = state.uidToRecord[uid]
-                            if targetNode?.role == "textfield" || targetNode?.role == "textarea" {
-                                _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                            }
-                            if MenuBarController.shared.checkStopped() {
-                                return userStoppedErrorMessage
-                            }
-                            err = AXUIElementPerformAction(el, kAXPressAction as CFString)
+                        guard refreshAXTarget() else { continue }
+                        if targetNode?.role == "textfield" || targetNode?.role == "textarea" {
+                            _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                         }
+                        if MenuBarController.shared.checkStopped() {
+                            return userStoppedErrorMessage
+                        }
+                        err = AXUIElementPerformAction(el, kAXPressAction as CFString)
                     }
                     if err != .success {
                         if MenuBarController.shared.checkStopped() {
@@ -7465,13 +7514,9 @@ func executeRequest(_ req: BatchRequest) -> String {
                         _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                         var err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, textStr as CFTypeRef)
                         if err == .invalidUIElement || err == .cannotComplete {
-                            runWalkAX()
-                            if let uid = step.effectiveUid ?? targetNode?.uid, let refreshed = state.uidToElement[uid] {
-                                el = refreshed
-                                targetNode = state.uidToRecord[uid]
-                                _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                                err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, textStr as CFTypeRef)
-                            }
+                            guard refreshAXTarget() else { continue }
+                            _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                            err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, textStr as CFTypeRef)
                         }
                         if err == .success {
                             stepDispatchedMutation = true
