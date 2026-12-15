@@ -18,6 +18,11 @@ class TestDocContracts(unittest.TestCase):
         top_skill = ROOT / "skills" / "browser-routing" / "SKILL.md"
         self.assertEqual(repo_skill.read_bytes(), bundle_skill.read_bytes())
         self.assertEqual(repo_skill.read_bytes(), top_skill.read_bytes())
+        routing = top_skill.read_text(encoding="utf-8")
+        self.assertNotRegex(routing, r"\b49 ms\b")
+        self.assertIn("(~84.5 ms p50, 0-focus)", routing)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertRegex(readme, r"84\.5 ms`?\s*p50")
 
         for name in ("browser-routing", "mac-background-use", "website-to-cli", "zero-token-web-qa"):
             skill_path = ROOT / "skills" / name / "SKILL.md"
