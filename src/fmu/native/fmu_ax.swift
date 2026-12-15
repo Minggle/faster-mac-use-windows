@@ -463,6 +463,7 @@ struct BatchRequest: Codable {
     let stop: Bool?
     let resume: Bool?
     let statusBar: Bool?
+    let requestAccessibility: Bool?
     let clickStatusBar: Bool?
     let highlightWindow: Bool?
     let togglePreview: Bool?
@@ -6139,6 +6140,18 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
         }
     }
 
+    if req.requestAccessibility == true {
+        if AXIsProcessTrusted() {
+            return "# fmu-ax accessibility trusted=true prompted=false pid=\(getpid())"
+        }
+        let prompt: () -> Bool = {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            return AXIsProcessTrustedWithOptions(options)
+        }
+        let trustedNow = Thread.isMainThread ? prompt() : DispatchQueue.main.sync(execute: prompt)
+        return "# fmu-ax accessibility trusted=\(trustedNow ? "true" : "false") prompted=true pid=\(getpid())"
+    }
+
     if req.statusBar == true {
         return MenuBarController.shared.statusLine()
     }
@@ -6191,7 +6204,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         return "Error: missing `app` parameter"
     }
     if !AXIsProcessTrusted() {
-        return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); grant Accessibility to the host app (e.g. Devin.app / Antigravity.app) in System Settings > Privacy & Security > Accessibility"
+        return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); run `fmu doctor --fix` or allow the host app (e.g. Terminal / IDE) in System Settings > Privacy & Security > Accessibility (or System & App Protection Overrides on macOS 27.3+)"
     }
     guard var app = findApp(nameOrBundle: appName) else {
         return "Error: app not found (\(appName))"

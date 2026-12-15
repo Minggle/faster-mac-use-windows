@@ -112,11 +112,21 @@ def _install(entry: Path) -> int:
     return 1
 
 
+_AX_SETTINGS_PATH = (
+    "System Settings > Privacy & Security > Accessibility "
+    "(or System & App Protection Overrides on macOS 27.3+)"
+)
+
+
 def _doctor(entry: Path, args: argparse.Namespace) -> int:
     from fmu.browser_engine import headless_executable
     from fmu.captcha_vision import vision_available
     from fmu.cdp_relay import resolve_opencli_command
-    from fmu.mac_engine import DEFAULT_SOCK, get_menubar_status
+    from fmu.mac_engine import (
+        DEFAULT_SOCK,
+        get_menubar_status,
+        request_accessibility_permission,
+    )
     from fmu.update import _detect_installed_setup_targets
     from playwright.sync_api import Error, sync_playwright
 
@@ -126,29 +136,72 @@ def _doctor(entry: Path, args: argparse.Namespace) -> int:
     def check(name: str, ok: bool, detail: str) -> None:
         checks[name] = {"ok": ok, "detail": detail}
 
-    start = time.monotonic()
-    ax = get_menubar_status()
-    check(
-        "Swift AX",
-        "axTrusted=" in ax,
-        f"{DEFAULT_SOCK} · {(time.monotonic() - start) * 1000:.1f} ms",
-    )
-    trusted = "axTrusted=true" in ax
-    check(
-        "Accessibility",
-        trusted,
-        "granted"
-        if trusted
-        else "Check macOS Accessibility permissions (fmu doctor --fix)",
-    )
-    if args.fix and not trusted:
-        subprocess.run(
-            [
-                "open",
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            ],
-            check=True,
+    if sys.platform != "darwin":
+        check("Swift AX", False, f"macOS only ({sys.platform})")
+        check("Accessibility", False, f"macOS only ({sys.platform})")
+    else:
+        start = time.monotonic()
+        ax = get_menubar_status()
+        ax_elapsed_ms = (time.monotonic() - start) * 1000
+        ax_available = "axTrusted=" in ax
+        check(
+            "Swift AX",
+            ax_available,
+            f"{DEFAULT_SOCK} · {ax_elapsed_ms:.1f} ms"
+            if ax_available
+            else f"{DEFAULT_SOCK} unavailable (run xcode-select --install if swiftc is missing)",
         )
+        trusted = "axTrusted=true" in ax
+        if not ax_available:
+            check(
+                "Accessibility",
+                False,
+                "Unavailable until Swift AX helper is running (install Xcode Command Line Tools if needed)",
+            )
+        elif trusted:
+            check("Accessibility", True, "granted")
+        elif not args.fix:
+            check(
+                "Accessibility",
+                False,
+                "Not granted (run fmu doctor --fix to request macOS permission)",
+            )
+        else:
+            req_res = request_accessibility_permission()
+            req_status = req_res.get("status")
+            if req_status == "trusted":
+                check("Accessibility", True, "granted")
+            elif req_status == "prompted":
+                check(
+                    "Accessibility",
+                    False,
+                    "Requested via fmu-ax (async; still untrusted). "
+                    f"Approve your terminal/host app (not just fmu-ax) in {_AX_SETTINGS_PATH}, "
+                    "restart the host app if needed, then run fmu doctor.",
+                )
+            elif req_status == "unsupported_helper":
+                check(
+                    "Accessibility",
+                    False,
+                    "Running fmu-ax helper does not support Accessibility requests. "
+                    f"Rebuild/restart fmu-ax, approve your terminal/host app in {_AX_SETTINGS_PATH}, "
+                    "then run fmu doctor.",
+                )
+            elif req_status == "missing_helper":
+                detail = req_res.get("detail") or "fmu-ax helper unavailable"
+                check(
+                    "Accessibility",
+                    False,
+                    f"Swift AX helper unavailable ({detail}); install Xcode Command Line Tools if needed and retry.",
+                )
+            else:
+                check(
+                    "Accessibility",
+                    False,
+                    "Still untrusted. "
+                    f"Approve your terminal/host app (not just fmu-ax) in {_AX_SETTINGS_PATH}, "
+                    "restart the host app if needed, then run fmu doctor.",
+                )
     try:
         status = _bridge(entry)
         version = status["runtimeVersion"]
@@ -191,6 +244,7 @@ def _doctor(entry: Path, args: argparse.Namespace) -> int:
     except FileNotFoundError:
         optional["OpenCLI"] = False
 
+    ok = checks["Runtime"]["ok"] and (not args.fix or checks["Accessibility"]["ok"])
     if args.json:
         print(
             json.dumps(
@@ -217,9 +271,9 @@ def _doctor(entry: Path, args: argparse.Namespace) -> int:
             "Skills and plugins  "
             + (", ".join(installed) or "none detected · fmu setup --all")
         )
-        if checks["Runtime"]["ok"]:
+        if ok:
             maybe_print_star_hint(home=home, is_json=False)
-    return 0 if checks["Runtime"]["ok"] else 1
+    return 0 if ok else 1
 
 
 def run_onboarding(command: str, argv: list[str], entry: Path) -> int:
@@ -231,7 +285,7 @@ def run_onboarding(command: str, argv: list[str], entry: Path) -> int:
         parser.add_argument(
             "--fix",
             action="store_true",
-            help="Open Accessibility settings if access is missing",
+            help="Request macOS Accessibility permission via fmu-ax if missing",
         )
     args = parser.parse_args(argv)
     try:

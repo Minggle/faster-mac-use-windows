@@ -5386,6 +5386,100 @@ class TestTraceReplay(unittest.TestCase):
                 self.assertTrue(eng.ensure_daemon(), "daemon started by another install must be replaced")
                 self.assertEqual(len(spawned), 2)
 
+    def test_request_accessibility_permission_protocol_and_automation_guard(self) -> None:
+        import socket
+        import threading
+        from fmu import mac_engine
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="fmu-ax-req-") as tmp:
+            sock_path = Path(tmp) / "ax.sock"
+            responses = [
+                '# app="Notes" ms=1.0 els=0',
+                '# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=false',
+                "# fmu-ax accessibility trusted=false prompted=true pid=321",
+                "# fmu-ax accessibility trusted=true prompted=false pid=322",
+                "Error: missing `app` parameter",
+            ]
+            received: list[dict[str, Any]] = []
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_path))
+                srv.listen(8)
+
+                def _serve() -> None:
+                    srv.settimeout(2.0)
+                    while True:
+                        try:
+                            conn, _ = srv.accept()
+                        except OSError:
+                            break
+                        with conn:
+                            data = conn.recv(65536).decode("utf-8")
+                            if not data.strip():
+                                continue
+                            received.append(json.loads(data))
+                            reply = responses.pop(0) if responses else ""
+                            conn.sendall(reply.encode("utf-8"))
+
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                eng = mac_engine.MacNativeEngine(socket_path=str(sock_path))
+                with (
+                    mock.patch.object(eng, "ensure_daemon", return_value=False),
+                    mock.patch.object(mac_engine, "record_perf_event"),
+                ):
+                    out = eng.execute({"app": "Notes", "requestAccessibility": True})
+                self.assertEqual(out, '# app="Notes" ms=1.0 els=0')
+                self.assertNotIn("requestAccessibility", received[-1])
+
+                with mock.patch.object(mac_engine.MacNativeEngine, "ensure_daemon", return_value=False):
+                    st = mac_engine.get_menubar_status(socket_path=str(sock_path))
+                self.assertIn("axTrusted=false", st)
+                self.assertEqual(received[-1], {"statusBar": True})
+
+                with (
+                    mock.patch.object(mac_engine.sys, "platform", "darwin"),
+                    mock.patch.object(mac_engine.MacNativeEngine, "ensure_daemon", return_value=True) as ensure_mock,
+                ):
+                    res_prompted = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                    res_trusted = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                    res_old = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+
+                self.assertEqual(res_prompted["status"], "prompted")
+                self.assertFalse(res_prompted["trusted"])
+                self.assertTrue(res_prompted["prompted"])
+                self.assertEqual(res_prompted["pid"], 321)
+                self.assertEqual(res_trusted["status"], "trusted")
+                self.assertTrue(res_trusted["trusted"])
+                self.assertFalse(res_trusted["prompted"])
+                self.assertEqual(res_old["status"], "unsupported_helper")
+                self.assertEqual(received[-3:], [{"requestAccessibility": True}] * 3)
+                self.assertTrue(
+                    any(c.kwargs.get("force_restart") is True for c in ensure_mock.call_args_list)
+                )
+
+                with (
+                    mock.patch.object(mac_engine.sys, "platform", "darwin"),
+                    mock.patch.object(
+                        mac_engine.MacNativeEngine,
+                        "ensure_daemon",
+                        side_effect=FileNotFoundError("Native binary not found"),
+                    ),
+                ):
+                    res_missing = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                self.assertEqual(res_missing["status"], "missing_helper")
+                self.assertIn("Native binary not found", res_missing["detail"])
+
+                with mock.patch.object(mac_engine.sys, "platform", "linux"):
+                    res_linux = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                self.assertEqual(res_linux["status"], "unsupported_platform")
+            finally:
+                srv.close()
+
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        self.assertEqual(swift_src.count("AXIsProcessTrustedWithOptions("), 1)
+        self.assertIn("kAXTrustedCheckOptionPrompt.takeUnretainedValue()", swift_src)
+
 
 class TestTraceBoundsLive(unittest.TestCase):
     @classmethod

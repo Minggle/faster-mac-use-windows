@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -279,6 +280,67 @@ def get_menubar_status(socket_path: str = DEFAULT_SOCK) -> str:
         return f'# fmu-menubar state="{state}" title="{title}" stopped={str(stopped).lower()}'
 
 
+def _parse_accessibility_response(raw: str) -> dict[str, Any] | None:
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    if not first_line.startswith("# fmu-ax accessibility "):
+        return None
+    tokens = dict(part.split("=", 1) for part in first_line.split()[3:] if "=" in part)
+    if tokens.get("trusted") not in ("true", "false") or tokens.get("prompted") not in ("true", "false"):
+        return None
+    trusted = tokens["trusted"] == "true"
+    prompted = tokens["prompted"] == "true"
+    pid_raw = tokens.get("pid", "")
+    pid = int(pid_raw) if pid_raw.isdigit() else None
+    if trusted:
+        status = "trusted"
+    elif prompted:
+        status = "prompted"
+    else:
+        status = "untrusted"
+    return {
+        "status": status,
+        "trusted": trusted,
+        "prompted": prompted,
+        "pid": pid,
+        "raw": first_line,
+    }
+
+
+def request_accessibility_permission(socket_path: str = DEFAULT_SOCK) -> dict[str, Any]:
+    """Explicitly ask the native fmu-ax helper to request macOS Accessibility trust.
+
+    Only explicit ``fmu doctor --fix`` calls this when untrusted; regular status
+    checks and automation must never invoke it.
+    """
+    if sys.platform != "darwin":
+        return {
+            "status": "unsupported_platform",
+            "trusted": False,
+            "prompted": False,
+            "detail": f"macOS only ({sys.platform})",
+        }
+    engine = MacNativeEngine(socket_path=socket_path)
+    try:
+        engine.ensure_daemon(force_restart=True)
+        raw = engine.execute({"requestAccessibility": True}, _allow_ax_prompt=True)
+    except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
+        return {
+            "status": "missing_helper",
+            "trusted": False,
+            "prompted": False,
+            "detail": str(exc),
+        }
+    parsed = _parse_accessibility_response(raw)
+    if parsed is None:
+        return {
+            "status": "unsupported_helper",
+            "trusted": False,
+            "prompted": False,
+            "detail": raw.splitlines()[0].strip() if raw else "empty response",
+        }
+    return parsed
+
+
 def _resolve_ax_binary(
     root_dir: Path | None = None,
     cache_dir: Path | None = None,
@@ -488,7 +550,15 @@ class MacNativeEngine:
                     time.sleep(0.015)
         return False
 
-    def execute(self, req: dict[str, Any], *, _retried_tcc: bool = False) -> str:
+    def execute(
+        self,
+        req: dict[str, Any],
+        *,
+        _retried_tcc: bool = False,
+        _allow_ax_prompt: bool = False,
+    ) -> str:
+        if not _allow_ax_prompt and "requestAccessibility" in req:
+            req = {k: v for k, v in req.items() if k != "requestAccessibility"}
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         t0 = time.perf_counter()
@@ -499,6 +569,7 @@ class MacNativeEngine:
                 "stop",
                 "resume",
                 "statusBar",
+                "requestAccessibility",
                 "clickStatusBar",
                 "highlightWindow",
                 "togglePreview",

@@ -118,26 +118,204 @@ def test_extension_waits_for_bridge(tmp_path, monkeypatch, capsys):
     assert "Work" in capsys.readouterr().out
 
 
-def test_doctor_json_and_fix(capsys, tmp_path, monkeypatch):
+def _run_doctor_isolated(
+    tmp_path,
+    monkeypatch,
+    argv,
+    *,
+    menubar_status="# fmu-menubar state=\"idle\" title=\"fmu Idle\" stopped=false axTrusted=false",
+    request_result=None,
+    request_side_effect=None,
+    bridge_status=None,
+):
     monkeypatch.setenv("HOME", str(tmp_path))
-    status = {"connected": False, "runtimeVersion": __version__}
+    status = bridge_status or {"connected": False, "runtimeVersion": __version__}
+    req_kwargs = (
+        {"side_effect": request_side_effect}
+        if request_side_effect is not None
+        else {
+            "return_value": request_result
+            or {"status": "prompted", "trusted": False, "prompted": True, "pid": 42}
+        }
+    )
     with (
         patch.object(onboarding, "_bridge", return_value=status),
-        patch("fmu.mac_engine.get_menubar_status", return_value="axTrusted=false"),
+        patch("fmu.mac_engine.get_menubar_status", return_value=menubar_status) as menubar,
+        patch("fmu.mac_engine.request_accessibility_permission", **req_kwargs) as req_ax,
         patch("playwright.sync_api.sync_playwright") as pw,
         patch.object(subprocess, "run") as launch,
     ):
         pw.return_value.__enter__.return_value.chromium.launch.return_value.version = (
             "test"
         )
-        assert (
-            onboarding.run_onboarding("doctor", ["--json", "--fix"], Path("fmu")) == 0
-        )
-        assert "Privacy_Accessibility" in launch.call_args.args[0][-1]
+        rc = onboarding.run_onboarding("doctor", argv, Path("fmu"))
+    return rc, menubar, req_ax, launch
+
+
+def test_doctor_without_fix_never_requests_permission_or_opens_settings(
+    capsys, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path, monkeypatch, ["--json"]
+    )
+    assert rc == 0
+    req_ax.assert_not_called()
+    launch.assert_not_called()
     result = json.loads(capsys.readouterr().out)
     assert result["checks"]["Runtime"]["ok"]
+    assert result["checks"]["Swift AX"]["ok"]
+    assert not result["checks"]["Accessibility"]["ok"]
+    assert "fmu doctor --fix" in result["checks"]["Accessibility"]["detail"]
+
+
+def test_doctor_json_and_fix_requests_via_helper_respects_async_result(
+    capsys, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        request_result={"status": "prompted", "trusted": False, "prompted": True, "pid": 42},
+    )
+    assert rc == 1
+    req_ax.assert_called_once_with()
+    launch.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert result["checks"]["Runtime"]["ok"]
+    assert result["checks"]["Swift AX"]["ok"]
     assert not result["checks"]["Chrome MV3"]["ok"]
     assert not result["checks"]["Accessibility"]["ok"]
+    detail = result["checks"]["Accessibility"]["detail"]
+    assert "fmu-ax" in detail
+    assert "async" in detail
+    assert "System & App Protection Overrides" in detail
+    assert "terminal/host app" in detail
+    assert "fmu doctor --fix" not in detail
+    assert "fmu doctor" in detail
+
+
+def test_doctor_fix_already_trusted_does_not_prompt(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        menubar_status='# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=true',
+    )
+    assert rc == 0
+    req_ax.assert_not_called()
+    launch.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert result["checks"]["Accessibility"] == {"ok": True, "detail": "granted"}
+
+
+def test_doctor_fix_succeeds_when_helper_reports_trusted(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        request_result={"status": "trusted", "trusted": True, "prompted": False, "pid": 42},
+    )
+    assert rc == 0
+    req_ax.assert_called_once_with()
+    launch.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert result["checks"]["Accessibility"] == {"ok": True, "detail": "granted"}
+
+
+def test_doctor_fix_missing_helper_skips_request_and_settings(
+    capsys, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fallback = '# fmu-menubar state="idle" title="fmu Idle" stopped=false'
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        menubar_status=fallback,
+    )
+    assert rc == 1
+    req_ax.assert_not_called()
+    launch.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert not result["checks"]["Swift AX"]["ok"]
+    assert not result["checks"]["Accessibility"]["ok"]
+    assert "fmu doctor --fix" not in result["checks"]["Accessibility"]["detail"]
+
+    rc_no_fix, _, req_ax2, launch2 = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json"],
+        menubar_status=fallback,
+    )
+    assert rc_no_fix == 0
+    req_ax2.assert_not_called()
+    launch2.assert_not_called()
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("request_result", "expected_snippet"),
+    [
+        (
+            {
+                "status": "unsupported_helper",
+                "trusted": False,
+                "prompted": False,
+                "detail": "Error: missing `app` parameter",
+            },
+            "does not support Accessibility requests",
+        ),
+        (
+            {
+                "status": "missing_helper",
+                "trusted": False,
+                "prompted": False,
+                "detail": "swiftc not found",
+            },
+            "swiftc not found",
+        ),
+        (
+            {"status": "untrusted", "trusted": False, "prompted": False, "pid": 99},
+            "Still untrusted",
+        ),
+    ],
+)
+def test_doctor_fix_handles_old_missing_and_denied_helpers(
+    capsys, tmp_path, monkeypatch, request_result, expected_snippet
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        request_result=request_result,
+    )
+    assert rc == 1
+    req_ax.assert_called_once_with()
+    launch.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert not result["checks"]["Accessibility"]["ok"]
+    detail = result["checks"]["Accessibility"]["detail"]
+    assert expected_snippet in detail
+    assert "fmu doctor --fix" not in detail
+
+
+def test_doctor_non_darwin_skips_ax_helper_and_prompt(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    rc, menubar, req_ax, launch = _run_doctor_isolated(
+        tmp_path, monkeypatch, ["--json", "--fix"]
+    )
+    assert rc == 1
+    menubar.assert_not_called()
+    req_ax.assert_not_called()
+    launch.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert not result["checks"]["Swift AX"]["ok"]
+    assert "macOS only" in result["checks"]["Accessibility"]["detail"]
 
 
 def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch):
