@@ -12,7 +12,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -280,65 +279,48 @@ def get_menubar_status(socket_path: str = DEFAULT_SOCK) -> str:
         return f'# fmu-menubar state="{state}" title="{title}" stopped={str(stopped).lower()}'
 
 
-def _parse_accessibility_response(raw: str) -> dict[str, Any] | None:
-    first_line = raw.splitlines()[0].strip() if raw else ""
-    if not first_line.startswith("# fmu-ax accessibility "):
+_STATUS_FIELD_RE = re.compile(r'(?:^|\s)(\w+)=(?:"[^"]*"|(\S+))(?=\s|$)')
+
+
+def parse_menubar_ax_trusted(status_line: str) -> bool | None:
+    """Return True/False only when # fmu-menubar explicitly sets unquoted axTrusted=true|false."""
+    first_line = status_line.splitlines()[0].strip() if status_line else ""
+    if not first_line.startswith("# fmu-menubar "):
         return None
-    tokens = dict(part.split("=", 1) for part in first_line.split()[3:] if "=" in part)
-    if tokens.get("trusted") not in ("true", "false") or tokens.get("prompted") not in ("true", "false"):
-        return None
-    trusted = tokens["trusted"] == "true"
-    prompted = tokens["prompted"] == "true"
-    pid_raw = tokens.get("pid", "")
-    pid = int(pid_raw) if pid_raw.isdigit() else None
-    if trusted:
-        status = "trusted"
-    elif prompted:
-        status = "prompted"
-    else:
-        status = "untrusted"
-    return {
-        "status": status,
-        "trusted": trusted,
-        "prompted": prompted,
-        "pid": pid,
-        "raw": first_line,
+    fields = {
+        m.group(1): m.group(2)
+        for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-menubar "):])
     }
+    val = fields.get("axTrusted")
+    return True if val == "true" else False if val == "false" else None
 
 
-def request_accessibility_permission(socket_path: str = DEFAULT_SOCK) -> dict[str, Any]:
-    """Explicitly ask the native fmu-ax helper to request macOS Accessibility trust.
+def request_accessibility_permission(socket_path: str = DEFAULT_SOCK) -> tuple[str, str]:
+    """Ask the running fmu-ax helper to request macOS Accessibility trust.
 
-    Only explicit ``fmu doctor --fix`` calls this when untrusted; regular status
-    checks and automation must never invoke it.
+    Returns ``(status, detail)`` where ``status`` is ``"trusted"``,
+    ``"requested"``, ``"untrusted"``, ``"unsupported_helper"``, or
+    ``"missing_helper"``. Only explicit ``fmu doctor --fix`` calls this.
     """
-    if sys.platform != "darwin":
-        return {
-            "status": "unsupported_platform",
-            "trusted": False,
-            "prompted": False,
-            "detail": f"macOS only ({sys.platform})",
-        }
     engine = MacNativeEngine(socket_path=socket_path)
     try:
-        engine.ensure_daemon(force_restart=True)
         raw = engine.execute({"requestAccessibility": True}, _allow_ax_prompt=True)
     except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
-        return {
-            "status": "missing_helper",
-            "trusted": False,
-            "prompted": False,
-            "detail": str(exc),
-        }
-    parsed = _parse_accessibility_response(raw)
-    if parsed is None:
-        return {
-            "status": "unsupported_helper",
-            "trusted": False,
-            "prompted": False,
-            "detail": raw.splitlines()[0].strip() if raw else "empty response",
-        }
-    return parsed
+        return ("missing_helper", str(exc))
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    if not first_line.startswith("# fmu-ax accessibility "):
+        return ("unsupported_helper", first_line or "empty response")
+    fields = {
+        m.group(1): m.group(2)
+        for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-ax accessibility "):])
+    }
+    trusted = fields.get("trusted")
+    requested = fields.get("requested")
+    if trusted not in ("true", "false") or requested not in ("true", "false"):
+        return ("unsupported_helper", first_line)
+    if trusted == "true":
+        return ("trusted", "")
+    return ("requested" if requested == "true" else "untrusted", "")
 
 
 def _resolve_ax_binary(
@@ -650,7 +632,8 @@ class MacNativeEngine:
             s.close()
 
         if (
-            out.startswith("Error:")
+            not is_control
+            and out.startswith("Error:")
             and "AXIsProcessTrusted=false" in out.split("\n", 1)[0]
             and not was_cold
             and not _retried_tcc

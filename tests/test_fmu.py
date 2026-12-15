@@ -5391,14 +5391,38 @@ class TestTraceReplay(unittest.TestCase):
         import threading
         from fmu import mac_engine
 
+        # Strict status-field parser avoids quoted substrings and malformed values
+        self.assertIs(
+            mac_engine.parse_menubar_ax_trusted(
+                '# fmu-menubar state="working" title="axTrusted=false" target="axTrusted=false" axTrusted=true'
+            ),
+            True,
+        )
+        self.assertIs(
+            mac_engine.parse_menubar_ax_trusted(
+                '# fmu-menubar state="working" title="axTrusted=true" target="axTrusted=true" axTrusted=false'
+            ),
+            False,
+        )
+        for bad in (
+            '# fmu-menubar state="idle" title="axTrusted=false" stopped=false',
+            '# fmu-menubar state="idle" axTrusted=maybe',
+            '# fmu-menubar state="idle" axTrusted=',
+            '# fmu-menubar state="idle" axTrusted="false"',
+            "axTrusted=false",
+            '# fmu-menubar state="idle"\naxTrusted=false',
+        ):
+            self.assertIsNone(mac_engine.parse_menubar_ax_trusted(bad), bad)
+
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="fmu-ax-req-") as tmp:
             sock_path = Path(tmp) / "ax.sock"
             responses = [
                 '# app="Notes" ms=1.0 els=0',
                 '# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=false',
-                "# fmu-ax accessibility trusted=false prompted=true pid=321",
-                "# fmu-ax accessibility trusted=true prompted=false pid=322",
+                "# fmu-ax accessibility trusted=false requested=true",
+                "# fmu-ax accessibility trusted=true requested=false",
                 "Error: missing `app` parameter",
+                "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=1)",
             ]
             received: list[dict[str, Any]] = []
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -5434,51 +5458,43 @@ class TestTraceReplay(unittest.TestCase):
 
                 with mock.patch.object(mac_engine.MacNativeEngine, "ensure_daemon", return_value=False):
                     st = mac_engine.get_menubar_status(socket_path=str(sock_path))
-                self.assertIn("axTrusted=false", st)
+                self.assertIs(mac_engine.parse_menubar_ax_trusted(st), False)
                 self.assertEqual(received[-1], {"statusBar": True})
 
-                with (
-                    mock.patch.object(mac_engine.sys, "platform", "darwin"),
-                    mock.patch.object(mac_engine.MacNativeEngine, "ensure_daemon", return_value=True) as ensure_mock,
-                ):
-                    res_prompted = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                with mock.patch.object(
+                    mac_engine.MacNativeEngine, "ensure_daemon", return_value=False
+                ) as ensure_mock:
+                    res_requested = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
                     res_trusted = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
                     res_old = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                    res_old_tcc = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
 
-                self.assertEqual(res_prompted["status"], "prompted")
-                self.assertFalse(res_prompted["trusted"])
-                self.assertTrue(res_prompted["prompted"])
-                self.assertEqual(res_prompted["pid"], 321)
-                self.assertEqual(res_trusted["status"], "trusted")
-                self.assertTrue(res_trusted["trusted"])
-                self.assertFalse(res_trusted["prompted"])
-                self.assertEqual(res_old["status"], "unsupported_helper")
-                self.assertEqual(received[-3:], [{"requestAccessibility": True}] * 3)
-                self.assertTrue(
-                    any(c.kwargs.get("force_restart") is True for c in ensure_mock.call_args_list)
+                self.assertEqual(res_requested, ("requested", ""))
+                self.assertEqual(res_trusted, ("trusted", ""))
+                self.assertEqual(res_old, ("unsupported_helper", "Error: missing `app` parameter"))
+                self.assertEqual(res_old_tcc[0], "unsupported_helper")
+                self.assertIn("AXIsProcessTrusted=false", res_old_tcc[1])
+                # Exactly 4 requestAccessibility calls (no automatic retry or forced restart)
+                self.assertEqual(received[-4:], [{"requestAccessibility": True}] * 4)
+                self.assertEqual(ensure_mock.call_count, 4)
+                self.assertFalse(
+                    any(c.kwargs.get("force_restart") for c in ensure_mock.call_args_list)
                 )
 
-                with (
-                    mock.patch.object(mac_engine.sys, "platform", "darwin"),
-                    mock.patch.object(
-                        mac_engine.MacNativeEngine,
-                        "ensure_daemon",
-                        side_effect=FileNotFoundError("Native binary not found"),
-                    ),
+                with mock.patch.object(
+                    mac_engine.MacNativeEngine,
+                    "ensure_daemon",
+                    side_effect=FileNotFoundError("Native binary not found"),
                 ):
                     res_missing = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
-                self.assertEqual(res_missing["status"], "missing_helper")
-                self.assertIn("Native binary not found", res_missing["detail"])
-
-                with mock.patch.object(mac_engine.sys, "platform", "linux"):
-                    res_linux = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
-                self.assertEqual(res_linux["status"], "unsupported_platform")
+                self.assertEqual(res_missing, ("missing_helper", "Native binary not found"))
             finally:
                 srv.close()
 
         swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
         self.assertEqual(swift_src.count("AXIsProcessTrustedWithOptions("), 1)
         self.assertIn("kAXTrustedCheckOptionPrompt.takeUnretainedValue()", swift_src)
+        self.assertNotIn("27.3", swift_src)
 
 
 class TestTraceBoundsLive(unittest.TestCase):

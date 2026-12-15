@@ -46,7 +46,7 @@ fmu app Calculator click 7 Multiply 6 Equals && fmu doctor
 For headless browser interaction (`fmu open <url>`, `fmu snapshot -i`, `fmu click @u2`, `fmu diff`, `fmu close`), actions return `+/~/-` deltas immediately so consecutive `diff` calls return `unchanged` in `~2 ms`. Homebrew 7 requires reviewing and trusting the [full formula](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb) once with `brew trust --formula lifan-builds/tap/faster-mac-use`.
 
 - **Signed-in Chrome** — Run `fmu extension install`. In `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select `~/.fmu/extension`. Then run `fmu open https://github.com --chrome`.
-- **Native apps** — Grant Accessibility access when prompted (`fmu doctor --fix` requests macOS Accessibility via `fmu-ax`; approve your terminal/host app in Privacy & Security → Accessibility, or System & App Protection Overrides on macOS 27.3+, then re-run `fmu doctor`). First native run compiles the universal2 Swift helper with Xcode Command Line Tools.
+- **Native apps** — Grant Accessibility access when prompted (`fmu doctor --fix` requests access via `fmu-ax`; in Privacy & Security → Accessibility, or System & App Protection Overrides if macOS routes there, verify the app macOS identifies—possibly your terminal or IDE—and allow it only if trusted, then re-run `fmu doctor`). First native run compiles the universal2 Swift helper with Xcode Command Line Tools.
 - **Check your setup** — Run `fmu doctor` or `fmu doctor --json`. If neither Chrome nor Chromium is installed, run `uvx playwright install chromium`.
 
 ## Connect an agent

@@ -6142,14 +6142,14 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
 
     if req.requestAccessibility == true {
         if AXIsProcessTrusted() {
-            return "# fmu-ax accessibility trusted=true prompted=false pid=\(getpid())"
+            return "# fmu-ax accessibility trusted=true requested=false"
         }
-        let prompt: () -> Bool = {
+        let request: () -> Bool = {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             return AXIsProcessTrustedWithOptions(options)
         }
-        let trustedNow = Thread.isMainThread ? prompt() : DispatchQueue.main.sync(execute: prompt)
-        return "# fmu-ax accessibility trusted=\(trustedNow ? "true" : "false") prompted=true pid=\(getpid())"
+        let trustedNow = Thread.isMainThread ? request() : DispatchQueue.main.sync(execute: request)
+        return "# fmu-ax accessibility trusted=\(trustedNow ? "true" : "false") requested=true"
     }
 
     if req.statusBar == true {
@@ -6204,7 +6204,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         return "Error: missing `app` parameter"
     }
     if !AXIsProcessTrusted() {
-        return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); run `fmu doctor --fix` or allow the host app (e.g. Terminal / IDE) in System Settings > Privacy & Security > Accessibility (or System & App Protection Overrides on macOS 27.3+)"
+        return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); run `fmu doctor --fix` or check System Settings > Privacy & Security > Accessibility (or System & App Protection Overrides if macOS routes there) and allow the app macOS identifies (possibly your terminal or IDE) only if trusted"
     }
     guard var app = findApp(nameOrBundle: appName) else {
         return "Error: app not found (\(appName))"

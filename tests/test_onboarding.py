@@ -123,8 +123,8 @@ def _run_doctor_isolated(
     monkeypatch,
     argv,
     *,
-    menubar_status="# fmu-menubar state=\"idle\" title=\"fmu Idle\" stopped=false axTrusted=false",
-    request_result=None,
+    menubar_status='# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=false',
+    request_result=("requested", ""),
     request_side_effect=None,
     bridge_status=None,
 ):
@@ -133,10 +133,7 @@ def _run_doctor_isolated(
     req_kwargs = (
         {"side_effect": request_side_effect}
         if request_side_effect is not None
-        else {
-            "return_value": request_result
-            or {"status": "prompted", "trusted": False, "prompted": True, "pid": 42}
-        }
+        else {"return_value": request_result}
     )
     with (
         patch.object(onboarding, "_bridge", return_value=status),
@@ -177,7 +174,7 @@ def test_doctor_json_and_fix_requests_via_helper_respects_async_result(
         tmp_path,
         monkeypatch,
         ["--json", "--fix"],
-        request_result={"status": "prompted", "trusted": False, "prompted": True, "pid": 42},
+        request_result=("requested", ""),
     )
     assert rc == 1
     req_ax.assert_called_once_with()
@@ -190,8 +187,10 @@ def test_doctor_json_and_fix_requests_via_helper_respects_async_result(
     detail = result["checks"]["Accessibility"]["detail"]
     assert "fmu-ax" in detail
     assert "async" in detail
-    assert "System & App Protection Overrides" in detail
-    assert "terminal/host app" in detail
+    assert "may not show a dialog" in detail
+    assert "System & App Protection Overrides if macOS routes there" in detail
+    assert "only if trusted" in detail
+    assert "27.3" not in detail
     assert "fmu doctor --fix" not in detail
     assert "fmu doctor" in detail
 
@@ -217,7 +216,7 @@ def test_doctor_fix_succeeds_when_helper_reports_trusted(capsys, tmp_path, monke
         tmp_path,
         monkeypatch,
         ["--json", "--fix"],
-        request_result={"status": "trusted", "trusted": True, "prompted": False, "pid": 42},
+        request_result=("trusted", ""),
     )
     assert rc == 0
     req_ax.assert_called_once_with()
@@ -226,16 +225,27 @@ def test_doctor_fix_succeeds_when_helper_reports_trusted(capsys, tmp_path, monke
     assert result["checks"]["Accessibility"] == {"ok": True, "detail": "granted"}
 
 
-def test_doctor_fix_missing_helper_skips_request_and_settings(
-    capsys, tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "malformed_status",
+    [
+        '# fmu-menubar state="idle" title="fmu Idle" stopped=false',
+        '# fmu-menubar state="working" title="axTrusted=false" target="axTrusted=true" stopped=false',
+        '# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=maybe',
+        '# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=',
+        '# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted="false"',
+        "axTrusted=false",
+        '# fmu-menubar state="idle" stopped=false\naxTrusted=false',
+    ],
+)
+def test_doctor_fix_ignores_missing_quoted_or_malformed_ax_trusted(
+    capsys, tmp_path, monkeypatch, malformed_status
 ):
     monkeypatch.setattr(sys, "platform", "darwin")
-    fallback = '# fmu-menubar state="idle" title="fmu Idle" stopped=false'
     rc, _, req_ax, launch = _run_doctor_isolated(
         tmp_path,
         monkeypatch,
         ["--json", "--fix"],
-        menubar_status=fallback,
+        menubar_status=malformed_status,
     )
     assert rc == 1
     req_ax.assert_not_called()
@@ -249,7 +259,7 @@ def test_doctor_fix_missing_helper_skips_request_and_settings(
         tmp_path,
         monkeypatch,
         ["--json"],
-        menubar_status=fallback,
+        menubar_status=malformed_status,
     )
     assert rc_no_fix == 0
     req_ax2.assert_not_called()
@@ -257,29 +267,55 @@ def test_doctor_fix_missing_helper_skips_request_and_settings(
     capsys.readouterr()
 
 
+def test_doctor_fix_parses_real_ax_trusted_field_not_quoted_substrings(
+    capsys, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    # Quoted false inside title/target, actual field true -> trusted, never requests
+    rc, _, req_ax, launch = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        menubar_status=(
+            '# fmu-menubar state="working" title="axTrusted=false" '
+            'target="foo axTrusted=false" stopped=false axTrusted=true'
+        ),
+    )
+    assert rc == 0
+    req_ax.assert_not_called()
+    launch.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["checks"]["Accessibility"]["ok"]
+
+    # Quoted true inside title/target, actual field false -> untrusted, requests once
+    rc2, _, req_ax2, launch2 = _run_doctor_isolated(
+        tmp_path,
+        monkeypatch,
+        ["--json", "--fix"],
+        menubar_status=(
+            '# fmu-menubar state="working" title="axTrusted=true" '
+            'target="bar axTrusted=true" stopped=false axTrusted=false'
+        ),
+        request_result=("requested", ""),
+    )
+    assert rc2 == 1
+    req_ax2.assert_called_once_with()
+    launch2.assert_not_called()
+    assert not json.loads(capsys.readouterr().out)["checks"]["Accessibility"]["ok"]
+
+
 @pytest.mark.parametrize(
     ("request_result", "expected_snippet"),
     [
         (
-            {
-                "status": "unsupported_helper",
-                "trusted": False,
-                "prompted": False,
-                "detail": "Error: missing `app` parameter",
-            },
+            ("unsupported_helper", "Error: missing `app` parameter"),
             "does not support Accessibility requests",
         ),
         (
-            {
-                "status": "missing_helper",
-                "trusted": False,
-                "prompted": False,
-                "detail": "swiftc not found",
-            },
+            ("missing_helper", "swiftc not found"),
             "swiftc not found",
         ),
         (
-            {"status": "untrusted", "trusted": False, "prompted": False, "pid": 99},
+            ("untrusted", ""),
             "Still untrusted",
         ),
     ],
@@ -301,6 +337,7 @@ def test_doctor_fix_handles_old_missing_and_denied_helpers(
     assert not result["checks"]["Accessibility"]["ok"]
     detail = result["checks"]["Accessibility"]["detail"]
     assert expected_snippet in detail
+    assert "27.3" not in detail
     assert "fmu doctor --fix" not in detail
 
 

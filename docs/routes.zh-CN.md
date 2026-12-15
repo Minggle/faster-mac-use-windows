@@ -18,7 +18,7 @@ brew install lifan-builds/tap/fmu
 |---|---|---|---|---|
 | 读公开网页 | `fmu open https://example.com --headless` | 网页快照出现 Example Domain | 独立的无头 Chrome 或 Chromium 访问目标网址，无需登录、扩展或辅助功能 | 找不到浏览器时运行 `uvx playwright install chromium` 后重试。 |
 | 复用 Chrome 登录状态 | `fmu open https://example.com --chrome` | 真实 Chrome 标签页出现 Example Domain | MV3 扩展能用当前个人资料里的网站登录状态，只装到愿意授权的个人资料 | 连接不上时运行 `fmu extension install`，在 `chrome://extensions` 打开开发者模式，加载已解压的扩展程序，选择 `~/.fmu/extension`，在对应个人资料里重新加载，再运行 `fmu doctor`。 |
-| 操作原生应用 | `python3 examples/cookbook/native.py` | App verified ticket T42 | macOS 辅助功能允许调用方操作其他应用。示例只写临时窗口 | 缺编译器时运行 `xcode-select --install`。缺权限时运行 `fmu doctor --fix` 通过 `fmu-ax` 请求权限，在“隐私与安全性 → 辅助功能”（macOS 27.3+ 为“系统与应用保护覆盖” / System & App Protection Overrides）里允许宿主终端或应用，必要时重启后再运行 `fmu doctor`。 |
+| 操作原生应用 | `python3 examples/cookbook/native.py` | App verified ticket T42 | macOS 辅助功能允许调用方操作其他应用。示例只写临时窗口 | 缺编译器时运行 `xcode-select --install`。缺权限时运行 `fmu doctor --fix` 通过 `fmu-ax` 请求权限；在“隐私与安全性 → 辅助功能”（若 macOS 跳转至“系统与应用保护覆盖” / System & App Protection Overrides，则在对应面板）核实系统识别的应用（可能是宿主终端或 IDE），仅在信任时允许，必要时重启后再运行 `fmu doctor`。 |
 | 关掉标签页再查一次 | `python3 examples/cookbook/orders.py` | Verified order 42 after close · one new GET | 首次用无头浏览器，关页后只向本机测试服务发请求。其他网站可能需要凭据 | 找不到路径时重新运行整个示例。临时服务和目录每次都会重建。自己的站点用 `fmu site list` 检查，再学习有权访问的 GET。 |
 
 ## FMU、Cua Driver 和 Lume 怎么选？
