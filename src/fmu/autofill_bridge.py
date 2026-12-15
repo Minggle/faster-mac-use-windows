@@ -106,6 +106,41 @@ _PAYMENT_IFRAME_HOSTS = (
     "worldpay.com",
     "paypal.com",
 )
+_AUTOFILL_CORE_DIRECT_TOOLS = frozenset(
+    {
+        "list_sources",
+        "match_credentials",
+        "request_profile_fields",
+        "match_form_fields",
+        "request_credential",
+        "search_email",
+        "request_auth_code",
+        "request_auth_code_for_recipient",
+        "match_email_sources",
+        "request_messages_auth_code",
+    }
+)
+_AUTOFILL_TOOLS_ROUTER = "autofill_tools"
+
+
+def _build_core_router_fallback(recommended_tools: list[str]) -> dict[str, Any] | None:
+    """Return compact autofill_tools guidance for operations absent from the default Core MCP list."""
+    routed_ops = [op for op in recommended_tools if op not in _AUTOFILL_CORE_DIRECT_TOOLS]
+    if not routed_ops:
+        return None
+    first_op = routed_ops[0]
+    return {
+        "tool": _AUTOFILL_TOOLS_ROUTER,
+        "operations": routed_ops,
+        "list": {"action": "list"},
+        "describe": {"action": "describe", "name": first_op},
+        "call": {"action": "call", "name": first_op, "arguments": {}},
+        "note": (
+            "If absent from the direct MCP tool list (default Core profile), "
+            "list/describe/call via autofill_tools under the same grants and confirmation checks; "
+            "full-profile clients can call the operation directly."
+        ),
+    }
 
 
 class JsonDict(dict):
@@ -355,25 +390,33 @@ def prepare_autofill_plan(
         "tool_args": otp_tool_args if otp_fields else {},
     }
 
+    credential_recommended = (
+        ["generate_and_store_password", "write_records"]
+        if has_signup_or_change
+        else (["match_credentials", "request_credential"] if credential_fields else [])
+    )
     credential_handoff: dict[str, Any] = {
         "detected": bool(credential_fields),
         "mode": "signup_or_change" if has_signup_or_change else ("login" if credential_fields else "none"),
         "fields": credential_fields,
-        "recommended_tools": (
-            ["generate_and_store_password", "write_records"]
-            if has_signup_or_change
-            else (["match_credentials", "request_credential"] if credential_fields else [])
-        ),
+        "recommended_tools": credential_recommended,
     }
+    credential_router = _build_core_router_fallback(credential_recommended)
+    if credential_router is not None:
+        credential_handoff["tool_router"] = credential_router
 
+    financial_recommended = (
+        ["match_financial_records", "request_financial_fields"] if has_financial else []
+    )
     financial_handoff: dict[str, Any] = {
         "detected": has_financial,
         "fields": financial_fields,
         "hosted_iframes": payment_iframes,
-        "recommended_tools": (
-            ["match_financial_records", "request_financial_fields"] if has_financial else []
-        ),
+        "recommended_tools": financial_recommended,
     }
+    financial_router = _build_core_router_fallback(financial_recommended)
+    if financial_router is not None:
+        financial_handoff["tool_router"] = financial_router
 
     purpose_low = (eff_purpose or "").lower()
     routine_login_only = bool(

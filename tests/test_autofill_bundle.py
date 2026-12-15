@@ -10,6 +10,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from threading import Thread
@@ -624,4 +625,273 @@ def test_cross_repo_contract_with_agent_autofill_broker_when_available() -> None
         {"op": "fill", "uid": "@u3", "value": "94041"},
         {"op": "fill", "uid": "@u4", "value": "774109"},
     ]
+
+
+def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> None:
+    ordinary_plan = autofill_bridge.prepare_autofill_plan(
+        '<form><label for="s">Street address</label><input id="s" autocomplete="street-address"></form>',
+        target_origin="https://profile.example.test",
+    )
+    assert ordinary_plan["credential_handoff"] == {
+        "detected": False,
+        "mode": "none",
+        "fields": [],
+        "recommended_tools": [],
+    }
+    assert ordinary_plan["financial_handoff"] == {
+        "detected": False,
+        "fields": [],
+        "hosted_iframes": [],
+        "recommended_tools": [],
+    }
+
+    login_plan = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <input id="u" name="username" autocomplete="username" required>
+          <input id="p" name="password" type="password" autocomplete="current-password" required>
+          <button type="submit">Sign in</button>
+        </form>
+        """,
+        target_origin="https://login.example.test",
+    )
+    assert login_plan["credential_handoff"]["detected"] is True
+    assert login_plan["credential_handoff"]["mode"] == "login"
+    assert login_plan["credential_handoff"]["recommended_tools"] == [
+        "match_credentials",
+        "request_credential",
+    ]
+    assert "tool_router" not in login_plan["credential_handoff"]
+    assert "tool_router" not in login_plan["financial_handoff"]
+
+    signup_plan = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <input id="em" name="email" type="email" autocomplete="email" required>
+          <input id="np" name="password" type="password" autocomplete="new-password" value="secret-never-echo" required>
+          <button type="submit">Create account</button>
+        </form>
+        """,
+        target_origin="https://signup.example.test",
+    )
+    assert "secret-never-echo" not in json.dumps(signup_plan)
+    cred_handoff = signup_plan["credential_handoff"]
+    assert cred_handoff["detected"] is True
+    assert cred_handoff["mode"] == "signup_or_change"
+    assert cred_handoff["recommended_tools"] == ["generate_and_store_password", "write_records"]
+    cred_router = cred_handoff["tool_router"]
+    assert cred_router["tool"] == "autofill_tools"
+    assert cred_router["operations"] == ["generate_and_store_password", "write_records"]
+    assert cred_router["list"] == {"action": "list"}
+    assert cred_router["describe"] == {"action": "describe", "name": "generate_and_store_password"}
+    assert cred_router["call"] == {
+        "action": "call",
+        "name": "generate_and_store_password",
+        "arguments": {},
+    }
+    assert "Core" in cred_router["note"]
+    assert "full" in cred_router["note"]
+    assert "confirmation" in cred_router["note"]
+    assert signup_plan["confirmation_gate"]["required"] is True
+
+    card_plan = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <label for="cn">Card Number</label>
+          <input id="cn" name="cardnumber" autocomplete="cc-number" value="4111-1111">
+          <label for="cv">CVV</label>
+          <input id="cv" name="cvc" autocomplete="cc-csc" value="123">
+          <button type="submit">Pay now</button>
+        </form>
+        """,
+        target_origin="https://pay.example.test",
+    )
+    assert "4111-1111" not in json.dumps(card_plan)
+    fin_handoff = card_plan["financial_handoff"]
+    assert fin_handoff["detected"] is True
+    assert fin_handoff["recommended_tools"] == [
+        "match_financial_records",
+        "request_financial_fields",
+    ]
+    fin_router = fin_handoff["tool_router"]
+    assert fin_router["tool"] == "autofill_tools"
+    assert fin_router["operations"] == ["match_financial_records", "request_financial_fields"]
+    assert fin_router["list"] == {"action": "list"}
+    assert fin_router["describe"] == {"action": "describe", "name": "match_financial_records"}
+    assert fin_router["call"] == {
+        "action": "call",
+        "name": "match_financial_records",
+        "arguments": {},
+    }
+    assert "Core" in fin_router["note"]
+    assert "full" in fin_router["note"]
+    assert "confirmation" in fin_router["note"]
+    assert card_plan["confirmation_gate"]["financial_confirmation_mandatory"] is True
+    assert card_plan["confirmation_gate"]["required"] is True
+
+    iframe_plan = autofill_bridge.prepare_autofill_plan(
+        '@u1 iframe "Secure card input" origin="https://js.stripe.com"\n@u2 button "Pay"\n',
+        target_origin="https://checkout.example.test",
+    )
+    assert iframe_plan["financial_handoff"]["detected"] is True
+    assert iframe_plan["financial_handoff"]["recommended_tools"] == [
+        "match_financial_records",
+        "request_financial_fields",
+    ]
+    assert iframe_plan["financial_handoff"]["tool_router"] == fin_router
+
+    otp_plan = autofill_bridge.prepare_autofill_plan(
+        '<form><input id="otp" autocomplete="one-time-code" maxlength="6" inputmode="numeric"></form>',
+        target_origin="https://auth.example.test",
+    )
+    assert otp_plan["otp_handoff"]["recommended_tools"] == [
+        "request_messages_auth_code",
+        "request_auth_code_for_recipient",
+    ]
+    assert "tool_router" not in otp_plan["otp_handoff"]
+
+
+def test_setup_installed_autofill_templates_cover_core_router_and_full_clients(
+    tmp_path: Path,
+) -> None:
+    home_clients = tmp_path / "clients"
+    rc = setup_cmd.run_setup(
+        ["--antigravity", "--claude", "--codex", "--cursor", "--with-autofill", "--home", str(home_clients)],
+        which_fn=lambda cmd: "/usr/bin/uvx" if cmd == "uvx" else None,
+    )
+    assert rc == 0
+
+    home_shared = tmp_path / "shared"
+    rc_shared = setup_cmd.run_setup(
+        ["--skill-only", "--with-autofill", "--home", str(home_shared)],
+        which_fn=lambda cmd: "/usr/bin/uvx" if cmd == "uvx" else None,
+    )
+    assert rc_shared == 0
+
+    rule_path = home_clients / ".gemini" / "config" / "plugins" / "agent-autofill" / "rules" / "AGENTS.md"
+    skill_paths = [
+        home_clients / ".gemini" / "config" / "plugins" / "agent-autofill" / "skills" / "agent-autofill" / "SKILL.md",
+        home_clients / ".claude" / "skills" / "agent-autofill" / "SKILL.md",
+        home_clients / ".codex" / "skills" / "agent-autofill" / "SKILL.md",
+        home_clients / ".cursor" / "skills" / "agent-autofill" / "SKILL.md",
+        home_shared / ".agents" / "skills" / "agent-autofill" / "SKILL.md",
+    ]
+    rule_text = rule_path.read_text(encoding="utf-8")
+    assert rule_text == setup_cmd.AUTOFILL_ANTIGRAVITY_RULE
+    for sp in skill_paths:
+        assert sp.read_text(encoding="utf-8") == setup_cmd.AUTOFILL_FORM_MEMORY_SKILL
+
+    required_ops = (
+        "match_form_fields",
+        "request_profile_fields",
+        "request_credential",
+        "match_financial_records",
+        "request_financial_fields",
+        "request_messages_auth_code",
+        "request_auth_code_for_recipient",
+        "write_records",
+        "record_form_mapping_feedback",
+        "generate_and_store_password",
+        "autofill_tools",
+    )
+    for text in (rule_text, skill_paths[0].read_text(encoding="utf-8")):
+        for op in required_ops:
+            assert op in text
+        assert '{"action":"list"}' in text
+        assert '{"action":"describe","name":"<operation>"}' in text
+        assert '{"action":"call","name":"<operation>","arguments":{...}}' in text
+        assert "--profile full" in text
+        assert "confirmation" in text
+
+    # Existing user-edited rule/skill files remain preserved on repeat setup runs.
+    rule_path.write_text("# Custom rule\n", encoding="utf-8")
+    skill_paths[0].write_text("# Custom skill\n", encoding="utf-8")
+    assert (
+        setup_cmd.run_setup(
+            ["--antigravity", "--with-autofill", "--home", str(home_clients)],
+            which_fn=lambda cmd: "/usr/bin/uvx" if cmd == "uvx" else None,
+        )
+        == 0
+    )
+    assert rule_path.read_text(encoding="utf-8") == "# Custom rule\n"
+    assert skill_paths[0].read_text(encoding="utf-8") == "# Custom skill\n"
+
+
+def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available() -> None:
+    sibling = ROOT.parent / "agent-autofill"
+    if sibling.is_dir() and str(sibling) not in sys.path:
+        sys.path.insert(0, str(sibling))
+    af_catalog = pytest.importorskip("agent_autofill.catalog")
+    af_server = pytest.importorskip("agent_autofill.server")
+    af_service = pytest.importorskip("agent_autofill.service")
+    af_storage = pytest.importorskip("agent_autofill.storage")
+
+    core_tools = af_catalog.core_tools()
+    assert len(af_catalog.TOOLS) == 29
+    assert len(core_tools) == 11
+    assert af_catalog.ROUTER == autofill_bridge._AUTOFILL_TOOLS_ROUTER == "autofill_tools"
+
+    core_direct_names = {t["name"] for t in core_tools} - {af_catalog.ROUTER}
+    assert core_direct_names == set(autofill_bridge._AUTOFILL_CORE_DIRECT_TOOLS)
+
+    router_spec = next(t for t in core_tools if t["name"] == af_catalog.ROUTER)
+    router_actions = set(router_spec["inputSchema"]["properties"]["action"]["enum"])
+    assert router_actions == {"list", "describe", "call"}
+
+    plans = [
+        autofill_bridge.prepare_autofill_plan(
+            '<form><input name="u" autocomplete="username"><input type="password" autocomplete="current-password"></form>',
+            target_origin="https://login.example.test",
+        ),
+        autofill_bridge.prepare_autofill_plan(
+            '<form><input type="email" autocomplete="email"><input type="password" autocomplete="new-password"></form>',
+            target_origin="https://signup.example.test",
+        ),
+        autofill_bridge.prepare_autofill_plan(
+            '<form><input name="cc" autocomplete="cc-number"><input name="otp" autocomplete="one-time-code"></form>',
+            target_origin="https://checkout.example.test",
+        ),
+    ]
+    for plan in plans:
+        for key in ("otp_handoff", "credential_handoff", "financial_handoff"):
+            handoff = plan[key]
+            rec = handoff["recommended_tools"]
+            assert all(op in af_catalog.TOOLS_BY_NAME for op in rec)
+            expected_routed = [op for op in rec if op not in core_direct_names]
+            if expected_routed:
+                router = handoff["tool_router"]
+                assert router["tool"] == af_catalog.ROUTER
+                assert router["operations"] == expected_routed
+                assert router["list"] == {"action": "list"}
+                assert router["describe"] == {"action": "describe", "name": expected_routed[0]}
+                assert router["call"] == {
+                    "action": "call",
+                    "name": expected_routed[0],
+                    "arguments": {},
+                }
+            else:
+                assert "tool_router" not in handoff
+
+    # Every agent-autofill MCP operation named in generated templates must exist in Core/full catalog.
+    op_re = re.compile(
+        r"\b(?:autofill_tools|(?:list|match|request|write|update|record|generate|get|search)_[a-z_]+)\b"
+    )
+    valid_names = set(af_catalog.TOOLS_BY_NAME) | {af_catalog.ROUTER}
+    plan_field_keys = {"match_form_fields_args"}
+    for template in (setup_cmd.AUTOFILL_ANTIGRAVITY_RULE, setup_cmd.AUTOFILL_FORM_MEMORY_SKILL):
+        found = set(op_re.findall(template)) - plan_field_keys
+        assert found
+        assert found <= valid_names
+
+    # Isolated in-memory call using the financial tool_router call payload succeeds without touching Keychain.
+    broker = af_service.Broker(af_storage.Store(":memory:", key=b"f" * 32))
+    token = broker.create_agent("service:antigravity")
+    broker.enable_trusted_local("service:antigravity")
+    fin_call = plans[2]["financial_handoff"]["tool_router"]["call"]
+    matched_fin = af_server._call(
+        broker,
+        fin_call["name"],
+        {"agent_id": "service:antigravity", "agent_token": token, **fin_call["arguments"]},
+    )
+    assert matched_fin == []
 
