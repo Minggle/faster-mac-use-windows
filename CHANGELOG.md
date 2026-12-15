@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Record every FMU-opened Chrome tab in `~/.fmu/state/agent-tabs.json` (owner PID plus start time, session, parent tab, origin, last use) so ownership survives extension reloads and daemon restarts. Lost claims are restored only for unclaimed tabs on the same window and origin.
+- Reap tabs whose owning harness died (after `orphanGraceSec`, default 120 s, with a PID-reuse guard) or whose `fmu mcp` client exited (EOF, SIGTERM, SIGHUP or SIGINT, after `sessionEndGraceSec`, default 30 s). Keep, user-touched, active, pinned, audible, protected and dirty tabs are always spared.
+- Inherit FMU ownership for `openerTabId` children of FMU-opened tabs (`target=_blank`, `window.open`, OAuth popups) and stop adopting unclaimed tabs by group title.
+- Lower the default idle reap TTL to 30 minutes (`FMU_TAB_IDLE_TTL_MIN` or `tabCleanup.reapIdleSec` to override).
+- Add `fmu tabs status [--json]` and `fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]`.
+
 ## 1.0.1 (2026-12-13)
 
 - Include PyYAML in the default install so the CLI and daemon can read YAML site adapters and explicit `--adapter` files.

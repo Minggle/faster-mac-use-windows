@@ -4002,6 +4002,30 @@ def _format_repl_syntax_error(exc: SyntaxError, normalized_src: str, raw_src: st
     return SyntaxError(hint, (exc.filename or "<repl>", line_no, exc.offset, exc.text))
 
 
+def format_agent_tabs_report(report: dict[str, Any]) -> str:
+    c = report["counts"]
+    lines = [
+        f'# agent tabs total={c["total"]} windows={c["windows"]} groups={c["groups"]} human={c["human"]} '
+        f'agent={c["agent"]} active={c["active"]} idle={c["idle"]} orphaned={c["orphaned"]} keep={c["keep"]} '
+        f'reapable={c["reapable"]} idle_or_orphaned={report["idleOrOrphanedPct"]}% ttl={report["idleTtlSec"]}s'
+    ]
+    for t in report["tabs"]:
+        flags = " ".join(
+            f for f, on in (("keep", t["keep"]), ("touched", t["userTouched"]), ("reapable", t["reapable"])) if on
+        )
+        lines.append(
+            f'@tab id={t["tabId"]} win={t["windowId"]} group="{t["groupTitle"]}" status={t["status"]} '
+            f'idle={t["idleSec"]}s owner_pid={t["ownerPid"]} alive={t["ownerAlive"]} '
+            f'{t["url"]}' + (f" protected={t['protectedReason']}" if t["protectedReason"] else "") + (f" [{flags}]" if flags else "")
+        )
+    if "reaped" in report:
+        verb = "would_close" if report.get("dryRun") else "closed"
+        lines.append(f'# cleanup {verb}={len(report["reaped"])} skipped={len(report["skipped"])}')
+        lines.extend(f'@{verb} id={r["tabId"]} {r["url"]}' for r in report["reaped"])
+        lines.extend(f'@skipped id={r.get("tabId")} reason={r.get("reason")}' for r in report["skipped"])
+    return "\n".join(lines)
+
+
 class FasterMacUseRuntime:
     def __init__(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -4017,6 +4041,7 @@ class FasterMacUseRuntime:
         self.bounds_agents: set[str] = set()
         self.mac.bounds_agents = self.browser.bounds_agents = self.bounds_agents
         self._agents: dict[str, AgentSession] = {}
+        self._seen_hosts: set[tuple[int, int]] = set()
         default_sess = self._get_agent_session("default")
         self.cua = default_sess.cua
         self.context_tracker = default_sess.context_tracker
@@ -4920,9 +4945,23 @@ class FasterMacUseRuntime:
         for dead in self.browser.clients.take_dead():
             self._pool.submit(self._retire_client, dead)
         self._prune_idle_clients()
+        if req.get("sessionEnd"):
+            if ident is None:
+                return "# fmu session end ignored (unknown caller)"
+            from fmu.tab_ledger import TabLedger
+
+            TabLedger().end_host(ident.host_pid, ident.host_start)
+            self._seen_hosts.discard((ident.host_pid, ident.host_start))
+            return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
         if ident is None:
             return self.execute(req)
         client = self.browser.clients.client_for(ident)
+        host_key = (ident.host_pid, ident.host_start)
+        if host_key not in self._seen_hosts:
+            from fmu.tab_ledger import TabLedger
+
+            self._seen_hosts.add(host_key)
+            TabLedger().clear_host(*host_key)
         from fmu.telemetry import reset_telemetry_context, set_telemetry_context
 
         if ident.project and ident.project_path:
@@ -5001,6 +5040,8 @@ class FasterMacUseRuntime:
                 now=now_s,
             )
             retired_idle = [c.short_id for c in idle_clients]
+            if isinstance(sweep_res.get("chrome"), dict):
+                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(policy=pol or None, now=now_s)
             self._prune_closed_tab_handles()
         sweep_res["retiredIdleSessions"] = retired_idle
         return sweep_res
@@ -5093,6 +5134,18 @@ class FasterMacUseRuntime:
                     f'tabs={ses["tabs"]} idle={ses["idleSec"]}s'
                 )
             return "\n".join(lines)
+
+        if req.get("agentTabs") not in (None, False):
+            spec = req["agentTabs"] if isinstance(req["agentTabs"], dict) else {}
+            report = self.browser.agent_tabs_report(
+                cleanup=str(spec.get("op") or "status") == "cleanup",
+                dry_run=bool(spec.get("dryRun")),
+                idle_minutes=float(spec["idleMinutes"]) if spec.get("idleMinutes") is not None else None,
+                orphans_only=bool(spec.get("orphansOnly")),
+            )
+            if str(spec.get("format") or "text").lower() == "json":
+                return json.dumps(report, ensure_ascii=False)
+            return format_agent_tabs_report(report)
 
         if req.get("closeAgentTabs") or req.get("closeMyTabs"):
             spec = req.get("closeMyTabs") if isinstance(req.get("closeMyTabs"), dict) else (

@@ -1295,7 +1295,7 @@ class ExtensionWebSocketBridge:
             return
         if method in ("listTabs", "sweepTabs") and isinstance(res.get("tabs"), list):
             self._record_tabs_routes(client_id, res["tabs"])
-        if method == "sweepTabs" and isinstance(res.get("reapedTabs"), list):
+        if method in ("sweepTabs", "reapAgentTabs") and isinstance(res.get("reapedTabs"), list):
             for rec in res["reapedTabs"]:
                 if isinstance(rec, dict):
                     self._drop_tab_route(rec.get("tabId"), only_client_id=client_id)
@@ -1967,6 +1967,35 @@ class ExtensionWebSocketBridge:
             if not any_ok and first_err is not None:
                 raise first_err
             return {"closedCount": closed_count, "collapsed": collapsed}
+
+        if method in ("reapAgentTabs", "restoreTabClaims"):
+            merged: dict[str, list[Any]] = {}
+            first_err = None
+            any_ok = False
+            for c, res, err in self._fan_out_clients(ordered_clients, method, p, timeout, check_stopped=check_stopped):
+                if err is not None:
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if isinstance(res, dict):
+                    any_ok = True
+                    self._record_result_routes(c.client_id, method, res)
+                    for key, val in res.items():
+                        if isinstance(val, list):
+                            merged.setdefault(key, []).extend(val)
+            if not any_ok and first_err is not None:
+                raise first_err
+            if method == "reapAgentTabs":
+                handled = {int(r["tabId"]) for r in merged.get("reapedTabs", []) if isinstance(r, dict) and r.get("tabId") is not None}
+            else:
+                handled = {int(t) for t in merged.get("restored", [])}
+            skip_by_tab: dict[int, dict[str, Any]] = {}
+            for rec in merged.get("skipped", []):
+                tid = int(rec.get("tabId") or 0) if isinstance(rec, dict) else 0
+                if tid and tid not in handled and (tid not in skip_by_tab or skip_by_tab[tid].get("reason") == "missing"):
+                    skip_by_tab[tid] = rec
+            merged["skipped"] = list(skip_by_tab.values())
+            return merged
 
         if method == "sweepTabs":
             merged_counts: dict[str, int] = {}

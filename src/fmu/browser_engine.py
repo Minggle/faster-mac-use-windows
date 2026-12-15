@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from fmu.prefs import get_tab_cleanup_policy
 from fmu.sessions import SessionRegistry
+from fmu.tab_ledger import TabLedger, sanitize_url
 from fmu.mac_engine import (
     USER_STOPPED_ERROR,
     interruptible_sleep,
@@ -1250,6 +1251,15 @@ class BrowserEngine:
                     sess._prefetched_batch = (ext_res["batchResult"], create_rpc_ms)
                 elif isinstance(ext_res.get("batchError"), str) and ext_res["batchError"]:
                     sess._prefetched_batch_error = ext_res["batchError"]
+                if chrome_tab_id is None and not reuse_existing and not reattach and not ext_res.get("reused"):
+                    self.record_ledger_tab(
+                        ext_chrome_tid,
+                        owner=rpc_params["owner"],
+                        window_id=chrome_win_id,
+                        session_id=rpc_params["agent"],
+                        url=actual_url,
+                        keep=bool(keep),
+                    )
                 sess.ensure_runtime()
                 return sess
             except Exception as exc:
@@ -2548,6 +2558,8 @@ class BrowserEngine:
                                 self._on_tabs_pruned()
             except _BROWSER_OPS_ERRORS:
                 chrome_res = None
+            if chrome_res is not None and not dry_run and isinstance(chrome_res.get("tabs"), list):
+                self._sync_tab_ledger(chrome_res["tabs"], now=cur_now_s)
 
         return {
             "mode": "safe-reap" if force_safe_reap else policy["mode"],
@@ -2556,6 +2568,178 @@ class BrowserEngine:
             "chrome": chrome_res,
             "headless": headless_res,
         }
+
+    def _sync_tab_ledger(self, tabs: list[dict[str, Any]], *, now: float | None = None) -> list[int]:
+        """Mirror FMU-opened claims into the durable ledger and re-seed claims the extension lost on reload."""
+        restore = TabLedger().sync(tabs, now=now)
+        if not restore:
+            return []
+        claims = [
+            {
+                "tabId": int(r["tab_id"]),
+                "windowId": r.get("window_id"),
+                "urlOrigin": r.get("url_origin"),
+                "owner": r.get("owner") or "",
+                "agent": r.get("session_id") or "",
+                "createdAt": int(float(r.get("opened_at") or 0) * 1000),
+                "lastUsedAt": int(float(r.get("last_used_at") or 0) * 1000),
+                "keep": bool(r.get("keep_open")),
+                "userTouched": bool(r.get("user_touched")),
+                "parentTabId": int(r.get("parent_tab_id") or 0),
+            }
+            for r in restore
+        ]
+        try:
+            res = self._ext_bridge.call_rpc("restoreTabClaims", {"claims": claims}, timeout=6.0, check_stopped=False)
+        except _BROWSER_OPS_ERRORS:
+            return []
+        return [int(t) for t in (res or {}).get("restored") or []]
+
+    def record_ledger_tab(self, chrome_tab_id: int, *, owner: str, window_id: Any, session_id: str, url: str, keep: bool) -> None:
+        try:
+            TabLedger().record(
+                int(chrome_tab_id),
+                owner=owner,
+                window_id=int(window_id) if window_id is not None else None,
+                session_id=session_id,
+                url=url,
+                keep_open=bool(keep),
+            )
+        except OSError:
+            pass
+
+    def reap_agent_tabs(self, rows: list[dict[str, Any]], *, reason: str, dry_run: bool = False) -> dict[str, Any]:
+        """Close ledger rows through the extension, which re-verifies FMU ownership and every safety guard first."""
+        if not rows:
+            return {"reapedTabs": [], "skipped": []}
+        if self._ext_bridge_inst is None or not self._ext_bridge.is_connected():
+            return {"reapedTabs": [], "skipped": [{"tabId": int(r["tab_id"]), "reason": "bridge-offline"} for r in rows]}
+        params = {
+            "reason": reason,
+            "dryRun": bool(dry_run),
+            "tabs": [{"tabId": int(r["tab_id"]), "owner": r.get("owner") or "", "urlOrigin": r.get("url_origin") or ""} for r in rows],
+        }
+        res = self._ext_bridge.call_rpc("reapAgentTabs", params, timeout=15.0, check_stopped=False)
+        reaped = [r for r in (res or {}).get("reapedTabs") or [] if isinstance(r, dict)]
+        if reaped and not dry_run:
+            self._record_closed_tabs(reaped)
+            reaped_cids = {int(r["tabId"]) for r in reaped}
+            TabLedger().remove(reaped_cids)
+            with self._state_lock:
+                for tid_k, s_v in list(self._tabs.items()):
+                    if s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) in reaped_cids:
+                        s_v._raw_page._closed = True
+                        self._tabs.pop(tid_k, None)
+                        self._tab_last_urls.pop(tid_k, None)
+                        self._tab_last_titles.pop(tid_k, None)
+            if self._on_tabs_pruned is not None:
+                self._on_tabs_pruned()
+        return {"reapedTabs": reaped, "skipped": list((res or {}).get("skipped") or [])}
+
+    def reap_ledger_orphans(self, *, policy: dict[str, Any] | None = None, now: float | None = None) -> dict[str, Any]:
+        """Dead-owner and ended-session reaper: only ledger rows past their grace period, never keep/touched tabs."""
+        pol = policy or get_tab_cleanup_policy()
+        if pol.get("mode") != "safe-reap":
+            return {"reapedTabs": [], "skipped": []}
+        rows = TabLedger().classify(
+            now,
+            idle_sec=float(pol["reapIdleSec"]),
+            orphan_grace_sec=float(pol["orphanGraceSec"]),
+            session_end_grace_sec=float(pol["sessionEndGraceSec"]),
+        )
+        due = [r for r in rows if r["orphan_due"] and not r.get("keep_open") and not r.get("user_touched")]
+        return self._run_sync(lambda: self.reap_agent_tabs(due, reason="orphan-owner"))
+
+    def agent_tabs_report(
+        self,
+        *,
+        cleanup: bool = False,
+        dry_run: bool = False,
+        idle_minutes: float | None = None,
+        orphans_only: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """`fmu tabs status|cleanup`: classify every live tab and act only on FMU-opened, ledger-tracked ones."""
+        pol = get_tab_cleanup_policy()
+        idle_sec = float(idle_minutes) * 60.0 if idle_minutes is not None else float(pol["reapIdleSec"])
+        cur = time.time() if now is None else float(now)
+        sweep = self.sweep_tabs(dry_run=True)
+        live = list((sweep.get("chrome") or {}).get("tabs") or [])
+        ledger = TabLedger()
+        if live:
+            self._run_sync(lambda: self._sync_tab_ledger(live, now=cur))
+        rows = {
+            int(r["tab_id"]): r
+            for r in ledger.classify(
+                cur,
+                idle_sec=idle_sec,
+                orphan_grace_sec=0.0 if cleanup else float(pol["orphanGraceSec"]),
+                session_end_grace_sec=0.0 if cleanup else float(pol["sessionEndGraceSec"]),
+            )
+        }
+        tabs_out: list[dict[str, Any]] = []
+        counts = {"total": len(live), "human": 0, "agent": 0, "active": 0, "idle": 0, "orphaned": 0, "keep": 0, "reapable": 0}
+        windows: set[Any] = set()
+        groups: set[Any] = set()
+        plan: list[dict[str, Any]] = []
+        for t in live:
+            windows.add(t.get("windowId"))
+            if int(t.get("groupId") if t.get("groupId") is not None else -1) >= 0:
+                groups.add(t.get("groupId"))
+            row = rows.get(int(t.get("tabId") or 0))
+            if not t.get("opened") or row is None:
+                counts["human"] += 1
+                continue
+            counts["agent"] += 1
+            status = row["status"]
+            if status == "active":
+                counts["active"] += 1
+            elif status == "idle":
+                counts["idle"] += 1
+            else:
+                counts["orphaned"] += 1
+            if t.get("keep"):
+                counts["keep"] += 1
+            orphan = status.startswith("orphan")
+            protected = t.get("bucket") == "C" or bool(t.get("keep")) or bool(t.get("userTouched"))
+            eligible = (orphan and row["orphan_due"]) if orphans_only else (orphan or status == "idle")
+            reapable = eligible and not protected
+            if reapable:
+                counts["reapable"] += 1
+                plan.append(row)
+            tabs_out.append(
+                {
+                    "tabId": int(t["tabId"]),
+                    "windowId": t.get("windowId"),
+                    "groupId": t.get("groupId"),
+                    "groupTitle": t.get("groupTitle") or "",
+                    "url": sanitize_url(t.get("url")),
+                    "status": status,
+                    "idleSec": row["idle_sec"],
+                    "ownerPid": row.get("owner_pid") or 0,
+                    "ownerAlive": row.get("owner_alive"),
+                    "session": row.get("session_id") or "",
+                    "parentTabId": row.get("parent_tab_id") or 0,
+                    "keep": bool(t.get("keep")),
+                    "userTouched": bool(t.get("userTouched")),
+                    "protectedReason": t.get("reason") if t.get("bucket") == "C" else "",
+                    "reapable": reapable,
+                }
+            )
+        stale = counts["idle"] + counts["orphaned"]
+        out: dict[str, Any] = {
+            "counts": {**counts, "windows": len(windows), "groups": len(groups)},
+            "idleOrOrphanedPct": round(100.0 * stale / counts["agent"], 1) if counts["agent"] else 0.0,
+            "idleTtlSec": int(idle_sec),
+            "ledgerPath": str(ledger.path),
+            "tabs": tabs_out,
+        }
+        if cleanup:
+            res = self._run_sync(lambda: self.reap_agent_tabs(plan, reason="manual-cleanup", dry_run=dry_run))
+            out["dryRun"] = bool(dry_run)
+            out["reaped"] = [{"tabId": r.get("tabId"), "url": sanitize_url(r.get("url"))} for r in res["reapedTabs"]]
+            out["skipped"] = res["skipped"]
+        return out
 
     def _list_stale_tabs_inner(
         self,

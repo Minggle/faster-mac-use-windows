@@ -41,7 +41,7 @@ export const DEFAULT_CLEANUP_POLICY = {
   mode: "safe-reap",
   blankIdleSec: 180,
   parkIdleSec: 1200,
-  reapIdleSec: 3600,
+  reapIdleSec: 1800,
   handoffCollapseIdleSec: 1800,
   maxIdleAgentTabs: 12
 };

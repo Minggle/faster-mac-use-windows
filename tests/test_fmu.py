@@ -49,6 +49,7 @@ class TestFasterMacUse(unittest.TestCase):
         cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-test-logs-")
         os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
         os.environ["FMU_CLOSED_TABS_LOG"] = str(Path(cls._log_tmp.name) / "closed_tabs.jsonl")
+        os.environ["FMU_TAB_LEDGER"] = str(Path(cls._log_tmp.name) / "agent-tabs.json")
         # Hold 127.0.0.1:19222 during the unit test suite if not already held by warm daemon,
         # so a live Chrome MV3 extension does not connect to the test suite's synthetic bridge.
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

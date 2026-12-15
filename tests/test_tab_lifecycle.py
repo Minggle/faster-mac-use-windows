@@ -16,6 +16,7 @@ from typing import Any
 import unittest
 
 os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-tab-lifecycle.sock")
+os.environ.setdefault("FMU_TAB_LEDGER", str(Path(tempfile.mkdtemp(prefix="fmu-test-ledger-")) / "agent-tabs.json"))
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -671,7 +672,7 @@ async function run() {
   await claimTab(908, "", false, "", { userTouched: true, keep: true, keepReason: "reopened" });
   await claimTab(909, owner, true, "antigravity1");
 
-  // Child A (910): foreground user click from untouched agent tab 909 (not in-flight) -> must NOT become opened:true
+  // Child A (910): foreground user click from untouched agent tab 909 (not in-flight) -> keeps FMU lineage but stays userTouched-protected
   const childFg = { id: 910, windowId: 90, groupId: -1, openerTabId: 909, active: true, pinned: false, audible: false, discarded: false, title: "User Clicked Video", url: "https://video.example.com/child-fg", status: "complete" };
   state.tabs.push(childFg);
   for (const fn of state.listeners.onCreated) fn(childFg);

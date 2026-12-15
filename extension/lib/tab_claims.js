@@ -53,7 +53,8 @@ export function normalizeClaimRecord(raw, now = Date.now()) {
     ephemeral: Boolean(base.ephemeral),
     allowAudio: Boolean(base.allowAudio),
     autoMuted: Boolean(base.autoMuted),
-    parkedAt: Number(base.parkedAt) > 0 ? Number(base.parkedAt) : 0
+    parkedAt: Number(base.parkedAt) > 0 ? Number(base.parkedAt) : 0,
+    parentTabId: Number(base.parentTabId) > 0 ? Number(base.parentTabId) : 0
   };
 }
 
@@ -138,6 +139,7 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   const nextUserTouched = m.userTouched !== undefined
     ? Boolean(m.userTouched)
     : Boolean((prev && prev.userTouched) || recentlyActivatedTabIds.has(Number(tabId)));
+  const nextParentTabId = Number(m.parentTabId) > 0 ? Number(m.parentTabId) : Number((prev && prev.parentTabId) || 0);
   agentTabClaims.set(tabId, {
     owner: owner || (prev ? prev.owner : ""),
     opened: Boolean(opened || (prev && prev.opened)),
@@ -150,7 +152,8 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     ephemeral: nextEphemeral,
     allowAudio: nextAllowAudio,
     autoMuted: nextAutoMuted,
-    parkedAt: 0
+    parkedAt: 0,
+    parentTabId: nextParentTabId
   });
   lastClaimTouchSavedAt.set(Number(tabId), now);
   await saveAgentTabClaims();
@@ -476,15 +479,6 @@ export async function sweepAgentTabsImpl(opts = {}) {
       claimsDirty = true;
     }
   }
-  // Adopt unclaimed tabs sitting inside Agent tab groups with a full grace period (lastUsedAt = now)
-  for (const t of allTabs) {
-    if (!t || t.id === undefined || agentTabClaims.has(t.id)) continue;
-    const g = (t.groupId !== undefined && t.groupId >= 0) ? groupById.get(t.groupId) : null;
-    if (g && isAgentGroupTitle(g.title)) {
-      agentTabClaims.set(t.id, normalizeClaimRecord({ owner: "", opened: true, createdAt: now, lastUsedAt: now }, now));
-      claimsDirty = true;
-    }
-  }
   if (claimsDirty && !dryRun) {
     await saveAgentTabClaims();
   }
@@ -745,6 +739,12 @@ export async function sweepAgentTabsImpl(opts = {}) {
       idleSec: item.idleSec,
       ownerIdleSec: item.ownerIdleSec,
       opened: Boolean(item.claim && item.claim.opened),
+      claimed: Boolean(item.claim),
+      owner: String((item.claim && item.claim.owner) || ""),
+      agent: String((item.claim && item.claim.agent) || ""),
+      createdAt: Number((item.claim && item.claim.createdAt) || 0),
+      lastUsedAt: Number((item.claim && item.claim.lastUsedAt) || 0),
+      parentTabId: Number((item.claim && item.claim.parentTabId) || 0),
       userTouched: Boolean(item.claim && item.claim.userTouched),
       keep: Boolean(item.claim && item.claim.keep),
       keepReason: String((item.claim && item.claim.keepReason) || ""),
@@ -754,6 +754,108 @@ export async function sweepAgentTabsImpl(opts = {}) {
       action: item.action
     }))
   };
+}
+
+export function claimUrlOrigin(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    return u.host ? `${u.protocol}//${u.host}` : u.protocol;
+  } catch (_) {
+    return "";
+  }
+}
+
+export async function restoreTabClaims(opts = {}) {
+  await loadAgentTabClaims();
+  const restored = [];
+  const skipped = [];
+  for (const rec of Array.isArray(opts.claims) ? opts.claims : []) {
+    const tid = Number(rec && rec.tabId);
+    if (!Number.isFinite(tid) || tid <= 0) continue;
+    if (agentTabClaims.has(tid)) {
+      skipped.push({ tabId: tid, reason: "already-claimed" });
+      continue;
+    }
+    let tab = null;
+    try { tab = await chrome.tabs.get(tid); } catch (_) { tab = null; }
+    if (!tab) {
+      skipped.push({ tabId: tid, reason: "missing" });
+      continue;
+    }
+    const origin = claimUrlOrigin(tab.url || tab.pendingUrl);
+    if (!rec.urlOrigin || origin !== String(rec.urlOrigin)) {
+      skipped.push({ tabId: tid, reason: "origin-changed" });
+      continue;
+    }
+    if (rec.windowId !== undefined && rec.windowId !== null && Number(rec.windowId) !== tab.windowId) {
+      skipped.push({ tabId: tid, reason: "window-changed" });
+      continue;
+    }
+    agentTabClaims.set(tid, normalizeClaimRecord({ ...rec, opened: true }));
+    restored.push(tid);
+  }
+  if (restored.length > 0) await saveAgentTabClaims();
+  return { restored, skipped };
+}
+
+export async function reapAgentTabs(opts = {}) {
+  await loadAgentTabClaims();
+  const dryRun = Boolean(opts.dryRun);
+  const reason = String(opts.reason || "orphan");
+  const now = Date.now();
+  const reapedTabs = [];
+  const skipped = [];
+  for (const rec of Array.isArray(opts.tabs) ? opts.tabs : []) {
+    const tid = Number(rec && rec.tabId);
+    if (!Number.isFinite(tid) || tid <= 0) continue;
+    const skip = (why) => skipped.push({ tabId: tid, reason: why });
+    let tab = null;
+    try { tab = await chrome.tabs.get(tid); } catch (_) { tab = null; }
+    if (!tab) { skip("missing"); continue; }
+    const claim = agentTabClaims.get(tid);
+    if (!claim || !claim.opened) { skip("not-fmu-opened"); continue; }
+    if (rec.owner && claim.owner && claim.owner !== String(rec.owner)) { skip("owner-changed"); continue; }
+    const url = String(tab.url || tab.pendingUrl || "");
+    if (rec.urlOrigin && claimUrlOrigin(url) !== String(rec.urlOrigin)) { skip("origin-changed"); continue; }
+    if (tab.active) { skip("active-tab"); continue; }
+    if (tab.pinned) { skip("pinned"); continue; }
+    if (tab.audible) { skip("audible"); continue; }
+    if (claim.userTouched) { skip("user-touched"); continue; }
+    if (claim.keep) { skip(claim.keepReason ? `keep:${claim.keepReason}` : "keep"); continue; }
+    if (isTabInFlight(tid)) { skip("in-flight"); continue; }
+    if (hasActiveDownloadForTab(tid)) { skip("active-download"); continue; }
+    const protectedReason = BLANK_OR_ERROR_URL_RE.test(url) ? "" : isProtectedPageUrlOrTitle(url, tab.title);
+    if (protectedReason) { skip(protectedReason); continue; }
+    const domCheck = await checkTabDomSafeToClose(tid, tab);
+    if (!domCheck.safe) { skip(domCheck.reason); continue; }
+    const entry = {
+      tabId: tid,
+      url,
+      title: String(tab.title || ""),
+      groupTitle: "",
+      bucket: "orphan",
+      reason,
+      closedAt: now
+    };
+    if (dryRun) {
+      reapedTabs.push(entry);
+      continue;
+    }
+    if (!(await closeChromeTabIgnoringBeforeUnload(tid, tab))) { skip("close-failed"); continue; }
+    attachedDebuggers.delete(tid);
+    debuggerLastUsedAt.delete(tid);
+    verifiedRendererTabs.delete(tid);
+    initializedRuntimeTabs.delete(tid);
+    await releaseTabClaims([tid]);
+    for (const [sid, mappedTid] of Array.from(sessionTabs.entries())) {
+      if (mappedTid === tid) sessionTabs.delete(sid);
+    }
+    reapedTabs.push(entry);
+  }
+  if (!dryRun && reapedTabs.length > 0) {
+    pushBridgeEvent({ type: "tabsReaped", tabs: reapedTabs });
+  }
+  return { dryRun, reapedTabs, skipped };
 }
 
 export async function sweepAgentTabs(opts = {}) {

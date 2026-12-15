@@ -68,7 +68,9 @@ import {
   touchAgentTab,
   releaseTabClaims,
   maybeAutoMuteTab,
-  sweepAgentTabs
+  sweepAgentTabs,
+  reapAgentTabs,
+  restoreTabClaims
 } from "./lib/tab_claims.js";
 import {
   extractUrlOriginInfo,
@@ -214,20 +216,15 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
       if (tab.openerTabId !== undefined && chrome.tabs && typeof chrome.tabs.get === "function") {
         try { openerTab = await chrome.tabs.get(tab.openerTabId); } catch (_err) { openerTab = null; }
       }
-      if (openerClaim && openerClaim.opened) {
-        inheritedOwner = openerClaim.owner || "";
-        inheritedAgent = openerClaim.agent || "";
-        shouldClaim = true;
-      } else if (inAgentGroup) {
+      const fmuChild = Boolean(openerClaim && openerClaim.opened);
+      if (fmuChild || openerInFlight) {
         inheritedOwner = (openerClaim && openerClaim.owner) || "";
         inheritedAgent = (openerClaim && openerClaim.agent) || "";
-        shouldClaim = true;
-      } else if (!openerClaim && openerTab && (await isAgentGroupId(openerTab.groupId))) {
         shouldClaim = true;
       }
       if (shouldClaim && !removedTabIds.has(tab.id)) {
         const userForeground = createdActive || recentlyActivatedTabIds.has(Number(tab.id));
-        if (userForeground && !openerInFlight) {
+        if (userForeground && !openerInFlight && !fmuChild) {
           if (inAgentGroup) {
             await claimTab(tab.id, "", false, "", { userTouched: true });
           }
@@ -239,7 +236,10 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
           inheritedOwner,
           true,
           inheritedAgent,
-          openerInFlight ? { userTouched: false } : (userForeground ? { userTouched: true } : null)
+          {
+            ...(openerInFlight ? { userTouched: false } : (userForeground ? { userTouched: true } : {})),
+            parentTabId: Number(tab.openerTabId) || 0
+          }
         );
         if (tab.audible) {
           void maybeAutoMuteTab(tab.id, tab);
@@ -696,6 +696,8 @@ const PASSIVE_RPC_METHODS = new Set([
   "closeTab",
   "closeAgentTabs",
   "retireOwner",
+  "reapAgentTabs",
+  "restoreTabClaims",
   "closeTabGroup",
   "listExtensions",
   "setExtensionEnabled",
@@ -896,6 +898,12 @@ async function handleRpc(msg) {
     if (method === "sweepTabs") {
       const res = await sweepAgentTabs(params || {});
       return { id, result: res };
+    }
+    if (method === "reapAgentTabs") {
+      return { id, result: await reapAgentTabs(params || {}) };
+    }
+    if (method === "restoreTabClaims") {
+      return { id, result: await restoreTabClaims(params || {}) };
     }
     if (method === "setCleanupPolicy") {
       return await handleSetCleanupPolicy(id, params);

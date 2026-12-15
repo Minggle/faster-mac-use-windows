@@ -1,0 +1,284 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Persistent ownership ledger for Chrome tabs FMU opened (`~/.fmu/state/agent-tabs.json`).
+
+The MV3 extension keeps live claims in `chrome.storage.session`, which Chrome clears on extension reload or
+browser restart, and the daemon keeps caller identities in memory. The ledger survives both, records the owning
+harness PID plus its start time (PID-reuse guard), and drives the dead-owner, ended-session, and idle reapers.
+Only tabs the extension reports as FMU-opened (`opened` claim, including `openerTabId` children) are recorded.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
+
+from fmu.sessions import proc_info
+
+MISSING_DROP_SEC = 600.0
+
+
+def ledger_path() -> Path:
+    return Path(os.environ.get("FMU_TAB_LEDGER") or Path.home() / ".fmu" / "state" / "agent-tabs.json")
+
+
+def url_origin(url: str | None) -> str:
+    p = urlsplit(str(url or ""))
+    if not p.scheme:
+        return ""
+    return f"{p.scheme}://{p.netloc.lower()}" if p.netloc else f"{p.scheme}:"
+
+
+def sanitize_url(url: str | None) -> str:
+    """`scheme://host/path` only: query strings and fragments often carry tokens or private identifiers."""
+    p = urlsplit(str(url or ""))
+    if not p.scheme:
+        return ""
+    return f"{p.scheme}://{p.netloc}{p.path}" if p.netloc else f"{p.scheme}:{p.path}"
+
+
+def parse_owner(owner: str | None) -> tuple[int, int]:
+    """Owner strings are `harness:pid:start:scope` (see `CallerIdentity.owner`)."""
+    parts = str(owner or "").split(":", 3)
+    if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+        return int(parts[1]), int(parts[2])
+    return 0, 0
+
+
+def owner_alive(pid: int, start: int) -> bool | None:
+    if pid <= 0:
+        return None
+    info = proc_info(pid)
+    return info is not None and (start <= 0 or info.start == start)
+
+
+def _host_key(pid: int, start: int) -> str:
+    return f"{int(pid)}:{int(start)}"
+
+
+class TabLedger:
+    def __init__(self, path: Path | str | None = None) -> None:
+        self.path = Path(path) if path else ledger_path()
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        raw = raw if isinstance(raw, dict) else {}
+        tabs = raw.get("tabs")
+        ended = raw.get("endedHosts")
+        return {
+            "version": 1,
+            "tabs": tabs if isinstance(tabs, dict) else {},
+            "endedHosts": ended if isinstance(ended, dict) else {},
+        }
+
+    def _write(self, data: dict[str, Any]) -> None:
+        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".agent-tabs.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                json.dump(data, fp, ensure_ascii=False, indent=1, sort_keys=True)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    @contextmanager
+    def _locked(self) -> Iterator[dict[str, Any]]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(f"{self.path}.lock", "a+", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            data = self._read()
+            before = json.dumps(data, sort_keys=True)
+            yield data
+            if json.dumps(data, sort_keys=True) != before:
+                self._write(data)
+
+    def snapshot(self) -> dict[str, Any]:
+        return self._read()
+
+    def entries(self) -> dict[int, dict[str, Any]]:
+        return {int(k): v for k, v in self._read()["tabs"].items() if str(k).lstrip("-").isdigit()}
+
+    @staticmethod
+    def _apply(entry: dict[str, Any], *, tab_id: int, owner: str, now: float, **fields: Any) -> dict[str, Any]:
+        pid, start = parse_owner(owner)
+        if pid:
+            entry.update(owner=owner, owner_pid=pid, owner_pid_start_time=start)
+        entry.setdefault("owner", owner)
+        entry.setdefault("owner_pid", pid)
+        entry.setdefault("owner_pid_start_time", start)
+        entry["tab_id"] = tab_id
+        entry.setdefault("opened_at", now)
+        entry.setdefault("window_id", None)
+        entry.setdefault("group_id", -1)
+        entry.setdefault("session_id", "")
+        entry.setdefault("parent_tab_id", 0)
+        entry.setdefault("url_origin", "")
+        entry.setdefault("keep_open", False)
+        for key, val in fields.items():
+            if val is not None:
+                entry[key] = val
+        entry.pop("missing_since", None)
+        return entry
+
+    def record(
+        self,
+        tab_id: int,
+        *,
+        owner: str = "",
+        window_id: int | None = None,
+        group_id: int | None = None,
+        session_id: str | None = None,
+        parent_tab_id: int | None = None,
+        url: str | None = None,
+        keep_open: bool | None = None,
+        opened_at: float | None = None,
+        last_used_at: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        cur = time.time() if now is None else float(now)
+        with self._locked() as data:
+            entry = data["tabs"].setdefault(str(int(tab_id)), {})
+            if opened_at is not None:
+                entry["opened_at"] = float(opened_at)
+            return dict(
+                self._apply(
+                    entry,
+                    tab_id=int(tab_id),
+                    owner=owner,
+                    now=cur,
+                    window_id=window_id,
+                    group_id=group_id,
+                    session_id=session_id,
+                    parent_tab_id=parent_tab_id,
+                    url_origin=url_origin(url) if url is not None else None,
+                    keep_open=keep_open,
+                    last_used_at=cur if last_used_at is None else float(last_used_at),
+                )
+            )
+
+    def remove(self, tab_ids: list[int] | set[int]) -> None:
+        with self._locked() as data:
+            for tid in tab_ids:
+                data["tabs"].pop(str(int(tid)), None)
+
+    def end_host(self, pid: int, start: int, now: float | None = None) -> None:
+        with self._locked() as data:
+            data["endedHosts"][_host_key(pid, start)] = time.time() if now is None else float(now)
+
+    def clear_host(self, pid: int, start: int) -> bool:
+        with self._locked() as data:
+            return data["endedHosts"].pop(_host_key(pid, start), None) is not None
+
+    def sync(self, live_tabs: list[dict[str, Any]], now: float | None = None) -> list[dict[str, Any]]:
+        """Mirror the extension's FMU-opened claims and return ledger rows whose claim Chrome dropped.
+
+        A row is only offered for restore when the live tab has no claim at all and still sits in the same window
+        on the same origin, so a reused tab id after a browser restart cannot inherit ownership.
+        """
+        cur = time.time() if now is None else float(now)
+        live = {int(t["tabId"]): t for t in live_tabs if isinstance(t, dict) and t.get("tabId") is not None}
+        restore: list[dict[str, Any]] = []
+        with self._locked() as data:
+            tabs = data["tabs"]
+            for tid, t in live.items():
+                if not t.get("opened"):
+                    continue
+                entry = tabs.setdefault(str(tid), {})
+                created = float(t.get("createdAt") or 0) / 1000.0
+                used = float(t.get("lastUsedAt") or 0) / 1000.0
+                if created > 0 and "opened_at" not in entry:
+                    entry["opened_at"] = created
+                self._apply(
+                    entry,
+                    tab_id=tid,
+                    owner=str(t.get("owner") or ""),
+                    now=cur,
+                    window_id=t.get("windowId"),
+                    group_id=t.get("groupId"),
+                    session_id=str(t.get("agent") or "") or None,
+                    parent_tab_id=int(t["parentTabId"]) if t.get("parentTabId") else None,
+                    url_origin=url_origin(t.get("url")) or None,
+                    keep_open=bool(t.get("keep")),
+                    user_touched=bool(t.get("userTouched")),
+                    last_used_at=used if used > 0 else None,
+                )
+            for key, entry in list(tabs.items()):
+                tid = int(key)
+                row = live.get(tid)
+                if row is None:
+                    since = float(entry.setdefault("missing_since", cur))
+                    if cur - since >= MISSING_DROP_SEC:
+                        tabs.pop(key, None)
+                    continue
+                entry.pop("missing_since", None)
+                if (
+                    not row.get("opened")
+                    and not row.get("claimed")
+                    and entry.get("url_origin")
+                    and url_origin(row.get("url")) == entry.get("url_origin")
+                    and (entry.get("window_id") is None or row.get("windowId") == entry.get("window_id"))
+                ):
+                    restore.append(dict(entry))
+        return restore
+
+    def classify(
+        self,
+        now: float | None = None,
+        *,
+        idle_sec: float,
+        orphan_grace_sec: float,
+        session_end_grace_sec: float,
+        alive_fn: Callable[[int, int], bool | None] = owner_alive,
+    ) -> list[dict[str, Any]]:
+        """Label every ledger row active / idle / orphan-* and mark which rows are due for an orphan reap."""
+        cur = time.time() if now is None else float(now)
+        out: list[dict[str, Any]] = []
+        with self._locked() as data:
+            ended = data["endedHosts"]
+            alive_cache: dict[str, bool | None] = {}
+            for entry in data["tabs"].values():
+                pid = int(entry.get("owner_pid") or 0)
+                start = int(entry.get("owner_pid_start_time") or 0)
+                key = _host_key(pid, start)
+                if key not in alive_cache:
+                    alive_cache[key] = alive_fn(pid, start)
+                alive = alive_cache[key]
+                last_used = float(entry.get("last_used_at") or entry.get("opened_at") or cur)
+                idle = max(0.0, cur - last_used)
+                due = False
+                if alive is False:
+                    since = float(entry.setdefault("owner_dead_since", cur))
+                    status = "orphan-dead-owner"
+                    due = cur - since >= orphan_grace_sec
+                else:
+                    entry.pop("owner_dead_since", None)
+                    ended_at = ended.get(key)
+                    if ended_at is not None and last_used <= float(ended_at):
+                        status = "orphan-session-ended"
+                        due = cur - float(ended_at) >= session_end_grace_sec
+                    elif alive is None and idle >= idle_sec:
+                        status = "orphan-unowned"
+                        due = True
+                    elif idle >= idle_sec:
+                        status = "idle"
+                    else:
+                        status = "active"
+                out.append({**entry, "status": status, "idle_sec": int(idle), "owner_alive": alive, "orphan_due": due})
+            live_keys = {k for k, v in alive_cache.items() if v}
+            for key in list(ended):
+                if key not in live_keys:
+                    ended.pop(key, None)
+        return out

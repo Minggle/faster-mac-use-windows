@@ -236,6 +236,7 @@ def execute_via_daemon(
                 "reopenClosedTab",
                 "closedTabs",
                 "agentSessions",
+                "agentTabs",
                 "listSites",
             )
         )
@@ -390,7 +391,36 @@ def execute_traced(req: dict[str, Any], runner: Any) -> str:
     return out
 
 
+def notify_session_end(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
+    """Tell an already-running daemon this MCP client is gone so its agent tabs get reaped; never spawns one."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(socket_path)
+        s.sendall(b'{"sessionEnd": true}\n')
+        s.shutdown(socket.SHUT_WR)
+        s.recv(256)
+    except OSError:
+        pass
+    finally:
+        s.close()
+
+
 def serve_mcp(bin_path: Path | None = None) -> None:
+    import signal
+
+    def _exit_on_signal(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, _exit_on_signal)
+    try:
+        _serve_mcp_loop(bin_path)
+    finally:
+        notify_session_end()
+
+
+def _serve_mcp_loop(bin_path: Path | None) -> None:
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
     while True:
         raw = sys.stdin.readline()
@@ -557,6 +587,10 @@ USAGE_TEXT = """Usage:
   fmu --cleanup-tabs [--dry-run] [--force]
                           Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
   fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
+  fmu tabs status [--json]
+                          Count human vs FMU-opened tabs and list idle/orphaned agent tabs
+  fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]
+                          Close idle/orphaned FMU-opened tabs only (human tabs are never touched)
   fmu replay <trace.jsonl> [-o out.html|out.svg]
                           Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay
                           with @uid bounds, +/~/- diff counts, and per-step ms HUD
@@ -1624,6 +1658,25 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         if "--json" in flags:
             spec["format"] = "json"
         req = {"cleanupTabs": spec or True}
+    elif len(sys.argv) >= 2 and sys.argv[1] == "tabs":
+        import argparse
+
+        tabs_parser = argparse.ArgumentParser(prog="fmu tabs")
+        tabs_parser.add_argument("op", choices=("status", "cleanup"), nargs="?", default="status")
+        tabs_parser.add_argument("--json", action="store_true")
+        tabs_parser.add_argument("--dry-run", "-n", action="store_true")
+        tabs_parser.add_argument("--idle-minutes", type=float)
+        tabs_parser.add_argument("--orphans-only", action="store_true")
+        tabs_args = tabs_parser.parse_args(sys.argv[2:])
+        tabs_spec: dict[str, object] = {
+            "op": tabs_args.op,
+            "dryRun": tabs_args.dry_run,
+            "orphansOnly": tabs_args.orphans_only,
+            "format": "json" if tabs_args.json else "text",
+        }
+        if tabs_args.idle_minutes is not None:
+            tabs_spec["idleMinutes"] = tabs_args.idle_minutes
+        req = {"agentTabs": tabs_spec}
     elif len(sys.argv) >= 2 and sys.argv[1] in ("--reopen-tab", "reopen-tab"):
         idx = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0
         req = {"reopenClosedTab": {"index": idx, "active": True}}
