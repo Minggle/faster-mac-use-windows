@@ -440,7 +440,7 @@ class AppHandle:
         ocr_lines = [
             line
             for line in out.splitlines()
-            if line.startswith(("[ocr:", "@ocr", "@ax-text ", "# continuity_status=", "! errors:"))
+            if line.startswith(("[ocr:", "@ocr", "@ax-text ", "# continuity_status=", "# ax_blind ", "# ocr_recovery ", "! errors:"))
         ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
@@ -5498,7 +5498,7 @@ MCP_TOOL_SCHEMA = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "Use indented Python for loops and control flow. Run page JavaScript in tab.evalValue(...). tab.id identifies any tab, tab.chromeTabId is numeric or None. app.snapshot() reads the full AX tree, app.diff() returns changes."},
+            "code": {"type": "string", "description": "Use indented Python for loops and control flow. Run page JavaScript in tab.evalValue(...). tab.id identifies any tab, tab.chromeTabId is numeric or None. app.snapshot() reads full AX, app.diff() returns changes; on # ax_blind canvas apps, use app.ocr() (if permitted) or ask the user before optional handoff to an exposed host computer-use tool or manual Skydive."},
             "agent": {"type": "string", "description": "Optional sub-agent cursor ID"},
             "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
             "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},

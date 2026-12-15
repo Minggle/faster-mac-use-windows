@@ -26,7 +26,8 @@ Automate logged-in Chrome and native macOS apps while the user keeps typing. Nev
 
 - Shell one-liner: `fmu app Calculator click 7 Multiply 6 Equals`
 - REPL / MCP: `app = cua.getApp("Notes")`, inspect once with `app.snapshot()`, act by stable `@aN` IDs or labels, and read incremental deltas via `app.diff()` (`<1 ms` dirty subtree updates).
-- For `<canvas>` or custom-rendered views, call `app.ocr()` (Apple Silicon `Vision.framework`, zero image tokens) and target `@ocr1..@ocrN`.
+- For `<canvas>`, Electron, or custom-rendered views (`# ax_blind`), ordinary reads take no screenshots; call `app.ocr()` (Apple Silicon `Vision.framework`, zero image tokens, requires Screen Recording) to target `@o1..@oN`, or target a unique label for single-pass OCR recovery (fails safe on ambiguity or stale `@oN`, with no retries). Never confuse missing Accessibility (`AXIsProcessTrusted=false`) or denied Screen Recording with AX blindness.
+- If non-text visual control is still needed after scoped OCR/screenshot, ask the user before optional handoff to a host-provided computer-use tool (only if actually exposed in the active harness) or manual takeover (e.g. Skydive in the ChatGPT desktop app for macOS, which has no CLI/MCP API).
 - Run Chrome + native apps simultaneously in one turn with `{"parallel": [...]}` and isolate each agent's virtual cursor.
 
 ## Safety rules

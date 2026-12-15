@@ -20,7 +20,7 @@ func crc32(_ text: String) -> String {
     return String(format: "%08x", ~crc)
 }
 
-struct NodeRecord: Codable {
+struct NodeRecord: Codable, Equatable {
     let uid: String
     let structKey: String
     let role: String
@@ -536,6 +536,7 @@ final class EngineState {
     var latestWindowNodes: [String: [NodeRecord]] = [:]
     var latestWindowElements: [String: [AXUIElement]] = [:]
     var latestOCRRecords: [String: [NodeRecord]] = [:]
+    var latestOCRMeta: [String: OCRSnapshotMeta] = [:]
     var lastReportedWinOrigin: [String: (x: Int, y: Int)] = [:]
     var lastReportedWinFrame: [String: CGRect] = [:]
     var lastOCRSummaryTexts: [String: [String]] = [:]
@@ -545,6 +546,8 @@ final class EngineState {
     var appPidByKey: [String: pid_t] = [:]
     var prunedWebAreaWindows: Set<String> = []
     var wokenPids: Set<pid_t> = []
+    var wokenAtNanos: [pid_t: UInt64] = [:]
+    var postWakeRewalkedPids: Set<pid_t> = []
     var documentedApps: Set<String> = []
     var agentCursors: [String: VirtualCursorState] = [:]
 
@@ -604,6 +607,7 @@ final class EngineState {
         latestWindowNodes.removeAll()
         latestWindowElements.removeAll()
         latestOCRRecords.removeAll()
+        latestOCRMeta.removeAll()
         lastReportedWinOrigin.removeAll()
         lastReportedWinFrame.removeAll()
         lastOCRSummaryTexts.removeAll()
@@ -613,6 +617,8 @@ final class EngineState {
         appCache.removeAll()
         appPidByKey.removeAll()
         wokenPids.removeAll()
+        wokenAtNanos.removeAll()
+        postWakeRewalkedPids.removeAll()
         documentedApps.removeAll()
         agentCursors.removeAll()
         observerLock.lock()
@@ -850,6 +856,7 @@ func wakeLazyAXIfNeeded(_ pid: pid_t, appElement: AXUIElement) {
     let state = EngineState.shared
     if !state.wokenPids.contains(pid) {
         state.wokenPids.insert(pid)
+        state.wokenAtNanos[pid] = DispatchTime.now().uptimeNanoseconds
         _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     }
@@ -2581,6 +2588,15 @@ func performWindowOCRDetailed(
             EngineState.shared.lastReportedWinFrame[wk] = winFrame
         }
         EngineState.shared.latestOCRRecords[wk] = ocrRecords
+        if !ocrRecords.isEmpty && winFrame.width > 40 && winFrame.height > 40 {
+            EngineState.shared.latestOCRMeta[wk] = OCRSnapshotMeta(
+                pid: app.pid,
+                frame: winFrame,
+                mutatedSinceCapture: false
+            )
+        } else {
+            EngineState.shared.latestOCRMeta.removeValue(forKey: wk)
+        }
     }
     let liveTexts = ocrRecords.map { $0.label }
     let disconnectReason = useAccurate ? continuityOverlayStatusReason(from: liveTexts) : nil
@@ -2620,6 +2636,243 @@ func performWindowOCRDetailed(
 
 func performWindowOCR(app: TargetApp, winKey: String? = nil, fallbackNodes: [NodeRecord] = []) -> [String] {
     return performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: fallbackNodes).lines
+}
+
+// MARK: - AX Blind-Spot & OCR Recovery
+
+struct OCRSnapshotMeta: Equatable {
+    let pid: pid_t
+    let frame: CGRect
+    var mutatedSinceCapture: Bool
+}
+
+enum AXSurfaceCoverage: Equatable {
+    case healthy
+    case axPermissionDenied
+    case prunedBrowserWebArea
+    case continuityStream
+    case axBlind(reason: String, chromeNodeCount: Int, contentNodeCount: Int)
+}
+
+enum OCRCacheStatus: Equatable {
+    case fresh
+    case missing
+    case stale(reason: String)
+}
+
+enum OCRTargetMatch: Equatable {
+    case matched(NodeRecord)
+    case notFound
+    case ambiguous(query: String, matches: [NodeRecord])
+    case outOfBounds(NodeRecord)
+}
+
+enum BlindSpotFailureCause: String {
+    case screenRecordingDenied = "screen_recording_denied"
+    case ocrDisabledByRequest = "ocr_disabled"
+    case captureUnavailable = "capture_unavailable"
+    case visionNoText = "vision_no_text"
+    case ocrTargetNotFound = "ocr_target_not_found"
+}
+
+private let windowChromeButtonLabels: Set<String> = [
+    "close", "close button",
+    "minimize", "minimize button", "minimise", "minimise button",
+    "zoom", "zoom button",
+    "full screen", "full screen button", "enter full screen", "exit full screen",
+    "toolbar", "window"
+]
+
+func isWindowChromeNode(_ node: NodeRecord, winFrame: CGRect, winTitle: String) -> Bool {
+    let lowerLabel = node.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let hasFrame = winFrame.width > 40 && winFrame.height > 40
+    let centerY = Double(node.y) + Double(node.h) / 2.0
+    let inTitleBarBand = hasFrame && node.h > 0 && centerY <= Double(winFrame.minY) + 52.0
+    if node.role == "button" && windowChromeButtonLabels.contains(lowerLabel) {
+        if !hasFrame || inTitleBarBand || (node.w <= 48 && node.h <= 48) {
+            return true
+        }
+    }
+    if node.role == "statictext" && inTitleBarBand {
+        let lowerTitle = winTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerLabel.isEmpty || (!lowerTitle.isEmpty && lowerLabel == lowerTitle) {
+            return true
+        }
+    }
+    return false
+}
+
+func classifyAXSurface(
+    nodes: [NodeRecord],
+    winFrame: CGRect,
+    winTitle: String,
+    axTrusted: Bool,
+    prunedBrowserWebArea: Bool,
+    continuityMode: Bool
+) -> AXSurfaceCoverage {
+    if !axTrusted {
+        return .axPermissionDenied
+    }
+    if continuityMode {
+        return .continuityStream
+    }
+    if prunedBrowserWebArea {
+        return .prunedBrowserWebArea
+    }
+    if nodes.isEmpty {
+        return .axBlind(reason: "empty_ax_tree", chromeNodeCount: 0, contentNodeCount: 0)
+    }
+    var chromeCount = 0
+    var contentCount = 0
+    for node in nodes {
+        if isWindowChromeNode(node, winFrame: winFrame, winTitle: winTitle) {
+            chromeCount += 1
+        } else {
+            contentCount += 1
+        }
+    }
+    let hasSubstantialCanvas = winFrame.width >= 200 && winFrame.height >= 140
+    if contentCount == 0 && chromeCount > 0 && hasSubstantialCanvas {
+        return .axBlind(reason: "window_chrome_only", chromeNodeCount: chromeCount, contentNodeCount: 0)
+    }
+    return .healthy
+}
+
+func evaluateOCRCacheFreshness(
+    meta: OCRSnapshotMeta?,
+    currentPid: pid_t,
+    liveFrame: CGRect,
+    hasRecords: Bool
+) -> OCRCacheStatus {
+    guard let meta, hasRecords else {
+        return .missing
+    }
+    if meta.pid != currentPid {
+        return .stale(reason: "app_restarted")
+    }
+    if meta.mutatedSinceCapture {
+        return .stale(reason: "mutated_since_ocr")
+    }
+    if liveFrame.width < 40 || liveFrame.height < 40 {
+        return .stale(reason: "window_unavailable")
+    }
+    let dx = abs(liveFrame.origin.x - meta.frame.origin.x)
+    let dy = abs(liveFrame.origin.y - meta.frame.origin.y)
+    let dw = abs(liveFrame.width - meta.frame.width)
+    let dh = abs(liveFrame.height - meta.frame.height)
+    if dx > 4 || dy > 4 || dw > 4 || dh > 4 {
+        return .stale(reason: "window_frame_changed")
+    }
+    return .fresh
+}
+
+func matchOCRTargetSafely(
+    records: [NodeRecord],
+    uid: String?,
+    name: String?,
+    liveFrame: CGRect
+) -> OCRTargetMatch {
+    func checkBounds(_ rec: NodeRecord) -> OCRTargetMatch {
+        let vx = Double(rec.x + rec.w / 2)
+        let vy = Double(rec.y + rec.h / 2)
+        if liveFrame.width > 40 && liveFrame.height > 40 {
+            let expanded = liveFrame.insetBy(dx: -2, dy: -2)
+            if !expanded.contains(CGPoint(x: vx, y: vy)) {
+                return .outOfBounds(rec)
+            }
+        }
+        return .matched(rec)
+    }
+
+    if let u = uid, u.hasPrefix("@o") {
+        guard let rec = records.first(where: { $0.uid == u }) else {
+            return .notFound
+        }
+        return checkBounds(rec)
+    }
+    guard let rawName = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawName.isEmpty else {
+        return .notFound
+    }
+    let cands = rawName
+        .split(separator: "|")
+        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    for cand in cands {
+        let exact = records.filter { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cand }
+        if exact.count == 1 {
+            return checkBounds(exact[0])
+        }
+        if exact.count > 1 {
+            return .ambiguous(query: cand, matches: exact)
+        }
+        let sub = records.filter { $0.label.lowercased().contains(cand) }
+        if sub.count == 1 {
+            return checkBounds(sub[0])
+        }
+        if sub.count > 1 {
+            return .ambiguous(query: cand, matches: sub)
+        }
+    }
+    return .notFound
+}
+
+func formatAXBlindNotice(
+    reason: String,
+    chromeNodeCount: Int,
+    contentNodeCount: Int,
+    screenRecordingPermitted: Bool
+) -> String {
+    let perm = screenRecordingPermitted ? "permitted" : "denied"
+    let recovery: String
+    if screenRecordingPermitted {
+        recovery = "call app.ocr() for scoped Vision OCR (@oN), target a unique label for single-pass OCR recovery, or ask the user before optional handoff (host computer-use tool if exposed, or manual Skydive in ChatGPT desktop app)"
+    } else {
+        recovery = "grant Screen Recording to host process for scoped app.ocr()/app.screenshot() (no prompt triggered), or ask the user before optional handoff (host computer-use tool if exposed, or manual Skydive in ChatGPT desktop app)"
+    }
+    return "# ax_blind reason=\"\(reason)\" content_els=\(contentNodeCount) chrome_els=\(chromeNodeCount) screen_recording=\(perm) recovery=\"\(recovery)\""
+}
+
+func formatBlindSpotStepError(
+    stepIndex: Int,
+    op: String,
+    requestedTarget: String,
+    blindReason: String,
+    chromeNodeCount: Int,
+    cause: BlindSpotFailureCause,
+    ocrCount: Int
+) -> String {
+    let handoff = "if visual/non-text control is needed, ask the user before optional handoff to a host-provided computer-use tool (only if exposed) or manual Skydive in the ChatGPT desktop app"
+    switch cause {
+    case .screenRecordingDenied:
+        return "step \(stepIndex) (\(op)): target not found (\(requestedTarget)) - AX-blind window (\(blindReason), content_els=0, chrome_els=\(chromeNodeCount)) and Screen Recording denied (no prompt triggered); grant Screen Recording for scoped app.ocr()/app.screenshot(), or \(handoff) - no click/keystroke retried"
+    case .ocrDisabledByRequest:
+        return "step \(stepIndex) (\(op)): target not found (\(requestedTarget)) - AX-blind window (\(blindReason), content_els=0, chrome_els=\(chromeNodeCount)) with ocr=false; retry with app.ocr() or omit ocr=false, or \(handoff)"
+    case .captureUnavailable:
+        return "step \(stepIndex) (\(op)): target not found (\(requestedTarget)) - AX-blind window (\(blindReason), content_els=0, chrome_els=\(chromeNodeCount)) and scoped window capture unavailable (window may be minimized/offscreen); unminimize and call app.ocr(), or \(handoff) - no click/keystroke retried"
+    case .visionNoText:
+        return "step \(stepIndex) (\(op)): target not found (\(requestedTarget)) - AX-blind window (\(blindReason), content_els=0, chrome_els=\(chromeNodeCount)) and Vision OCR found 0 text blocks (non-text/icon canvas); inspect with app.screenshot() or click(rx=,ry=), or \(handoff) - no click/keystroke retried"
+    case .ocrTargetNotFound:
+        return "step \(stepIndex) (\(op)): target not found (\(requestedTarget)) - AX-blind window (\(blindReason), content_els=0, chrome_els=\(chromeNodeCount)); scoped Vision OCR found \(ocrCount) text blocks without a match; inspect @oN blocks / app.screenshot() or \(handoff) - no click/keystroke retried"
+    }
+}
+
+func formatAmbiguousOCRError(stepIndex: Int, op: String, query: String, matches: [NodeRecord]) -> String {
+    let preview = matches.prefix(4).map { rec in
+        let cx = rec.x + rec.w / 2
+        let cy = rec.y + rec.h / 2
+        return "\(rec.uid) \"\(rec.label)\"@(\(cx),\(cy))"
+    }.joined(separator: ", ")
+    return "step \(stepIndex) (\(op)): ambiguous OCR target \"\(query)\" matched \(matches.count) blocks (\(preview)); target an explicit @oN UID or coordinates - no click/keystroke attempted"
+}
+
+func formatStaleOCRTargetError(stepIndex: Int, op: String, uid: String, reason: String) -> String {
+    return "step \(stepIndex) (\(op)): stale OCR target \(uid) (\(reason)); call app.ocr() to refresh @oN targets - no click/keystroke attempted"
+}
+
+func formatOutOfBoundsOCRError(stepIndex: Int, op: String, rec: NodeRecord) -> String {
+    let cx = rec.x + rec.w / 2
+    let cy = rec.y + rec.h / 2
+    return "step \(stepIndex) (\(op)): OCR target \(rec.uid) \"\(rec.label)\"@(\(cx),\(cy)) is outside the live window frame; call app.ocr() to refresh - no click/keystroke attempted"
 }
 
 func invokeMenuBar(_ pid: pid_t, path: [String]) -> Bool {
@@ -5406,10 +5659,10 @@ func executeRequest(_ req: BatchRequest) -> String {
     guard let appName = req.app, !appName.isEmpty else {
         return "Error: missing `app` parameter"
     }
+    if !AXIsProcessTrusted() {
+        return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); grant Accessibility to the host app (e.g. Devin.app / Antigravity.app) in System Settings > Privacy & Security > Accessibility"
+    }
     guard var app = findApp(nameOrBundle: appName) else {
-        if !AXIsProcessTrusted() {
-            return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); grant Accessibility to the host app (e.g. Devin.app / Antigravity.app) in System Settings > Privacy & Security > Accessibility"
-        }
         return "Error: app not found (\(appName))"
     }
 
@@ -5458,7 +5711,15 @@ func executeRequest(_ req: BatchRequest) -> String {
         }
         state.latestWindowNodes.removeValue(forKey: winKey)
         state.latestWindowElements.removeValue(forKey: winKey)
+        state.latestOCRRecords.removeValue(forKey: winKey)
+        state.latestOCRMeta.removeValue(forKey: winKey)
+        state.lastReportedWinOrigin.removeValue(forKey: winKey)
+        state.lastReportedWinFrame.removeValue(forKey: winKey)
+        let winSuffix = "|\(winKey)"
+        state.lastOCRSummaryTexts = state.lastOCRSummaryTexts.filter { !$0.key.hasSuffix(winSuffix) }
         state.windowSyncedSeq.removeValue(forKey: winKey)
+        state.wokenAtNanos.removeValue(forKey: oldPid)
+        state.postWakeRewalkedPids.remove(oldPid)
     }
     state.appPidByKey[winKey] = app.pid
     let hadBaseline = state.windowBaselines[baselineKey] != nil
@@ -5540,6 +5801,31 @@ func executeRequest(_ req: BatchRequest) -> String {
             state.windowSyncedSeq[winKey] = state.currentPidSeq(app.pid)
         }
     }
+    if !hasQuery && !isPureScreenshotOnly && !state.postWakeRewalkedPids.contains(app.pid),
+       let wokeAt = state.wokenAtNanos[app.pid],
+       (DispatchTime.now().uptimeNanoseconds - wokeAt) < 150_000_000 {
+        let probeAttrs = readBatchedAttrs(root)
+        let probeFrame = (probeAttrs.w > 40 && probeAttrs.h > 40)
+            ? CGRect(x: probeAttrs.x, y: probeAttrs.y, width: probeAttrs.w, height: probeAttrs.h)
+            : (quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds ?? CGRect.zero)
+        let probeCoverage = classifyAXSurface(
+            nodes: currentNodes,
+            winFrame: probeFrame,
+            winTitle: winTitle,
+            axTrusted: AXIsProcessTrusted(),
+            prunedBrowserWebArea: skipWebArea && state.prunedWebAreaWindows.contains(winKey),
+            continuityMode: isContinuityStreamApp(app)
+        )
+        if case .axBlind = probeCoverage {
+            state.postWakeRewalkedPids.insert(app.pid)
+            if !interruptibleSleep(ms: 60) {
+                return userStoppedErrorMessage
+            }
+            (currentNodes, currentElements) = walkAXTree(root, winKey: winKey, query: req.query, skipWebArea: skipWebArea)
+            _ = state.consumeDirtyState(app.pid)
+            state.windowSyncedSeq[winKey] = state.currentPidSeq(app.pid)
+        }
+    }
     if !hasQuery && !currentNodes.isEmpty {
         state.latestWindowNodes[winKey] = currentNodes
         state.latestWindowElements[winKey] = currentElements
@@ -5560,12 +5846,23 @@ func executeRequest(_ req: BatchRequest) -> String {
     var didMutate = false
     let continuityMode = isContinuityStreamApp(app)
     var continuityDisconnectedReason: String? = nil
-    func currentWindowFrame() -> CGRect {
-        if let f = state.lastReportedWinFrame[winKey], f.width > 40, f.height > 40 {
-            return f
+    func liveWindowFrame() -> CGRect {
+        let attrs = readBatchedAttrs(root)
+        if attrs.w > 40 && attrs.h > 40 {
+            return CGRect(x: attrs.x, y: attrs.y, width: attrs.w, height: attrs.h)
         }
         if let qb = quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds, qb.width > 40, qb.height > 40 {
             return qb
+        }
+        return CGRect.zero
+    }
+    func currentWindowFrame() -> CGRect {
+        let live = liveWindowFrame()
+        if live.width > 40 && live.height > 40 {
+            return live
+        }
+        if let f = state.lastReportedWinFrame[winKey], f.width > 40, f.height > 40 {
+            return f
         }
         let attrs = readBatchedAttrs(root)
         return CGRect(x: attrs.x, y: attrs.y, width: max(100, attrs.w), height: max(100, attrs.h))
@@ -5647,7 +5944,11 @@ func executeRequest(_ req: BatchRequest) -> String {
             }
             lastExecutedOp = op
             MenuBarController.shared.updateWorkOp(op)
+            var stepRefusedAction = false
             defer {
+                if !stepRefusedAction && (op == "click" || op == "longPress" || op == "set" || op == "type" || op == "key" || op == "scroll" || op == "drag" || op == "menu") {
+                    state.latestOCRMeta[winKey]?.mutatedSinceCapture = true
+                }
                 if op == "click" || op == "longPress" || op == "set" || op == "move" || op == "type" || op == "key" || op == "menu" {
                     MenuBarController.shared.updateAppCursorOnly(cursor: state.agentCursors[agentId], op: op)
                 }
@@ -6019,56 +6320,56 @@ func executeRequest(_ req: BatchRequest) -> String {
                 }
 
                 if targetEl == nil && (op == "click" || op == "longPress" || op == "move" || op == "set") {
-                    func matchOCRRecord() -> NodeRecord? {
-                        let recs = state.latestOCRRecords[winKey] ?? []
-                        if let uid = step.effectiveUid, uid.hasPrefix("@o") {
-                            return recs.first(where: { $0.uid == uid })
-                        }
-                        if let rawName = step.effectiveName?.lowercased() {
-                            let cands = rawName.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }
-                            for cand in cands {
-                                if let ex = recs.first(where: { $0.label.lowercased() == cand }) { return ex }
-                                if let sub = recs.first(where: { $0.label.lowercased().contains(cand) }) { return sub }
-                            }
-                        }
-                        return nil
+                    if !AXIsProcessTrusted() {
+                        return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); grant Accessibility to the host app (e.g. Devin.app / Antigravity.app) in System Settings > Privacy & Security > Accessibility"
                     }
-                    var ocrRec = matchOCRRecord()
-                    if ocrRec == nil && (currentNodes.isEmpty || continuityMode || step.effectiveUid?.hasPrefix("@o") == true) {
-                        let refreshedOCR = performWindowOCRDetailed(app: app, winKey: winKey, fallbackNodes: currentNodes, baselineKey: baselineKey)
-                        if !refreshedOCR.liveTexts.isEmpty {
-                            latestLiveOCRTexts = refreshedOCR.liveTexts
+                    let liveFrame = liveWindowFrame()
+                    let stepSurfaceCoverage = classifyAXSurface(
+                        nodes: currentNodes,
+                        winFrame: liveFrame,
+                        winTitle: winTitle,
+                        axTrusted: true,
+                        prunedBrowserWebArea: skipWebArea && state.prunedWebAreaWindows.contains(winKey),
+                        continuityMode: continuityMode
+                    )
+                    let isExplicitOCRUid = step.effectiveUid?.hasPrefix("@o") == true
+                    var matchedOCRRec: NodeRecord? = nil
+                    var ocrHandledError = false
+                    var recoveredViaFreshOCR = false
+
+                    func executeMatchedOCR(_ rec: NodeRecord) -> Bool {
+                        if MenuBarController.shared.checkStopped() {
+                            return false
                         }
-                        if let reason = refreshedOCR.disconnectReason {
-                            continuityDisconnectedReason = reason
-                            stepErrors.append("step \(i+1) (\(op)): Continuity disconnected: \"\(reason)\" — lock the iPhone to reconnect")
-                            ocrOutput.append(contentsOf: refreshedOCR.lines)
-                            break
-                        }
-                        ocrRec = matchOCRRecord()
-                    }
-                    if let rec = ocrRec {
                         let vx = rec.x + rec.w / 2
                         let vy = rec.y + rec.h / 2
-                        state.agentCursors[agentId] = VirtualCursorState(
-                            agent: agentId,
-                            app: app.name,
-                            window: winTitle,
-                            uid: rec.uid,
-                            label: rec.label,
-                            x: vx,
-                            y: vy,
-                            lastOp: op
-                        )
-                        if op == "click" {
-                            if continuityMode {
-                                hidSession.click(x: vx, y: vy)
-                            } else {
-                                _ = postBackgroundClickToPid(app.pid, x: vx, y: vy)
+                        if op == "set" {
+                            guard let val = step.effectiveValue else {
+                                stepRefusedAction = true
+                                if !(step.optional ?? false) {
+                                    stepErrors.append("step \(i+1): set op requires 'value' (or 'text') parameter")
+                                }
+                                ocrHandledError = true
+                                return true
                             }
-                        } else if op == "longPress" {
-                            hidSession.longPress(x: vx, y: vy, durationMs: step.effectiveDurationMs ?? 650)
-                        } else if op == "set", let val = step.effectiveValue {
+                            if !continuityMode && !rootIsMain {
+                                stepRefusedAction = true
+                                if !(step.optional ?? false) {
+                                    stepErrors.append("step \(i+1) (set): OCR target \(rec.uid) refused on non-main window \"\(winTitle)\" because CGEvent.postToPid routes keys to AXMainWindow - no click/keystroke attempted")
+                                }
+                                ocrHandledError = true
+                                return true
+                            }
+                            state.agentCursors[agentId] = VirtualCursorState(
+                                agent: agentId,
+                                app: app.name,
+                                window: winTitle,
+                                uid: rec.uid,
+                                label: rec.label,
+                                x: vx,
+                                y: vy,
+                                lastOp: op
+                            )
                             if continuityMode {
                                 hidSession.click(x: vx, y: vy)
                                 usleep(200_000)
@@ -6083,12 +6384,250 @@ func executeRequest(_ req: BatchRequest) -> String {
                                 _ = postBackgroundClickToPid(app.pid, x: vx, y: vy)
                                 postBatchedUnicodeTextToPid(app.pid, text: val)
                             }
+                        } else {
+                            state.agentCursors[agentId] = VirtualCursorState(
+                                agent: agentId,
+                                app: app.name,
+                                window: winTitle,
+                                uid: rec.uid,
+                                label: rec.label,
+                                x: vx,
+                                y: vy,
+                                lastOp: op
+                            )
+                            if op == "click" {
+                                if continuityMode {
+                                    hidSession.click(x: vx, y: vy)
+                                } else {
+                                    _ = postBackgroundClickToPid(app.pid, x: vx, y: vy)
+                                }
+                            } else if op == "longPress" {
+                                hidSession.longPress(x: vx, y: vy, durationMs: step.effectiveDurationMs ?? 650)
+                            }
                         }
+                        if recoveredViaFreshOCR || !isExplicitOCRUid {
+                            let targetDesc = step.effectiveName ?? rec.uid
+                            let srcTag = recoveredViaFreshOCR ? "vision_window_ocr" : "cached_window_ocr"
+                            ocrOutput.append("# ocr_recovery op=\(op) target=\"\(targetDesc)\" matched=\(rec.uid) pos=(\(vx),\(vy)) source=\(srcTag)")
+                        }
+                        return true
+                    }
+
+                    let existingRecs = state.latestOCRRecords[winKey] ?? []
+                    let cacheStatus = evaluateOCRCacheFreshness(
+                        meta: state.latestOCRMeta[winKey],
+                        currentPid: app.pid,
+                        liveFrame: liveFrame,
+                        hasRecords: !existingRecs.isEmpty
+                    )
+
+                    if isExplicitOCRUid, let uid = step.effectiveUid {
+                        switch cacheStatus {
+                        case .fresh:
+                            switch matchOCRTargetSafely(records: existingRecs, uid: uid, name: nil, liveFrame: liveFrame) {
+                            case .matched(let rec):
+                                matchedOCRRec = rec
+                            case .outOfBounds(let rec):
+                                stepRefusedAction = true
+                                ocrHandledError = true
+                                if !(step.optional ?? false) {
+                                    stepErrors.append(formatOutOfBoundsOCRError(stepIndex: i + 1, op: op, rec: rec))
+                                }
+                            case .notFound:
+                                stepRefusedAction = true
+                                ocrHandledError = true
+                                if !(step.optional ?? false) {
+                                    stepErrors.append("step \(i+1) (\(op)): OCR target \(uid) not found in current OCR snapshot (count=\(existingRecs.count)); call app.ocr() to inspect @oN targets - no click/keystroke attempted")
+                                }
+                            case .ambiguous:
+                                break
+                            }
+                        case .stale(let reason):
+                            stepRefusedAction = true
+                            ocrHandledError = true
+                            if !(step.optional ?? false) {
+                                stepErrors.append(formatStaleOCRTargetError(stepIndex: i + 1, op: op, uid: uid, reason: reason))
+                            }
+                        case .missing:
+                            stepRefusedAction = true
+                            ocrHandledError = true
+                            if !(step.optional ?? false) {
+                                stepErrors.append(formatStaleOCRTargetError(stepIndex: i + 1, op: op, uid: uid, reason: "no_ocr_snapshot"))
+                            }
+                        }
+                    } else if let rawName = step.effectiveName, !rawName.isEmpty {
+                        if cacheStatus == .fresh {
+                            switch matchOCRTargetSafely(records: existingRecs, uid: nil, name: rawName, liveFrame: liveFrame) {
+                            case .matched(let rec):
+                                matchedOCRRec = rec
+                            case .ambiguous(let query, let matches):
+                                stepRefusedAction = true
+                                ocrHandledError = true
+                                if !(step.optional ?? false) {
+                                    stepErrors.append(formatAmbiguousOCRError(stepIndex: i + 1, op: op, query: query, matches: matches))
+                                }
+                            case .outOfBounds(let rec):
+                                stepRefusedAction = true
+                                ocrHandledError = true
+                                if !(step.optional ?? false) {
+                                    stepErrors.append(formatOutOfBoundsOCRError(stepIndex: i + 1, op: op, rec: rec))
+                                }
+                            case .notFound:
+                                break
+                            }
+                        }
+
+                        if matchedOCRRec == nil && !ocrHandledError {
+                            let blindInfo: (reason: String, chromeCount: Int)?
+                            switch stepSurfaceCoverage {
+                            case .axBlind(let reason, let chromeCount, _):
+                                blindInfo = (reason, chromeCount)
+                            case .continuityStream:
+                                blindInfo = ("continuity_stream", 0)
+                            default:
+                                blindInfo = nil
+                            }
+
+                            if let info = blindInfo {
+                                if cacheStatus == .fresh {
+                                    stepRefusedAction = true
+                                    ocrHandledError = true
+                                    if !(step.optional ?? false) {
+                                        stepErrors.append(
+                                            formatBlindSpotStepError(
+                                                stepIndex: i + 1,
+                                                op: op,
+                                                requestedTarget: rawName,
+                                                blindReason: info.reason,
+                                                chromeNodeCount: info.chromeCount,
+                                                cause: .ocrTargetNotFound,
+                                                ocrCount: existingRecs.count
+                                            )
+                                        )
+                                    }
+                                } else if req.ocr == false {
+                                    stepRefusedAction = true
+                                    ocrHandledError = true
+                                    if !(step.optional ?? false) {
+                                        stepErrors.append(
+                                            formatBlindSpotStepError(
+                                                stepIndex: i + 1,
+                                                op: op,
+                                                requestedTarget: rawName,
+                                                blindReason: info.reason,
+                                                chromeNodeCount: info.chromeCount,
+                                                cause: .ocrDisabledByRequest,
+                                                ocrCount: 0
+                                            )
+                                        )
+                                    }
+                                } else if !CGPreflightScreenCaptureAccess() {
+                                    stepRefusedAction = true
+                                    ocrHandledError = true
+                                    if !(step.optional ?? false) {
+                                        stepErrors.append(
+                                            formatBlindSpotStepError(
+                                                stepIndex: i + 1,
+                                                op: op,
+                                                requestedTarget: rawName,
+                                                blindReason: info.reason,
+                                                chromeNodeCount: info.chromeCount,
+                                                cause: .screenRecordingDenied,
+                                                ocrCount: 0
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    if MenuBarController.shared.checkStopped() {
+                                        return userStoppedErrorMessage
+                                    }
+                                    let refreshedOCR = performWindowOCRDetailed(
+                                        app: app,
+                                        winKey: winKey,
+                                        fallbackNodes: currentNodes,
+                                        baselineKey: baselineKey,
+                                        preCaptured: cachedCapture
+                                    )
+                                    if let cap = refreshedOCR.captured {
+                                        cachedCapture = cap
+                                    }
+                                    if MenuBarController.shared.checkStopped() {
+                                        return userStoppedErrorMessage
+                                    }
+                                    if !refreshedOCR.liveTexts.isEmpty {
+                                        latestLiveOCRTexts = refreshedOCR.liveTexts
+                                    }
+                                    if let reason = refreshedOCR.disconnectReason {
+                                        continuityDisconnectedReason = reason
+                                        stepRefusedAction = true
+                                        stepErrors.append("step \(i+1) (\(op)): Continuity disconnected: \"\(reason)\" — lock the iPhone to reconnect")
+                                        ocrOutput.append(contentsOf: refreshedOCR.lines)
+                                        break
+                                    }
+                                    ocrOutput.append(contentsOf: refreshedOCR.lines)
+                                    let freshRecs = state.latestOCRRecords[winKey] ?? []
+                                    let matchFrame = (refreshedOCR.winFrame.width > 40 && refreshedOCR.winFrame.height > 40)
+                                        ? refreshedOCR.winFrame
+                                        : liveWindowFrame()
+                                    switch matchOCRTargetSafely(records: freshRecs, uid: nil, name: rawName, liveFrame: matchFrame) {
+                                    case .matched(let rec):
+                                        matchedOCRRec = rec
+                                        recoveredViaFreshOCR = true
+                                    case .ambiguous(let query, let matches):
+                                        stepRefusedAction = true
+                                        ocrHandledError = true
+                                        if !(step.optional ?? false) {
+                                            stepErrors.append(formatAmbiguousOCRError(stepIndex: i + 1, op: op, query: query, matches: matches))
+                                        }
+                                    case .outOfBounds(let rec):
+                                        stepRefusedAction = true
+                                        ocrHandledError = true
+                                        if !(step.optional ?? false) {
+                                            stepErrors.append(formatOutOfBoundsOCRError(stepIndex: i + 1, op: op, rec: rec))
+                                        }
+                                    case .notFound:
+                                        stepRefusedAction = true
+                                        ocrHandledError = true
+                                        if !(step.optional ?? false) {
+                                            let cause: BlindSpotFailureCause
+                                            if refreshedOCR.captured == nil {
+                                                cause = .captureUnavailable
+                                            } else if freshRecs.isEmpty {
+                                                cause = .visionNoText
+                                            } else {
+                                                cause = .ocrTargetNotFound
+                                            }
+                                            stepErrors.append(
+                                                formatBlindSpotStepError(
+                                                    stepIndex: i + 1,
+                                                    op: op,
+                                                    requestedTarget: rawName,
+                                                    blindReason: info.reason,
+                                                    chromeNodeCount: info.chromeCount,
+                                                    cause: cause,
+                                                    ocrCount: freshRecs.count
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let rec = matchedOCRRec {
+                        if !executeMatchedOCR(rec) {
+                            return userStoppedErrorMessage
+                        }
+                        continue
+                    }
+                    if ocrHandledError {
                         continue
                     }
                 }
 
                 guard var el = targetEl else {
+                    stepRefusedAction = true
                     if !(step.optional ?? false) {
                         let requestedTarget = step.effectiveUid ?? step.effectiveName ?? (step.index != nil ? String(step.index!) : "")
                         if requestedTarget.isEmpty {
@@ -6333,7 +6872,8 @@ func executeRequest(_ req: BatchRequest) -> String {
         newCrc = crc32(currentNodes.map { $0.compactLine }.joined(separator: "\n"))
     }
 
-    if req.ocr == true || (!isPureScreenshotOnly && (currentNodes.isEmpty || continuityMode) && ocrOutput.isEmpty && !hasQuery) {
+    let shouldAutoEmptyOCR = !isPureScreenshotOnly && (currentNodes.isEmpty || continuityMode) && ocrOutput.isEmpty && !hasQuery && req.ocr != false
+    if req.ocr == true || shouldAutoEmptyOCR {
         if didMutate && continuityMode {
             _ = interruptibleSleep(ms: 220)
         }
@@ -6434,6 +6974,30 @@ func executeRequest(_ req: BatchRequest) -> String {
     out.append(header)
     if skipWebArea && state.prunedWebAreaWindows.contains(winKey) {
         out.append("# web_area: pruned (use surface=\"web\" / cua.listTabs() for page DOM, or pass fullPage=true to include AXWebArea)")
+    }
+    if !isPureScreenshotOnly && !hasQuery {
+        let finalFrame = (rootAttrs.w > 40 && rootAttrs.h > 40)
+            ? CGRect(x: rootAttrs.x, y: rootAttrs.y, width: rootAttrs.w, height: rootAttrs.h)
+            : CGRect.zero
+        let finalCoverage = classifyAXSurface(
+            nodes: currentNodes,
+            winFrame: finalFrame,
+            winTitle: winTitle,
+            axTrusted: true,
+            prunedBrowserWebArea: skipWebArea && state.prunedWebAreaWindows.contains(winKey),
+            continuityMode: continuityMode
+        )
+        if case .axBlind(let blindReason, let chromeCount, let contentCount) = finalCoverage,
+           latestLiveOCRTexts.isEmpty {
+            out.append(
+                formatAXBlindNotice(
+                    reason: blindReason,
+                    chromeNodeCount: chromeCount,
+                    contentNodeCount: contentCount,
+                    screenRecordingPermitted: CGPreflightScreenCaptureAccess()
+                )
+            )
+        }
     }
 
     if !stepErrors.isEmpty {
