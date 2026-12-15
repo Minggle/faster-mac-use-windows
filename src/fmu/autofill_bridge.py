@@ -106,39 +106,22 @@ _PAYMENT_IFRAME_HOSTS = (
     "worldpay.com",
     "paypal.com",
 )
-_AUTOFILL_CORE_DIRECT_TOOLS = frozenset(
-    {
-        "list_sources",
-        "match_credentials",
-        "request_profile_fields",
-        "match_form_fields",
-        "request_credential",
-        "search_email",
-        "request_auth_code",
-        "request_auth_code_for_recipient",
-        "match_email_sources",
-        "request_messages_auth_code",
-    }
-)
 _AUTOFILL_TOOLS_ROUTER = "autofill_tools"
 
 
-def _build_core_router_fallback(recommended_tools: list[str]) -> dict[str, Any] | None:
-    """Return compact autofill_tools guidance for operations absent from the default Core MCP list."""
-    routed_ops = [op for op in recommended_tools if op not in _AUTOFILL_CORE_DIRECT_TOOLS]
-    if not routed_ops:
-        return None
-    first_op = routed_ops[0]
+def _build_core_router_fallback(operations: list[str]) -> dict[str, Any]:
+    """Return compact autofill_tools discovery guidance for non-Core operations."""
+    routed_ops = list(operations)
     return {
         "tool": _AUTOFILL_TOOLS_ROUTER,
         "operations": routed_ops,
         "list": {"action": "list"},
-        "describe": {"action": "describe", "name": first_op},
-        "call": {"action": "call", "name": first_op, "arguments": {}},
+        "describe": [{"action": "describe", "name": op} for op in routed_ops],
         "note": (
-            "If absent from the direct MCP tool list (default Core profile), "
-            "list/describe/call via autofill_tools under the same grants and confirmation checks; "
-            "full-profile clients can call the operation directly."
+            "If absent from the direct MCP tool list (default Core profile), inspect schemas via "
+            "autofill_tools list/describe, then invoke action 'call' with only schema-valid, "
+            "approved, scoped arguments after the usual grants and confirmation checks "
+            "(never infer confirmed or pass placeholder/page values; full-profile clients can call directly)."
         ),
     }
 
@@ -401,9 +384,8 @@ def prepare_autofill_plan(
         "fields": credential_fields,
         "recommended_tools": credential_recommended,
     }
-    credential_router = _build_core_router_fallback(credential_recommended)
-    if credential_router is not None:
-        credential_handoff["tool_router"] = credential_router
+    if has_signup_or_change:
+        credential_handoff["tool_router"] = _build_core_router_fallback(credential_recommended)
 
     financial_recommended = (
         ["match_financial_records", "request_financial_fields"] if has_financial else []
@@ -414,9 +396,8 @@ def prepare_autofill_plan(
         "hosted_iframes": payment_iframes,
         "recommended_tools": financial_recommended,
     }
-    financial_router = _build_core_router_fallback(financial_recommended)
-    if financial_router is not None:
-        financial_handoff["tool_router"] = financial_router
+    if has_financial:
+        financial_handoff["tool_router"] = _build_core_router_fallback(financial_recommended)
 
     purpose_low = (eff_purpose or "").lower()
     routine_login_only = bool(

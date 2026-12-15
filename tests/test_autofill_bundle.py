@@ -628,10 +628,13 @@ def test_cross_repo_contract_with_agent_autofill_broker_when_available() -> None
 
 
 def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> None:
+    assert not hasattr(autofill_bridge, "_AUTOFILL_CORE_DIRECT_TOOLS")
+
     ordinary_plan = autofill_bridge.prepare_autofill_plan(
-        '<form><label for="s">Street address</label><input id="s" autocomplete="street-address"></form>',
+        '<form><label for="s">Street address</label><input id="s" autocomplete="street-address" value="100 Private Ln"></form>',
         target_origin="https://profile.example.test",
     )
+    assert "100 Private Ln" not in json.dumps(ordinary_plan)
     assert ordinary_plan["credential_handoff"] == {
         "detected": False,
         "mode": "none",
@@ -644,17 +647,21 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
         "hosted_iframes": [],
         "recommended_tools": [],
     }
+    assert "tool_router" not in ordinary_plan["otp_handoff"]
 
     login_plan = autofill_bridge.prepare_autofill_plan(
         """
         <form>
-          <input id="u" name="username" autocomplete="username" required>
-          <input id="p" name="password" type="password" autocomplete="current-password" required>
+          <input id="u" name="username" autocomplete="username" value="ada@example.test" required>
+          <input id="p" name="password" type="password" autocomplete="current-password" value="pw-never-echo" required>
           <button type="submit">Sign in</button>
         </form>
         """,
         target_origin="https://login.example.test",
     )
+    login_serialized = json.dumps(login_plan)
+    assert "ada@example.test" not in login_serialized
+    assert "pw-never-echo" not in login_serialized
     assert login_plan["credential_handoff"]["detected"] is True
     assert login_plan["credential_handoff"]["mode"] == "login"
     assert login_plan["credential_handoff"]["recommended_tools"] == [
@@ -663,36 +670,42 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
     ]
     assert "tool_router" not in login_plan["credential_handoff"]
     assert "tool_router" not in login_plan["financial_handoff"]
+    assert "tool_router" not in login_plan["otp_handoff"]
+    assert login_plan["confirmation_gate"]["routine_login_only"] is True
 
     signup_plan = autofill_bridge.prepare_autofill_plan(
         """
         <form>
-          <input id="em" name="email" type="email" autocomplete="email" required>
+          <input id="em" name="email" type="email" autocomplete="email" value="signup-user@example.test" required>
           <input id="np" name="password" type="password" autocomplete="new-password" value="secret-never-echo" required>
           <button type="submit">Create account</button>
         </form>
         """,
         target_origin="https://signup.example.test",
     )
-    assert "secret-never-echo" not in json.dumps(signup_plan)
+    signup_serialized = json.dumps(signup_plan)
+    assert "signup-user@example.test" not in signup_serialized
+    assert "secret-never-echo" not in signup_serialized
     cred_handoff = signup_plan["credential_handoff"]
     assert cred_handoff["detected"] is True
     assert cred_handoff["mode"] == "signup_or_change"
     assert cred_handoff["recommended_tools"] == ["generate_and_store_password", "write_records"]
     cred_router = cred_handoff["tool_router"]
+    assert set(cred_router) == {"tool", "operations", "list", "describe", "note"}
+    assert "call" not in cred_router
     assert cred_router["tool"] == "autofill_tools"
     assert cred_router["operations"] == ["generate_and_store_password", "write_records"]
     assert cred_router["list"] == {"action": "list"}
-    assert cred_router["describe"] == {"action": "describe", "name": "generate_and_store_password"}
-    assert cred_router["call"] == {
-        "action": "call",
-        "name": "generate_and_store_password",
-        "arguments": {},
-    }
+    assert cred_router["describe"] == [
+        {"action": "describe", "name": "generate_and_store_password"},
+        {"action": "describe", "name": "write_records"},
+    ]
     assert "Core" in cred_router["note"]
     assert "full" in cred_router["note"]
+    assert "schema-valid" in cred_router["note"]
     assert "confirmation" in cred_router["note"]
     assert signup_plan["confirmation_gate"]["required"] is True
+    assert signup_plan["confirmation_gate"]["routine_login_only"] is False
 
     card_plan = autofill_bridge.prepare_autofill_plan(
         """
@@ -706,7 +719,9 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
         """,
         target_origin="https://pay.example.test",
     )
-    assert "4111-1111" not in json.dumps(card_plan)
+    card_serialized = json.dumps(card_plan)
+    assert "4111-1111" not in card_serialized
+    assert '"123"' not in card_serialized
     fin_handoff = card_plan["financial_handoff"]
     assert fin_handoff["detected"] is True
     assert fin_handoff["recommended_tools"] == [
@@ -714,17 +729,18 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
         "request_financial_fields",
     ]
     fin_router = fin_handoff["tool_router"]
+    assert set(fin_router) == {"tool", "operations", "list", "describe", "note"}
+    assert "call" not in fin_router
     assert fin_router["tool"] == "autofill_tools"
     assert fin_router["operations"] == ["match_financial_records", "request_financial_fields"]
     assert fin_router["list"] == {"action": "list"}
-    assert fin_router["describe"] == {"action": "describe", "name": "match_financial_records"}
-    assert fin_router["call"] == {
-        "action": "call",
-        "name": "match_financial_records",
-        "arguments": {},
-    }
+    assert fin_router["describe"] == [
+        {"action": "describe", "name": "match_financial_records"},
+        {"action": "describe", "name": "request_financial_fields"},
+    ]
     assert "Core" in fin_router["note"]
     assert "full" in fin_router["note"]
+    assert "schema-valid" in fin_router["note"]
     assert "confirmation" in fin_router["note"]
     assert card_plan["confirmation_gate"]["financial_confirmation_mandatory"] is True
     assert card_plan["confirmation_gate"]["required"] is True
@@ -741,14 +757,17 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
     assert iframe_plan["financial_handoff"]["tool_router"] == fin_router
 
     otp_plan = autofill_bridge.prepare_autofill_plan(
-        '<form><input id="otp" autocomplete="one-time-code" maxlength="6" inputmode="numeric"></form>',
+        '<form><input id="otp" autocomplete="one-time-code" maxlength="6" inputmode="numeric" value="998877"></form>',
         target_origin="https://auth.example.test",
     )
+    assert "998877" not in json.dumps(otp_plan)
     assert otp_plan["otp_handoff"]["recommended_tools"] == [
         "request_messages_auth_code",
         "request_auth_code_for_recipient",
     ]
     assert "tool_router" not in otp_plan["otp_handoff"]
+    assert "tool_router" not in otp_plan["credential_handoff"]
+    assert "tool_router" not in otp_plan["financial_handoff"]
 
 
 def test_setup_installed_autofill_templates_cover_core_router_and_full_clients(
@@ -800,6 +819,7 @@ def test_setup_installed_autofill_templates_cover_core_router_and_full_clients(
         assert '{"action":"list"}' in text
         assert '{"action":"describe","name":"<operation>"}' in text
         assert '{"action":"call","name":"<operation>","arguments":{...}}' in text
+        assert "schema-valid, approved, scoped arguments" in text
         assert "--profile full" in text
         assert "confirmation" in text
 
@@ -832,9 +852,8 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
     assert af_catalog.ROUTER == autofill_bridge._AUTOFILL_TOOLS_ROUTER == "autofill_tools"
 
     core_direct_names = {t["name"] for t in core_tools} - {af_catalog.ROUTER}
-    assert core_direct_names == set(autofill_bridge._AUTOFILL_CORE_DIRECT_TOOLS)
-
     router_spec = next(t for t in core_tools if t["name"] == af_catalog.ROUTER)
+    router_props = set(router_spec["inputSchema"]["properties"])
     router_actions = set(router_spec["inputSchema"]["properties"]["action"]["enum"])
     assert router_actions == {"list", "describe", "call"}
 
@@ -860,15 +879,17 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
             expected_routed = [op for op in rec if op not in core_direct_names]
             if expected_routed:
                 router = handoff["tool_router"]
+                assert "call" not in router
                 assert router["tool"] == af_catalog.ROUTER
                 assert router["operations"] == expected_routed
+                assert all(op in af_catalog.TOOLS_BY_NAME and op not in core_direct_names for op in router["operations"])
                 assert router["list"] == {"action": "list"}
-                assert router["describe"] == {"action": "describe", "name": expected_routed[0]}
-                assert router["call"] == {
-                    "action": "call",
-                    "name": expected_routed[0],
-                    "arguments": {},
-                }
+                assert set(router["list"]) <= router_props
+                assert router["describe"] == [{"action": "describe", "name": op} for op in expected_routed]
+                for desc_req in router["describe"]:
+                    assert set(desc_req) == {"action", "name"}
+                    assert set(desc_req) <= router_props
+                    assert desc_req["name"] in af_catalog.TOOLS_BY_NAME
             else:
                 assert "tool_router" not in handoff
 
@@ -883,15 +904,66 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
         assert found
         assert found <= valid_names
 
-    # Isolated in-memory call using the financial tool_router call payload succeeds without touching Keychain.
+    # Isolated in-memory Broker checks: grants and confirmation requirements remain strictly enforced.
     broker = af_service.Broker(af_storage.Store(":memory:", key=b"f" * 32))
-    token = broker.create_agent("service:antigravity")
+    untrusted_token = broker.create_agent("remote:untrusted")
+    trusted_token = broker.create_agent("service:antigravity")
     broker.enable_trusted_local("service:antigravity")
-    fin_call = plans[2]["financial_handoff"]["tool_router"]["call"]
+
+    # Missing authentication / missing grant / missing confirmation are all rejected without side effects.
+    with pytest.raises(af_service.BrokerError):
+        af_server._call(broker, "match_financial_records", {"card_suffix": "4242"})
+    with pytest.raises(af_service.BrokerError):
+        af_server._call(
+            broker,
+            "generate_and_store_password",
+            {
+                "agent_id": "remote:untrusted",
+                "agent_token": untrusted_token,
+                "origin": "https://signup.example.test",
+                "username": "ada@example.test",
+                "confirmed": True,
+            },
+        )
+    with pytest.raises(af_service.BrokerError):
+        af_server._call(
+            broker,
+            "generate_and_store_password",
+            {"agent_id": "service:antigravity", "agent_token": trusted_token},
+        )
+    with pytest.raises(af_service.BrokerError):
+        af_server._call(
+            broker,
+            "generate_and_store_password",
+            {
+                "agent_id": "service:antigravity",
+                "agent_token": trusted_token,
+                "origin": "https://signup.example.test",
+                "username": "ada@example.test",
+                "confirmed": False,
+            },
+        )
+    with pytest.raises(af_service.BrokerError):
+        af_server._call(
+            broker,
+            "write_records",
+            {
+                "agent_id": "service:antigravity",
+                "agent_token": trusted_token,
+                "target_origin": "https://signup.example.test",
+                "purpose": "signup",
+                "confirmed": False,
+                "entries": [],
+            },
+        )
+    assert broker.list_credentials() == []
+    assert broker.list_profile_fields() == []
+
+    # Scoped metadata lookup with explicit filter works cleanly without returning secret card numbers.
     matched_fin = af_server._call(
         broker,
-        fin_call["name"],
-        {"agent_id": "service:antigravity", "agent_token": token, **fin_call["arguments"]},
+        "match_financial_records",
+        {"agent_id": "service:antigravity", "agent_token": trusted_token, "card_suffix": "4242"},
     )
     assert matched_fin == []
 
