@@ -464,6 +464,7 @@ struct BatchRequest: Codable {
     let resume: Bool?
     let statusBar: Bool?
     let requestAccessibility: Bool?
+    let requestScreenCapture: Bool?
     let clickStatusBar: Bool?
     let highlightWindow: Bool?
     let togglePreview: Bool?
@@ -2592,7 +2593,7 @@ func saveAppWindowScreenshot(
         requireExactWindow: requireExactWindow
     ) ? preCaptured : nil
     if reusablePre == nil && !CGPreflightScreenCaptureAccess() {
-        return (nil, 0, 0, "Screen Recording permission not granted to host process", nil)
+        return (nil, 0, 0, "Screen Recording permission not granted. Check System Settings > Privacy & Security > Screen & System Audio Recording, verify the app macOS identifies and allow it only if trusted, then restart the host or run fmu --reset", nil)
     }
     let capObj: WindowCapture?
     if let pre = reusablePre {
@@ -2634,7 +2635,7 @@ func axTextFallback(nodes: [NodeRecord], captured: Bool, permitted: Bool) -> [St
     if captured {
         reason = "Vision returned no text"
     } else if !permitted {
-        reason = "Screen Recording denied. Allow the host process in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the host"
+        reason = "Screen Recording denied. Check System Settings > Privacy & Security > Screen & System Audio Recording, verify the app macOS identifies and allow it only if trusted, then restart the host or run fmu --reset"
     } else {
         reason = "window capture unavailable"
     }
@@ -3475,7 +3476,7 @@ func chromeGroupColor(_ name: String) -> NSColor {
 }
 
 enum FMUIcon {
-    case play, stop, target, monitor, expand, compact, dock, reset, close, closeTabs
+    case play, stop, target, monitor, expand, compact, dock, reset, close, closeTabs, shield
 
     func draw(in r: NSRect, color: NSColor) {
         let w = r.width
@@ -3567,6 +3568,18 @@ enum FMUIcon {
             path.line(to: pt(0.6, 0.6))
             path.move(to: pt(0.4, 0.6))
             path.line(to: pt(0.6, 0.36))
+            path.stroke()
+        case .shield:
+            path.move(to: pt(0.5, 0.9))
+            path.line(to: pt(0.84, 0.74))
+            path.line(to: pt(0.84, 0.44))
+            path.curve(to: pt(0.5, 0.1), controlPoint1: pt(0.84, 0.26), controlPoint2: pt(0.68, 0.15))
+            path.curve(to: pt(0.16, 0.44), controlPoint1: pt(0.32, 0.15), controlPoint2: pt(0.16, 0.26))
+            path.line(to: pt(0.16, 0.74))
+            path.close()
+            path.move(to: pt(0.35, 0.48))
+            path.line(to: pt(0.46, 0.37))
+            path.line(to: pt(0.66, 0.59))
             path.stroke()
         }
     }
@@ -4348,26 +4361,32 @@ final class FMUHudView: NSView {
 
                 let msg: String
                 if surface == "app" && !CGPreflightScreenCaptureAccess() {
-                    msg = "Grant Screen Recording permission to fmu-ax for live native app pixels"
+                    msg = "Screen Recording denied. Check System Settings > Privacy & Security > Screen & System Audio Recording, verify the app macOS identifies and allow it only if trusted, then restart the host or run fmu --reset"
                 } else {
                     let tgt = cleanDisplayText(target.isEmpty ? "screen" : target)
                     msg = "Connecting live pixel stream for \(tgt)…"
                 }
                 let mStyle = NSMutableParagraphStyle()
                 mStyle.alignment = .center
+                mStyle.lineBreakMode = .byWordWrapping
                 let mAttrs: [NSAttributedString.Key: Any] = [
                     .font: NSFont.systemFont(ofSize: 11.0, weight: .medium),
                     .foregroundColor: NSColor(calibratedWhite: 0.72, alpha: 0.92),
                     .paragraphStyle: mStyle
                 ]
                 let mStr = NSAttributedString(string: msg, attributes: mAttrs)
-                let mSz = mStr.size()
+                let boxW = max(40, emptyRect.width - 24)
+                let mBounds = mStr.boundingRect(
+                    with: NSSize(width: boxW, height: max(24, emptyRect.height - 20)),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading]
+                )
+                let drawH = min(max(20, emptyRect.height - 16), ceil(mBounds.height) + 4)
                 mStr.draw(
                     in: NSRect(
                         x: emptyRect.minX + 12,
-                        y: emptyRect.midY - mSz.height / 2,
-                        width: max(40, emptyRect.width - 24),
-                        height: mSz.height + 4
+                        y: emptyRect.midY - drawH / 2,
+                        width: boxW,
+                        height: drawH
                     )
                 )
             }
@@ -5237,7 +5256,7 @@ final class MenuBarController: NSObject {
         statusLock.unlock()
         let escTarget = info.target.replacingOccurrences(of: "\"", with: "'")
         let escTitle = info.plainTitle.replacingOccurrences(of: "\"", with: "'")
-        return "# fmu-menubar state=\"\(info.state)\" title=\"\(escTitle)\" stopped=\(info.stopped ? "true" : "false") surface=\"\(info.surface)\" target=\"\(escTarget)\" op=\"\(info.op)\" agent=\"\(info.agent)\" visible=\(visible ? "true" : "false") hud=\(hudVis ? "true" : "false") preview=\(prevVis ? "true" : "false") hasFrame=\(hasFrame ? "true" : "false") zoomed=\(zoomed ? "true" : "false") highlight=\(hlVis ? "true" : "false") liveView=\(liveViewOn ? "true" : "false") axTrusted=\(AXIsProcessTrusted() ? "true" : "false")"
+        return "# fmu-menubar state=\"\(info.state)\" title=\"\(escTitle)\" stopped=\(info.stopped ? "true" : "false") surface=\"\(info.surface)\" target=\"\(escTarget)\" op=\"\(info.op)\" agent=\"\(info.agent)\" visible=\(visible ? "true" : "false") hud=\(hudVis ? "true" : "false") preview=\(prevVis ? "true" : "false") hasFrame=\(hasFrame ? "true" : "false") zoomed=\(zoomed ? "true" : "false") highlight=\(hlVis ? "true" : "false") liveView=\(liveViewOn ? "true" : "false") axTrusted=\(AXIsProcessTrusted() ? "true" : "false") screenCapture=\(CGPreflightScreenCaptureAccess() ? "true" : "false") pid=\(getpid())"
     }
 
     private func refreshUIAsync(immediateIfMain: Bool = false) {
@@ -5692,6 +5711,7 @@ final class MenuBarController: NSObject {
             addAction("Dock Live Monitor to Top-Right", .dock, #selector(menuResetPositionClicked))
         }
         addAction("Reset Agent State", .reset, #selector(menuResetClicked))
+        addAction("Permissions & Diagnostics…", .shield, #selector(menuPermissionsClicked))
 
         menu.addItem(NSMenuItem.separator())
         let sessions = fetchAgentSessions()
@@ -5796,6 +5816,23 @@ final class MenuBarController: NSObject {
             EngineState.shared.lock.unlock()
             _ = trySendToDaemon(socketPath: rtSock, payload: "{\"reset\":true,\"resume\":true}")
         }
+    }
+
+    @objc private func menuPermissionsClicked() {
+        let axOk = AXIsProcessTrusted()
+        let srOk = CGPreflightScreenCaptureAccess()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Faster Mac Use Permissions & Diagnostics"
+        alert.informativeText =
+            "Accessibility (native apps): \(axOk ? "Granted" : "Not granted")\n" +
+            "Screen Recording (optional OCR & Live View): \(srOk ? "Granted" : "Not granted")\n" +
+            "Apple Events (Automation): Not used\n\n" +
+            "Run `fmu onboard --web` or `fmu doctor --task all` to inspect or request permissions. " +
+            "Web and Chrome tasks require zero macOS privacy permissions."
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     private func fetchAgentSessions() -> [[String: Any]] {
@@ -6150,6 +6187,17 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
         }
         let trustedNow = Thread.isMainThread ? request() : DispatchQueue.main.sync(execute: request)
         return "# fmu-ax accessibility trusted=\(trustedNow ? "true" : "false") requested=true"
+    }
+
+    if req.requestScreenCapture == true {
+        if CGPreflightScreenCaptureAccess() {
+            return "# fmu-ax screenCapture granted=true requested=false"
+        }
+        let request: () -> Bool = {
+            return CGRequestScreenCaptureAccess()
+        }
+        let grantedNow = Thread.isMainThread ? request() : DispatchQueue.main.sync(execute: request)
+        return "# fmu-ax screenCapture granted=\(grantedNow ? "true" : "false") requested=true"
     }
 
     if req.statusBar == true {

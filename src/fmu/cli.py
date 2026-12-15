@@ -533,7 +533,8 @@ USAGE_TEXT = """Usage:
   fmu diff                Show changes since the last action or snapshot
   fmu close               Close the shell tab, leaving user tabs alone
   fmu app APP click TARGET [TARGET ...]  Click native controls in sequence
-  fmu doctor [--json] [--fix]            Check local components and permissions
+  fmu doctor [--task T] [--json] [--fix] Check local components and permissions
+  fmu onboard [--task T | --web]         Task-first onboarding CLI or local /setup workbench
   fmu extension install   Set up the Chrome bridge in ~/.fmu/extension
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
@@ -1491,7 +1492,7 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     args = ["--help"] if help_requested else sys.argv[2:]
     if command in _SHELL_VERBS:
         return _run_shell(command, args, bin_path or Path(__file__).resolve())
-    if command in ("doctor", "extension"):
+    if command in ("doctor", "extension", "onboard"):
         from fmu.onboarding import run_onboarding
 
         return run_onboarding(command, args, bin_path or Path(__file__).resolve())

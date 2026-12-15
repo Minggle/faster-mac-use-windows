@@ -282,17 +282,48 @@ def get_menubar_status(socket_path: str = DEFAULT_SOCK) -> str:
 _STATUS_FIELD_RE = re.compile(r'(?:^|\s)(\w+)=(?:"[^"]*"|(\S+))(?=\s|$)')
 
 
-def parse_menubar_ax_trusted(status_line: str) -> bool | None:
-    """Return True/False only when # fmu-menubar explicitly sets unquoted axTrusted=true|false."""
+def parse_menubar_fields(status_line: str) -> dict[str, str | None] | None:
+    """Parse unquoted key=value fields from a # fmu-menubar status line.
+
+    Quoted values (such as window titles) map to None so injected substrings
+    like title="axTrusted=true screenCapture=true" are never mistaken for real fields.
+    """
     first_line = status_line.splitlines()[0].strip() if status_line else ""
     if not first_line.startswith("# fmu-menubar "):
         return None
-    fields = {
+    return {
         m.group(1): m.group(2)
         for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-menubar "):])
     }
+
+
+def parse_menubar_ax_trusted(status_line: str) -> bool | None:
+    """Return True/False only when # fmu-menubar explicitly sets unquoted axTrusted=true|false."""
+    fields = parse_menubar_fields(status_line)
+    if fields is None:
+        return None
     val = fields.get("axTrusted")
     return True if val == "true" else False if val == "false" else None
+
+
+def parse_menubar_screen_capture(status_line: str) -> bool | None:
+    """Return True/False only when # fmu-menubar explicitly sets unquoted screenCapture=true|false."""
+    fields = parse_menubar_fields(status_line)
+    if fields is None:
+        return None
+    val = fields.get("screenCapture")
+    return True if val == "true" else False if val == "false" else None
+
+
+def parse_menubar_pid(status_line: str) -> int | None:
+    """Return integer PID only when # fmu-menubar explicitly sets unquoted numeric pid=<int>."""
+    fields = parse_menubar_fields(status_line)
+    if fields is None:
+        return None
+    val = fields.get("pid")
+    if val and val.isdigit():
+        return int(val)
+    return None
 
 
 def request_accessibility_permission(socket_path: str = DEFAULT_SOCK) -> tuple[str, str]:
@@ -321,6 +352,34 @@ def request_accessibility_permission(socket_path: str = DEFAULT_SOCK) -> tuple[s
     if trusted == "true":
         return ("trusted", "")
     return ("requested" if requested == "true" else "untrusted", "")
+
+
+def request_screen_capture_permission(socket_path: str = DEFAULT_SOCK) -> tuple[str, str]:
+    """Ask the running fmu-ax helper to request macOS Screen Recording access once.
+
+    Returns ``(status, detail)`` where ``status`` is ``"granted"``,
+    ``"requested"``, ``"denied"``, ``"unsupported_helper"``, or
+    ``"missing_helper"``. Only explicit user-triggered fix/setup calls this.
+    """
+    engine = MacNativeEngine(socket_path=socket_path)
+    try:
+        raw = engine.execute({"requestScreenCapture": True}, _allow_capture_prompt=True)
+    except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
+        return ("missing_helper", str(exc))
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    if not first_line.startswith("# fmu-ax screenCapture "):
+        return ("unsupported_helper", first_line or "empty response")
+    fields = {
+        m.group(1): m.group(2)
+        for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-ax screenCapture "):])
+    }
+    granted = fields.get("granted")
+    requested = fields.get("requested")
+    if granted not in ("true", "false") or requested not in ("true", "false"):
+        return ("unsupported_helper", first_line)
+    if granted == "true":
+        return ("granted", "")
+    return ("requested" if requested == "true" else "denied", "")
 
 
 def _resolve_ax_binary(
@@ -538,9 +597,12 @@ class MacNativeEngine:
         *,
         _retried_tcc: bool = False,
         _allow_ax_prompt: bool = False,
+        _allow_capture_prompt: bool = False,
     ) -> str:
         if not _allow_ax_prompt and "requestAccessibility" in req:
             req = {k: v for k, v in req.items() if k != "requestAccessibility"}
+        if not _allow_capture_prompt and "requestScreenCapture" in req:
+            req = {k: v for k, v in req.items() if k != "requestScreenCapture"}
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         t0 = time.perf_counter()
@@ -552,6 +614,7 @@ class MacNativeEngine:
                 "resume",
                 "statusBar",
                 "requestAccessibility",
+                "requestScreenCapture",
                 "clickStatusBar",
                 "highlightWindow",
                 "togglePreview",

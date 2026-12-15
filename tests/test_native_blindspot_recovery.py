@@ -265,8 +265,16 @@ def _probe_macos_permissions() -> tuple[bool, bool]:
 class TestNativeBlindSpotContracts(unittest.TestCase):
     def test_no_permission_prompts_no_hint_preflight_and_b1_b6_guards(self) -> None:
         swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
-        self.assertNotIn("CGRequestScreenCaptureAccess", swift_src)
         exec_idx = swift_src.index("func executeRequest(_ req: BatchRequest)")
+        # Explicit opt-in CGRequestScreenCaptureAccess may only exist inside handleControlRequest under requestScreenCapture == true
+        ctrl_idx = swift_src.index("func handleControlRequest(_ req: BatchRequest)")
+        before_ctrl = swift_src[:ctrl_idx]
+        ctrl_body = swift_src[ctrl_idx:exec_idx]
+        exec_after = swift_src[exec_idx:]
+        self.assertNotIn("CGRequestScreenCaptureAccess", before_ctrl)
+        self.assertNotIn("CGRequestScreenCaptureAccess", exec_after)
+        self.assertEqual(ctrl_body.count("CGRequestScreenCaptureAccess"), 1)
+        self.assertIn("if req.requestScreenCapture == true", ctrl_body)
         trust_idx = swift_src.index("if !AXIsProcessTrusted()", exec_idx)
         find_idx = swift_src.index("guard var app = findApp(", exec_idx)
         self.assertLess(trust_idx, find_idx)
