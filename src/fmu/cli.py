@@ -337,7 +337,10 @@ def execute_via_daemon(
         s.connect(socket_path)
         connected_to_daemon = True
         s.sendall(payload)
-        s.shutdown(socket.SHUT_WR)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
         chunks: list[bytes] = []
         s.settimeout(0.05)
         deadline = time.perf_counter() + timeout_budget_s

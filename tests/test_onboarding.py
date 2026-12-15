@@ -400,3 +400,37 @@ def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch
     )
     assert "Saved you a focus steal" not in res
     assert json.loads(res)["result"]["serverInfo"]["name"] == "faster-mac-use"
+
+
+def test_execute_via_daemon_tolerates_enotconn_on_shutdown_wr():
+    import errno
+    import socket as socket_mod
+
+    class _FastCloseSocket:
+        def __init__(self) -> None:
+            self._chunks = [b"Error: run fmu open first\n", b""]
+
+        def settimeout(self, _timeout: float) -> None:
+            pass
+
+        def connect(self, _path: str) -> None:
+            pass
+
+        def sendall(self, _data: bytes) -> None:
+            pass
+
+        def shutdown(self, _how: int) -> None:
+            raise OSError(errno.ENOTCONN, "Socket is not connected")
+
+        def recv(self, _size: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def close(self) -> None:
+            pass
+
+    with (
+        patch.object(cli, "can_connect_runtime_daemon", return_value=True),
+        patch.object(socket_mod, "socket", return_value=_FastCloseSocket()),
+    ):
+        out = cli.execute_via_daemon({"code": "tab.snapshot()"}, Path("fmu"), "/tmp/fake-fmu.sock")
+    assert out == "Error: run fmu open first"

@@ -728,7 +728,10 @@ def _restart_warm_daemon(socket_path: str) -> dict[str, Any]:
         sock.settimeout(1.5)
         sock.connect(socket_path)
         sock.sendall(b'{"shutdown_daemon": true}\n')
-        sock.shutdown(socket.SHUT_WR)
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
         sock.recv(1024)
     except OSError as exc:
         return {

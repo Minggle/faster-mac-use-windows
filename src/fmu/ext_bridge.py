@@ -218,7 +218,10 @@ class ExtensionWebSocketBridge:
             if peer_pid(conn) == os.getpid():
                 raise ConnectionError("Local runtime owns this socket")
             conn.sendall((json.dumps(request) + "\n").encode())
-            conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
             with conn.makefile("r", encoding="utf-8") as response:
                 return response.read().strip()
 
