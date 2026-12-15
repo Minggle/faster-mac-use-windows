@@ -56,6 +56,8 @@ jobs:
           PYTEST_ADDOPTS: "-o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true"
         run: |
           pytest -v \
+            tests/test_doc_contracts.py \
+            tests/test_native_blindspot_recovery.py \
             tests/test_paired.py \
             tests/test_onboarding.py \
             tests/test_multiprofile_bridge.py \

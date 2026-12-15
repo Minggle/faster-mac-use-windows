@@ -103,10 +103,10 @@ func makeWindow(title: String, rect: NSRect, mode: String) -> (NSWindow, CanvasV
     return (w, v)
 }
 
-let (win, view) = makeWindow(title: "CanvasFixture179", rect: NSRect(x: 160, y: 180, width: 460, height: 290), mode: "main")
-let (decoyWin, _) = makeWindow(title: "DecoyWindow179", rect: NSRect(x: 640, y: 180, width: 340, height: 210), mode: "decoy")
-let (sharedWin1, _) = makeWindow(title: "SharedCanvas179", rect: NSRect(x: 160, y: 500, width: 340, height: 200), mode: "shared1")
-let (sharedWin2, _) = makeWindow(title: "SharedCanvas179", rect: NSRect(x: 540, y: 500, width: 340, height: 200), mode: "shared2")
+let (win, view) = makeWindow(title: "FmuCanvasFixture", rect: NSRect(x: 160, y: 180, width: 460, height: 290), mode: "main")
+let (decoyWin, _) = makeWindow(title: "FmuDecoyWindow", rect: NSRect(x: 640, y: 180, width: 340, height: 210), mode: "decoy")
+let (sharedWin1, _) = makeWindow(title: "FmuSharedCanvas", rect: NSRect(x: 160, y: 500, width: 340, height: 200), mode: "shared1")
+let (sharedWin2, _) = makeWindow(title: "FmuSharedCanvas", rect: NSRect(x: 540, y: 500, width: 340, height: 200), mode: "shared2")
 let trackedWindows: [(String, NSWindow)] = [
     ("main", win),
     ("decoy", decoyWin),
@@ -233,14 +233,17 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
 
         # Ensure read-only # ax_blind formatting does NOT unconditionally invoke CGPreflightScreenCaptureAccess()
         final_blind_idx = swift_src.index("formatAXBlindNotice(", trust_idx)
-        final_blind_block = swift_src[final_blind_idx : final_blind_idx + 400]
+        final_blind_end = swift_src.index("if !stepErrors.isEmpty", final_blind_idx)
+        final_blind_block = swift_src[final_blind_idx:final_blind_end]
         self.assertIn("screenRecordingPermitted: probedScreenRecording", final_blind_block)
         self.assertNotIn("CGPreflightScreenCaptureAccess()", final_blind_block)
 
         # Ensure stop is checked BOTH before capture AND after capture before dispatch
-        rec_start = swift_src.index("let freshExactApp = TargetApp(", trust_idx)
-        before_cap = swift_src[rec_start - 250 : rec_start]
-        after_cap = swift_src[rec_start : rec_start + 950]
+        blind_branch_start = swift_src.index("else if case .axBlind(", trust_idx)
+        rec_start = swift_src.index("let freshExactApp = TargetApp(", blind_branch_start)
+        rec_match_start = swift_src.index("switch matchOCRTargetSafely(", rec_start)
+        before_cap = swift_src[blind_branch_start:rec_start]
+        after_cap = swift_src[rec_start:rec_match_start]
         self.assertIn("MenuBarController.shared.checkStopped()", before_cap)
         self.assertIn("MenuBarController.shared.checkStopped()", after_cap)
 
@@ -499,6 +502,8 @@ precondition(dispatched == 0, "Stop present before capture must block capture an
 class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS fixture verification")
     def test_isolated_en_zh_multiwindow_and_safety_fixtures_end_to_end(self) -> None:
+        if os.environ.get("CI") and not os.environ.get("FMU_RUN_LIVE_MACOS_FIXTURES"):
+            self.skipTest("Live macOS GUI fixture skipped on untrusted CI (set FMU_RUN_LIVE_MACOS_FIXTURES=1 locally)")
         ax_trusted, sr_permitted = _probe_macos_permissions()
         if not ax_trusted:
             self.skipTest("Accessibility permission not granted in this test session")
@@ -508,9 +513,9 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="fmu-blindspot-e2e-") as tmp:
             tmp_path = Path(tmp)
             ax_bin = tmp_path / "fmu-ax"
-            canvas_src = tmp_path / "CanvasFixture179.swift"
-            canvas_bin = tmp_path / "CanvasFixture179"
-            orders_bin = tmp_path / "OrdersFixture179"
+            canvas_src = tmp_path / "FmuCanvasFixture.swift"
+            canvas_bin = tmp_path / "FmuCanvasFixture"
+            orders_bin = tmp_path / "FmuOrdersFixture"
             sock_path = str(tmp_path / "fmu-ax.sock")
             stop_file = tmp_path / "stop.json"
             click_log = tmp_path / "clicks.log"
@@ -582,13 +587,13 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 time.sleep(0.25)
 
                 with BackgroundIntrusionGuard() as guard:
-                    # 1. Healthy AX app (OrdersFixture179): zero # ax_blind, zero [ocr:
-                    orders_snap = _send_ax_json(sock_path, {"app": "OrdersFixture179", "diff": False})
+                    # 1. Healthy AX app (FmuOrdersFixture): zero # ax_blind, zero [ocr:
+                    orders_snap = _send_ax_json(sock_path, {"app": "FmuOrdersFixture", "diff": False})
                     self.assertIn("Ticket", orders_snap)
                     self.assertNotIn("# ax_blind", orders_snap)
                     self.assertNotIn("[ocr:", orders_snap)
 
-                    orders_diff = _send_ax_json(sock_path, {"app": "OrdersFixture179", "diff": True})
+                    orders_diff = _send_ax_json(sock_path, {"app": "FmuOrdersFixture", "diff": True})
                     self.assertIn("= unchanged", orders_diff)
                     self.assertNotIn("# ax_blind", orders_diff)
 
@@ -596,7 +601,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     #    second read omits repeated hint (compact warm read), ZERO OCR capture!
                     c_snap1 = _send_ax_json(
                         sock_path,
-                        {"app": "CanvasFixture179", "window": "CanvasFixture179", "diff": False},
+                        {"app": "FmuCanvasFixture", "window": "FmuCanvasFixture", "diff": False},
                     )
                     self.assertIn('# ax_blind reason="window_chrome_only"', c_snap1)
                     self.assertIn("screen_recording=not_checked", c_snap1)
@@ -605,7 +610,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
 
                     c_snap2 = _send_ax_json(
                         sock_path,
-                        {"app": "CanvasFixture179", "window": "CanvasFixture179", "diff": False},
+                        {"app": "FmuCanvasFixture", "window": "FmuCanvasFixture", "diff": False},
                     )
                     self.assertIn('# ax_blind reason="window_chrome_only"', c_snap2)
                     self.assertIn("screen_recording=not_checked", c_snap2)
@@ -617,8 +622,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     ref_set = _send_ax_json(
                         sock_path,
                         {
-                            "app": "CanvasFixture179",
-                            "window": "CanvasFixture179",
+                            "app": "FmuCanvasFixture",
+                            "window": "FmuCanvasFixture",
                             "steps": [{"op": "set", "name": "Export Canvas", "value": "x"}],
                         },
                     )
@@ -626,8 +631,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     ref_lp = _send_ax_json(
                         sock_path,
                         {
-                            "app": "CanvasFixture179",
-                            "window": "CanvasFixture179",
+                            "app": "FmuCanvasFixture",
+                            "window": "FmuCanvasFixture",
                             "steps": [{"op": "longPress", "name": "Export Canvas"}],
                         },
                     )
@@ -635,8 +640,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     ref_off = _send_ax_json(
                         sock_path,
                         {
-                            "app": "CanvasFixture179",
-                            "window": "CanvasFixture179",
+                            "app": "FmuCanvasFixture",
+                            "window": "FmuCanvasFixture",
                             "ocr": False,
                             "steps": [{"op": "click", "name": "Export Canvas"}],
                         },
@@ -650,8 +655,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         en_sub = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "name": "Save"}],
                             },
                         )
@@ -662,8 +667,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         zh_sub = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "name": "保存"}],
                             },
                         )
@@ -675,8 +680,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         ambig = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "name": "Duplicate"}],
                             },
                         )
@@ -688,8 +693,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         dup_batch = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [
                                     {"op": "click", "name": "Missing A"},
                                     {"op": "click", "name": "Missing B"},
@@ -704,8 +709,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         en_pos = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "name": "Export Canvas"}],
                             },
                         )
@@ -724,8 +729,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         zh_pos = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "name": "确认导出"}],
                             },
                         )
@@ -740,18 +745,18 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         self.assertEqual(tag2, "main")
                         self.assertTrue(265.0 <= float(x2) <= 440.0 and 10.0 <= float(y2) <= 68.0, f"Bad ZH hit: {evs[-1]}")
 
-                        # 8. Same-title multi-window isolation (two windows both titled "SharedCanvas179")
+                        # 8. Same-title multi-window isolation (two windows both titled "FmuSharedCanvas")
                         #    Locate which windowIndex corresponds to Alpha Target vs Beta Target
                         shared_indices: dict[str, int] = {}
                         for idx in range(1, 5):
                             probe = _send_ax_json(
                                 sock_path,
-                                {"app": "CanvasFixture179", "windowIndex": idx, "diff": False},
+                                {"app": "FmuCanvasFixture", "windowIndex": idx, "diff": False},
                             )
-                            if 'win="SharedCanvas179"' in probe:
+                            if 'win="FmuSharedCanvas"' in probe:
                                 ocr_w = _send_ax_json(
                                     sock_path,
-                                    {"app": "CanvasFixture179", "windowIndex": idx, "steps": [{"op": "ocr"}]},
+                                    {"app": "FmuCanvasFixture", "windowIndex": idx, "steps": [{"op": "ocr"}]},
                                 )
                                 if "Alpha Target" in ocr_w:
                                     shared_indices["alpha"] = idx
@@ -762,7 +767,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         cross_miss = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
                                 "windowIndex": shared_indices["beta"],
                                 "steps": [{"op": "click", "name": "Alpha Target"}],
                             },
@@ -773,7 +778,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         beta_hit = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
                                 "windowIndex": shared_indices["beta"],
                                 "steps": [{"op": "click", "name": "Beta Target"}],
                             },
@@ -788,15 +793,15 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         # 9. Same-frame redraw negative: cache Export Canvas via ocr(), swap in-place, click("Export Canvas") -> 0 clicks!
                         _send_ax_json(
                             sock_path,
-                            {"app": "CanvasFixture179", "window": "CanvasFixture179", "steps": [{"op": "ocr"}]},
+                            {"app": "FmuCanvasFixture", "window": "FmuCanvasFixture", "steps": [{"op": "ocr"}]},
                         )
                         swap_trigger.write_text("swap\n", encoding="utf-8")
                         time.sleep(0.2)
                         stale_after_swap = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "name": "Export Canvas"}],
                             },
                         )
@@ -806,7 +811,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         # 10. Window move invalidates explicit @oN cache (window_frame_changed) -> 0 clicks!
                         ocr_before_move = _send_ax_json(
                             sock_path,
-                            {"app": "CanvasFixture179", "window": "CanvasFixture179", "steps": [{"op": "ocr"}]},
+                            {"app": "FmuCanvasFixture", "window": "FmuCanvasFixture", "steps": [{"op": "ocr"}]},
                         )
                         m_uid = re.search(r'@ocr text "Swapped Label" \([^)]+\) \[(@o\d+)\]', ocr_before_move)
                         self.assertIsNotNone(m_uid, f"Expected Swapped Label UID in:\n{ocr_before_move}")
@@ -816,22 +821,22 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                         moved_uid_click = _send_ax_json(
                             sock_path,
                             {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
+                                "app": "FmuCanvasFixture",
+                                "window": "FmuCanvasFixture",
                                 "steps": [{"op": "click", "uid": swapped_uid}],
                             },
                         )
                         self.assertIn("window_frame_changed", moved_uid_click)
                         self.assertEqual(len(_events()), expected_clicks)
 
-                    # 11. Target disappearance: close main window while sibling DecoyWindow179 has "Export Canvas"
+                    # 11. Target disappearance: close main window while sibling FmuDecoyWindow has "Export Canvas"
                     close_trigger.write_text("close\n", encoding="utf-8")
                     time.sleep(0.2)
                     missing_win = _send_ax_json(
                         sock_path,
                         {
-                            "app": "CanvasFixture179",
-                            "window": "CanvasFixture179",
+                            "app": "FmuCanvasFixture",
+                            "window": "FmuCanvasFixture",
                             "steps": [{"op": "click", "name": "Export Canvas"}],
                         },
                     )
@@ -843,8 +848,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     stopped = _send_ax_json(
                         sock_path,
                         {
-                            "app": "CanvasFixture179",
-                            "window": "DecoyWindow179",
+                            "app": "FmuCanvasFixture",
+                            "window": "FmuDecoyWindow",
                             "steps": [{"op": "click", "name": "Decoy Target"}],
                         },
                     )
