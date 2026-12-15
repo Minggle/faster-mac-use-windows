@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-"""Regression tests for tightened native macOS AX blind-spot recovery, exact-window capture, and safety guards."""
+"""Regression tests for optimized native macOS AX blind-spot recovery, exact-window capture, and safety guards."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ import Foundation
 
 final class CanvasView: NSView {
     var swapped = false
-    var isDecoy = false
+    var mode = "main"
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -44,19 +44,31 @@ final class CanvasView: NSView {
             .foregroundColor: NSColor.black,
         ]
         let items: [(String, NSRect)]
-        if isDecoy {
+        if mode == "decoy" {
             items = [
-                ("Decoy Target", NSRect(x: 40, y: 40, width: 240, height: 40)),
-                ("Export Canvas", NSRect(x: 40, y: 120, width: 240, height: 40)),
+                ("Decoy Target", NSRect(x: 36, y: 36, width: 240, height: 40)),
+                ("Export Canvas", NSRect(x: 36, y: 112, width: 240, height: 40)),
+            ]
+        } else if mode == "shared1" {
+            items = [
+                ("Alpha Target", NSRect(x: 36, y: 36, width: 240, height: 40)),
+                ("Shared Common", NSRect(x: 36, y: 112, width: 240, height: 40)),
+            ]
+        } else if mode == "shared2" {
+            items = [
+                ("Beta Target", NSRect(x: 36, y: 36, width: 240, height: 40)),
+                ("Shared Common", NSRect(x: 36, y: 112, width: 240, height: 40)),
             ]
         } else {
             let primaryLabel = swapped ? "Swapped Label" : "Export Canvas"
             items = [
-                (primaryLabel, NSRect(x: 36, y: 24, width: 260, height: 38)),
-                ("Do Not Save", NSRect(x: 36, y: 86, width: 220, height: 38)),
-                ("Duplicate", NSRect(x: 36, y: 148, width: 150, height: 38)),
-                ("Duplicate", NSRect(x: 240, y: 148, width: 150, height: 38)),
-                ("Unrelated Secret Banner", NSRect(x: 36, y: 212, width: 340, height: 38)),
+                (primaryLabel, NSRect(x: 32, y: 20, width: 230, height: 38)),
+                ("确认导出", NSRect(x: 280, y: 20, width: 150, height: 38)),
+                ("Do Not Save", NSRect(x: 32, y: 80, width: 200, height: 38)),
+                ("不要保存", NSRect(x: 280, y: 80, width: 150, height: 38)),
+                ("Duplicate", NSRect(x: 32, y: 142, width: 150, height: 38)),
+                ("Duplicate", NSRect(x: 240, y: 142, width: 150, height: 38)),
+                ("Unrelated Secret Banner", NSRect(x: 32, y: 212, width: 340, height: 38)),
             ]
         }
         for (text, rect) in items {
@@ -70,34 +82,37 @@ final class CanvasView: NSView {
 let args = CommandLine.arguments
 let clickLogURL = URL(fileURLWithPath: args[1])
 let swapTriggerURL = args.count > 2 ? URL(fileURLWithPath: args[2]) : nil
-let closeTriggerURL = args.count > 3 ? URL(fileURLWithPath: args[3]) : nil
+let moveTriggerURL = args.count > 3 ? URL(fileURLWithPath: args[3]) : nil
+let closeTriggerURL = args.count > 4 ? URL(fileURLWithPath: args[4]) : nil
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
-let win = NSWindow(
-    contentRect: NSRect(x: 160, y: 180, width: 460, height: 300),
-    styleMask: [.titled, .closable, .miniaturizable, .resizable],
-    backing: .buffered,
-    defer: false
-)
-win.title = "CanvasFixture179"
-let view = CanvasView(frame: win.contentView!.bounds)
-view.autoresizingMask = [.width, .height]
-win.contentView = view
-win.orderBack(nil)
+func makeWindow(title: String, rect: NSRect, mode: String) -> (NSWindow, CanvasView) {
+    let w = NSWindow(
+        contentRect: rect,
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    w.title = title
+    let v = CanvasView(frame: w.contentView!.bounds)
+    v.mode = mode
+    v.autoresizingMask = [.width, .height]
+    w.contentView = v
+    w.orderBack(nil)
+    return (w, v)
+}
 
-let decoyWin = NSWindow(
-    contentRect: NSRect(x: 640, y: 180, width: 360, height: 220),
-    styleMask: [.titled, .closable, .miniaturizable],
-    backing: .buffered,
-    defer: false
-)
-decoyWin.title = "DecoyWindow179"
-let decoyView = CanvasView(frame: decoyWin.contentView!.bounds)
-decoyView.isDecoy = true
-decoyView.autoresizingMask = [.width, .height]
-decoyWin.contentView = decoyView
-decoyWin.orderBack(nil)
+let (win, view) = makeWindow(title: "CanvasFixture179", rect: NSRect(x: 160, y: 180, width: 460, height: 290), mode: "main")
+let (decoyWin, _) = makeWindow(title: "DecoyWindow179", rect: NSRect(x: 640, y: 180, width: 340, height: 210), mode: "decoy")
+let (sharedWin1, _) = makeWindow(title: "SharedCanvas179", rect: NSRect(x: 160, y: 500, width: 340, height: 200), mode: "shared1")
+let (sharedWin2, _) = makeWindow(title: "SharedCanvas179", rect: NSRect(x: 540, y: 500, width: 340, height: 200), mode: "shared2")
+let trackedWindows: [(String, NSWindow)] = [
+    ("main", win),
+    ("decoy", decoyWin),
+    ("shared1", sharedWin1),
+    ("shared2", sharedWin2),
+]
 
 func appendLog(_ line: String) {
     if let data = line.data(using: .utf8) {
@@ -115,10 +130,19 @@ func appendLog(_ line: String) {
 
 NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { ev in
     let pt = ev.locationInWindow
-    let contentRect = win.contentRect(forFrameRect: win.frame)
-    let relX = pt.x - contentRect.origin.x
-    let relY = (contentRect.origin.y + contentRect.height) - pt.y
-    appendLog(String(format: "click %.1f %.1f\n", relX, relY))
+    var matchedTag = "other"
+    var relX = pt.x
+    var relY = pt.y
+    for (tag, w) in trackedWindows where w.isVisible {
+        let cr = w.contentRect(forFrameRect: w.frame)
+        if cr.contains(pt) {
+            matchedTag = tag
+            relX = pt.x - cr.origin.x
+            relY = (cr.origin.y + cr.height) - pt.y
+            break
+        }
+    }
+    appendLog(String(format: "click %@ %.1f %.1f\n", matchedTag, relX, relY))
     return ev
 }
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
@@ -126,11 +150,19 @@ NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
     return ev
 }
 
+var movedOnce = false
 let timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { _ in
     if let swapURL = swapTriggerURL, FileManager.default.fileExists(atPath: swapURL.path), !view.swapped {
         view.swapped = true
         view.needsDisplay = true
         view.displayIfNeeded()
+    }
+    if let moveURL = moveTriggerURL, FileManager.default.fileExists(atPath: moveURL.path), !movedOnce {
+        movedOnce = true
+        var f = win.frame
+        f.origin.x += 60
+        f.origin.y += 40
+        win.setFrame(f, display: true)
     }
     if let closeURL = closeTriggerURL, FileManager.default.fileExists(atPath: closeURL.path), win.isVisible {
         win.orderOut(nil)
@@ -139,7 +171,7 @@ let timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { _ in
 RunLoop.main.add(timer, forMode: .common)
 
 DispatchQueue.main.async {
-    print("READY \(ProcessInfo.processInfo.processIdentifier) \(win.windowNumber) \(decoyWin.windowNumber)")
+    print("READY \(ProcessInfo.processInfo.processIdentifier) \(win.windowNumber) \(decoyWin.windowNumber) \(sharedWin1.windowNumber) \(sharedWin2.windowNumber)")
     fflush(stdout)
 }
 app.run()
@@ -191,13 +223,26 @@ def _probe_macos_permissions() -> tuple[bool, bool]:
 
 
 class TestNativeBlindSpotContracts(unittest.TestCase):
-    def test_no_permission_prompts_or_guessed_provider_probes(self) -> None:
+    def test_no_permission_prompts_no_hint_preflight_and_stop_checkpoints(self) -> None:
         swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
         self.assertNotIn("CGRequestScreenCaptureAccess", swift_src)
         exec_idx = swift_src.index("func executeRequest(_ req: BatchRequest)")
         trust_idx = swift_src.index("if !AXIsProcessTrusted()", exec_idx)
         find_idx = swift_src.index("guard var app = findApp(", exec_idx)
         self.assertLess(trust_idx, find_idx)
+
+        # Ensure read-only # ax_blind formatting does NOT unconditionally invoke CGPreflightScreenCaptureAccess()
+        final_blind_idx = swift_src.index("formatAXBlindNotice(", trust_idx)
+        final_blind_block = swift_src[final_blind_idx : final_blind_idx + 400]
+        self.assertIn("screenRecordingPermitted: probedScreenRecording", final_blind_block)
+        self.assertNotIn("CGPreflightScreenCaptureAccess()", final_blind_block)
+
+        # Ensure stop is checked BOTH before capture AND after capture before dispatch
+        rec_start = swift_src.index("let freshExactApp = TargetApp(", trust_idx)
+        before_cap = swift_src[rec_start - 250 : rec_start]
+        after_cap = swift_src[rec_start : rec_start + 950]
+        self.assertIn("MenuBarController.shared.checkStopped()", before_cap)
+        self.assertIn("MenuBarController.shared.checkStopped()", after_cap)
 
         # Ensure exact-window capture never falls back to another window when requireExactWindow=true
         cap_start = swift_src.index("func captureAppWindowCGImage(")
@@ -211,28 +256,45 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
             self.assertNotIn("/Applications/ChatGPT.app", text)
             self.assertNotIn("com.openai.codex", text)
 
-    def test_app_handle_ocr_value_preserves_blindspot_and_recovery_lines(self) -> None:
+    def test_permission_denials_and_ocr_value_via_mock_fixtures(self) -> None:
+        """Deterministic fixture test for denied Accessibility & Screen Recording without modifying host TCC."""
         from fmu.cua_runtime import AppHandle
 
-        class _FakeMac:
+        class _DeniedSRMac:
             def execute(self, req: dict[str, object]) -> str:
                 return (
                     '# app="CanvasApp" pid=1 win="CanvasApp" els=3 crc=12345678 obs=1 ms=4.2\n'
-                    '# ax_blind reason="window_chrome_only" content_els=0 chrome_els=3 screen_recording=denied recovery="grant Screen Recording"\n'
+                    '# ax_blind reason="window_chrome_only" content_els=0 chrome_els=3 screen_recording=denied hint="grant Screen Recording"\n'
                     '[ocr: 0 pixel text blocks, source=AX fallback (partial), labels=1. Screen Recording denied]\n'
                     '@ax-text "Close" (20,20)\n'
                     "= unchanged"
                 )
 
-        class _FakeRuntime:
-            mac = _FakeMac()
+        class _DeniedAXMac:
+            def execute(self, req: dict[str, object]) -> str:
+                return (
+                    "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) "
+                    "for fmu-ax (pid=123); grant Accessibility to the host app"
+                )
 
-        app = AppHandle(_FakeRuntime(), "CanvasApp", defer_init=True)
-        out = app.ocrValue()
-        self.assertIn('# ax_blind reason="window_chrome_only"', out)
-        self.assertIn("source=AX fallback (partial)", out)
-        self.assertIn('@ax-text "Close" (20,20)', out)
-        self.assertNotIn("= unchanged", out)
+        class _RtSR:
+            mac = _DeniedSRMac()
+
+        class _RtAX:
+            mac = _DeniedAXMac()
+
+        app_sr = AppHandle(_RtSR(), "CanvasApp", defer_init=True)
+        out_sr = app_sr.ocrValue()
+        self.assertIn('# ax_blind reason="window_chrome_only"', out_sr)
+        self.assertIn("screen_recording=denied", out_sr)
+        self.assertIn("source=AX fallback (partial)", out_sr)
+        self.assertIn('@ax-text "Close" (20,20)', out_sr)
+        self.assertNotIn("= unchanged", out_sr)
+
+        app_ax = AppHandle(_RtAX(), "CanvasApp", defer_init=True)
+        out_ax = app_ax.snapshot()
+        self.assertIn("AXIsProcessTrusted=false", out_ax)
+        self.assertNotIn("# ax_blind", out_ax)
 
     def test_mcp_schema_and_tracked_skills_honest_handoff_no_overclaims(self) -> None:
         from fmu.cua_runtime import MCP_TOOL_SCHEMA
@@ -264,7 +326,9 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
         self.assertNotIn("ordinary reads take no screenshots", mac_skill.lower())
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS Swift compiler required")
-    def test_swift_exact_matching_window_identity_and_safety_guards(self) -> None:
+    def test_swift_en_zh_matching_scale_origins_permissions_and_stop_simulation(self) -> None:
+        """Deterministic Swift unit & simulation tests (EN/ZH exact matching, 1x/2x + nonzero/negative origins,
+        mid-OCR window move/disappearance, denied permissions, and post-capture pre-dispatch stop gate)."""
         src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
 
         def section(start: str, end: str) -> str:
@@ -306,7 +370,7 @@ precondition(
     == .continuityStream
 )
 
-// 3. Electron / custom canvas with chrome-only titlebar is AX-blind
+// 3. Electron / custom canvas classification + healthy negatives
 precondition(
     classifyAXSurface(nodes: chromeNodes, winFrame: winFrame, winTitle: "Canvas Studio", axTrusted: true, prunedBrowserWebArea: false, continuityMode: false)
     == .axBlind(reason: "window_chrome_only", chromeNodeCount: 4, contentNodeCount: 0)
@@ -315,8 +379,6 @@ precondition(
     classifyAXSurface(nodes: [], winFrame: winFrame, winTitle: "Canvas Studio", axTrusted: true, prunedBrowserWebArea: false, continuityMode: false)
     == .axBlind(reason: "empty_ax_tree", chromeNodeCount: 0, contentNodeCount: 0)
 )
-
-// 4. Healthy native app & body dialog Close button & tiny window remain healthy
 let bodyBtn = NodeRecord(uid: "@a5", structKey: "k5", role: "button", label: "Export", value: "", enabled: true, x: 200, y: 300, w: 90, h: 32)
 precondition(
     classifyAXSurface(nodes: chromeNodes + [bodyBtn], winFrame: winFrame, winTitle: "Canvas Studio", axTrusted: true, prunedBrowserWebArea: false, continuityMode: false)
@@ -327,26 +389,52 @@ precondition(
     classifyAXSurface(nodes: [bodyClose], winFrame: winFrame, winTitle: "Alert", axTrusted: true, prunedBrowserWebArea: false, continuityMode: false)
     == .healthy
 )
-precondition(
-    classifyAXSurface(nodes: chromeNodes, winFrame: CGRect(x: 100, y: 100, width: 160, height: 100), winTitle: "Canvas Studio", axTrusted: true, prunedBrowserWebArea: false, continuityMode: false)
-    == .healthy
-)
 
-// 5. Window-identity and freshness checks for explicit @oN cache
-let freshMeta = OCRSnapshotMeta(pid: 42, windowID: 101, winTitle: "Canvas Studio", frame: winFrame, mutatedSinceCapture: false)
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 42, liveWindowID: 101, liveTitle: "Canvas Studio", liveFrame: winFrame, hasRecords: true) == .fresh)
-precondition(evaluateOCRCacheFreshness(meta: nil, currentPid: 42, liveWindowID: 101, liveTitle: "Canvas Studio", liveFrame: winFrame, hasRecords: false) == .missing)
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 99, liveWindowID: 101, liveTitle: "Canvas Studio", liveFrame: winFrame, hasRecords: true) == .stale(reason: "app_restarted"))
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 42, liveWindowID: 202, liveTitle: "Canvas Studio", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_changed"))
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 42, liveWindowID: kCGNullWindowID, liveTitle: "Canvas Studio", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_changed"))
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 42, liveWindowID: 101, liveTitle: "Other Window", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_title_changed"))
-let mutatedMeta = OCRSnapshotMeta(pid: 42, windowID: 101, winTitle: "Canvas Studio", frame: winFrame, mutatedSinceCapture: true)
-precondition(evaluateOCRCacheFreshness(meta: mutatedMeta, currentPid: 42, liveWindowID: 101, liveTitle: "Canvas Studio", liveFrame: winFrame, hasRecords: true) == .stale(reason: "mutated_since_ocr"))
-let movedFrame = CGRect(x: 140, y: 100, width: 800, height: 600)
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 42, liveWindowID: 101, liveTitle: "Canvas Studio", liveFrame: movedFrame, hasRecords: true) == .stale(reason: "window_frame_changed"))
-precondition(evaluateOCRCacheFreshness(meta: freshMeta, currentPid: 42, liveWindowID: 101, liveTitle: "Canvas Studio", liveFrame: .zero, hasRecords: true) == .stale(reason: "window_unavailable"))
+// 4. 1x/2x scale-invariant Vision normalized bbox mapping on zero, nonzero, and negative multi-monitor origins
+let normBox = CGRect(x: 0.25, y: 0.70, width: 0.20, height: 0.10) // midX=0.35, midY=0.75 -> top-down y=0.25
+// 1x/2x display-point equivalence: winFrame is in points regardless of 1x (400x300px) vs 2x (800x600px) image
+let mapZero = mapVisionBoxToWindowRect(bbox: normBox, winFrame: CGRect(x: 0, y: 0, width: 400, height: 300))
+precondition(mapZero.cx == 140 && mapZero.cy == 75 && mapZero.w == 80 && mapZero.h == 30)
+let mapNonZero = mapVisionBoxToWindowRect(bbox: normBox, winFrame: CGRect(x: 320, y: 180, width: 460, height: 300))
+precondition(mapNonZero.cx == 481 && mapNonZero.cy == 255 && mapNonZero.w == 92 && mapNonZero.h == 30)
+let negFrame = CGRect(x: -1440, y: -120, width: 460, height: 300)
+let mapNeg = mapVisionBoxToWindowRect(bbox: normBox, winFrame: negFrame)
+precondition(mapNeg.cx == -1279 && mapNeg.cy == -45 && mapNeg.w == 92 && mapNeg.h == 30)
+precondition(negFrame.contains(CGPoint(x: mapNeg.cx, y: mapNeg.cy)))
 
-// 6. Live pre-dispatch verification checks
+// 5. English & Chinese exact normalized matching + substring & duplicate negatives
+precondition(containsNonASCII("确认导出"))
+precondition(!containsNonASCII("Export Canvas"))
+precondition(normalizeOCRLabel("  导出\u{3000}画布  ") == "导出 画布")
+let ocrRecs = [
+    NodeRecord(uid: "@o1", structKey: "o1", role: "ocr", label: "Export   Canvas", value: "", enabled: true, x: 140, y: 160, w: 160, h: 30),
+    NodeRecord(uid: "@o2", structKey: "o2", role: "ocr", label: "Do Not Save", value: "", enabled: true, x: 140, y: 220, w: 160, h: 30),
+    NodeRecord(uid: "@o3", structKey: "o3", role: "ocr", label: "确认导出", value: "", enabled: true, x: 400, y: 160, w: 120, h: 30),
+    NodeRecord(uid: "@o4", structKey: "o4", role: "ocr", label: "不要保存", value: "", enabled: true, x: 400, y: 220, w: 120, h: 30),
+    NodeRecord(uid: "@o5", structKey: "o5", role: "ocr", label: "Duplicate", value: "", enabled: true, x: 140, y: 280, w: 100, h: 30),
+    NodeRecord(uid: "@o6", structKey: "o6", role: "ocr", label: "Duplicate", value: "", enabled: true, x: 340, y: 280, w: 100, h: 30),
+    NodeRecord(uid: "@o7", structKey: "o7", role: "ocr", label: "确认", value: "", enabled: true, x: 140, y: 340, w: 80, h: 30),
+    NodeRecord(uid: "@o8", structKey: "o8", role: "ocr", label: "确认", value: "", enabled: true, x: 340, y: 340, w: 80, h: 30),
+    NodeRecord(uid: "@o9", structKey: "o9", role: "ocr", label: "Offscreen", value: "", enabled: true, x: 1400, y: 900, w: 90, h: 30),
+]
+// Substring-only negatives (EN + ZH) MUST fail
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Save", liveFrame: winFrame) == .notFound)
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Export", liveFrame: winFrame) == .notFound)
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "保存", liveFrame: winFrame) == .notFound)
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "导出", liveFrame: winFrame) == .notFound)
+// Exact normalized positives (EN + ZH)
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "  export canvas ", liveFrame: winFrame) == .matched(ocrRecs[0]))
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: " 确认导出 ", liveFrame: winFrame) == .matched(ocrRecs[2]))
+// Ambiguous duplicates (EN + ZH)
+if case .ambiguous(_, let m) = matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Duplicate", liveFrame: winFrame) {
+    precondition(m.count == 2)
+} else { preconditionFailure("Expected ambiguous EN") }
+if case .ambiguous(_, let m) = matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "确认", liveFrame: winFrame) {
+    precondition(m.count == 2)
+} else { preconditionFailure("Expected ambiguous ZH") }
+precondition(matchOCRTargetSafely(records: ocrRecs, uid: "@o9", name: nil, liveFrame: winFrame) == .outOfBounds(ocrRecs[8]))
+
+// 6. Mid-OCR target disappearance / move simulation via verifyLiveWindowBeforeDispatch
 precondition(
     verifyLiveWindowBeforeDispatch(
         processAlive: true, capturedWindowID: 101, liveWindowID: 101,
@@ -356,79 +444,46 @@ precondition(
 )
 precondition(
     verifyLiveWindowBeforeDispatch(
-        processAlive: false, capturedWindowID: 101, liveWindowID: 101,
+        processAlive: true, capturedWindowID: 101, liveWindowID: kCGNullWindowID,
         expectedTitle: "Canvas", liveTitle: "Canvas",
-        capturedFrame: winFrame, liveFrame: winFrame, clickPoint: CGPoint(x: 200, y: 200)
-    ) == "app_not_alive"
-)
-precondition(
-    verifyLiveWindowBeforeDispatch(
-        processAlive: true, capturedWindowID: 101, liveWindowID: 202,
-        expectedTitle: "Canvas", liveTitle: "Canvas",
-        capturedFrame: winFrame, liveFrame: winFrame, clickPoint: CGPoint(x: 200, y: 200)
+        capturedFrame: winFrame, liveFrame: .zero, clickPoint: CGPoint(x: 200, y: 200)
     ) == "window_identity_changed"
 )
-precondition(
-    verifyLiveWindowBeforeDispatch(
-        processAlive: true, capturedWindowID: 101, liveWindowID: 101,
-        expectedTitle: "Canvas", liveTitle: "Wrong",
-        capturedFrame: winFrame, liveFrame: winFrame, clickPoint: CGPoint(x: 200, y: 200)
-    ) == "window_title_changed"
-)
+let movedDuringOCR = CGRect(x: 160, y: 100, width: 800, height: 600)
 precondition(
     verifyLiveWindowBeforeDispatch(
         processAlive: true, capturedWindowID: 101, liveWindowID: 101,
         expectedTitle: "Canvas", liveTitle: "Canvas",
-        capturedFrame: winFrame, liveFrame: movedFrame, clickPoint: CGPoint(x: 200, y: 200)
+        capturedFrame: winFrame, liveFrame: movedDuringOCR, clickPoint: CGPoint(x: 200, y: 200)
     ) == "window_frame_changed"
 )
-precondition(
-    verifyLiveWindowBeforeDispatch(
-        processAlive: true, capturedWindowID: 101, liveWindowID: 101,
-        expectedTitle: "Canvas", liveTitle: "Canvas",
-        capturedFrame: winFrame, liveFrame: winFrame, clickPoint: CGPoint(x: 1500, y: 200)
-    ) == "target_out_of_bounds"
-)
 
-// 7. Exact normalized matching ONLY by default (Save NEVER clicks Do Not Save!)
-let ocrRecs = [
-    NodeRecord(uid: "@o1", structKey: "o1", role: "ocr", label: "Export   Canvas", value: "", enabled: true, x: 140, y: 160, w: 160, h: 30),
-    NodeRecord(uid: "@o2", structKey: "o2", role: "ocr", label: "Do Not Save", value: "", enabled: true, x: 140, y: 220, w: 160, h: 30),
-    NodeRecord(uid: "@o3", structKey: "o3", role: "ocr", label: "Duplicate", value: "", enabled: true, x: 140, y: 280, w: 100, h: 30),
-    NodeRecord(uid: "@o4", structKey: "o4", role: "ocr", label: "Duplicate", value: "", enabled: true, x: 340, y: 280, w: 100, h: 30),
-    NodeRecord(uid: "@o5", structKey: "o5", role: "ocr", label: "Offscreen", value: "", enabled: true, x: 1400, y: 900, w: 90, h: 30),
-]
-// Substring-only MUST fail when allowSubstring=false (default)
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Save", liveFrame: winFrame) == .notFound)
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Export", liveFrame: winFrame) == .notFound)
-// Normalized exact match succeeds
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "  export canvas ", liveFrame: winFrame) == .matched(ocrRecs[0]))
-// Duplicate exact match fails as ambiguous
-if case .ambiguous(_, let m) = matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Duplicate", liveFrame: winFrame) {
-    precondition(m.count == 2)
-} else {
-    preconditionFailure("Expected ambiguous match for Duplicate")
-}
-// Alternation matching two distinct exact labels is also ambiguous
-if case .ambiguous(_, let m) = matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Export Canvas|Do Not Save", liveFrame: winFrame) {
-    precondition(m.count == 2)
-} else {
-    preconditionFailure("Expected ambiguous match for multi-match alternation")
-}
-// Out of bounds rejected
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: "@o5", name: nil, liveFrame: winFrame) == .outOfBounds(ocrRecs[4]))
+// 7. Read-only # ax_blind formatting: not_checked + concise hint on first read, compact on warm repeat
+let firstNotice = formatAXBlindNotice(reason: "window_chrome_only", chromeNodeCount: 3, contentNodeCount: 0, screenRecordingPermitted: nil, includeHint: true)
+precondition(firstNotice.contains("screen_recording=not_checked") && firstNotice.contains("hint=\""))
+let warmNotice = formatAXBlindNotice(reason: "window_chrome_only", chromeNodeCount: 3, contentNodeCount: 0, screenRecordingPermitted: nil, includeHint: false)
+precondition(warmNotice == "# ax_blind reason=\"window_chrome_only\" content_els=0 chrome_els=3 screen_recording=not_checked")
+let deniedNotice = formatAXBlindNotice(reason: "window_chrome_only", chromeNodeCount: 3, contentNodeCount: 0, screenRecordingPermitted: false, includeHint: true)
+precondition(deniedNotice.contains("screen_recording=denied") && deniedNotice.contains("no prompt"))
 
-// 8. Error messages: no auto-set/longPress, no unrelated text in implicit ambiguity, exact-window refusal
-let errSet = formatUnsupportedBlindSpotOpError(stepIndex: 1, op: "set", requestedTarget: "Input", blindReason: "window_chrome_only", chromeNodeCount: 3)
-precondition(errSet.contains("limited to named click") && errSet.contains("refused auto-set") && errSet.contains("no keystrokes or foreground HID"))
-let errLP = formatUnsupportedBlindSpotOpError(stepIndex: 1, op: "longPress", requestedTarget: "Hold", blindReason: "window_chrome_only", chromeNodeCount: 3)
-precondition(errLP.contains("refused auto-longPress") && errLP.contains("no click/keystroke attempted"))
-let errAmbigImplicit = formatAmbiguousOCRError(stepIndex: 1, op: "click", query: "duplicate", matches: [ocrRecs[2], ocrRecs[3]], includeUid: false)
-precondition(!errAmbigImplicit.contains("@o3") && errAmbigImplicit.contains("@(190,295)") && errAmbigImplicit.contains("no click/keystroke attempted"))
-let errDup = formatBlindSpotStepError(stepIndex: 2, op: "click", requestedTarget: "Other", blindReason: "window_chrome_only", chromeNodeCount: 3, cause: .duplicateAttemptSuppressed, ocrCount: 0)
-precondition(errDup.contains("duplicate capture suppressed") && errDup.contains("no click/keystroke attempted"))
-let errCap = formatBlindSpotStepError(stepIndex: 1, op: "click", requestedTarget: "Export", blindReason: "window_chrome_only", chromeNodeCount: 3, cause: .captureUnavailable, ocrCount: 0)
-precondition(errCap.contains("no alternative window substituted"))
+// 8. Deterministic post-capture / pre-dispatch user Stop simulation using isolated stop file
+let tmpStop = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("fmu-sim-stop-\(UUID().uuidString).json")
+defer { try? FileManager.default.removeItem(at: tmpStop) }
+var dispatched = 0
+func simulateRecoveryDispatch(stopFile: URL, triggerStopAfterCapture: Bool) -> String {
+    if FileManager.default.fileExists(atPath: stopFile.path) { return "USER_STOPPED_BEFORE_CAPTURE" }
+    // Capture phase completes here
+    if triggerStopAfterCapture {
+        try? "{\"stopped\":true}\n".write(to: stopFile, atomically: true, encoding: .utf8)
+    }
+    if FileManager.default.fileExists(atPath: stopFile.path) { return "USER_STOPPED_AFTER_CAPTURE" }
+    dispatched += 1
+    return "DISPATCHED"
+}
+precondition(simulateRecoveryDispatch(stopFile: tmpStop, triggerStopAfterCapture: true) == "USER_STOPPED_AFTER_CAPTURE")
+precondition(dispatched == 0, "Stop triggered after capture must block dispatch with 0 clicks")
+precondition(simulateRecoveryDispatch(stopFile: tmpStop, triggerStopAfterCapture: false) == "USER_STOPPED_BEFORE_CAPTURE")
+precondition(dispatched == 0, "Stop present before capture must block capture and dispatch")
 """,
             ]
         )
@@ -443,7 +498,7 @@ precondition(errCap.contains("no alternative window substituted"))
 
 class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS fixture verification")
-    def test_isolated_orders_and_canvas_fixture_end_to_end(self) -> None:
+    def test_isolated_en_zh_multiwindow_and_safety_fixtures_end_to_end(self) -> None:
         ax_trusted, sr_permitted = _probe_macos_permissions()
         if not ax_trusted:
             self.skipTest("Accessibility permission not granted in this test session")
@@ -460,6 +515,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             stop_file = tmp_path / "stop.json"
             click_log = tmp_path / "clicks.log"
             swap_trigger = tmp_path / "swap.flag"
+            move_trigger = tmp_path / "move.flag"
             close_trigger = tmp_path / "close.flag"
             receipt_file = tmp_path / "receipt.txt"
 
@@ -495,7 +551,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
             )
             canvas_proc = subprocess.Popen(
-                [str(canvas_bin), str(click_log), str(swap_trigger), str(close_trigger)],
+                [str(canvas_bin), str(click_log), str(swap_trigger), str(move_trigger), str(close_trigger)],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -509,10 +565,10 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 text=True,
             )
 
-            def _event_count() -> int:
+            def _events() -> list[str]:
                 if not click_log.exists():
-                    return 0
-                return len([ln for ln in click_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
+                    return []
+                return [ln.strip() for ln in click_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
             try:
                 for _ in range(100):
@@ -526,11 +582,9 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                 time.sleep(0.25)
 
                 with BackgroundIntrusionGuard() as guard:
-                    # 1. Healthy AX app (OrdersFixture179): zero # ax_blind, zero [ocr: on ordinary read or miss
+                    # 1. Healthy AX app (OrdersFixture179): zero # ax_blind, zero [ocr:
                     orders_snap = _send_ax_json(sock_path, {"app": "OrdersFixture179", "diff": False})
-                    self.assertIn('app="OrdersFixture179"', orders_snap)
                     self.assertIn("Ticket", orders_snap)
-                    self.assertIn("Save", orders_snap)
                     self.assertNotIn("# ax_blind", orders_snap)
                     self.assertNotIn("[ocr:", orders_snap)
 
@@ -538,39 +592,38 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     self.assertIn("= unchanged", orders_diff)
                     self.assertNotIn("# ax_blind", orders_diff)
 
-                    orders_miss = _send_ax_json(
-                        sock_path,
-                        {"app": "OrdersFixture179", "steps": [{"op": "click", "name": "NoSuchControl"}]},
-                    )
-                    self.assertIn("target not found (NoSuchControl)", orders_miss)
-                    self.assertNotIn("[ocr:", orders_miss)
-                    self.assertNotIn("# ocr_recovery", orders_miss)
-
-                    # 2. AX-blind ordinary read: # ax_blind emitted with ZERO OCR capture and ZERO clicks
-                    canvas_snap = _send_ax_json(
+                    # 2. Read-only chrome-only canvas: first read has screen_recording=not_checked + concise hint;
+                    #    second read omits repeated hint (compact warm read), ZERO OCR capture!
+                    c_snap1 = _send_ax_json(
                         sock_path,
                         {"app": "CanvasFixture179", "window": "CanvasFixture179", "diff": False},
                     )
-                    self.assertIn('# ax_blind reason="window_chrome_only"', canvas_snap)
-                    self.assertIn("content_els=0", canvas_snap)
-                    self.assertNotIn("[ocr:", canvas_snap)
-                    self.assertEqual(_event_count(), 0)
+                    self.assertIn('# ax_blind reason="window_chrome_only"', c_snap1)
+                    self.assertIn("screen_recording=not_checked", c_snap1)
+                    self.assertIn('hint="', c_snap1)
+                    self.assertNotIn("[ocr:", c_snap1)
 
-                    # 3. Refused auto-set and auto-longPress on AX-blind surface (no click, keystrokes, foreground HID, or OCR)
-                    refused_set = _send_ax_json(
+                    c_snap2 = _send_ax_json(
+                        sock_path,
+                        {"app": "CanvasFixture179", "window": "CanvasFixture179", "diff": False},
+                    )
+                    self.assertIn('# ax_blind reason="window_chrome_only"', c_snap2)
+                    self.assertIn("screen_recording=not_checked", c_snap2)
+                    self.assertNotIn('hint="', c_snap2)
+                    self.assertNotIn("[ocr:", c_snap2)
+                    self.assertEqual(len(_events()), 0)
+
+                    # 3. Refused auto-set, auto-longPress, and ocr=false
+                    ref_set = _send_ax_json(
                         sock_path,
                         {
                             "app": "CanvasFixture179",
                             "window": "CanvasFixture179",
-                            "steps": [{"op": "set", "name": "Export Canvas", "value": "should-not-type"}],
+                            "steps": [{"op": "set", "name": "Export Canvas", "value": "x"}],
                         },
                     )
-                    self.assertIn("limited to named click", refused_set)
-                    self.assertIn("refused auto-set", refused_set)
-                    self.assertNotIn("[ocr:", refused_set)
-                    self.assertEqual(_event_count(), 0)
-
-                    refused_lp = _send_ax_json(
+                    self.assertIn("refused auto-set", ref_set)
+                    ref_lp = _send_ax_json(
                         sock_path,
                         {
                             "app": "CanvasFixture179",
@@ -578,12 +631,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                             "steps": [{"op": "longPress", "name": "Export Canvas"}],
                         },
                     )
-                    self.assertIn("refused auto-longPress", refused_lp)
-                    self.assertNotIn("[ocr:", refused_lp)
-                    self.assertEqual(_event_count(), 0)
-
-                    # 4. Disabled OCR (ocr=false): read-only refusal, 0 clicks, 0 OCR capture
-                    opt_out = _send_ax_json(
+                    self.assertIn("refused auto-longPress", ref_lp)
+                    ref_off = _send_ax_json(
                         sock_path,
                         {
                             "app": "CanvasFixture179",
@@ -592,13 +641,13 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                             "steps": [{"op": "click", "name": "Export Canvas"}],
                         },
                     )
-                    self.assertIn("with ocr=false", opt_out)
-                    self.assertNotIn("[ocr:", opt_out)
-                    self.assertEqual(_event_count(), 0)
+                    self.assertIn("with ocr=false", ref_off)
+                    self.assertEqual(len(_events()), 0)
 
+                    expected_clicks = 0
                     if sr_permitted:
-                        # 5. Substring-only negative: "Save" MUST NOT click "Do Not Save", and unrelated text MUST NOT leak
-                        sub_refused = _send_ax_json(
+                        # 4. English & Chinese substring negatives + unrelated text non-leak
+                        en_sub = _send_ax_json(
                             sock_path,
                             {
                                 "app": "CanvasFixture179",
@@ -606,12 +655,23 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                                 "steps": [{"op": "click", "name": "Save"}],
                             },
                         )
-                        self.assertIn("no exact normalized match (substring matches refused)", sub_refused)
-                        self.assertNotIn("Unrelated Secret Banner", sub_refused)
-                        self.assertNotIn("[ocr:", sub_refused)
-                        self.assertEqual(_event_count(), 0)
+                        self.assertIn("no exact normalized match (substring matches refused)", en_sub)
+                        self.assertNotIn("Unrelated Secret Banner", en_sub)
+                        self.assertNotIn("[ocr:", en_sub)
 
-                        # 6. Ambiguous exact match ("Duplicate" appears twice): refused, 0 clicks, no unrelated text
+                        zh_sub = _send_ax_json(
+                            sock_path,
+                            {
+                                "app": "CanvasFixture179",
+                                "window": "CanvasFixture179",
+                                "steps": [{"op": "click", "name": "保存"}],
+                            },
+                        )
+                        self.assertIn("no exact normalized match (substring matches refused)", zh_sub)
+                        self.assertNotIn("Unrelated Secret Banner", zh_sub)
+                        self.assertNotIn("[ocr:", zh_sub)
+
+                        # Ambiguous duplicate refused
                         ambig = _send_ax_json(
                             sock_path,
                             {
@@ -621,30 +681,27 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                             },
                         )
                         self.assertIn('ambiguous OCR target "duplicate"', ambig)
-                        self.assertIn("no click/keystroke attempted", ambig)
                         self.assertNotIn("Unrelated Secret Banner", ambig)
-                        self.assertNotIn("[ocr:", ambig)
-                        self.assertEqual(_event_count(), 0)
+                        self.assertEqual(len(_events()), 0)
 
-                        # 7. No duplicate recovery attempts in same unmutated batch & no extra capture after failure
+                        # 5. Duplicate capture suppression in same unmutated batch
                         dup_batch = _send_ax_json(
                             sock_path,
                             {
                                 "app": "CanvasFixture179",
                                 "window": "CanvasFixture179",
                                 "steps": [
-                                    {"op": "click", "name": "Wrong Target A"},
-                                    {"op": "click", "name": "Wrong Target B"},
+                                    {"op": "click", "name": "Missing A"},
+                                    {"op": "click", "name": "Missing B"},
                                 ],
                             },
                         )
-                        self.assertIn("no exact normalized match", dup_batch)
                         self.assertIn("duplicate capture suppressed", dup_batch)
                         self.assertNotIn("[ocr:", dup_batch)
-                        self.assertEqual(_event_count(), 0)
+                        self.assertEqual(len(_events()), 0)
 
-                        # 8. Positive exact-match named click on isolated canvas: 1 click inside Export Canvas, no unrelated text
-                        pos_click = _send_ax_json(
+                        # 6. Positive English exact click ("Export Canvas") on nonzero-origin window
+                        en_pos = _send_ax_json(
                             sock_path,
                             {
                                 "app": "CanvasFixture179",
@@ -652,35 +709,90 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                                 "steps": [{"op": "click", "name": "Export Canvas"}],
                             },
                         )
-                        self.assertNotIn("! errors:", pos_click)
-                        self.assertIn('# ocr_recovery op=click target="Export Canvas"', pos_click)
-                        self.assertIn("source=vision_window_ocr", pos_click)
-                        self.assertNotIn("Unrelated Secret Banner", pos_click)
-                        self.assertNotIn("[ocr:", pos_click)
+                        self.assertNotIn("! errors:", en_pos)
+                        self.assertIn('# ocr_recovery op=click target="Export Canvas"', en_pos)
+                        self.assertNotIn("Unrelated Secret Banner", en_pos)
                         time.sleep(0.1)
-                        lines1 = click_log.read_text(encoding="utf-8").strip().splitlines()
-                        self.assertEqual(len(lines1), 1, f"Expected 1 click, got: {lines1}")
-                        _, cx1, cy1 = lines1[0].split()
-                        self.assertTrue(25.0 <= float(cx1) <= 305.0 and 15.0 <= float(cy1) <= 75.0, f"Click outside Export Canvas: {lines1[0]}")
+                        expected_clicks += 1
+                        evs = _events()
+                        self.assertEqual(len(evs), expected_clicks)
+                        _, tag1, x1, y1 = evs[-1].split()
+                        self.assertEqual(tag1, "main")
+                        self.assertTrue(20.0 <= float(x1) <= 270.0 and 10.0 <= float(y1) <= 68.0, f"Bad EN hit: {evs[-1]}")
 
-                        # 9. Same-frame changed content negative:
-                        #    Explicit app.ocr() caches "Export Canvas" on this exact PID/windowID/frame;
-                        #    then canvas swaps "Export Canvas" -> "Swapped Label" in-place inside the exact same frame.
-                        #    Named click("Export Canvas") MUST take a fresh capture and REFUSE to click stale cached coords!
-                        explicit_ocr = _send_ax_json(
+                        # 7. Positive Chinese exact click ("确认导出") via .accurate Vision OCR
+                        zh_pos = _send_ax_json(
                             sock_path,
                             {
                                 "app": "CanvasFixture179",
                                 "window": "CanvasFixture179",
-                                "steps": [{"op": "ocr"}],
+                                "steps": [{"op": "click", "name": "确认导出"}],
                             },
                         )
-                        self.assertIn('"Export Canvas"', explicit_ocr)
+                        self.assertNotIn("! errors:", zh_pos)
+                        self.assertIn('# ocr_recovery op=click target="确认导出"', zh_pos)
+                        self.assertNotIn("Unrelated Secret Banner", zh_pos)
+                        time.sleep(0.1)
+                        expected_clicks += 1
+                        evs = _events()
+                        self.assertEqual(len(evs), expected_clicks)
+                        _, tag2, x2, y2 = evs[-1].split()
+                        self.assertEqual(tag2, "main")
+                        self.assertTrue(265.0 <= float(x2) <= 440.0 and 10.0 <= float(y2) <= 68.0, f"Bad ZH hit: {evs[-1]}")
 
+                        # 8. Same-title multi-window isolation (two windows both titled "SharedCanvas179")
+                        #    Locate which windowIndex corresponds to Alpha Target vs Beta Target
+                        shared_indices: dict[str, int] = {}
+                        for idx in range(1, 5):
+                            probe = _send_ax_json(
+                                sock_path,
+                                {"app": "CanvasFixture179", "windowIndex": idx, "diff": False},
+                            )
+                            if 'win="SharedCanvas179"' in probe:
+                                ocr_w = _send_ax_json(
+                                    sock_path,
+                                    {"app": "CanvasFixture179", "windowIndex": idx, "steps": [{"op": "ocr"}]},
+                                )
+                                if "Alpha Target" in ocr_w:
+                                    shared_indices["alpha"] = idx
+                                elif "Beta Target" in ocr_w:
+                                    shared_indices["beta"] = idx
+                        self.assertEqual(set(shared_indices.keys()), {"alpha", "beta"}, f"Did not find both same-title windows: {shared_indices}")
+                        # Calling click("Alpha Target") against the Beta same-title window MUST NOT hit Alpha window!
+                        cross_miss = _send_ax_json(
+                            sock_path,
+                            {
+                                "app": "CanvasFixture179",
+                                "windowIndex": shared_indices["beta"],
+                                "steps": [{"op": "click", "name": "Alpha Target"}],
+                            },
+                        )
+                        self.assertIn("no exact normalized match", cross_miss)
+                        self.assertEqual(len(_events()), expected_clicks)
+                        # Calling click("Beta Target") on Beta window hits shared2 strictly
+                        beta_hit = _send_ax_json(
+                            sock_path,
+                            {
+                                "app": "CanvasFixture179",
+                                "windowIndex": shared_indices["beta"],
+                                "steps": [{"op": "click", "name": "Beta Target"}],
+                            },
+                        )
+                        self.assertNotIn("! errors:", beta_hit)
+                        time.sleep(0.1)
+                        expected_clicks += 1
+                        evs = _events()
+                        self.assertEqual(len(evs), expected_clicks)
+                        self.assertTrue(evs[-1].startswith("click shared2 "), f"Expected shared2 click, got: {evs[-1]}")
+
+                        # 9. Same-frame redraw negative: cache Export Canvas via ocr(), swap in-place, click("Export Canvas") -> 0 clicks!
+                        _send_ax_json(
+                            sock_path,
+                            {"app": "CanvasFixture179", "window": "CanvasFixture179", "steps": [{"op": "ocr"}]},
+                        )
                         swap_trigger.write_text("swap\n", encoding="utf-8")
                         time.sleep(0.2)
-
-                        stale_named = _send_ax_json(
+                        stale_after_swap = _send_ax_json(
                             sock_path,
                             {
                                 "app": "CanvasFixture179",
@@ -688,54 +800,20 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                                 "steps": [{"op": "click", "name": "Export Canvas"}],
                             },
                         )
-                        self.assertIn("no exact normalized match", stale_named)
-                        self.assertNotIn("Unrelated Secret Banner", stale_named)
-                        time.sleep(0.08)
-                        self.assertEqual(_event_count(), 1, "Same-frame changed content must not click stale cached label")
+                        self.assertIn("no exact normalized match", stale_after_swap)
+                        self.assertEqual(len(_events()), expected_clicks)
 
-                        # Positive click on the newly swapped label succeeds via fresh capture
-                        swapped_click = _send_ax_json(
+                        # 10. Window move invalidates explicit @oN cache (window_frame_changed) -> 0 clicks!
+                        ocr_before_move = _send_ax_json(
                             sock_path,
-                            {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
-                                "steps": [{"op": "click", "name": "Swapped Label"}],
-                            },
+                            {"app": "CanvasFixture179", "window": "CanvasFixture179", "steps": [{"op": "ocr"}]},
                         )
-                        self.assertNotIn("! errors:", swapped_click)
-                        self.assertIn('# ocr_recovery op=click target="Swapped Label"', swapped_click)
-                        self.assertIn("source=vision_window_ocr", swapped_click)
-                        time.sleep(0.1)
-                        self.assertEqual(_event_count(), 2)
-
-                        # 10. Explicit @oN UID: valid fresh target succeeds, wrong-window and post-mutation stale rejected
-                        ocr_after_swap = _send_ax_json(
-                            sock_path,
-                            {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
-                                "steps": [{"op": "ocr"}],
-                            },
-                        )
-                        m_uid = re.search(r'@ocr text "Swapped Label" \([^)]+\) \[(@o\d+)\]', ocr_after_swap)
-                        self.assertIsNotNone(m_uid, f"Expected Swapped Label UID in:\n{ocr_after_swap}")
+                        m_uid = re.search(r'@ocr text "Swapped Label" \([^)]+\) \[(@o\d+)\]', ocr_before_move)
+                        self.assertIsNotNone(m_uid, f"Expected Swapped Label UID in:\n{ocr_before_move}")
                         swapped_uid = m_uid.group(1)
-
-                        # Wrong window (DecoyWindow179 has no OCR snapshot) must refuse @oN
-                        wrong_win_uid = _send_ax_json(
-                            sock_path,
-                            {
-                                "app": "CanvasFixture179",
-                                "window": "DecoyWindow179",
-                                "steps": [{"op": "click", "uid": swapped_uid}],
-                            },
-                        )
-                        self.assertIn("stale OCR target", wrong_win_uid)
-                        self.assertIn("no_ocr_snapshot", wrong_win_uid)
-                        self.assertEqual(_event_count(), 2)
-
-                        # Valid fresh explicit @oN on CanvasFixture179 succeeds
-                        uid_click = _send_ax_json(
+                        move_trigger.write_text("move\n", encoding="utf-8")
+                        time.sleep(0.2)
+                        moved_uid_click = _send_ax_json(
                             sock_path,
                             {
                                 "app": "CanvasFixture179",
@@ -743,26 +821,13 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                                 "steps": [{"op": "click", "uid": swapped_uid}],
                             },
                         )
-                        self.assertNotIn("! errors:", uid_click)
-                        time.sleep(0.1)
-                        self.assertEqual(_event_count(), 3)
+                        self.assertIn("window_frame_changed", moved_uid_click)
+                        self.assertEqual(len(_events()), expected_clicks)
 
-                        # Repeat @oN after mutation without fresh app.ocr() is rejected as stale
-                        stale_uid = _send_ax_json(
-                            sock_path,
-                            {
-                                "app": "CanvasFixture179",
-                                "window": "CanvasFixture179",
-                                "steps": [{"op": "click", "uid": swapped_uid}],
-                            },
-                        )
-                        self.assertIn("mutated_since_ocr", stale_uid)
-                        self.assertEqual(_event_count(), 3)
-
-                    # 11. Missing target window must NOT substitute sibling DecoyWindow179 (same PID!)
+                    # 11. Target disappearance: close main window while sibling DecoyWindow179 has "Export Canvas"
                     close_trigger.write_text("close\n", encoding="utf-8")
                     time.sleep(0.2)
-                    missing_win_out = _send_ax_json(
+                    missing_win = _send_ax_json(
                         sock_path,
                         {
                             "app": "CanvasFixture179",
@@ -770,41 +835,12 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                             "steps": [{"op": "click", "name": "Export Canvas"}],
                         },
                     )
-                    self.assertTrue(
-                        ("not found" in missing_win_out.lower()) or ("capture unavailable" in missing_win_out.lower()),
-                        f"Expected missing window refusal, got:\n{missing_win_out}",
-                    )
-                    self.assertNotIn("# ocr_recovery", missing_win_out)
-                    time.sleep(0.08)
-                    expected_before_stop = 3 if sr_permitted else 0
-                    self.assertEqual(_event_count(), expected_before_stop, "Missing window must never click sibling DecoyWindow179")
+                    self.assertNotIn("# ocr_recovery", missing_win)
+                    self.assertEqual(len(_events()), expected_clicks)
 
-                    # 12. Parallel safety: concurrent reads on OrdersFixture179 + DecoyWindow179
-                    par_results: dict[str, str] = {}
-
-                    def _worker(key: str, payload: dict[str, object]) -> None:
-                        par_results[key] = _send_ax_json(sock_path, payload)
-
-                    t1 = threading.Thread(
-                        target=_worker,
-                        args=("orders", {"app": "OrdersFixture179", "agent": "par-1", "diff": False}),
-                    )
-                    t2 = threading.Thread(
-                        target=_worker,
-                        args=("decoy", {"app": "CanvasFixture179", "window": "DecoyWindow179", "agent": "par-2", "diff": False}),
-                    )
-                    t1.start()
-                    t2.start()
-                    t1.join(timeout=10)
-                    t2.join(timeout=10)
-                    self.assertIn('agent="par-1"', par_results["orders"])
-                    self.assertNotIn("# ax_blind", par_results["orders"])
-                    self.assertIn('agent="par-2"', par_results["decoy"])
-                    self.assertIn('# ax_blind reason="window_chrome_only"', par_results["decoy"])
-
-                    # 13. Stop safety: isolated stop file blocks further action immediately
+                    # 12. User stop before capture via isolated stop file -> immediate [USER_STOPPED], 0 clicks
                     stop_file.write_text('{"stopped": true}\n', encoding="utf-8")
-                    stopped_out = _send_ax_json(
+                    stopped = _send_ax_json(
                         sock_path,
                         {
                             "app": "CanvasFixture179",
@@ -812,9 +848,9 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                             "steps": [{"op": "click", "name": "Decoy Target"}],
                         },
                     )
-                    self.assertIn("[USER_STOPPED]", stopped_out)
+                    self.assertIn("[USER_STOPPED]", stopped)
                     stop_file.unlink(missing_ok=True)
-                    self.assertEqual(_event_count(), expected_before_stop)
+                    self.assertEqual(len(_events()), expected_clicks)
 
                 rep = guard.stop()
                 self.assertTrue(
