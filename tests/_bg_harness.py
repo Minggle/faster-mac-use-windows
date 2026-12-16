@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 from pathlib import Path
 import subprocess
@@ -82,7 +83,7 @@ def build_bg_esm_script(
     elif body:
         parts.append(body)
     if keepalive:
-        parts.append("setInterval(() => {}, 1000);")
+        parts.insert(0, "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));")
     return "\n".join(parts) + "\n"
 
 
@@ -133,17 +134,22 @@ def spawn_bg_node(
     keepalive: bool = True,
 ) -> subprocess.Popen[str]:
     script = build_bg_esm_script(preamble, body, relay_port=relay_port, keepalive=keepalive)
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         ["node", "--input-type=module", "-e", script],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+    atexit.register(stop_bg_node, proc)
+    return proc
 
 
 def stop_bg_node(proc: subprocess.Popen[str] | None, *, timeout: float = 2.0) -> None:
     if proc is None:
         return
+    if proc.stdin:
+        proc.stdin.close()
     proc.terminate()
     try:
         proc.wait(timeout=timeout)

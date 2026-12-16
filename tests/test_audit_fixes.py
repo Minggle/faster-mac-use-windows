@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -486,6 +487,53 @@ class TestAuditFixes169MacEngine(unittest.TestCase):
         self.assertIsNone(re.search(pat, "/Users/lfan/bin/fmu-ax --daemon /tmp/fmu-axXsock"))
         self.assertIsNone(re.search(pat, "/Users/lfan/bin/other-fmu-ax --daemon /tmp/fmu-ax.sock"))
 
+    def test_ax_build_signs_before_install_without_syncing_cache(self) -> None:
+        from fmu import mac_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src/fmu/native/fmu_ax.swift"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            cache = root / "cache"
+            cache.mkdir()
+            cached = cache / "fmu-ax"
+            cached.write_bytes(b"live")
+            with (
+                mock.patch.object(mac_engine, "ROOT", root),
+                mock.patch.object(mac_engine, "PKG_DIR", source.parents[1]),
+                mock.patch.object(mac_engine.subprocess, "run") as run,
+                mock.patch.dict(os.environ, {"FMU_CODESIGN_IDENTITY": "Local Test"}),
+            ):
+                target = mac_engine._resolve_ax_binary(cache_dir=cache)
+                compile_cmd, sign_cmd = [c.args[0] for c in run.call_args_list]
+                self.assertEqual(sign_cmd, ["codesign", "-f", "-s", "Local Test", "--identifier",
+                                            "com.lifanbuilds.fmu-ax", compile_cmd[-1]])
+                self.assertEqual(target, root / "bin/fmu-ax")
+                self.assertEqual(mac_engine._resolve_ax_binary(cache_dir=cache), target)
+                self.assertEqual(cached.read_bytes(), b"live")
+
+    def test_identical_ax_binaries_reuse_one_daemon_across_install_paths(self) -> None:
+        from fmu import mac_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binaries = [Path(tmp) / name for name in ("first", "second")]
+            for path in binaries:
+                path.write_bytes(b"same bytes")
+            sock = str(Path(tmp) / "ax.sock")
+            marker = Path(f"{sock}.bin")
+            with (
+                mock.patch.object(mac_engine, "_resolve_ax_binary", side_effect=binaries),
+                mock.patch.object(mac_engine.MacNativeEngine, "_can_connect", return_value=True),
+                mock.patch.object(mac_engine.subprocess, "run") as kill,
+                mock.patch.object(mac_engine.subprocess, "Popen") as spawn,
+            ):
+                self.assertTrue(mac_engine.MacNativeEngine(sock).ensure_daemon())
+                self.assertEqual(marker.read_text(), hashlib.sha256(b"same bytes").hexdigest())
+                self.assertFalse(mac_engine.MacNativeEngine(sock).ensure_daemon())
+                spawn.assert_called_once()
+                kill.assert_called_once()
+
     def test_169_ensure_daemon_uses_flock_lock_file(self) -> None:
         from fmu import mac_engine
 
@@ -494,7 +542,7 @@ class TestAuditFixes169MacEngine(unittest.TestCase):
             fake_bin = Path(tmp) / "fmu-ax"
             fake_bin.write_bytes(b"#!/bin/sh\n")
             lock_path = Path(f"{sock_path}.boot.lock")
-            identity = f"{fake_bin.resolve()}:{fake_bin.stat().st_mtime_ns}"
+            identity = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
             Path(f"{sock_path}.bin").write_text(identity, encoding="utf-8")
 
             entered = threading.Event()
@@ -632,9 +680,14 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                             if not chunk:
                                 break
                             chunks.append(chunk)
+                            if chunk.endswith(b"\n"):
+                                break
                         if not chunks:
                             continue
-                        conn.sendall(b"# web ok\n")
+                        if json.loads(b"".join(chunks)).get("runtimeHandshake"):
+                            conn.sendall(json.dumps({"runtimeVersion": cli.RUNTIME_VERSION}).encode())
+                        else:
+                            conn.sendall(b"# web ok\n")
 
             t = threading.Thread(target=_serve, daemon=True)
             t.start()

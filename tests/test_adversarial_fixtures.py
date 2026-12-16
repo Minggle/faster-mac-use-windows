@@ -16,10 +16,8 @@ import http.server
 import json
 import os
 from pathlib import Path
-import socket
 import socketserver
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
@@ -117,37 +115,18 @@ def _start_route_server(
 
 
 class TestAdversarialRedirectsAndStrictCsp(unittest.TestCase):
-    _log_tmp: tempfile.TemporaryDirectory[str]
-    _port_guard: socket.socket | None = None
     rt: FasterMacUseRuntime
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-adv-logs-")
-        os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("127.0.0.1", 19222))
-            s.listen(1)
-            cls._port_guard = s
-        except OSError:
-            s.close()
-            cls._port_guard = None
         cls.rt = FasterMacUseRuntime()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.rt.shutdown()
-        if cls._port_guard is not None:
-            try:
-                cls._port_guard.close()
-            except Exception:
-                pass
-        cls._log_tmp.cleanup()
 
     def setUp(self) -> None:
-        self.rt.execute({"reset": True, "resume": True})
+        self.rt.execute({"reset": True})
 
     def test_wait_for_visibility_across_light_and_shadow_dom(self) -> None:
         tab = self.rt.cua.createBrowserTab("headless")

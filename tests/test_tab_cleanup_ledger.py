@@ -131,7 +131,7 @@ class LedgerUnitTests(unittest.TestCase):
         self.ledger.record(501, owner=self.live_owner, window_id=90, session_id="devin1", url="https://a.example.com/p?q=1", now=1000.0)
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertEqual([p.name for p in self.path.parent.iterdir() if p.name.startswith(".agent-tabs.")], [])
-        reloaded = TabLedger(self.path).entries()[501]
+        reloaded = TabLedger(self.path).entries()[":501"]
         self.assertEqual(reloaded["owner_pid"], os.getpid())
         self.assertEqual(reloaded["owner_pid_start_time"], self.me.start)
         self.assertEqual(reloaded["url_origin"], "https://a.example.com")
@@ -141,6 +141,42 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertTrue(required <= set(reloaded), required - set(reloaded))
         self.assertNotIn("q=1", self.path.read_text())
 
+    def test_v1_migration_and_profile_collisions(self) -> None:
+        self.path.parent.mkdir()
+        self.path.write_text(json.dumps({"version": 1, "tabs": {"7": {
+            "owner": self.live_owner, "opened_at": 12, "tab_id": 7, "window_id": 90,
+            "url_origin": "https://agent.example.com",
+        }}}))
+        self.assertEqual(self.ledger.entries()[":7"]["opened_at"], 12)
+        url = "https://agent.example.com/path"
+        a = _tab(7, url, profileId="work", opened=True, owner=self.live_owner)
+        b = _tab(7, url, profileId="other", opened=True, owner="other:999:1:x")
+        self.ledger.sync([a, b], now=50)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 2)
+        self.assertEqual(set(self.ledger.entries()), {"work:7", "other:7"})
+        self.assertEqual(self.ledger.entries()["work:7"]["opened_at"], 12)
+        restored = self.ledger.sync([a, _tab(7, url, profileId="other")], now=55)
+        self.assertEqual([r["profile_id"] for r in restored], ["other"])
+        self.ledger.sync([a], now=60)
+        self.ledger.sync([a], now=60 + MISSING_DROP_SEC)
+        self.ledger.remove({"work:7"})
+        self.assertEqual(set(self.ledger.entries()), {"other:7"})
+
+    def test_captcha_touch_needs_both_expiry_and_verified_death_plus_grace(self) -> None:
+        self.ledger.sync([_tab(
+            1, "https://agent.example.com/", opened=True, owner=self.live_owner,
+            userTouched=True, touchKind="captcha-handoff", userTouchedAt=990000,
+            keep=True, keepReason="captcha_handoff:test", keepExpiresAt=1060000,
+        )], now=1000)
+        for alive in (True, None):
+            self.assertFalse(self._classify(2000, alive_fn=lambda *_: alive)[1]["release_touch"])
+        dead = {"alive_fn": lambda *_: False}
+        self.assertFalse(self._classify(1000, **dead)[1]["release_touch"])
+        self.assertFalse(self._classify(1179, manual=True, **dead)[1]["release_touch"])
+        self.assertTrue(self._classify(1180, **dead)[1]["release_touch"])
+        self.assertFalse(self._classify(1200, alive_fn=lambda *_: True)[1]["release_touch"])
+        self.assertFalse(self._classify(1201, **dead)[1]["release_touch"])
+
     def test_sync_records_only_fmu_opened_tabs_and_drops_closed_ones(self) -> None:
         tabs = [
             _tab(1, "https://mail.example.com/inbox"),
@@ -149,11 +185,11 @@ class LedgerUnitTests(unittest.TestCase):
         ]
         self.assertEqual(self.ledger.sync(tabs, now=6000.0), [])
         entries = self.ledger.entries()
-        self.assertEqual(sorted(entries), [3], "human tabs (unclaimed or opened=false) must never enter the ledger")
-        self.assertEqual(entries[3]["parent_tab_id"], 9)
-        self.assertEqual(entries[3]["last_used_at"], 5000.0)
+        self.assertEqual(sorted(entries), [":3"], "human tabs (unclaimed or opened=false) must never enter the ledger")
+        self.assertEqual(entries[":3"]["parent_tab_id"], 9)
+        self.assertEqual(entries[":3"]["last_used_at"], 5000.0)
         self.ledger.sync(tabs[:2], now=6100.0)
-        self.assertIn(3, self.ledger.entries(), "a briefly missing tab (profile reconnect) is kept")
+        self.assertIn(":3", self.ledger.entries(), "a briefly missing tab (profile reconnect) is kept")
         self.ledger.sync(tabs[:2], now=6100.0 + MISSING_DROP_SEC)
         self.assertEqual(self.ledger.entries(), {})
 
@@ -211,9 +247,9 @@ class LedgerUnitTests(unittest.TestCase):
         ]
         self.ledger.sync(tabs, now=1000.0)
         entries = self.ledger.entries()
-        self.assertEqual(entries[71]["keep_expires_at"], 1060.0)
-        self.assertEqual(entries[71]["group_title"], "Devin · proj")
-        self.assertEqual(entries[72]["keep_expires_at"], 0.0)
+        self.assertEqual(entries[":71"]["keep_expires_at"], 1060.0)
+        self.assertEqual(entries[":71"]["group_title"], "Devin · proj")
+        self.assertEqual(entries[":72"]["keep_expires_at"], 0.0)
         first = self._classify(1030.0)
         self.assertEqual([first[t]["keep_state"] for t in (71, 72, 73)], ["held", "held", "held"])
         self.assertTrue(all(first[t]["keep_effective"] for t in (71, 72, 73)), "dead owners keep their keep during grace")
@@ -225,7 +261,7 @@ class LedgerUnitTests(unittest.TestCase):
         tabs[0]["keep"] = False
         tabs[0]["keepExpiresAt"] = 0
         self.ledger.sync(tabs, now=1200.0)
-        self.assertEqual((self.ledger.entries()[71]["keep_open"], self.ledger.entries()[71]["keep_expires_at"]), (False, 0.0))
+        self.assertEqual((self.ledger.entries()[":71"]["keep_open"], self.ledger.entries()[":71"]["keep_expires_at"]), (False, 0.0))
 
     def test_reserved_labels_and_read_only_summary(self) -> None:
         dead_owner = f"codex:{_dead_pid()}:5:proj"
@@ -311,8 +347,29 @@ class RuntimeCleanupTests(unittest.TestCase):
         self.assertNotIn("releaseKeep", reap_calls[0]["tabs"][0])
         self.assertTrue(reap_calls[0]["tabs"][1]["releaseKeep"], "a keep whose owner is verified dead no longer protects")
         self.assertEqual([r["tabId"] for r in res["orphanReap"]["reapedTabs"]], [32, 33])
-        self.assertEqual(sorted(TabLedger().entries()), [34])
+        self.assertEqual(sorted(TabLedger().entries()), [":34"])
         self.assertEqual(sorted(t["tabId"] for t in bridge.tabs), [31, 34])
+
+    def test_only_expired_dead_owner_handoff_reaches_extension(self) -> None:
+        owner = f"codex:{_dead_pid()}:99:proj"
+        t0 = int(time.time())
+        tabs = [
+            _tab(tid, "https://agent.example.com/", opened=True, owner=owner,
+                 userTouched=True, touchKind=kind, userTouchedAt=t0 * 1000,
+                 keepExpiresAt=(t0 + 60) * 1000, bucket="C", reason="user-touched")
+            for tid, kind in enumerate(("human", "captcha-handoff", ""), start=1)
+        ]
+        bridge = self._install_bridge(tabs)
+        engine = self.rt.browser
+        engine.agent_tabs_report(now=t0)
+        early = engine.agent_tabs_report(now=t0 + 179, cleanup=True, dry_run=True)
+        self.assertFalse(early["reaped"])
+        due = engine.agent_tabs_report(now=t0 + 180, cleanup=True, dry_run=True)
+        self.assertEqual([r["tabId"] for r in due["reaped"]], [2])
+        engine.reap_ledger_orphans(now=t0 + 180)
+        reap = [p["tabs"] for method, p in bridge.calls if method == "reapAgentTabs"]
+        self.assertEqual([[r["tabId"] for r in batch] for batch in reap], [[2], [2]])
+        self.assertEqual(reap[-1][0]["releaseTouchAt"], t0 * 1000)
 
     def test_session_end_request_marks_host_and_next_request_cancels(self) -> None:
         ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
@@ -668,6 +725,36 @@ class ExtensionCleanupTests(unittest.TestCase):
         self.assertEqual(res["row20"]["parentTabId"], 2)
         self.assertTrue(res["row20"]["claimed"])
         self.assertEqual(res["row5"]["bucket"], "user")
+
+    def test_handoff_activation_expires_but_later_human_takeover_wins(self) -> None:
+        res = self._run("""
+const owner = "codex:4242:77:proj";
+const activate = async tabId => {
+  for (const fn of state.listeners.onActivated) fn({tabId, windowId: 90});
+  await new Promise(r => setTimeout(r, 5));
+};
+for (const tid of [2, 3, 6]) {
+  await claimTab(tid, owner, true, "codex1", {keep: true, keepReason: "captcha_handoff:test"});
+  await activate(tid);
+}
+const before = (await sweepAgentTabs({dryRun:true})).tabs.find(t => t.tabId === 2);
+const tabs = [2, 3, 6].map(tabId => ({tabId, owner, releaseTouchAt:agentTabClaims.get(tabId).userTouchedAt}));
+const held = await reapAgentTabs({tabs, dryRun:true});
+for (const {tabId} of tabs) agentTabClaims.get(tabId).keepExpiresAt = Date.now() - 1;
+await sweepAgentTabs({mode:"off"});
+const unverified = await reapAgentTabs({tabs:[{tabId:2,owner,releaseKeep:true}],dryRun:true});
+await activate(3);
+for (const fn of state.listeners.onUpdated) fn(6,{pinned:true},{});
+const after = await reapAgentTabs({tabs});
+console.log("RESULT:" + JSON.stringify({before, held, unverified, after, removed:state.removedIds}));
+process.exit(0);
+""")
+        self.assertEqual(res["before"]["touchKind"], "captcha-handoff")
+        self.assertGreater(res["before"]["userTouchedAt"], 0)
+        self.assertEqual(res["held"]["reapedTabs"], [])
+        self.assertEqual(res["unverified"]["reapedTabs"], [])
+        self.assertEqual(res["removed"], [2])
+        self.assertEqual([r["tabId"] for r in res["after"]["skipped"]], [3, 6])
 
     def test_reap_agent_tabs_rechecks_ownership_and_safety(self) -> None:
         res = self._run("""

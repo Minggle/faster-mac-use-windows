@@ -48,6 +48,8 @@ export function normalizeClaimRecord(raw, now = Date.now()) {
     createdAt: Number(base.createdAt) > 0 ? Number(base.createdAt) : now,
     lastUsedAt: Number(base.lastUsedAt) > 0 ? Number(base.lastUsedAt) : (Number(base.createdAt) > 0 ? Number(base.createdAt) : now),
     userTouched: Boolean(base.userTouched),
+    touchKind: String(base.touchKind || (base.userTouched ? "human" : "")),
+    userTouchedAt: Number(base.userTouchedAt || 0),
     keep: Boolean(base.keep),
     keepReason: String(base.keepReason || ""),
     keepExpiresAt: Number(base.keepExpiresAt) > 0 ? Number(base.keepExpiresAt) : 0,
@@ -143,7 +145,20 @@ export function isKeepHeld(claim, now = Date.now()) {
 export function releaseClaimKeep(claim) {
   claim.keep = false;
   claim.keepReason = "";
-  claim.keepExpiresAt = 0;
+  // Retain the handoff deadline through the sweep that expires the keep.
+  if (claim.touchKind !== "captcha-handoff") claim.keepExpiresAt = 0;
+}
+
+export function markUserTouch(claim, reason, now = Date.now()) {
+  // A pin, regroup or ordinary activation permanently supersedes a handoff.
+  if (claim.userTouched && claim.touchKind !== "captcha-handoff") return false;
+  const handoff = reason === "activated" && isKeepHeld(claim, now)
+    && claim.keepExpiresAt > now && claim.keepReason.startsWith("captcha_handoff:");
+  claim.userTouched = true;
+  claim.touchKind = handoff ? "captcha-handoff" : "human";
+  claim.userTouchedAt = now;
+  claim.parkedAt = 0;
+  return true;
 }
 
 export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
@@ -156,16 +171,15 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     ? String(m.keepReason || "")
     : (nextKeep ? String((prev && prev.keepReason) || "") : "");
   const nextKeepExpiresAt = !nextKeep
-    ? 0
+    ? (prev && prev.touchKind === "captcha-handoff" ? prev.keepExpiresAt : 0)
     : (m.keep !== undefined || m.keepTtlSec !== undefined
       ? keepExpiryFor(nextKeepReason, m.keepTtlSec, now)
       : Number((prev && prev.keepExpiresAt) || 0));
   const nextEphemeral = m.ephemeral !== undefined ? Boolean(m.ephemeral) : Boolean(prev && prev.ephemeral);
   const nextAllowAudio = m.allowAudio !== undefined ? Boolean(m.allowAudio) : Boolean(prev && prev.allowAudio);
   const nextAutoMuted = m.autoMuted !== undefined ? Boolean(m.autoMuted) : Boolean(prev && prev.autoMuted);
-  const nextUserTouched = m.userTouched !== undefined
-    ? Boolean(m.userTouched)
-    : Boolean((prev && prev.userTouched) || recentlyActivatedTabIds.has(Number(tabId)));
+  const nextUserTouched = Boolean((prev && prev.userTouched)
+    || (m.userTouched !== undefined ? m.userTouched : recentlyActivatedTabIds.has(Number(tabId))));
   const nextParentTabId = Number(m.parentTabId) > 0 ? Number(m.parentTabId) : Number((prev && prev.parentTabId) || 0);
   agentTabClaims.set(tabId, {
     owner: owner || (prev ? prev.owner : ""),
@@ -174,6 +188,8 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     createdAt: (prev && Number(prev.createdAt) > 0) ? Number(prev.createdAt) : now,
     lastUsedAt: now,
     userTouched: nextUserTouched,
+    touchKind: nextUserTouched ? ((prev && prev.touchKind) || "human") : "",
+    userTouchedAt: nextUserTouched ? ((prev && prev.userTouchedAt) || now) : 0,
     keep: nextKeep,
     keepReason: nextKeepReason,
     keepExpiresAt: nextKeepExpiresAt,
@@ -777,6 +793,8 @@ export async function sweepAgentTabsImpl(opts = {}) {
       lastUsedAt: Number((item.claim && item.claim.lastUsedAt) || 0),
       parentTabId: Number((item.claim && item.claim.parentTabId) || 0),
       userTouched: Boolean(item.claim && item.claim.userTouched),
+      touchKind: String((item.claim && item.claim.touchKind) || ""),
+      userTouchedAt: Number((item.claim && item.claim.userTouchedAt) || 0),
       keep: Boolean(item.claim && isKeepHeld(item.claim, now)),
       keepReason: String((item.claim && item.claim.keepReason) || ""),
       keepExpiresAt: Number((item.claim && item.claim.keepExpiresAt) || 0),
@@ -827,8 +845,8 @@ export async function restoreTabClaims(opts = {}) {
       continue;
     }
     const next = normalizeClaimRecord({ ...rec, opened: true });
+    if (recentlyActivatedTabIds.has(tid) || (upgrade && existing.userTouched)) markUserTouch(next, "attached");
     if (upgrade) {
-      next.userTouched = next.userTouched || existing.userTouched;
       if (existing.keep) {
         next.keep = true;
         next.keepReason = existing.keepReason;
@@ -865,7 +883,14 @@ export async function reapAgentTabs(opts = {}) {
     if (tab.active) { skip("active-tab"); continue; }
     if (tab.pinned) { skip("pinned"); continue; }
     if (tab.audible) { skip("audible"); continue; }
-    if (claim.userTouched) { skip("user-touched"); continue; }
+    // Only the daemon can confirm owner death and grace. Match the exact
+    // touch it saw, so a later human activation invalidates its decision.
+    const touchProtected = () => claim.userTouched && !(
+      claim.touchKind === "captcha-handoff" && rec.owner && (!claim.owner || claim.owner === rec.owner)
+      && rec.releaseTouchAt > 0 && rec.releaseTouchAt === claim.userTouchedAt
+      && claim.keepExpiresAt > 0 && now >= claim.keepExpiresAt
+    );
+    if (touchProtected()) { skip("user-touched"); continue; }
     if (claim.keep) {
       // The daemon verified the owner PID dead past grace; a retired claim has an empty owner.
       const ownerDead = Boolean(rec.releaseKeep && rec.owner && (!claim.owner || claim.owner === String(rec.owner)));
@@ -881,6 +906,10 @@ export async function reapAgentTabs(opts = {}) {
     if (protectedReason) { skip(protectedReason); continue; }
     const domCheck = await checkTabDomSafeToClose(tid, tab);
     if (!domCheck.safe) { skip(domCheck.reason); continue; }
+    if (agentTabClaims.get(tid) !== claim || touchProtected() || (!dryRun && isKeepHeld(claim, now))) {
+      skip("claim-changed");
+      continue;
+    }
     const entry = {
       tabId: tid,
       url,

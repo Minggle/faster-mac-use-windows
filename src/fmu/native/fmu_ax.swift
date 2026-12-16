@@ -7942,7 +7942,7 @@ func decodeBatchRequestOrError(_ rawData: Data) -> DecodedBatchRequest {
     return .err("Error: invalid request schema")
 }
 
-let defaultSocketPath = "/tmp/fmu-ax.sock"
+let defaultSocketPath = ProcessInfo.processInfo.environment["FMU_AX_SOCK"] ?? "/tmp/fmu-ax.sock"
 
 func trySendToDaemon(socketPath: String, payload: String, timeoutSec: Double? = nil) -> String? {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)

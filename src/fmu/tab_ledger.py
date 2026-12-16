@@ -69,10 +69,15 @@ def keep_status(entry: dict[str, Any], now: float, *, owner_dead_due: bool = Fal
     return "released-owner-dead" if owner_dead_due else "held"
 
 
+def tab_key(profile_id: str, tab_id: int) -> str:
+    return f"{profile_id}:{int(tab_id)}"
+
+
 def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Ledger rows as extension `restoreTabClaims` records (the durable proof that FMU opened the tab)."""
     return [
         {
+            "profileId": r.get("profile_id") or "",
             "tabId": int(r["tab_id"]),
             "windowId": r.get("window_id"),
             "urlOrigin": r.get("url_origin"),
@@ -82,7 +87,10 @@ def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "lastUsedAt": int(float(r.get("last_used_at") or 0) * 1000),
             "keep": bool(r.get("keep_open")),
             "keepExpiresAt": int(float(r.get("keep_expires_at") or 0) * 1000),
+            "keepReason": r.get("keep_reason") or "",
             "userTouched": bool(r.get("user_touched")),
+            "touchKind": r.get("touch_kind") or "",
+            "userTouchedAt": int(r.get("user_touched_at") or 0),
             "parentTabId": int(r.get("parent_tab_id") or 0),
         }
         for r in rows
@@ -105,9 +113,19 @@ class TabLedger:
         raw = raw if isinstance(raw, dict) else {}
         tabs = raw.get("tabs")
         ended = raw.get("endedHosts")
+        # V1 had numeric keys and no profile. Keep that namespace separate
+        # until the extension confirms the original owner's live claim.
+        normalized = {}
+        for key, entry in (tabs if isinstance(tabs, dict) else {}).items():
+            profile, _, tid = key.rpartition(":")
+            if not isinstance(entry, dict) or not tid.lstrip("-").isdigit():
+                continue
+            profile = profile or entry.get("profile_id") or ""
+            entry.update(profile_id=profile, tab_id=int(tid))
+            normalized[tab_key(profile, int(tid))] = entry
         return {
-            "version": 1,
-            "tabs": tabs if isinstance(tabs, dict) else {},
+            "version": 2,
+            "tabs": normalized,
             "endedHosts": ended if isinstance(ended, dict) else {},
         }
 
@@ -138,13 +156,15 @@ class TabLedger:
     def snapshot(self) -> dict[str, Any]:
         return self._read()
 
-    def entries(self) -> dict[int, dict[str, Any]]:
-        return {int(k): v for k, v in self._read()["tabs"].items() if str(k).lstrip("-").isdigit()}
+    def entries(self) -> dict[str, dict[str, Any]]:
+        return dict(self._read()["tabs"])
 
     @staticmethod
     def _apply(entry: dict[str, Any], *, tab_id: int, owner: str, now: float, **fields: Any) -> dict[str, Any]:
         pid, start = parse_owner(owner)
         if pid:
+            if owner != entry.get("owner"):
+                entry.pop("owner_dead_since", None)
             entry.update(owner=owner, owner_pid=pid, owner_pid_start_time=start)
         entry.setdefault("owner", owner)
         entry.setdefault("owner_pid", pid)
@@ -169,6 +189,7 @@ class TabLedger:
         self,
         tab_id: int,
         *,
+        profile_id: str = "",
         owner: str = "",
         window_id: int | None = None,
         group_id: int | None = None,
@@ -184,13 +205,14 @@ class TabLedger:
     ) -> dict[str, Any]:
         cur = time.time() if now is None else float(now)
         with self._locked() as data:
-            entry = data["tabs"].setdefault(str(int(tab_id)), {})
+            entry = data["tabs"].setdefault(tab_key(profile_id, tab_id), {})
             if opened_at is not None:
                 entry["opened_at"] = float(opened_at)
             return dict(
                 self._apply(
                     entry,
                     tab_id=int(tab_id),
+                    profile_id=profile_id,
                     owner=owner,
                     now=cur,
                     window_id=window_id,
@@ -231,10 +253,10 @@ class TabLedger:
             "deadOwner": dead,
         }
 
-    def remove(self, tab_ids: list[int] | set[int]) -> None:
+    def remove(self, keys: set[str]) -> None:
         with self._locked() as data:
-            for tid in tab_ids:
-                data["tabs"].pop(str(int(tid)), None)
+            for key in keys:
+                data["tabs"].pop(key, None)
 
     def end_host(self, pid: int, start: int, now: float | None = None) -> None:
         with self._locked() as data:
@@ -252,14 +274,22 @@ class TabLedger:
         cannot inherit ownership.
         """
         cur = time.time() if now is None else float(now)
-        live = {int(t["tabId"]): t for t in live_tabs if isinstance(t, dict) and t.get("tabId") is not None}
+        live = {
+            tab_key(t.get("profileId") or "", t["tabId"]): t
+            for t in live_tabs if isinstance(t, dict) and t.get("tabId") is not None
+        }
+        profiles = {t.get("profileId") or "" for t in live.values()}
         restore: list[dict[str, Any]] = []
         with self._locked() as data:
             tabs = data["tabs"]
-            for tid, t in live.items():
+            for key, t in live.items():
                 if not t.get("opened"):
                     continue
-                entry = tabs.setdefault(str(tid), {})
+                tid = int(t["tabId"])
+                legacy = tab_key("", tid)
+                if key != legacy and legacy in tabs and t.get("owner") and tabs[legacy].get("owner") == t["owner"]:
+                    tabs.setdefault(key, tabs.pop(legacy))
+                entry = tabs.setdefault(key, {})
                 created = float(t.get("createdAt") or 0) / 1000.0
                 used = float(t.get("lastUsedAt") or 0) / 1000.0
                 if created > 0 and "opened_at" not in entry:
@@ -267,6 +297,7 @@ class TabLedger:
                 self._apply(
                     entry,
                     tab_id=tid,
+                    profile_id=t.get("profileId") or "",
                     owner=str(t.get("owner") or ""),
                     now=cur,
                     window_id=t.get("windowId"),
@@ -277,12 +308,16 @@ class TabLedger:
                     keep_open=bool(t.get("keep")),
                     keep_expires_at=float(t.get("keepExpiresAt") or 0) / 1000.0,
                     group_title=str(t.get("groupTitle") or "") or None,
+                    keep_reason=str(t.get("keepReason") or ""),
                     user_touched=bool(t.get("userTouched")),
+                    touch_kind=str(t.get("touchKind") or ""),
+                    user_touched_at=int(t.get("userTouchedAt") or 0),
                     last_used_at=used if used > 0 else None,
                 )
             for key, entry in list(tabs.items()):
-                tid = int(key)
-                row = live.get(tid)
+                if entry.get("profile_id") and entry["profile_id"] not in profiles:
+                    continue  # A disconnected profile is not evidence its tabs closed.
+                row = live.get(key)
                 if row is None:
                     since = float(entry.setdefault("missing_since", cur))
                     if cur - since >= MISSING_DROP_SEC:
@@ -306,6 +341,7 @@ class TabLedger:
         idle_sec: float,
         orphan_grace_sec: float,
         session_end_grace_sec: float,
+        manual: bool = False,
         alive_fn: Callable[[int, int], bool | None] = owner_alive,
     ) -> list[dict[str, Any]]:
         """Label every ledger row active / idle / orphan-* and mark which rows are due for an orphan reap."""
@@ -324,16 +360,23 @@ class TabLedger:
                 last_used = float(entry.get("last_used_at") or entry.get("opened_at") or cur)
                 idle = max(0.0, cur - last_used)
                 due = False
+                release_touch = False
                 if alive is False:
                     since = float(entry.setdefault("owner_dead_since", cur))
                     status = "orphan-dead-owner"
-                    due = cur - since >= orphan_grace_sec
+                    due = manual or cur - since >= orphan_grace_sec
+                    expires = float(entry.get("keep_expires_at") or 0)
+                    release_touch = bool(
+                        entry.get("user_touched") and entry.get("touch_kind") == "captcha-handoff"
+                        and int(entry.get("user_touched_at") or 0) > 0 and expires > 0
+                        and cur >= max(since, expires) + orphan_grace_sec
+                    )
                 else:
                     entry.pop("owner_dead_since", None)
                     ended_at = ended.get(key)
                     if ended_at is not None and last_used <= float(ended_at):
                         status = "orphan-session-ended"
-                        due = cur - float(ended_at) >= session_end_grace_sec
+                        due = manual or cur - float(ended_at) >= session_end_grace_sec
                     elif alive is None and idle >= idle_sec:
                         status = "orphan-unowned"
                         due = True
@@ -351,6 +394,7 @@ class TabLedger:
                         "orphan_due": due,
                         "keep_state": keep_state,
                         "keep_effective": keep_state == "held",
+                        "release_touch": release_touch,
                         "release_keep": keep_state in ("expired", "released-owner-dead"),
                     }
                 )

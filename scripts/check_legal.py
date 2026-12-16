@@ -11,10 +11,7 @@ import re
 import subprocess
 import sys
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+from bump_version import read_project, version_changes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,18 +50,6 @@ MIT_EXTRA_LICENSES = (
 )
 
 SOURCE_EXTENSIONS = {".py", ".swift", ".js", ".ts", ".sh"}
-
-
-def _read_pyproject_project(path: Path) -> dict[str, object]:
-    raw = path.read_text(encoding="utf-8")
-    if tomllib is not None:
-        return dict(tomllib.loads(raw).get("project", {}))
-    out: dict[str, object] = {}
-    for key in ("version", "license"):
-        m = re.search(rf'(?m)^{key}\s*=\s*"([^"]+)"', raw)
-        if m:
-            out[key] = m.group(1)
-    return out
 
 
 def _tracked_source_files(subdir: str) -> list[Path]:
@@ -135,7 +120,7 @@ def main() -> int:
             if "ATTRIBUTION.md" not in head:
                 errors.append(f"Missing Section 7 ATTRIBUTION.md notice: {rel}")
 
-    project = _read_pyproject_project(ROOT / "pyproject.toml")
+    project = read_project(ROOT / "pyproject.toml")
     pyproject_version = project.get("version")
     pyproject_license = project.get("license")
     if pyproject_license != "AGPL-3.0-only":
@@ -145,25 +130,8 @@ def main() -> int:
     if glama.get("license") != "AGPL-3.0-only":
         errors.append(f"glama.json license must be AGPL-3.0-only (got {glama.get('license')!r})")
 
-    server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
-    server_version = server.get("version")
-    pkg_versions = [p.get("version") for p in server.get("packages", []) if isinstance(p, dict)]
-    if not pyproject_version or server_version != pyproject_version:
-        errors.append(
-            f"Version mismatch: pyproject.toml={pyproject_version!r}, server.json={server_version!r}"
-        )
-    if not pkg_versions or any(v != pyproject_version for v in pkg_versions):
-        errors.append(
-            f"Version mismatch in server.json packages: pyproject.toml={pyproject_version!r}, packages={pkg_versions!r}"
-        )
-
-    init_text = (ROOT / "src" / "fmu" / "__init__.py").read_text(encoding="utf-8")
-    init_match = re.search(r'(?m)^__version__\s*=\s*"([^"]+)"', init_text)
-    init_version = init_match.group(1) if init_match else None
-    if init_version != pyproject_version:
-        errors.append(
-            f"Version mismatch: pyproject.toml={pyproject_version!r}, src/fmu/__init__.py={init_version!r}"
-        )
+    for path in version_changes(ROOT, str(pyproject_version)):
+        errors.append(f"Version mismatch in {path.relative_to(ROOT)} (expected {pyproject_version})")
 
     if errors:
         for err in errors:

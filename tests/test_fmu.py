@@ -16,7 +16,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-suite.sock")
+import _test_env  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -35,32 +35,13 @@ from test_app_server import BenchWebServer  # noqa: E402
 class TestFasterMacUse(unittest.TestCase):
     server: BenchWebServer
     rt: FasterMacUseRuntime
-    _log_tmp: tempfile.TemporaryDirectory[str]
-    _port_guard: Any = None
     _calculator_was_running: bool = False
 
     @classmethod
     def setUpClass(cls) -> None:
-        import socket
-
         cls._calculator_was_running = (
             subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True, check=False).returncode == 0
         )
-        cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-test-logs-")
-        os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
-        os.environ["FMU_CLOSED_TABS_LOG"] = str(Path(cls._log_tmp.name) / "closed_tabs.jsonl")
-        os.environ["FMU_TAB_LEDGER"] = str(Path(cls._log_tmp.name) / "agent-tabs.json")
-        # Hold 127.0.0.1:19222 during the unit test suite if not already held by warm daemon,
-        # so a live Chrome MV3 extension does not connect to the test suite's synthetic bridge.
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("127.0.0.1", 19222))
-            s.listen(1)
-            cls._port_guard = s
-        except OSError:
-            s.close()
-            cls._port_guard = None
         cls.server = BenchWebServer().start()
         cls.rt = FasterMacUseRuntime()
 
@@ -70,12 +51,6 @@ class TestFasterMacUse(unittest.TestCase):
         cls.server.stop()
         if not cls._calculator_was_running:
             subprocess.run(["pkill", "-x", "Calculator"], capture_output=True, check=False)
-        if cls._port_guard is not None:
-            try:
-                cls._port_guard.close()
-            except Exception:
-                pass
-        cls._log_tmp.cleanup()
 
     def setUp(self) -> None:
         self.rt.execute({"reset": True, "resume": True})
@@ -2858,6 +2833,7 @@ global.chrome = {
             try:
                 eng = MacNativeEngine(socket_path=DEFAULT_SOCK)
                 with (
+                    mock.patch("fmu.mac_engine.LIVE_SOCK", DEFAULT_SOCK),
                     mock.patch("fmu.mac_engine._resolve_ax_binary", return_value=fake_bin),
                     mock.patch.object(eng, "_can_connect", side_effect=[False, True]),
                     mock.patch("fmu.mac_engine.subprocess.run"),
@@ -2865,7 +2841,7 @@ global.chrome = {
                     mock.patch.object(Path, "unlink"),
                     mock.patch.dict(
                         os.environ,
-                        {"FMU_RUNTIME_SOCK": "/tmp/fmu-test-suite.sock", "FMU_LOG_DIR": "/tmp/test-logs", "FMU_TRACE": "/tmp/trace.jsonl"},
+                        {"FMU_TRACE": str(Path(tmp) / "trace.jsonl")},
                     ),
                 ):
                     eng.ensure_daemon()

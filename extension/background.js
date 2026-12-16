@@ -65,6 +65,7 @@ import {
   saveAgentTabClaims,
   isAgentGroupId,
   claimTab,
+  markUserTouch,
   touchAgentTab,
   releaseTabClaims,
   maybeAutoMuteTab,
@@ -172,9 +173,7 @@ if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.add
     void (async () => {
       await loadAgentTabClaims();
       const claim = agentTabClaims.get(tid);
-      if (claim && claim.opened && !claim.userTouched) {
-        claim.userTouched = true;
-        claim.parkedAt = 0;
+      if (claim && claim.opened && markUserTouch(claim, "activated")) {
         await saveAgentTabClaims();
         pushBridgeEvent({ type: "tabUserTouched", tabId: tid, reason: "activated" });
       }
@@ -384,8 +383,7 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
     }
     if (changeInfo && changeInfo.pinned === true) {
       const claim = agentTabClaims.get(tabId);
-      if (claim && claim.opened && !claim.userTouched) {
-        claim.userTouched = true;
+      if (claim && claim.opened && markUserTouch(claim, "pinned")) {
         void saveAgentTabClaims();
         pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "pinned" });
       }
@@ -395,15 +393,14 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
       if (claim && claim.opened) {
         if (changeInfo.groupId === -1) {
           claim.opened = false;
-          claim.userTouched = true;
+          markUserTouch(claim, "ungrouped");
           void saveAgentTabClaims();
           pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "ungrouped" });
         } else {
           void (async () => {
             if (!(await isAgentGroupId(changeInfo.groupId))) {
               const cur = agentTabClaims.get(tabId);
-              if (cur && cur.opened && !cur.userTouched) {
-                cur.userTouched = true;
+              if (cur && cur.opened && markUserTouch(cur, "regrouped")) {
                 await saveAgentTabClaims();
                 pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "regrouped" });
               }

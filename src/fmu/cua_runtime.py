@@ -5490,6 +5490,11 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
             if not raw:
                 return
             req = json.loads(raw)
+            if req.get("runtimeHandshake"):
+                from fmu import RUNTIME_VERSION
+
+                conn.sendall((json.dumps({"runtimeVersion": RUNTIME_VERSION}) + "\n").encode())
+                return
             if req.get("shutdown_daemon"):
                 conn.sendall(b"# fmu daemon stopped\n")
                 stop_ev.set()

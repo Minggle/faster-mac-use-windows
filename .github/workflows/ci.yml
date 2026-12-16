@@ -34,6 +34,17 @@ jobs:
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           uv pip install --python .venv/bin/python -e ".[benchmarks]" pytest
 
+      - name: Locate Playwright browser cache
+        id: playwright
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright" >> "$GITHUB_ENV"
+          echo "version=$(playwright --version)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+
       - name: Install Playwright Chromium
         run: playwright install chromium
 
@@ -55,19 +66,7 @@ jobs:
         env:
           PYTEST_ADDOPTS: "-o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true"
         run: |
-          pytest -v \
-            tests/test_doc_contracts.py \
-            tests/test_native_blindspot_recovery.py \
-            tests/test_paired.py \
-            tests/test_onboarding.py \
-            tests/test_multiprofile_bridge.py \
-            tests/test_opencli_relay.py \
-            tests/test_update.py \
-            tests/test_audit_fixes.py \
-            tests/test_adversarial_fixtures.py \
-            tests/test_autofill_bundle.py \
-            tests/test_upload_and_nav_fixes.py \
-            tests/test_headlessify.py
+          pytest -v --ignore=tests/test_fmu.py
           pytest -v tests/test_fmu.py \
             -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
           python3 benchmarks/run_captcha_benchmark.py --repeat 2 --strict

@@ -769,8 +769,8 @@ precondition(resClean.result == .matched(ocrRecs[0], capturedWindowID: 101, capt
 
 class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
     def _run_fixture_session(self, require_screen_recording: bool, body) -> None:
-        if os.environ.get("CI") and not os.environ.get("FMU_RUN_LIVE_MACOS_FIXTURES"):
-            self.skipTest("Live macOS GUI fixture skipped on untrusted CI (set FMU_RUN_LIVE_MACOS_FIXTURES=1 locally)")
+        if os.environ.get("FMU_RUN_LIVE_MACOS_FIXTURES") != "1":
+            self.skipTest("Live macOS GUI fixture skipped (set FMU_RUN_LIVE_MACOS_FIXTURES=1 locally)")
         ax_trusted, sr_permitted = _probe_macos_permissions()
         if not ax_trusted:
             self.skipTest("Accessibility permission not granted in this test session")

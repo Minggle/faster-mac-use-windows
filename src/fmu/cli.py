@@ -19,6 +19,8 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1])
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
+from fmu import RUNTIME_VERSION  # noqa: E402
+
 DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock")
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
@@ -184,6 +186,22 @@ def can_connect_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> bool:
         return False
 
 
+def _daemon_version(socket_path: str) -> str | None:
+    """New daemons answer directly. Older ones understand JSON bridge status."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        try:
+            conn.connect(socket_path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+        conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
+        with conn.makefile("r", encoding="utf-8") as response:
+            reply = response.readline()
+    if reply.startswith("# fmu-web bridge"):
+        return ""
+    return str(json.loads(reply).get("runtimeVersion") or "")
+
+
 def execute_via_daemon(
     req: dict[str, Any],
     fmu_bin_path: str | Path,
@@ -272,10 +290,12 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    if not can_connect_runtime_daemon(socket_path):
-        if req.get("shutdown_daemon"):
+    extra_wait_s = _estimate_request_wait_s(req)
+    if req.get("shutdown_daemon"):
+        if not can_connect_runtime_daemon(socket_path):
             return "# fmu daemon stopped"
-        if req.get("reset") and len(req) == 1 or (req.get("reset") and req.get("resume") and len(req) == 2):
+    elif (version := _daemon_version(socket_path)) != RUNTIME_VERSION:
+        if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):
                 clear_user_stop()
             MacNativeEngine().reset()
@@ -286,7 +306,17 @@ def execute_via_daemon(
         with open(spawn_lock_path, "a+", encoding="utf-8") as spawn_lock_fp:
             fcntl.flock(spawn_lock_fp.fileno(), fcntl.LOCK_EX)
             try:
-                if not can_connect_runtime_daemon(socket_path):
+                # Another CLI may have replaced it while we waited for the lock.
+                version = _daemon_version(socket_path)
+                if version is not None and version != RUNTIME_VERSION:
+                    execute_via_daemon({"shutdown_daemon": True}, fmu_bin_path, socket_path)
+                    for _ in range(200):
+                        if not can_connect_runtime_daemon(socket_path):
+                            break
+                        time.sleep(0.025)
+                    else:
+                        raise TimeoutError("Stale fmu daemon did not shut down")
+                if version != RUNTIME_VERSION:
                     t_spawn0 = time.perf_counter()
                     proc = subprocess.Popen(
                         [sys.executable, str(fmu_bin_path), "--daemon", socket_path],
@@ -298,7 +328,10 @@ def execute_via_daemon(
                     )
                     try:
                         for _ in range(334):
-                            if can_connect_runtime_daemon(socket_path):
+                            started = _daemon_version(socket_path)
+                            if started is not None:
+                                if started != RUNTIME_VERSION:
+                                    raise RuntimeError(f"Started fmu runtime {started}, expected {RUNTIME_VERSION}")
                                 break
                             exit_code = proc.poll()
                             if exit_code is not None:
@@ -328,7 +361,6 @@ def execute_via_daemon(
                     pass
 
     payload = (json.dumps(req) + "\n").encode("utf-8")
-    extra_wait_s = _estimate_request_wait_s(req)
     max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 or extra_wait_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S else 180.0
     timeout_budget_s = min(max_budget_s, max(45.0, 25.0 + extra_wait_s))
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

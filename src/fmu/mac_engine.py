@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,8 @@ from fmu.telemetry import record_perf_event, sanitize_error
 
 PKG_DIR = Path(__file__).resolve().parent
 ROOT = PKG_DIR.parents[1]
-DEFAULT_SOCK = "/tmp/fmu-ax.sock"
+LIVE_SOCK = "/tmp/fmu-ax.sock"
+DEFAULT_SOCK = os.environ.get("FMU_AX_SOCK", LIVE_SOCK)
 DEFAULT_STOP_FILE = "/tmp/fmu-stop.json"
 
 USER_STOPPED_ERROR = (
@@ -407,9 +409,10 @@ def _resolve_ax_binary(
         or Path(os.environ.get("FMU_HOME", str(Path.home() / ".fmu"))).expanduser() / "bin"
     ) / "fmu-ax"
 
+    sync_cache = root_dir is None and os.environ.get("FMU_NO_CACHE_SYNC") != "1"
     if repo_bin.is_file():
         if not swift_src.is_file() or repo_bin.stat().st_mtime >= swift_src.stat().st_mtime:
-            if root_dir is None and user_cache_bin.is_file():
+            if sync_cache and user_cache_bin.is_file():
                 try:
                     if user_cache_bin.stat().st_mtime < repo_bin.stat().st_mtime:
                         _atomic_copy_binary(repo_bin, user_cache_bin)
@@ -434,55 +437,44 @@ def _resolve_ax_binary(
         except OSError:
             target_bin = user_cache_bin
             target_bin.parent.mkdir(parents=True, exist_ok=True)
-        tmp_compile_path: Path | None = None
+        fd, tmp_compile_name = tempfile.mkstemp(
+            prefix=f".{target_bin.name}.", suffix=".tmp", dir=str(target_bin.parent)
+        )
+        os.close(fd)
+        tmp_compile_path = Path(tmp_compile_name)
         try:
-            fd, tmp_compile_name = tempfile.mkstemp(
-                prefix=f".{target_bin.name}.",
-                suffix=".tmp",
-                dir=str(target_bin.parent),
-            )
-            os.close(fd)
-            tmp_compile_path = Path(tmp_compile_name)
-            subprocess.run(
-                ["swiftc", "-O", str(swift_src), "-o", str(tmp_compile_path)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            try:
+                subprocess.run(
+                    ["swiftc", "-O", str(swift_src), "-o", str(tmp_compile_path)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                )
+            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+                if target_bin.is_file():
+                    return target_bin
+                if repo_bin.is_file():
+                    return repo_bin
+                detail = (
+                    "'swiftc' not found. Install Xcode Command Line Tools with: xcode-select --install"
+                    if isinstance(exc, FileNotFoundError) else (exc.stderr or "").strip()
+                )
+                raise RuntimeError(f"Cannot compile {swift_src}: {detail}") from exc
+
+            identity = os.environ.get("FMU_CODESIGN_IDENTITY") or "-"
+            try:
+                subprocess.run(
+                    ["codesign", "-f", "-s", identity, "--identifier", "com.lifanbuilds.fmu-ax", str(tmp_compile_path)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(f"Cannot sign fmu-ax: {exc.stderr.strip()}") from exc
             os.replace(tmp_compile_path, target_bin)
-            tmp_compile_path = None
-            if root_dir is None and target_bin == repo_bin and user_cache_bin.parent.is_dir():
-                try:
-                    _atomic_copy_binary(repo_bin, user_cache_bin)
-                except OSError:
-                    pass
-        except FileNotFoundError as exc:
-            if tmp_compile_path is not None:
-                tmp_compile_path.unlink(missing_ok=True)
-            if target_bin.is_file():
-                return target_bin
-            if repo_bin.is_file():
-                return repo_bin
-            raise RuntimeError(
-                f"Cannot compile {swift_src}: 'swiftc' not found. "
-                "Install Xcode Command Line Tools with: xcode-select --install"
-            ) from exc
-        except subprocess.CalledProcessError as exc:
-            if tmp_compile_path is not None:
-                tmp_compile_path.unlink(missing_ok=True)
-            if target_bin.is_file():
-                return target_bin
-            if repo_bin.is_file():
-                return repo_bin
-            err_detail = (exc.stderr or "").strip()
-            raise RuntimeError(
-                f"Failed to compile {swift_src} with swiftc: {err_detail}"
-            ) from exc
-        except BaseException:
-            if tmp_compile_path is not None:
-                tmp_compile_path.unlink(missing_ok=True)
-            raise
+        finally:
+            tmp_compile_path.unlink(missing_ok=True)
+        if sync_cache and target_bin == repo_bin and user_cache_bin.parent.is_dir():
+            try:
+                _atomic_copy_binary(repo_bin, user_cache_bin)
+            except OSError:
+                pass
         if target_bin.is_file():
             return target_bin
     return repo_bin if repo_bin.is_file() else target_bin
@@ -523,7 +515,7 @@ class MacNativeEngine:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
                 try:
                     owner_marker = Path(f"{self.socket_path}.bin")
-                    identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
+                    identity = hashlib.sha256(ax_bin.read_bytes()).hexdigest()
                     if not force_restart and self._can_connect():
                         try:
                             if owner_marker.read_text(encoding="utf-8") == identity:
@@ -546,7 +538,7 @@ class MacNativeEngine:
                         else [str(ax_bin), "--daemon", self.socket_path]
                     )
                     spawn_env = None
-                    if self.socket_path == DEFAULT_SOCK:
+                    if self.socket_path == LIVE_SOCK:
                         spawn_env = {
                             k: v
                             for k, v in os.environ.items()

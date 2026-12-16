@@ -190,6 +190,12 @@ class _MockMv3ProfileClient:
         return None
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "sweepTabs":
+            return {"tabs": self.tabs, "reapedTabs": []}
+        if method == "reapAgentTabs":
+            return {"reapedTabs": [{"tabId": t["tabId"]} for t in params["tabs"]]}
+        if method == "restoreTabClaims":
+            return {"restored": [t["tabId"] for t in params["claims"]]}
         if method == "listTabs":
             wid = params.get("windowId")
             q = str(params.get("query") or params.get("window") or "").strip().lower()
@@ -444,6 +450,30 @@ class TestMultiProfileBridge(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(self.bridge.connected_client_count(), 2)
         return default_prof, profile5
+
+    def test_reap_and_restore_stay_with_matching_profile_even_on_partial_reconnect(self) -> None:
+        first, second = self._make_two_profiles()
+        second.tabs[0]["tabId"] = 101
+        sweep = self.bridge.call_rpc("sweepTabs", {"dryRun": True})
+        shared = [r for r in sweep["tabs"] if r["tabId"] == 101]
+        self.assertEqual({r["profileId"] for r in shared}, {"prof-default", "prof-5"})
+        a, b = sorted(shared, key=lambda r: r["profileId"], reverse=True)
+        self.bridge.call_rpc("restoreTabClaims", {"claims": [a]})
+        self.assertEqual(first.calls[-1], ("restoreTabClaims", {"claims": [a]}))
+        self.assertFalse(any(m == "restoreTabClaims" for m, _ in second.calls))
+        res = self.bridge.call_rpc("reapAgentTabs", {"tabs": [a, b]})
+        self.assertEqual(first.calls[-1][1]["tabs"], [a])
+        self.assertEqual(second.calls[-1][1]["tabs"], [b])
+        self.assertEqual({r["profileId"] for r in res["reapedTabs"]}, {"prof-default", "prof-5"})
+        second.close()
+        deadline = time.monotonic() + 3
+        while self.bridge.connected_client_count() != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.bridge.connected_client_count(), 1)
+        count = len(first.calls)
+        skipped = self.bridge.call_rpc("reapAgentTabs", {"tabs": [b]})
+        self.assertEqual(skipped["skipped"][0]["profileId"], "prof-5")
+        self.assertEqual(len(first.calls), count)
 
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
