@@ -29,6 +29,7 @@ import Foundation
 
 final class CanvasView: NSView {
     var swapped = false
+    var selection: NSPoint?
     var mode = "main"
 
     override var isFlipped: Bool { true }
@@ -78,7 +79,8 @@ final class CanvasView: NSView {
             ]
         }
         for (text, rect) in items {
-            NSColor(white: 0.92, alpha: 1.0).setFill()
+            let selected = selection.map { rect.contains($0) } ?? false
+            NSColor(white: selected ? 0.75 : 0.92, alpha: 1.0).setFill()
             rect.fill()
             NSString(string: text).draw(in: rect.insetBy(dx: 8, dy: 6), withAttributes: attrs)
         }
@@ -180,6 +182,10 @@ NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { ev in
             matchedTag = tag
             relX = pt.x - cr.origin.x
             relY = (cr.origin.y + cr.height) - pt.y
+            if let canvas = w.contentView as? CanvasView {
+                canvas.selection = NSPoint(x: relX, y: relY)
+                canvas.needsDisplay = true
+            }
             break
         }
     }
@@ -1178,6 +1184,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             )
             self.assertIn("refused on non-main window", refused_key_then_click)
             self.assertNotIn("mutated_since_ocr", refused_key_then_click)
+            self.assertNotIn("E_BG_CLICK_NOOP", refused_key_then_click)
             time.sleep(0.1)
             expected_clicks += 1
             evs = events()

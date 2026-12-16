@@ -90,7 +90,18 @@ private func splitMenuPathString(_ raw: String) -> [String] {
     return [trimmed]
 }
 
+struct WindowClip: Codable {
+    let x, y, w, h: Double
+
+    func rect(in frame: CGRect) -> CGRect {
+        guard w > 0, h > 0 else { return .null }
+        return CGRect(x: frame.minX + x, y: frame.minY + y, width: w, height: h).intersection(frame)
+    }
+}
+
 struct StepSpec: Codable {
+    let clip: WindowClip?
+    let allowForegroundFallback: Bool?
     let op: String?
     let action: String?
     let uid: String?
@@ -124,6 +135,7 @@ struct StepSpec: Codable {
     let optional: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case clip, allowForegroundFallback
         case op, action, uid, ref, target, selector, index, role, name, label, text, key, value, path, menu, files, ms, durationMs, duration_ms, x, y, rx, ry, dx, dy, toX, toY, toRx, toRy, direction, distance, count, optional
         case click, tap, longPress, long_press, hold, fill, set, type, move, hover, press, wait, sleep, settle, ocr, screenshot, scroll, drag, swipe
     }
@@ -217,6 +229,8 @@ struct StepSpec: Codable {
         self.ref = decodeStr(.ref)
         self.target = parsedTarget
         self.selector = decodeStr(.selector)
+        self.clip = try c.decodeIfPresent(WindowClip.self, forKey: .clip)
+        self.allowForegroundFallback = try c.decodeIfPresent(Bool.self, forKey: .allowForegroundFallback)
         self.index = decodeInt(.index)
         self.role = decodeStr(.role)
         self.name = decodeStr(.name)
@@ -259,6 +273,8 @@ struct StepSpec: Codable {
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(clip, forKey: .clip)
+        try c.encodeIfPresent(allowForegroundFallback, forKey: .allowForegroundFallback)
         try c.encodeIfPresent(op, forKey: .op)
         try c.encodeIfPresent(action, forKey: .action)
         try c.encodeIfPresent(uid, forKey: .uid)
@@ -453,6 +469,11 @@ struct BatchRequest: Codable {
     let query: String?
     let steps: [StepSpec]?
     let diff: Bool?
+    let full: Bool?
+    let rootUid: String?
+    let allowCrossSpace: Bool?
+    let allowForegroundFallback: Bool?
+    let clip: WindowClip?
     let fullPage: Bool?
     let includeWebArea: Bool?
     let settle: Bool?
@@ -549,9 +570,7 @@ final class EngineState {
     var appCache: [String: TargetApp] = [:]
     var appPidByKey: [String: pid_t] = [:]
     var wokenPids: Set<pid_t> = []
-    var wokenAtNanos: [pid_t: UInt64] = [:]
-    var lazyAxAcceptedPids: Set<pid_t> = []
-    var postWakeRewalkedPids: Set<pid_t> = []
+    var pendingLazyWalk: Set<pid_t> = []
     var documentedApps: Set<String> = []
     var documentedBlindWindows: Set<String> = []
     var agentCursors: [String: VirtualCursorState] = [:]
@@ -575,9 +594,7 @@ final class EngineState {
         documentedBlindWindows = Set(documentedBlindWindows.filter { !$0.contains(exactBaseNeedle) })
         agentCursorWinKey = agentCursorWinKey.filter { !$0.value.hasPrefix(exactWinPrefix) }
         wokenPids.remove(oldPid)
-        wokenAtNanos.removeValue(forKey: oldPid)
-        lazyAxAcceptedPids.remove(oldPid)
-        postWakeRewalkedPids.remove(oldPid)
+        pendingLazyWalk.remove(oldPid)
     }
 
     // Push-based AXObserver state per PID
@@ -633,9 +650,7 @@ final class EngineState {
         appCache.removeAll()
         appPidByKey.removeAll()
         wokenPids.removeAll()
-        wokenAtNanos.removeAll()
-        lazyAxAcceptedPids.removeAll()
-        postWakeRewalkedPids.removeAll()
+        pendingLazyWalk.removeAll()
         documentedApps.removeAll()
         documentedBlindWindows.removeAll()
         agentCursors.removeAll()
@@ -872,11 +887,10 @@ func wakeLazyAXIfNeeded(_ pid: pid_t, appElement: AXUIElement) {
     let state = EngineState.shared
     if !state.wokenPids.contains(pid) {
         state.wokenPids.insert(pid)
-        state.wokenAtNanos[pid] = DispatchTime.now().uptimeNanoseconds
         let manualErr = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         let enhErr = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         if manualErr == .success || enhErr == .success {
-            state.lazyAxAcceptedPids.insert(pid)
+            state.pendingLazyWalk.insert(pid)
         }
     }
     ensureAXObserver(pid, appElement: appElement)
@@ -1088,13 +1102,22 @@ func isDedicatedWebBrowserApp(_ app: TargetApp) -> Bool {
     return dedicatedBrowserNames.contains(app.name.lowercased())
 }
 
+func supportsAXClick(_ element: AXUIElement) -> Bool {
+    var actions: CFArray?
+    guard AXUIElementCopyActionNames(element, &actions) == .success,
+          let names = actions as? [String] else { return false }
+    return names.contains(kAXPressAction) || names.contains(kAXConfirmAction)
+}
+
 func walkAXTree(
     _ root: AXUIElement,
     winKey: String,
+    token: SnapshotToken,
+    rootUid: String? = nil,
     query: String? = nil,
     maxElements: Int = 300,
     skipWebArea: Bool = false
-) -> (nodes: [NodeRecord], elements: [AXUIElement], prunedWebArea: Bool) {
+) -> AXSnapshot {
     var records: [NodeRecord] = []
     var elements: [AXUIElement] = []
     var stack: [AXUIElement] = [root]
@@ -1149,7 +1172,9 @@ func walkAXTree(
             }
         }
 
-        if interactiveRoles.contains(role) && (!label.isEmpty || !val.isEmpty || role == "textfield" || role == "searchfield" || role == "textarea" || role == "sheet" || role == "dialog") {
+        let clickableContainer = (role == "group" || role == "image") && children.count <= 3
+            && !label.isEmpty && supportsAXClick(el)
+        if (clickableContainer || interactiveRoles.contains(role)) && (!label.isEmpty || !val.isEmpty || role == "textfield" || role == "searchfield" || role == "textarea" || role == "sheet" || role == "dialog") {
             var skipNoise = false
             if !hasQueryFilter {
                 if attrs.w <= 0 && attrs.h <= 0 && role != "sheet" && role != "dialog" && role != "menuitem" {
@@ -1176,7 +1201,7 @@ func walkAXTree(
                 matchesQuery = true
             }
             if matchesQuery {
-                let baseKey = "\(winKey)|\(role)|\(label)"
+                let baseKey = "\(winKey)|\(rootUid ?? "")|\(role)|\(label)"
                 let occ = (structCounts[baseKey] ?? 0) + 1
                 structCounts[baseKey] = occ
                 let structKey = "\(baseKey)#\(occ)"
@@ -1216,7 +1241,8 @@ func walkAXTree(
             }
         }
     }
-    return (records, elements, didPruneWebArea)
+    return AXSnapshot(token: token, nodes: records, elements: elements, prunedWebArea: didPruneWebArea,
+                      visited: visited, truncated: records.count >= maxElements || visited >= 2800)
 }
 
 func refreshDirtyLeavesInPlace(
@@ -1289,15 +1315,19 @@ func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>
 func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
 
 func offSpaceWindows(_ pid: pid_t) -> [AXUIElement] {
+    let deadline = DispatchTime.now() + .milliseconds(60)
     var out: [AXUIElement] = []
     var token = Data(count: 20)
     token.replaceSubrange(0..<4, with: withUnsafeBytes(of: pid) { Data($0) })
     token.replaceSubrange(4..<8, with: withUnsafeBytes(of: Int32(0)) { Data($0) })
     token.replaceSubrange(8..<12, with: withUnsafeBytes(of: Int32(0x636f636f)) { Data($0) })
-    for id in UInt64(1)..<1500 {
+    for id in UInt64(1)...1500 {
+        if DispatchTime.now() >= deadline { break }
         token.replaceSubrange(12..<20, with: withUnsafeBytes(of: id) { Data($0) })
-        if let el = _AXUIElementCreateWithRemoteToken(token as CFData)?.takeRetainedValue(),
-           axString(el, kAXRoleAttribute) == "AXWindow" {
+        guard let el = _AXUIElementCreateWithRemoteToken(token as CFData)?.takeRetainedValue() else { continue }
+        AXUIElementSetMessagingTimeout(el, 0.01)
+        if axString(el, kAXRoleAttribute) == "AXWindow" {
+            AXUIElementSetMessagingTimeout(el, 0)
             out.append(el)
         }
     }
@@ -1315,9 +1345,6 @@ func hasReadyAXWindow(_ pid: pid_t) -> Bool {
     } else if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &ref) == .success,
               let mainWin = ref, axString(mainWin as! AXUIElement, kAXRoleAttribute) == "AXWindow" {
         wins = [mainWin as! AXUIElement]
-    }
-    if wins.isEmpty {
-        wins = offSpaceWindows(pid)
     }
     return wins.contains(where: { !axChildren($0).isEmpty })
 }
@@ -1485,6 +1512,9 @@ func collectAppWindows(_ pid: pid_t, includeOffSpace: Bool) -> [AXUIElement] {
     if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &ref) == .success,
        let wArr = ref as? [AXUIElement] {
         for w in wArr { addWin(w) }
+        if includeOffSpace && wArr.isEmpty {
+            for w in offSpaceWindows(pid) { addWin(w, fromOffSpaceProbe: true) }
+        }
     }
     if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &ref) == .success,
        let mainWin = ref {
@@ -1493,11 +1523,6 @@ func collectAppWindows(_ pid: pid_t, includeOffSpace: Bool) -> [AXUIElement] {
     if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &ref) == .success,
        let focWin = ref {
         addWin(focWin as! AXUIElement)
-    }
-    if includeOffSpace || wins.isEmpty || !wins.contains(where: { !axChildren($0).isEmpty }) {
-        for w in offSpaceWindows(pid) {
-            addWin(w, fromOffSpaceProbe: true)
-        }
     }
     if wins.isEmpty && !fallbackUnknownWins.isEmpty {
         for w in fallbackUnknownWins {
@@ -1543,7 +1568,8 @@ func resolveTargetWindow(
     _ app: TargetApp,
     windowFilter: String? = nil,
     windowIndex: Int? = nil,
-    urlFilter: String? = nil
+    urlFilter: String? = nil,
+    allowCrossSpace: Bool = false
 ) -> WindowResolution {
     let state = EngineState.shared
     let wf = windowFilter?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1601,12 +1627,9 @@ func resolveTargetWindow(
 
     let appEl = AXUIElementCreateApplication(app.pid)
     wakeLazyAXIfNeeded(app.pid, appElement: appEl)
-    var wins = collectAppWindows(app.pid, includeOffSpace: false)
+    let wins = collectAppWindows(app.pid, includeOffSpace: allowCrossSpace)
 
     if let idx = windowIndex {
-        if idx < 1 || idx > wins.count {
-            wins = collectAppWindows(app.pid, includeOffSpace: true)
-        }
         guard idx >= 1 && idx <= wins.count else {
             let avail = describeAvailableWindows(app.pid, wins)
             return .notFound("Error: window index \(idx) out of range for \(app.name) (available windows: \(avail))")
@@ -1629,10 +1652,6 @@ func resolveTargetWindow(
         }
 
         var matched = findMatch(in: wins, allowHostFallback: false)
-        if matched == nil {
-            wins = collectAppWindows(app.pid, includeOffSpace: true)
-            matched = findMatch(in: wins, allowHostFallback: false)
-        }
         if matched == nil && (extractUrlHost(wfLower) != nil || extractUrlHost(ufLower) != nil) {
             matched = findMatch(in: wins, allowHostFallback: true)
         }
@@ -1748,15 +1767,44 @@ func postBatchedUnicodeTextToPid(_ pid: pid_t, text: String) {
     }
 }
 
-func postBackgroundClickToPid(_ pid: pid_t, x: Int, y: Int) -> Bool {
+enum BackgroundClickResult {
+    case success, noop, failed, stopped
+}
+
+func postBackgroundClickToPid(_ pid: pid_t, x: Int, y: Int, changed: () -> Bool) -> BackgroundClickResult {
     let pt = CGPoint(x: Double(x), y: Double(y))
     guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
           let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
-        return false
+        return .failed
     }
+    if MenuBarController.shared.checkStopped() { return .stopped }
     down.postToPid(pid)
     up.postToPid(pid)
-    return true
+    for _ in 0..<2 {
+        guard interruptibleSleep(ms: 40) else { return .stopped }
+        if changed() { return .success }
+    }
+    return .noop
+}
+
+func clickAXDigest(_ element: AXUIElement) -> String? {
+    let a = readBatchedAttrs(element)
+    guard !a.role.isEmpty else { return nil }
+    return crc32([a.role, a.title, a.desc, a.value, String(a.enabled),
+                  axString(element, kAXFocusedAttribute), axString(element, kAXSelectedAttribute)]
+                  .joined(separator: "\n"))
+}
+
+func clickPixels(_ capture: WindowCapture, x: Int, y: Int) -> Data? {
+    let clip = WindowClip(x: Double(x) - capture.token.frame.minX - 24,
+                          y: Double(y) - capture.token.frame.minY - 24, w: 48, h: 48)
+    guard let image = capture.cropped(to: clip)?.image,
+          let context = CGContext(data: nil, width: 24, height: 24, bitsPerComponent: 8, bytesPerRow: 96,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let data = context.data else { return nil }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: 24, height: 24))
+    return Data(bytes: data, count: 24 * 96)
 }
 
 func isContinuityStreamApp(_ app: TargetApp) -> Bool {
@@ -2013,7 +2061,8 @@ func filterStaleContinuityOverlayNodes(
 }
 
 func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) {
-    guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+    let options: CGWindowListOption = windowID == kCGNullWindowID ? .optionAll : .optionIncludingWindow
+    guard let infoList = CGWindowListCopyWindowInfo(options, windowID) as? [[String: Any]] else {
         return (false, nil)
     }
     if windowID != kCGNullWindowID {
@@ -2400,42 +2449,44 @@ func performImageFileOCR(
           let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
         return "Error: unable to load image at \(imagePath)"
     }
-    var ocrItems: [(text: String, x: Int, y: Int, w: Int, h: Int)] = []
-    func runPass(level: VNRequestTextRecognitionLevel) {
-        ocrItems.removeAll()
-        let req = VNRecognizeTextRequest { request, _ in
-            guard let results = request.results as? [VNRecognizedTextObservation] else { return }
-            for obs in results.prefix(80) {
-                if let top = obs.topCandidates(1).first {
-                    let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty {
-                        let bbox = obs.boundingBox
-                        let w = clipW > 0 ? clipW : Double(cgImg.width)
-                        let h = clipH > 0 ? clipH : Double(cgImg.height)
-                        let rx = Int(round(clipX + Double(bbox.midX) * w))
-                        let ry = Int(round(clipY + (1.0 - Double(bbox.midY)) * h))
-                        let rw = max(1, Int(round(Double(bbox.width) * w)))
-                        let rh = max(1, Int(round(Double(bbox.height) * h)))
-                        ocrItems.append((text: text, x: rx, y: ry, w: rw, h: rh))
-                    }
-                }
-            }
-        }
-        configureVisionTextRequest(req, accurate: level == .accurate)
-        let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
-        try? handler.perform([req])
-    }
-    runPass(level: .fast)
-    if ocrItems.isEmpty {
-        runPass(level: .accurate)
-    }
+    let ocrItems = recognizeTextWithFallback(cgImg, preferAccurate: false)
+    let w = clipW > 0 ? clipW : Double(cgImg.width)
+    let h = clipH > 0 ? clipH : Double(cgImg.height)
     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
     var lines = ["# image-ocr count=\(ocrItems.count) ms=\(String(format: "%.1f", elapsedMs))"]
     for (idx, item) in ocrItems.enumerated() {
-        lines.append("@ocr\(idx + 1) canvas-text \"\(item.text)\" (\(item.x),\(item.y)) [\(item.w)x\(item.h)]")
+        let rx = Int(round(clipX + item.box.midX * w))
+        let ry = Int(round(clipY + (1 - item.box.midY) * h))
+        let rw = max(1, Int(round(item.box.width * w)))
+        let rh = max(1, Int(round(item.box.height * h)))
+        lines.append("@ocr\(idx + 1) canvas-text \"\(item.text)\" (\(rx),\(ry)) [\(rw)x\(rh)]")
     }
     return lines.joined(separator: "\n")
 }
+
+func recognizeText(_ image: CGImage, accurate: Bool) -> [(text: String, box: CGRect)] {
+    let request = VNRecognizeTextRequest()
+    configureVisionTextRequest(request, accurate: accurate)
+    let handler = VNImageRequestHandler(cgImage: image, options: [:])
+    try? handler.perform([request])
+    return (request.results ?? []).prefix(80).compactMap { observation in
+        guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return (text, observation.boundingBox)
+    }
+}
+
+func recognizeTextWithFallback(_ image: CGImage, preferAccurate: Bool) -> [(text: String, box: CGRect)] {
+    if !preferAccurate {
+        let fast = recognizeText(image, accurate: false)
+        if !fast.isEmpty || MenuBarController.shared.checkStopped() { return fast }
+    }
+    return recognizeText(image, accurate: true)
+}
+
+// Accessed by the serialized request thread. Only metadata survives between requests.
+@available(macOS 14.0, *)
+private var cachedWindow: (window: SCWindow, expires: DispatchTime)?
 
 func captureAppWindowCGImage(
     app: TargetApp,
@@ -2450,58 +2501,63 @@ func captureAppWindowCGImage(
         return nil
     }
     if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() {
-        let maxAttempts = requireExactWindow ? 1 : 3
+        var cached: SCWindow?
+        if let entry = cachedWindow, DispatchTime.now() < entry.expires,
+           entry.window.windowID == app.windowID, entry.window.owningApplication?.processID == app.pid,
+           entry.window.frame == quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds {
+            cached = entry.window
+        } else {
+            cachedWindow = nil
+        }
+        let maxAttempts = (requireExactWindow ? 1 : 3) + (cached == nil ? 0 : 1)
         for attempt in 0..<maxAttempts {
             if MenuBarController.shared.checkStopped() {
                 return nil
             }
             var cgImage: CGImage?
-            var winFrame = CGRect.zero
-            var capturedWinID: CGWindowID = kCGNullWindowID
-            var foundCandidate = false
+            let reuse = cached
+            var selectedWindow: SCWindow?
             let sem = DispatchSemaphore(value: 0)
-            Task {
+            let task = Task {
                 defer { sem.signal() }
-                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
-                let candidates = content.windows.compactMap { w -> CaptureWindowCandidate? in
-                    guard let ownerPid = w.owningApplication?.processID else { return nil }
-                    return CaptureWindowCandidate(
-                        windowID: w.windowID,
-                        pid: ownerPid,
-                        frame: w.frame,
-                        isOnScreen: w.isOnScreen
-                    )
+                let chosenWin: SCWindow
+                if let reuse {
+                    chosenWin = reuse
+                } else {
+                    guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+                    let candidates = content.windows.compactMap { w -> CaptureWindowCandidate? in
+                        guard let pid = w.owningApplication?.processID, pid == app.pid else { return nil }
+                        return CaptureWindowCandidate(windowID: w.windowID, pid: pid, frame: w.frame, isOnScreen: w.isOnScreen)
+                    }
+                    guard let selected = selectCaptureWindowCandidate(
+                        windows: candidates, targetPid: app.pid, targetWindowID: app.windowID,
+                        requireExactWindow: requireExactWindow
+                    ), let match = content.windows.first(where: { $0.windowID == selected.windowID }) else { return }
+                    chosenWin = match
                 }
-                guard let selected = selectCaptureWindowCandidate(
-                    windows: candidates,
-                    targetPid: app.pid,
-                    targetWindowID: app.windowID,
-                    requireExactWindow: requireExactWindow
-                ), let chosenWin = content.windows.first(where: {
-                    $0.windowID == selected.windowID && $0.owningApplication?.processID == selected.pid
-                }) else { return }
-                foundCandidate = true
-                winFrame = chosenWin.frame
-                capturedWinID = chosenWin.windowID
+                guard !Task.isCancelled else { return }
+                selectedWindow = chosenWin
                 let filter = SCContentFilter(desktopIndependentWindow: chosenWin)
                 let scale = max(1.0, Double(filter.pointPixelScale))
                 let cfg = SCStreamConfiguration()
-                cfg.width = max(Int((Double(chosenWin.frame.width) * scale).rounded()), 300)
-                cfg.height = max(Int((Double(chosenWin.frame.height) * scale).rounded()), 200)
+                cfg.width = Int((chosenWin.frame.width * scale).rounded())
+                cfg.height = Int((chosenWin.frame.height * scale).rounded())
                 cfg.ignoreShadowsSingleWindow = true
                 cfg.showsCursor = false
                 cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
             }
-            _ = sem.wait(timeout: .now() + 1.5)
-            if MenuBarController.shared.checkStopped() {
-                return nil
-            }
-            if let img = cgImage {
-                let token = SnapshotToken(windowId: capturedWinID, frame: winFrame, generation: generation)
+            let completed = sem.wait(timeout: .now() + 1.5) == .success
+            if !completed { task.cancel() }
+            if MenuBarController.shared.checkStopped() { return nil }
+            if completed, let img = cgImage, let window = selectedWindow {
+                if reuse == nil { cachedWindow = (window, .now() + .milliseconds(1500)) }
+                let token = SnapshotToken(windowId: window.windowID, frame: window.frame, generation: generation)
                 return WindowCapture(image: img, token: token)
             }
-            if requireExactWindow && !foundCandidate {
-                return nil
+            cachedWindow = nil
+            if reuse != nil {
+                cached = nil
+                continue
             }
             if attempt + 1 < maxAttempts {
                 if !interruptibleSleep(ms: 120) {
@@ -2582,40 +2638,17 @@ func performWindowOCRDetailed(
     var ocrRecords: [NodeRecord] = []
     let continuityApp = isContinuityStreamApp(app)
     let useAccurate = continuityApp || preferAccurate
-    if let img = capture?.image {
-        let effectiveFrame = (winFrame.width > 0 && winFrame.height > 0)
-            ? winFrame
-            : CGRect(x: 0, y: 0, width: Double(img.width), height: Double(img.height))
-        let req = VNRecognizeTextRequest { request, _ in
-            guard let results = request.results as? [VNRecognizedTextObservation] else { return }
-            var seq = 1
-            for obs in results.prefix(80) {
-                if let top = obs.topCandidates(1).first {
-                    let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty {
-                        let mapped = mapVisionBoxToWindowRect(bbox: obs.boundingBox, winFrame: effectiveFrame)
-                        let uid = "@o\(seq)"
-                        seq += 1
-                        ocrRecords.append(NodeRecord(
-                            uid: uid,
-                            structKey: "ocr|\(seq)|\(text)",
-                            role: "ocr",
-                            label: text,
-                            value: "",
-                            enabled: true,
-                            x: mapped.x,
-                            y: mapped.y,
-                            w: mapped.w,
-                            h: mapped.h
-                        ))
-                        ocrLines.append("@ocr text \"\(text)\" (\(mapped.cx),\(mapped.cy)) [\(uid)]")
-                    }
-                }
-            }
+    if let capture {
+        let hits = recognizeTextWithFallback(capture.image, preferAccurate: useAccurate)
+        for (index, hit) in hits.enumerated() {
+            let mapped = mapVisionBoxToWindowRect(bbox: hit.box, winFrame: capture.imageFrame)
+            let uid = "@o\(index + 1)"
+            ocrRecords.append(NodeRecord(
+                uid: uid, structKey: "ocr|\(index + 1)|\(hit.text)", role: "ocr", label: hit.text,
+                value: "", enabled: true, x: mapped.x, y: mapped.y, w: mapped.w, h: mapped.h
+            ))
+            ocrLines.append("@ocr text \"\(hit.text)\" (\(mapped.cx),\(mapped.cy)) [\(uid)]")
         }
-        configureVisionTextRequest(req, accurate: useAccurate)
-        let handler = VNImageRequestHandler(cgImage: img, options: [:])
-        try? handler.perform([req])
     }
     let snapshot = capture.map { OCRSnapshot(token: $0.token, records: ocrRecords) }
     let liveTexts = ocrRecords.map { $0.label }
@@ -2625,7 +2658,7 @@ func performWindowOCRDetailed(
         return (fallback, [], snapshot, nil)
     }
     let winTag = winFrame.width > 0
-        ? " win=(\(Int(winFrame.origin.x)),\(Int(winFrame.origin.y)),\(Int(winFrame.width)),\(Int(winFrame.height)))"
+        ? " win=(\(Int(winFrame.origin.x)),\(Int(winFrame.origin.y)),\(Int(winFrame.width)),\(Int(winFrame.height)))" + (capture?.clipHeader ?? "")
         : ""
     var prefixLines: [String] = []
     if let reason = disconnectReason {
@@ -2692,6 +2725,27 @@ typealias LiveWindow = (token: SnapshotToken, title: String, alive: Bool)
 struct WindowCapture {
     let image: CGImage
     let token: SnapshotToken
+    var cropFrame: CGRect?
+    var imageFrame: CGRect { cropFrame ?? token.frame }
+
+    var clipHeader: String {
+        guard let rect = cropFrame else { return "" }
+        return " clip=\(rect.minX - token.frame.minX),\(rect.minY - token.frame.minY),\(rect.width),\(rect.height)"
+    }
+
+    func cropped(to clip: WindowClip?) -> WindowCapture? {
+        guard let clip else { return self }
+        let frame = token.frame
+        let rect = clip.rect(in: frame)
+        guard !rect.isEmpty else { return nil }
+        let sx = CGFloat(image.width) / frame.width, sy = CGFloat(image.height) / frame.height
+        let pixels = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
+            .applying(CGAffineTransform(scaleX: sx, y: sy)).integral
+        guard let cropped = image.cropping(to: pixels) else { return nil }
+        let mapped = pixels.applying(CGAffineTransform(scaleX: 1 / sx, y: 1 / sy))
+            .offsetBy(dx: frame.minX, dy: frame.minY)
+        return WindowCapture(image: cropped, token: token, cropFrame: mapped)
+    }
 }
 
 struct AXSnapshot {
@@ -2699,9 +2753,16 @@ struct AXSnapshot {
     let nodes: [NodeRecord]
     let elements: [AXUIElement]
     let prunedWebArea: Bool
+    let visited: Int
+    let truncated: Bool
     let indices: [String: Int]
 
-    init(token: SnapshotToken, nodes: [NodeRecord], elements: [AXUIElement], prunedWebArea: Bool) {
+    var traversalHeader: String { truncated ? " truncated=true visited=\(visited)" : "" }
+
+    init(token: SnapshotToken, nodes: [NodeRecord], elements: [AXUIElement], prunedWebArea: Bool,
+         visited: Int = 0, truncated: Bool = false) {
+        self.visited = visited
+        self.truncated = truncated
         self.token = token
         self.nodes = nodes
         self.elements = elements
@@ -2726,10 +2787,16 @@ struct OCRSnapshot {
 
 struct WindowSnapshots {
     var ax: AXSnapshot?
+    var subtree: AXSnapshot?
     var ocr: OCRSnapshot?
     // Retain the provenance of published pixels, not the image itself.
     var pixels: SnapshotToken?
     var generation: UInt64 = 0
+
+    func tree(containing uid: String) -> AXSnapshot? {
+        if ax?.indices[uid] != nil { return ax }
+        return subtree?.indices[uid] != nil ? subtree : nil
+    }
 
     // A private recovery capture can invalidate published refs, but it must
     // never silently retarget an @oN to an unpublished block.
@@ -6006,14 +6073,15 @@ func executeRequest(_ req: BatchRequest) -> String {
     defer {
         MenuBarController.shared.endWork(surface: "app", target: app.name, op: lastExecutedOp, stepCount: max(1, totalSteps))
     }
-    let hasQuery = !(req.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let hasQuery = req.rootUid != nil || !(req.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let root: AXUIElement
     let windowTitle: String
     switch resolveTargetWindow(
         app,
         windowFilter: req.effectiveWindowFilter,
         windowIndex: req.effectiveWindowIndex,
-        urlFilter: req.effectiveUrlFilter
+        urlFilter: req.effectiveUrlFilter,
+        allowCrossSpace: req.allowCrossSpace == true
     ) {
     case .notFound(let errMsg):
         return errMsg
@@ -6052,7 +6120,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     let isPureScreenshotOnly = hasSteps
         && !hasQuery
         && req.ocr != true
-        && req.diff != false
+        && req.diff != false && req.full != true
         && stepsList.contains(where: { $0.effectiveOp == "screenshot" })
         && stepsList.allSatisfy({ let op = $0.effectiveOp; return op == "screenshot" || op == "wait" || op == "sleep" || op == "settle" })
     if hasSteps && !isPureScreenshotOnly {
@@ -6105,15 +6173,25 @@ func executeRequest(_ req: BatchRequest) -> String {
         )
         return (SnapshotToken(windowId: id, frame: frame, generation: generation), attrs.title, alive)
     }
+    let walkRoot: AXUIElement
+    if let uid = req.rootUid {
+        guard let source = snapshots.tree(containing: uid), let index = source.indices[uid],
+              source.token.rejection(at: liveWindowIdentity(), expectedTitle: windowTitle) == nil else {
+            return "Error: stale or unknown rootUid \(uid) in this window"
+        }
+        walkRoot = source.elements[index]
+    } else {
+        walkRoot = root
+    }
     func walk() -> AXSnapshot {
         if canPersistWindowState && !hasQuery { _ = state.consumeDirtyState(app.pid) }
         let token = continuityMode && !hasKnownWindowID ? liveWindowIdentity().token
             : SnapshotToken(windowId: app.windowID, frame: liveWindowFrame(), generation: generation)
-        let tree = walkAXTree(root, winKey: winKey, query: req.query, skipWebArea: skipWebArea)
-        return AXSnapshot(token: token, nodes: tree.nodes, elements: tree.elements, prunedWebArea: tree.prunedWebArea)
+        return walkAXTree(walkRoot, winKey: winKey, token: token, rootUid: req.rootUid,
+                          query: req.query, skipWebArea: skipWebArea)
     }
 
-    let fullRead = !hasSteps && req.diff == false
+    let fullRead = !hasSteps && (req.full == true || req.diff == false)
     var ax: AXSnapshot
     if isPureScreenshotOnly {
         ax = AXSnapshot(token: SnapshotToken(windowId: app.windowID, frame: .zero, generation: generation),
@@ -6127,7 +6205,8 @@ func executeRequest(_ req: BatchRequest) -> String {
             if hasKnownWindowID, !dirty.structural, !dirty.hashes.isEmpty, cached.token.boundsHash == token.boundsHash,
                let refreshed = refreshDirtyLeavesInPlace(nodes: cached.nodes, elements: cached.elements,
                                                         dirtyHashes: dirty.hashes, refreshValueBearers: true) {
-                ax = AXSnapshot(token: token, nodes: refreshed, elements: cached.elements, prunedWebArea: cached.prunedWebArea)
+                ax = AXSnapshot(token: token, nodes: refreshed, elements: cached.elements, prunedWebArea: cached.prunedWebArea,
+                                visited: cached.visited, truncated: cached.truncated)
             } else {
                 ax = walk()
             }
@@ -6139,48 +6218,31 @@ func executeRequest(_ req: BatchRequest) -> String {
     func filterOverlays(_ texts: [String]) {
         let (nodes, elements) = filterStaleContinuityOverlayNodes(nodes: ax.nodes, elements: ax.elements, ocrTexts: texts)
         if nodes.count != ax.nodes.count {
-            ax = AXSnapshot(token: ax.token, nodes: nodes, elements: elements, prunedWebArea: ax.prunedWebArea)
+            ax = AXSnapshot(token: ax.token, nodes: nodes, elements: elements, prunedWebArea: ax.prunedWebArea,
+                            visited: ax.visited, truncated: ax.truncated)
         }
     }
-    if !hasQuery && !isPureScreenshotOnly
-        && state.lazyAxAcceptedPids.contains(app.pid)
-        && !state.postWakeRewalkedPids.contains(app.pid),
-       let wokeAt = state.wokenAtNanos[app.pid],
-       (DispatchTime.now().uptimeNanoseconds - wokeAt) < 150_000_000 {
-        let probeAttrs = readBatchedAttrs(root)
-        let probeFrame = (probeAttrs.w > 40 && probeAttrs.h > 40)
-            ? CGRect(x: probeAttrs.x, y: probeAttrs.y, width: probeAttrs.w, height: probeAttrs.h)
-            : (quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds ?? CGRect.zero)
-        let probeCoverage = classifyAXSurface(
-            nodes: ax.nodes,
-            winFrame: probeFrame,
-            winTitle: winTitle,
-            axTrusted: true,
-            prunedBrowserWebArea: skipWebArea && ax.prunedWebArea,
-            continuityMode: continuityMode
-        )
-        if case .axBlind = probeCoverage {
-            state.postWakeRewalkedPids.insert(app.pid)
-            let seqBefore = state.currentPidSeq(app.pid)
-            for _ in 0..<4 {
-                if !interruptibleSleep(ms: 10) {
-                    return userStoppedErrorMessage
-                }
-                if state.currentPidSeq(app.pid) != seqBefore {
-                    break
-                }
-            }
+    if req.rootUid == nil && !isPureScreenshotOnly && state.pendingLazyWalk.remove(app.pid) != nil {
+        let coverage = classifyAXSurface(nodes: ax.nodes, winFrame: ax.token.frame, winTitle: winTitle,
+                                         axTrusted: true, prunedBrowserWebArea: skipWebArea && ax.prunedWebArea,
+                                         continuityMode: continuityMode)
+        if ax.nodes.isEmpty {
+            guard interruptibleSleep(ms: 120) else { return userStoppedErrorMessage }
+            ax = walk()
+        } else if case .axBlind = coverage {
+            guard interruptibleSleep(ms: 40) else { return userStoppedErrorMessage }
             ax = walk()
         }
     }
 
-    if canPersistWindowState && !hadBaseline && !hasQuery && !ax.nodes.isEmpty {
+    if canPersistWindowState && !hadBaseline && hasSteps && !hasQuery && !ax.nodes.isEmpty {
         state.windowBaselines[baselineKey] = ax.nodes
         state.windowCrc[baselineKey] = crc32(ax.nodes.map { $0.compactLine }.joined(separator: "\n"))
     }
     let prevNodes = canPersistWindowState ? (state.windowBaselines[baselineKey] ?? []) : []
     let prevCrc = canPersistWindowState ? (state.windowCrc[baselineKey] ?? "") : ""
 
+    var foregroundHID = false
     var stepErrors: [String] = []
     var ocrOutput: [String] = []
     var latestLiveOCRTexts: [String] = []
@@ -6205,10 +6267,19 @@ func executeRequest(_ req: BatchRequest) -> String {
         return cachedCapture
     }
 
-    func readOCR(emitDiff: Bool = false) -> (lines: [String], liveTexts: [String], disconnectReason: String?) {
+    func readOCR(clip: WindowClip? = nil, emitDiff: Bool = false) -> (lines: [String], liveTexts: [String], disconnectReason: String?) {
+        let raw = captureWindow(exact: requireExactCapture || clip != nil)
+        let capture = raw?.cropped(to: clip)
+        let region = clip?.rect(in: raw?.token.frame ?? ax.token.frame)
+        if region?.isEmpty == true || (raw != nil && capture == nil) {
+            return (["! errors: invalid or empty window clip"], [], nil)
+        }
+        let fallback = region.map { rect in
+            ax.nodes.filter { rect.contains(CGPoint(x: $0.x + $0.w / 2, y: $0.y + $0.h / 2)) }
+        } ?? ax.nodes
         let result = performWindowOCRDetailed(
-            app: app, capture: captureWindow(exact: requireExactCapture),
-            fallbackNodes: ax.nodes, baselineKey: stateBaselineKey, emitDiffSummary: emitDiff
+            app: app, capture: capture, fallbackNodes: fallback,
+            baselineKey: clip == nil ? stateBaselineKey : nil, emitDiffSummary: emitDiff
         )
         if !MenuBarController.shared.checkStopped() {
             snapshots.ocr = result.snapshot
@@ -6300,10 +6371,15 @@ func executeRequest(_ req: BatchRequest) -> String {
         } else {
             repOrig = (x: initRootAttrs.x, y: initRootAttrs.y)
         }
-        let hidSession = ContinuityHIDSession(app: app, rootWin: root, reportedOrigin: repOrig)
-        defer {
-            hidSession.restore()
+        var session: ContinuityHIDSession?
+        var hidSession: ContinuityHIDSession {
+            if let session { return session }
+            let hid = ContinuityHIDSession(app: app, rootWin: root, reportedOrigin: repOrig)
+            session = hid
+            foregroundHID = true
+            return hid
         }
+        defer { session?.restore() }
         for (i, step) in steps.enumerated() {
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
@@ -6311,6 +6387,11 @@ func executeRequest(_ req: BatchRequest) -> String {
             let op = step.effectiveOp
             if op.isEmpty {
                 stepErrors.append("step \(i+1): missing 'op' (or 'action') field in step; supported ops: click, longPress, set, move, type, key, scroll, drag, swipe, menu, wait, settle, ocr, screenshot")
+                continue
+            }
+            if !continuityMode && (op == "drag" || op == "longPress")
+                && (step.allowForegroundFallback ?? req.allowForegroundFallback) != true {
+                stepErrors.append("step \(i+1) (\(op)): code=E_BG_POLICY_VIOLATION error=bg_policy_violation allowForegroundFallback=true required")
                 continue
             }
             lastExecutedOp = op
@@ -6355,7 +6436,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                     return userStoppedErrorMessage
                 }
                 probedScreenRecording = CGPreflightScreenCaptureAccess()
-                let ocrStepRes = readOCR()
+                let ocrStepRes = readOCR(clip: step.clip ?? req.clip)
                 if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
                 ocrOutput.append(contentsOf: ocrStepRes.lines)
                 latestLiveOCRTexts = ocrStepRes.liveTexts
@@ -6454,13 +6535,18 @@ func executeRequest(_ req: BatchRequest) -> String {
                     return userStoppedErrorMessage
                 }
                 let rawShotPath = step.value ?? step.target ?? step.files?.first
-                let shotRes = saveAppWindowScreenshot(
-                    app: app, requestedPath: rawShotPath, capture: captureWindow(exact: requireExactCapture)
-                )
+                let clip = step.clip ?? req.clip
+                let raw = captureWindow(exact: requireExactCapture || clip != nil)
+                let shot = raw?.cropped(to: clip)
+                if raw != nil && shot == nil {
+                    stepErrors.append("step \(i+1) (screenshot): invalid or empty window clip")
+                    continue
+                }
+                let shotRes = saveAppWindowScreenshot(app: app, requestedPath: rawShotPath, capture: shot)
                 if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
                 if let savedPath = shotRes.path {
                     snapshots.pixels = cachedCapture?.token
-                    ocrOutput.append("# screenshot path=\"\(savedPath)\" size=\(shotRes.w)x\(shotRes.h)")
+                    ocrOutput.append("# screenshot path=\"\(savedPath)\" size=\(shotRes.w)x\(shotRes.h)\(shot?.clipHeader ?? "")")
                 } else if let errMsg = shotRes.error, !(step.optional ?? false) {
                     stepErrors.append("step \(i+1) (screenshot): \(errMsg)")
                 }
@@ -6601,6 +6687,29 @@ func executeRequest(_ req: BatchRequest) -> String {
                     }
                     return false
                 }
+                func backgroundClick(_ x: Int, _ y: Int, token: SnapshotToken, element: AXUIElement? = nil) -> Bool {
+                    let before = clickAXDigest(element ?? root)
+                    let patch = element == nil ? captureWindow(exact: true).flatMap { clickPixels($0, x: x, y: y) } : nil
+                    guard validateTarget(token, point: CGPoint(x: x, y: y)) else { return false }
+                    let result = postBackgroundClickToPid(app.pid, x: x, y: y) {
+                        if let before, let after = clickAXDigest(element ?? root), before != after { return true }
+                        if generation != token.generation && ax.token == token && walk().nodes != ax.nodes { return true }
+                        guard let patch, let fresh = captureAppWindowCGImage(app: app, generation: generation, requireExactWindow: true),
+                              fresh.token.boundsHash == token.boundsHash,
+                              let after = clickPixels(fresh, x: x, y: y) else { return false }
+                        return patch != after
+                    }
+                    cachedCapture = nil
+                    switch result {
+                    case .success: return true
+                    case .stopped: break
+                    case .noop:
+                        stepErrors.append("step \(i+1) (\(op)): code=E_BG_CLICK_NOOP error=bg_click_noop")
+                    case .failed:
+                        stepErrors.append("step \(i+1) (\(op)): failed to create background mouse events")
+                    }
+                    return false
+                }
                 let coordinateToken = snapshots.pixels ?? ax.token
                 let coordPoint: (x: Int, y: Int)?
                 if let rx = step.rx, let ry = step.ry {
@@ -6665,8 +6774,8 @@ func executeRequest(_ req: BatchRequest) -> String {
                         if continuityMode {
                             hidSession.click(x: cx, y: cy)
                             stepDispatchedMutation = true
-                        } else if postBackgroundClickToPid(app.pid, x: cx, y: cy) {
-                            stepDispatchedMutation = true
+                        } else {
+                            stepDispatchedMutation = backgroundClick(cx, cy, token: coordinateToken)
                         }
                     }
                     continue
@@ -6674,8 +6783,14 @@ func executeRequest(_ req: BatchRequest) -> String {
                 var targetEl: AXUIElement?
                 var targetNode: NodeRecord?
                 if let uid = step.effectiveUid, uid.hasPrefix("@a") {
+                    if !hasQuery, ax.indices[uid] == nil, let tree = snapshots.subtree,
+                       let pos = tree.indices[uid] {
+                        guard validateTarget(tree.token) else { continue }
+                        targetEl = tree.elements[pos]
+                        targetNode = tree.nodes[pos]
+                    }
                     // A filtered query can expose a node absent from the last full tree.
-                    if ax.indices[uid] == nil && ax.token.generation == generation {
+                    if targetEl == nil && ax.indices[uid] == nil && ax.token.generation == generation {
                         let refreshed = walk()
                         if refreshed.token == ax.token { ax = refreshed }
                     }
@@ -6827,6 +6942,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                         ocr = nil
                         result = resolve {
                             let capture = captureAppWindowCGImage(app: app, generation: generation, requireExactWindow: true)
+                            cachedCapture = capture
                             ocr = performWindowOCRDetailed(app: app, capture: capture, preferAccurate: containsNonASCII(name)).snapshot
                             return ocr
                         }
@@ -6864,7 +6980,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                                     hidSession.typeText(val)
                                 }
                             } else {
-                                _ = postBackgroundClickToPid(app.pid, x: vx, y: vy)
+                                guard let token = ocr?.token, backgroundClick(vx, vy, token: token) else { return true }
                                 postBatchedUnicodeTextToPid(app.pid, text: val)
                                 stepDispatchedMutation = true
                             }
@@ -6874,8 +6990,8 @@ func executeRequest(_ req: BatchRequest) -> String {
                                 if continuityMode {
                                     hidSession.click(x: vx, y: vy)
                                     stepDispatchedMutation = true
-                                } else if postBackgroundClickToPid(app.pid, x: vx, y: vy) {
-                                    stepDispatchedMutation = true
+                                } else if let token = ocr?.token {
+                                    stepDispatchedMutation = backgroundClick(vx, vy, token: token)
                                 }
                             } else if op == "longPress" {
                                 hidSession.longPress(x: vx, y: vy, durationMs: step.effectiveDurationMs ?? 650)
@@ -7022,10 +7138,8 @@ func executeRequest(_ req: BatchRequest) -> String {
                         }
                         if let rec = targetNode, rec.w > 0 && rec.h > 0 {
                             let point = CGPoint(x: rec.x + rec.w / 2, y: rec.y + rec.h / 2)
-                            guard validateTarget(ax.token, point: point) else { continue }
-                            if postBackgroundClickToPid(app.pid, x: Int(point.x), y: Int(point.y)) {
-                                err = .success
-                            }
+                            stepDispatchedMutation = backgroundClick(Int(point.x), Int(point.y), token: ax.token, element: el)
+                            continue
                         }
                     }
                     if err == .success {
@@ -7175,8 +7289,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     let hasMoveStep = (req.steps ?? []).contains { $0.effectiveOp == "move" }
     let hasSnapshotStep = (req.steps ?? []).contains { $0.effectiveOp == "snapshot" }
     let hasDiffStep = (req.steps ?? []).contains { $0.effectiveOp == "diff" }
-    let explicitDiff: Bool? = req.diff ?? (hasDiffStep ? true : (hasSnapshotStep && !didMutate ? false : nil))
-    let useDiff = !hasQuery && (explicitDiff ?? ((didMutate || hasMoveStep) && hadBaseline))
+    let useDiff = !hasQuery && req.full != true && !hasSnapshotStep && (req.diff ?? (hasDiffStep || hadBaseline))
 
     var newCrc: String
     if didMutate {
@@ -7213,7 +7326,7 @@ func executeRequest(_ req: BatchRequest) -> String {
             return userStoppedErrorMessage
         }
         probedScreenRecording = CGPreflightScreenCaptureAccess()
-        let ocrRes = readOCR(emitDiff: req.ocr != true && useDiff)
+        let ocrRes = readOCR(clip: req.clip, emitDiff: req.ocr != true && useDiff)
         if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
         ocrOutput.append(contentsOf: ocrRes.lines)
         if !ocrRes.liveTexts.isEmpty {
@@ -7232,9 +7345,11 @@ func executeRequest(_ req: BatchRequest) -> String {
     }
     if canPersistWindowState && !isPureScreenshotOnly && !hasQuery {
         snapshots.ax = ax
+        if snapshots.subtree?.token != ax.token { snapshots.subtree = nil }
         if fullRead && req.ocr != true && !shouldAutoEmptyOCR { snapshots.pixels = nil }
     }
 
+    if req.rootUid != nil { snapshots.subtree = ax }
     if canPersistWindowState && !isPureScreenshotOnly && shouldUpdateWindowBaseline(
         hasQuery: hasQuery,
         currentNodesEmpty: ax.nodes.isEmpty,
@@ -7282,11 +7397,14 @@ func executeRequest(_ req: BatchRequest) -> String {
         header += " cursor=\(cur.uid)@(\(cur.x),\(cur.y))"
     }
     header += " els=\(ax.nodes.count) crc=\(newCrc) obs=\(state.currentPidSeq(app.pid)) ms=\(String(format: "%.1f", elapsedMs))"
-    if req.bounds == true || continuityMode {
+    if foregroundHID { header += " foreground_hid=true" }
+    header += ax.traversalHeader
+    if let uid = req.rootUid { header += " rootUid=\(uid)" }
+    if req.bounds == true || continuityMode || req.clip != nil || stepsList.contains(where: { $0.clip != nil }) {
         header += " frame=\(Int(headerFrame.minX)),\(Int(headerFrame.minY)),\(Int(headerFrame.width)),\(Int(headerFrame.height))"
     }
     if isFirstDoc || (req.showDocs == true) {
-        header += "\n# api: click(uid|name|x,y|rx=,ry=), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,x=,y= or rx=,ry=,count?), snapshot() for full AX, diff() for changes, swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(), screenshot(path?)"
+        header += "\n# api: click(uid|name|x,y|rx=,ry=), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,x=,y= or rx=,ry=,count?), snapshot(rootUid?) for full AX, diff() for changes, swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(clip?), screenshot(path?,clip?)"
     }
     out.append(header)
     if skipWebArea && ax.prunedWebArea {

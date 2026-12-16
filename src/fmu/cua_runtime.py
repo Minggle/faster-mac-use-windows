@@ -132,31 +132,28 @@ class AppHandle:
         *,
         defer_init: bool = False,
         prefer_diff: bool = False,
+        allowCrossSpace: bool = False,
     ) -> None:
         self.runtime = runtime
         self.app_name = app_name
         self.window = window
         self.agent_id = agent_id
         self._pending_steps: list[dict[str, Any]] = []
+        self._target: dict[str, Any] = {"app": app_name, "window": window, "agent": agent_id}
+        if allowCrossSpace:
+            self._target["allowCrossSpace"] = True
         self._prefer_diff = prefer_diff
-        if defer_init:
-            self._uninitialized = True
-            self._initial_state = ""
-        else:
-            self._uninitialized = False
-            req_init: dict[str, Any] = {"app": app_name, "window": window, "agent": agent_id}
-            if prefer_diff:
-                req_init["diff"] = True
-            self._initial_state = self.runtime.mac.execute(req_init)
         self._fresh = True
+        self._uninitialized = True
+        self._initial_state = ""
+        if not defer_init:
+            self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
         if self._uninitialized:
             self._uninitialized = False
-            req_init: dict[str, Any] = {"app": self.app_name, "window": self.window, "agent": self.agent_id}
-            if self._prefer_diff:
-                req_init["diff"] = True
-            self._initial_state = self.runtime.mac.execute(req_init)
+            mode = {"diff": True} if self._prefer_diff else {"full": True}
+            self._initial_state = self.runtime.mac.execute({**self._target, **mode})
 
     @property
     def initial_state(self) -> str:
@@ -212,6 +209,7 @@ class AppHandle:
         rx: float | None = None,
         ry: float | None = None,
         duration_ms: int | None = None,
+        allowForegroundFallback: bool = False,
     ) -> AppHandle:
         self._fresh = False
         dur = int(duration_ms if duration_ms is not None else ms)
@@ -241,14 +239,16 @@ class AppHandle:
             step["uid"] = str(target)
         elif target is not None:
             step["name"] = str(target)
+        if allowForegroundFallback is True or (isinstance(target, dict) and target.get("allowForegroundFallback") is True):
+            step["allowForegroundFallback"] = True
         self._pending_steps.append(step)
         return self
 
     long_press = longPress
     hold = longPress
 
-    def longPressRel(self, rx: float, ry: float, ms: int = 650) -> AppHandle:
-        return self.longPress(rx=rx, ry=ry, ms=ms)
+    def longPressRel(self, rx: float, ry: float, ms: int = 650, *, allowForegroundFallback: bool = False) -> AppHandle:
+        return self.longPress(rx=rx, ry=ry, ms=ms, allowForegroundFallback=allowForegroundFallback)
 
     long_press_rel = longPressRel
 
@@ -353,6 +353,7 @@ class AppHandle:
         ry: float | None = None,
         to_rx: float | None = None,
         to_ry: float | None = None,
+        allowForegroundFallback: bool = False,
     ) -> AppHandle:
         self._fresh = False
         if isinstance(from_x, str):
@@ -383,6 +384,8 @@ class AppHandle:
                 step["durationMs"] = int(duration_ms)
             if count is not None:
                 step["count"] = int(count)
+        if allowForegroundFallback is True:
+            step["allowForegroundFallback"] = True
         self._pending_steps.append(step)
         return self
 
@@ -418,25 +421,16 @@ class AppHandle:
         self._pending_steps.append({"op": "menu", "path": list(path)})
         return self
 
-    def ocr(self) -> AppHandle:
+    def ocr(self, clip: dict[str, float] | None = None) -> AppHandle:
         self._fresh = False
-        self._pending_steps.append({"op": "ocr"})
+        step: dict[str, Any] = {"op": "ocr"}
+        if clip is not None:
+            step["clip"] = clip
+        self._pending_steps.append(step)
         return self
 
-    def ocrValue(self) -> str:
-        self._fresh = False
-        steps = list(self._pending_steps)
-        self._pending_steps.clear()
-        steps.append({"op": "ocr"})
-        out = self.runtime.mac.execute(
-            {
-                "app": self.app_name,
-                "window": self.window,
-                "agent": self.agent_id,
-                "steps": steps,
-                "diff": True,
-            }
-        )
+    def ocrValue(self, clip: dict[str, float] | None = None) -> str:
+        out = self.ocr(clip).flush(diff=True)
         ocr_lines = [
             line
             for line in out.splitlines()
@@ -444,43 +438,27 @@ class AppHandle:
         ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
-    def screenshot(self, path: str | dict[str, Any] | None = None) -> AppHandle:
+    def screenshot(self, path: str | dict[str, Any] | None = None, *, clip: dict[str, float] | None = None) -> AppHandle:
         self._fresh = False
-        shot_path = ""
         if isinstance(path, dict):
-            shot_path = str(path.get("path") or path.get("file") or "")
-        elif path is not None:
-            shot_path = str(path)
+            if clip is None:
+                clip = path.get("clip")
+            path = path.get("path") or path.get("file")
         step: dict[str, Any] = {"op": "screenshot"}
-        if shot_path:
-            step["value"] = shot_path
+        if path:
+            step["value"] = str(path)
+        if clip is not None:
+            step["clip"] = clip
         self._pending_steps.append(step)
         return self
 
-    def screenshotValue(self, path: str | dict[str, Any] | None = None) -> str:
-        self._fresh = False
+    def screenshotValue(self, path: str | dict[str, Any] | None = None, *, clip: dict[str, float] | None = None) -> str:
         if self.has_pending():
             flushed = self.flush(diff=True)
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
-        shot_path = ""
-        if isinstance(path, dict):
-            shot_path = str(path.get("path") or path.get("file") or "")
-        elif path is not None:
-            shot_path = str(path)
-        step: dict[str, Any] = {"op": "screenshot"}
-        if shot_path:
-            step["value"] = shot_path
-        out = self.runtime.mac.execute(
-            {
-                "app": self.app_name,
-                "window": self.window,
-                "agent": self.agent_id,
-                "steps": [step],
-                "diff": True,
-            }
-        )
+        out = self.screenshot(path, clip=clip).flush(diff=True)
         m = re.search(r'^# screenshot path="([^"]+)"', out, re.MULTILINE)
         if m:
             return m.group(1)
@@ -499,39 +477,24 @@ class AppHandle:
     def diff(self) -> str:
         return self.flush(diff=True)
 
-    def snapshot(self) -> str:
-        if self._fresh and not self._prefer_diff and not self._pending_steps:
+    def snapshot(self, rootUid: str | None = None) -> str:
+        if rootUid is None and self._fresh and not self._prefer_diff and not self._pending_steps:
             self._fresh = False
             return self.initial_state
-        return self.flush(diff=False)
+        return self.flush(diff=False, rootUid=rootUid)
 
-    def flush(self, diff: bool = True) -> str:
+    def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None) -> str:
         self._fresh = False
-        was_uninit = self._uninitialized
-        self._uninitialized = False
-        eff_diff = diff
-        if was_uninit and not self._prefer_diff and not self._pending_steps:
-            eff_diff = False
-        if not self._pending_steps:
-            out = self.runtime.mac.execute(
-                {"app": self.app_name, "window": self.window, "agent": self.agent_id, "diff": eff_diff}
-            )
-            if was_uninit:
-                self._initial_state = out
-            return out
-        steps = list(self._pending_steps)
-        self._pending_steps.clear()
-        out = self.runtime.mac.execute(
-            {
-                "app": self.app_name,
-                "window": self.window,
-                "agent": self.agent_id,
-                "steps": steps,
-                "diff": False if (was_uninit and not self._prefer_diff) else eff_diff,
-            }
-        )
-        if was_uninit:
-            self._initial_state = out
+        if diff is None:
+            diff = self._prefer_diff or not self._uninitialized
+        req = {**self._target, "diff": diff and not full and rootUid is None}
+        if rootUid is not None:
+            req["rootUid"] = rootUid
+        if self._pending_steps:
+            req["steps"], self._pending_steps = self._pending_steps, []
+        out = self.runtime.mac.execute(req)
+        if self._uninitialized:
+            self.initial_state = out
         self._prefer_diff = True
         return out
 
@@ -2398,7 +2361,9 @@ class CuaNamespace:
             win_str = str(window)
         if kwargs.get("window"):
             win_str = str(kwargs["window"])
-        key = f"app:{identifier}:{win_str or ''}"
+        options = {**window, **kwargs} if isinstance(window, dict) else kwargs
+        cross_space = options.get("allowCrossSpace") is True
+        key = f"app:{identifier}:{win_str or ''}" + (":crossSpace" if cross_space else "")
         sess_obj = self.runtime._agents.get(self.agent_id)
         defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
         if key not in self.handles:
@@ -2408,18 +2373,15 @@ class CuaNamespace:
                 window=win_str,
                 agent_id=self.agent_id,
                 defer_init=defer_init,
+                allowCrossSpace=cross_space,
             )
         else:
             h: AppHandle = self.handles[key]
-            h._prefer_diff = True
-            if defer_init:
-                h._uninitialized = True
-                h._fresh = True
-            else:
-                h.initial_state = self.runtime.mac.execute(
-                    {"app": identifier, "window": win_str, "agent": self.agent_id, "diff": True}
-                )
-                h._fresh = True
+            h._prefer_diff = not options.get("full", False) and options.get("diff") is not False
+            h._uninitialized = True
+            h._fresh = True
+            if not defer_init:
+                h._ensure_initialized()
         return self.handles[key]
 
     def saveMacro(
@@ -4773,6 +4735,8 @@ class FasterMacUseRuntime:
                 if last_handle is not None and not outputs and last_handle._fresh:
                     last_handle._fresh = False
                     outputs.append(last_handle.initial_state)
+                elif not outputs and isinstance(last_handle, AppHandle):
+                    outputs.append(last_handle.flush())
                 elif not outputs:
                     for h in list(sess.cua.handles.values()):
                         if isinstance(h, (AppHandle, TabHandle)) and id(h) not in fresh_before and h._fresh:
