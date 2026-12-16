@@ -2,7 +2,7 @@
 
 The [16-second real-screen capture](assets/fmu-background.webp) shows a live 1×-speed macOS split-screen run on December 13, 2026: continuous foreground coding on the left while `fmu` drives signed-in Chrome (`"Agent"` tab group via MV3) and native macOS `Calculator.app` (`7 × 6 = 42`, `+ 8 = 50`) in the background on the right, closing its agent tab with `cua.closeMyTabs()`.
 
-During the live native + Chrome capture, [`BackgroundIntrusionGuard`](../src/fmu/guard.py) sampled the physical pointer and frontmost application at 50 Hz across **1,260 samples** and verified **0.0 px cursor drift**, **0 focus changes**, and **0 probe failures**.
+During the live native + Chrome capture, [`BackgroundIntrusionGuard`](../benchmarks/guard.py) sampled the physical pointer and frontmost application at 50 Hz across **1,260 samples** and verified **0.0 px cursor drift**, **0 focus changes**, and **0 probe failures**.
 
 The [paired local CLI & zero-tab run](assets/fmu-zero-tab-cli.webp) also shows `fmu headlessify probe`, closing all Chrome tabs (`0 tabs open`), and running `fmu site` + `fmu opencli` (`171+` adapters) over FMU's existing MV3 extension.
 
@@ -18,7 +18,7 @@ Measured local fixture timings from the paired shell/site run:
 | `fmu close` | Shell tab closed | — | 51.9 ms |
 | `fmu site 127.0.0.1 orders --json` | HTTP 200, order 42 ready, zero tabs | 20.67 ms | 99.6 ms |
 
-[BackgroundIntrusionGuard](../src/fmu/guard.py) sampled the physical pointer and frontmost application during the commands. At a target rate of 50 Hz, it recorded 44 samples, 0.0 px maximum drift, zero focus changes and zero failed focus probes.
+[BackgroundIntrusionGuard](../benchmarks/guard.py) sampled the physical pointer and frontmost application during the commands. At a target rate of 50 Hz, it recorded 44 samples, 0.0 px maximum drift, zero focus changes and zero failed focus probes.
 
 The site command estimated eight tokens for the returned order data, excluding the CLI envelope. It used a previously learned read-only adapter for `GET /api/orders`. The [field sample](../README.md#compare-tools) measured 300.2 ms median over 146 HTTP reads and 375.0 ms over 93 extension fetches. Network, site and cache conditions affect those numbers.
 

@@ -1,16 +1,31 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 (2026-12-16)
 
-- Record every FMU-opened Chrome tab in `~/.fmu/state/agent-tabs.json` (owner PID plus start time, session, parent tab, origin, last use) so ownership survives extension reloads and daemon restarts. Lost claims are restored only for unclaimed tabs (or the same owner's attach claim) on the same window and origin.
-- Reap tabs whose owning harness died (after `orphanGraceSec`, default 120 s, with a PID-reuse guard) or whose `fmu mcp` client exited (EOF, SIGTERM, SIGHUP or SIGINT, after `sessionEndGraceSec`, default 30 s). Keep, user-touched, active, pinned, audible, protected and dirty tabs are always spared.
-- Inherit FMU ownership for `openerTabId` children of FMU-opened tabs (`target=_blank`, `window.open`, OAuth popups) and stop adopting unclaimed tabs by group title.
-- Lower the default idle reap TTL to 30 minutes (`FMU_TAB_IDLE_TTL_MIN` or `tabCleanup.reapIdleSec` to override).
-- Add `fmu tabs status [--json]` and `fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]`.
-- Expire `captcha_handoff:*` keeps after `keepTtlSec` (default 45 minutes, `FMU_TAB_KEEP_TTL_MIN` or `tabCleanup.keepTtlSec` to override), recorded as `keepExpiresAt` in the claim and `keep_expires_at` in the ledger. A keep whose owner is verified dead past `orphanGraceSec` is released too. Active, pinned, audible, user-touched, protected, dirty and human tabs stay spared.
-- Retire idle-pruned sessions (`retireOwner`, limited to claims untouched since the session's last activity) and give new sessions a group title that no other owner still holds in the ledger, so a fresh session never merges into a stale agent group.
-- `closeTab`, `closeAgentTabs` and session binding now require an FMU `opened` claim or durable-ledger proof (same window and origin). A human tab dragged into an agent tab group is never adopted or closed by an unforced agent close.
-- `getBridgeStatus()` reports a read-only `agent-tabs tracked=N keep=K deadOwner=D` summary when the ledger is non-empty.
+### First run on macOS
+
+- Choose a task with `fmu onboard` or open the light/dark `/setup` workbench on loopback with `fmu onboard --web`. Run `fmu doctor --task web` for a prompt-free check, or replace `web` with `chrome`, `native` or `capture`. Public web and signed-in Chrome need neither Accessibility nor Screen Recording.
+- Request Accessibility for native controls or opt into Screen Recording for window capture, Vision OCR and Live View. Use the setup page or `fmu doctor --task native --fix --only ax --wait` and `fmu doctor --task capture --fix --only capture --wait` separately. The helper can request access without a forced restart. Diagnostics identify the host app and guide you to the relevant macOS settings.
+
+### Native windows and OCR
+
+- When Accessibility exposes only window controls or misses the content, a named click can recover a unique label using fresh Vision OCR of that exact window. FMU rechecks the live target before clicking and gives a handoff hint if it cannot safely resolve the label. OCR handles CJK text and keeps windows separate.
+- An immutable `SnapshotToken` binds Accessibility nodes, captured pixels and OCR references to one window, frame and generation. FMU rejects stale references and ambiguous matches, restores label references, verifies iPhone Mirroring targets and preserves published snapshots on Stop. Private recovery captures leave existing references intact.
+
+### Chrome tab ownership and cleanup
+
+- The v2 ledger in `~/.fmu/state/agent-tabs.json` keys tabs by Chrome profile and tab ID. It records owner PID and start time, session, opener, origin and last use. Claims survive extension reloads and daemon restarts. Disconnecting a profile preserves its records.
+- Popups inherit ownership from FMU-opened tabs. Close and session-binding operations check claims or matching ledger evidence. Moving a personal tab into an agent group does not grant ownership. New sessions avoid group name collisions and idle sessions retire their old claims.
+- Cleanup defaults to 30 minutes of inactivity, 120 seconds after detecting a dead owner or 30 seconds after an MCP session ends. It skips active, pinned, audible and protected tabs, unsaved forms and ordinary user interactions. Set `FMU_TAB_IDLE_TTL_MIN` to change the idle timeout.
+- CAPTCHA holds expire after 45 minutes by default (`FMU_TAB_KEEP_TTL_MIN`) or on confirmed owner death after the grace period. A user interaction during handoff has extra protection. Releasing it requires both owner death and expiry, plus the grace period after the later event.
+- Inspect with `fmu tabs status --json` or the summary in `getBridgeStatus()`. Preview with `fmu tabs cleanup --dry-run`, optionally adding `--orphans-only` or `--idle-minutes N`.
+
+### Updates, integrations and packaging
+
+- `fmu update --check` checks PyPI explicitly. `fmu update` upgrades and refreshes installed integrations. Add `--no-setup` for the package alone. Ordinary CLI and MCP calls use cached hints. Daemon compatibility now uses the package version, and native helper checks use file size and modification time. Fast daemon replies no longer fail on a closed socket during shutdown.
+- The repository includes four MIT [skills](skills/), ten [starter site adapters](sites/), a thin [npm launcher](npm/faster-mac-use/) and [real-time macOS demos](docs/background-demo.md). Agent Autofill Core handoffs explain how to discover and call tools through `autofill_tools`. Interactive terminals can show a one-time star hint.
+- Offline tests isolate the home directory, sockets, logs, tab ledger and bridge port. Browser fixtures skip the menu-bar worker. The intrusion guard now lives in the benchmark suite.
+- `scripts/bump_version.py` aligns ten manifests. The PyPI workflow verifies the published source archive and pins the Homebrew formula to its SHA-256.
 
 ## 1.0.1 (2026-12-13)
 
@@ -214,7 +229,7 @@ Real-website CAPTCHA solving, measured with the new `benchmarks/run_captcha_real
   - Keep tab claims in `chrome.storage.session` (with CSP state in `local`), serialize parallel `ensureAgentGroup` calls, prevent `waitForTabLoad` from resolving on stale pre-navigation URLs, and fence overlapping screencast/preview operations (`extension/background.js`).
   - Normalize CRLF and non-BMP/Unicode text in CDP key dispatch, enforce strict origin/name/index matching in iframe probing without unrelated fallbacks, and resolve relative iframe `src` URLs in the in-page runtime (`src/fmu/browser_engine.py`, `extension/background.js`).
   - Raise when both stop-file and RPC fail in `engage_stop`/`clear_stop`, replace inodes atomically when staging binaries, anchor/escape `pkill` patterns, serialize daemon startup with `flock`, and prefix-gate TCC retries so UI text never triggers unintended replays (`src/fmu/mac_engine.py`).
-  - Account for dict-shorthand `waitFor` budgets before socket writes, sample final focus in `guard` for sub-100ms runs, and key session ownership by canonical repo path (`src/fmu/cli.py`, `src/fmu/guard.py`, `src/fmu/sessions.py`).
+  - Account for dict-shorthand `waitFor` budgets before socket writes, sample final focus in `guard` for sub-100ms runs, and key session ownership by canonical repo path (`src/fmu/cli.py`, `benchmarks/guard.py`, `src/fmu/sessions.py`).
   - Redact quoted JSON secret keys in `sanitize_error`, split JSONL on LF only so U+2028/U+2029 stay intact, and deduplicate replay SVG/HTML chart rects to linear size (`src/fmu/telemetry.py`, `src/fmu/replay.py`).
 - **iPhone Mirroring focus activation, ghost diff baseline, CJK OCR, & `AppHandle` parity**:
   - Stabilized iPhone Mirroring focus settling, routed continuity navigation chords (`Cmd+1`/`Cmd+2`/`Cmd+3`) via menu bar when available, and cleared existing text (`Cmd+A` + `Backspace`) on continuity `set` (`src/fmu/native/fmu_ax.swift`).

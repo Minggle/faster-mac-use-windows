@@ -30,7 +30,7 @@ uvx faster-mac-use mcp                       # start stdio MCP server (or: brew 
 
 ## Try the CLI
 
-Install permanently (`uv tool install faster-mac-use`, `brew install lifan-builds/tap/fmu`, or run via `npx -y faster-mac-use` / `uvx faster-mac-use`) and run three real recipes:
+Install with `uv tool install faster-mac-use` or `brew install lifan-builds/tap/fmu`. For a single command, replace `fmu` with `uvx faster-mac-use`.
 
 ```sh
 # 1. Run 171+ popular sites (HN, Bilibili, Reddit, XHS, V2EX) in 1 line — 0 extra extensions or daemons
@@ -39,15 +39,21 @@ fmu opencli hackernews top --limit 5
 # 2. Turn any repeated URL into a 0-tab, ~300 ms CLI adapter (or import starter sites/*.yaml)
 fmu headlessify probe https://linux.do/latest.json && fmu site linux-do latest --limit 5
 
-# 3. Drive native Mac apps + verify signed-in Chrome & AX in the background at 0.0 px cursor drift
-fmu app Calculator click 7 Multiply 6 Equals && fmu doctor
+# 3. Once Accessibility is enabled, calculate 7 × 6 in the background
+fmu app Calculator click 7 Multiply 6 Equals
 ```
 
 For headless browser interaction (`fmu open <url>`, `fmu snapshot -i`, `fmu click @u2`, `fmu diff`, `fmu close`), actions return `+/~/-` deltas immediately so consecutive `diff` calls return `unchanged` in `~2 ms`. Homebrew 7 requires reviewing and trusting the [full formula](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb) once with `brew trust --formula lifan-builds/tap/faster-mac-use`.
 
-- **Signed-in Chrome** — Run `fmu extension install`. In `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select `~/.fmu/extension`. Then run `fmu open https://github.com --chrome`.
-- **Native apps** — Grant Accessibility access when prompted (`fmu doctor --fix` requests access via `fmu-ax`; in Privacy & Security → Accessibility, or System & App Protection Overrides if macOS routes there, verify the app macOS identifies—possibly your terminal or IDE—and allow it only if trusted, then re-run `fmu doctor`). First native run compiles the universal2 Swift helper with Xcode Command Line Tools.
-- **Check your setup** — Run `fmu doctor` or `fmu doctor --json`. If neither Chrome nor Chromium is installed, run `uvx playwright install chromium`.
+### First run and permissions
+
+Run `fmu onboard` in the terminal or `fmu onboard --web` to open the local `/setup` page. Choose `web`, `chrome`, `native` or `capture`. To check just the web environment without permission prompts, run `fmu doctor --task web`.
+
+- **Public web and signed-in Chrome** need neither Accessibility nor Screen Recording. If no browser is available for headless use, run `uvx playwright install chromium`. For signed-in Chrome, run `fmu extension install`, enable **Developer mode** in `chrome://extensions` and **Load unpacked** from `~/.fmu/extension`. Check with `fmu doctor --task chrome`.
+- **Native apps** need Accessibility and Xcode Command Line Tools for the first helper build. Request access on the setup page or run `fmu doctor --task native --fix --only ax --wait`. Check which app macOS names in Privacy & Security → Accessibility or System & App Protection Overrides. It may be your terminal or IDE. Allow it only if you trust it.
+- **Window capture and pixel OCR** need Screen Recording. Request it separately with `fmu doctor --task capture --fix --only capture --wait`. Standard Accessibility actions work without it.
+
+Run `fmu tabs status` to inspect agent-owned Chrome tabs across profiles. Preview cleanup with `fmu tabs cleanup --dry-run`.
 
 ## Connect an agent
 
@@ -83,7 +89,12 @@ For the bundled [browser-routing skill](.agents/skills/browser-routing/SKILL.md)
 
 The numbers above come from FMU measurements. The other projects' links describe their workflows. In a seven-day sample ending **December 13, 2026**, `fmu --perf 7` recorded **23,186 calls**. Of the recorded snapshot modes, **77.5%** were diffs or unchanged. Median times were **84.5 ms** headless, **137.8 ms** native AX, **540.0 ms** live MV3 and **375.0 ms** for zero-tab MV3 fetch. Performance logs stay on your Mac.
 
-**[v0.6–v1.0 highlights](CHANGELOG.md)** · v0.6 added same-tab challenge handoff. v0.7–0.9 added automatic handling, local vision, profile pinning and autofill origin checks. v1.0 adds shell verbs, `doctor`, guided extension setup and the direct `uvx` command. You can also [replay traces](#replay-what-your-agent-did) and [learn site adapters](#headlessify-repeated-websites-fmu-headlessify--fmu-site).
+### [What's new in v1.0.2](CHANGELOG.md#102-2026-12-16)
+
+- When Accessibility misses a label, a named click can use fresh OCR from that window. An immutable `SnapshotToken` ties the target to its window and snapshot so FMU can reject stale or ambiguous clicks.
+- The v2 tab ledger separates Chrome profiles and survives restarts. Cleanup handles idle tabs and exited owners. A user-touched CAPTCHA handoff stays protected until the owner is confirmed dead, the hold expires and the grace period passes.
+- Use `fmu onboard --task native` for a guided check and `fmu update` for an explicit upgrade. Regular CLI and MCP calls read cached update hints.
+- The repository adds four MIT skills, ten starter adapters, an npm launcher and Agent Autofill Core guidance. Tests run in an isolated home, and release automation aligns ten manifests and pins Homebrew to the verified PyPI source archive.
 
 ## Why Bundle `faster-mac-use` + `browser-routing`?
 
@@ -173,7 +184,7 @@ On the 10-operation web fixture, the live agent-browser run used 23,288 cumulati
 | D. Three agents (25 operations) | **3,590 / 626 ms** | 20,192 / 1,842 ms | 293,950 / 4,850 ms | 430,800 / 7,600 ms |
 | E. Triage with OCR (30 operations) | **9,708 / 841 ms** | 8,910 / 1,420 ms | 400,725 / 6,100 ms | 620,535 / 9,200 ms |
 
-During benchmark runs, [`BackgroundIntrusionGuard`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/guard.py) polls CoreGraphics cursor coordinates and `lsappinfo front` at 50 Hz and verifies `0.0 px` of cursor movement and `0` focus changes.
+During benchmark runs, [`BackgroundIntrusionGuard`](https://github.com/lifan-builds/faster-mac-use/blob/main/benchmarks/guard.py) polls CoreGraphics cursor coordinates and `lsappinfo front` at 50 Hz and verifies `0.0 px` of cursor movement and `0` focus changes.
 
 ## Replay what your agent did
 

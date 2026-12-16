@@ -30,7 +30,7 @@ uvx faster-mac-use mcp                       # 直接启动 stdio MCP（或：br
 
 ## 试用命令行
 
-安装 CLI（`uv tool install faster-mac-use`、`brew install lifan-builds/tap/fmu`，或通过 `npx -y faster-mac-use` / `uvx faster-mac-use` 运行），直接试三条真实命令：
+用 `uv tool install faster-mac-use` 或 `brew install lifan-builds/tap/fmu` 安装。只想试一条命令的话，把下面的 `fmu` 换成 `uvx faster-mac-use` 即可。
 
 ```sh
 # 1. 一行直跑 171+ 热门站点（HN、B站、Reddit、小红书、V2EX）— 0 额外插件/守护进程
@@ -39,15 +39,21 @@ fmu opencli hackernews top --limit 5
 # 2. 把高频站点降维成 0 标签页 ~300 ms CLI（也可直接导入 sites/*.yaml）
 fmu headlessify probe https://linux.do/latest.json && fmu site linux-do latest --limit 5
 
-# 3. 后台操控原生 Mac 应用并检查完整环境 — 鼠标偏移 0.0 px
-fmu app Calculator click 7 Multiply 6 Equals && fmu doctor
+# 3. 授予辅助功能权限后，让计算器在后台算出 7 × 6
+fmu app Calculator click 7 Multiply 6 Equals
 ```
 
 网页交互同样支持终端快捷命令（`fmu open <url>`、`fmu snapshot -i`、`fmu click @u2`、`fmu diff`、`fmu close`），每次操作直接返回 `+/~/-` 增量，无变化时 `diff` 仅需约 `2 ms`。Homebrew 7 需先查看[配方](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb)，确认后执行 `brew trust --formula lifan-builds/tap/faster-mac-use`。
 
-- **已登录的 Chrome** — 运行 `fmu extension install`。在 `chrome://extensions` 开启开发者模式，点「加载已解压的扩展程序」，选择 `~/.fmu/extension` 文件夹，然后运行 `fmu open https://github.com --chrome`。
-- **原生应用** — 按提示授予辅助功能权限（`fmu doctor --fix` 可直接打开对应设置）。首次运行原生功能需 Xcode 命令行工具。
-- **检查环境** — 运行 `fmu doctor` 或 `fmu doctor --json`。如果没有 Chrome 或 Chromium，运行 `uvx playwright install chromium`。
+### 首次设置与权限
+
+在终端运行 `fmu onboard`，或用 `fmu onboard --web` 打开仅本机可访问的 `/setup` 页面。按需选择 `web`、`chrome`、`native` 或 `capture`。想单独检查网页环境，可以运行 `fmu doctor --task web`。检查时不会弹出权限申请。
+
+- **公开网页和已登录的 Chrome** 都不需要辅助功能或屏幕录制权限。如果找不到无头浏览器，运行 `uvx playwright install chromium`。要用 Chrome 里的登录状态，先运行 `fmu extension install`，再到 `chrome://extensions` 开启开发者模式，点「加载已解压的扩展程序」，选择 `~/.fmu/extension`。最后用 `fmu doctor --task chrome` 检查连接。
+- **原生应用** 需要辅助功能权限。首次编译助手需要 Xcode 命令行工具。可以在设置页申请权限，也可以运行 `fmu doctor --task native --fix --only ax --wait`。在「隐私与安全性 → 辅助功能」或系统跳转的保护设置页核对应用名称，可能是终端或 IDE。只给你信任的应用授权。
+- **窗口截图和图像文字识别（OCR）** 另需屏幕录制权限。按需运行 `fmu doctor --task capture --fix --only capture --wait` 申请。不开启也能用常规辅助功能操作。
+
+用 `fmu tabs status` 查看各个 Chrome 配置文件中由 Agent 打开的标签页。运行 `fmu tabs cleanup --dry-run` 可预览哪些会被清理。
 
 ## 接入客户端
 
@@ -83,9 +89,14 @@ fmu app Calculator click 7 Multiply 6 Equals && fmu doctor
 
 表中数据来自 FMU，各项目链接介绍对应工具的用法。截至 **2026 年 12 月 13 日**，`fmu --perf 7` 的七天样本共 **23,186 次调用**，有快照记录的结果里 **77.5%** 只返回变化或标记未变化。无头浏览器、原生 AX、已登录 MV3 和零标签页 MV3 fetch 的中位耗时分别为 **84.5、137.8、540.0 和 375.0 ms**。性能日志只保存在本机。
 
-**[v0.6–v1.0 更新](CHANGELOG.md)** · v0.6 支持同标签页接管，v0.7–0.9 增加自动处理验证码、本地视觉、Chrome 配置文件选择和自动填表来源检查。v1.0 增加终端快捷命令、`doctor`、扩展安装引导和直接可用的 `uvx` 入口。还可用 `fmu replay` 回放操作，或用 `fmu headlessify` 学习站点接口。
-
 在[十步网页任务](benchmarks/results/latest_benchmark.md)中，实跑 agent-browser 的累计输入为 23,288 token，耗时 1,608 ms。FMU 使用 DOM 增量更新，累计输入为 5,161 token，耗时 281 ms。两者的鼠标偏移和焦点切换均为零。报告里的 Codex 和 Playwright MCP 数据由协议模拟得出。
+
+### [v1.0.2 更新](CHANGELOG.md#102-2026-12-16)
+
+- 辅助功能读不到按钮文字时，按名称点击可以对目标窗口重新做 OCR。不可变的 `SnapshotToken` 把目标绑定到对应窗口和快照。快照过期或有多个匹配项时，FMU 会拒绝点击。
+- v2 标签页记录按 Chrome 配置文件分开保存，重启后依然有效。FMU 会清理闲置或所属进程已退出的标签页。用户接手过的验证码页面，只有在确认所属进程已退出、保留期已满且宽限期已过后，才会解除这层保护。
+- 用 `fmu onboard --task native` 检查原生应用环境，用 `fmu update` 主动升级。日常运行 CLI 和 MCP 时，更新提示只读取本地缓存。
+- 仓库新增 4 个 MIT 技能、10 个站点适配器示例、npm 启动器和 Agent Autofill Core 使用指引。测试使用隔离的用户目录。发布脚本统一更新 10 份版本信息，并在校验 PyPI 源码包后自动更新 Homebrew 配方。
 
 ## 为什么要把 `faster-mac-use` 和 `browser-routing` 打包在一起？
 

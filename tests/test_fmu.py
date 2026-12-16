@@ -8040,7 +8040,7 @@ run().catch(e => { console.error(e); process.exit(1); });
         from fmu.sessions import HARNESS_NAMES
         from fmu.setup_cmd import run_setup
 
-        # 1. Release version parity across pyproject.toml, __init__.py, server.json, manifest.json, plugin.json, Formula, and runtime JS
+        # 1. Release version parity across package, extension, plugin, server and runtime JS
         pyproj_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyproj_ver = _re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, _re.M).group(1)
         manifest_ver = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"]
@@ -8050,10 +8050,10 @@ run().catch(e => { console.error(e); process.exit(1); });
         self.assertEqual(__version__, pyproj_ver)
         self.assertEqual(manifest_ver, __version__)
         self.assertEqual(plugin_ver, __version__)
-        # Homebrew infers the version from the pinned PyPI source archive.
+        # Homebrew pins the last published sdist. The publish job checks the exact new URL and digest.
         self.assertRegex(
             formula,
-            rf'(?m)^  url "https://files\.pythonhosted\.org/packages/[^"]+/faster_mac_use-{_re.escape(__version__)}\.tar\.gz"\n'
+            r'(?m)^  url "https://files\.pythonhosted\.org/packages/[^"]+/faster_mac_use-\d+\.\d+\.\d+\.tar\.gz"\n'
             r'  sha256 "[0-9a-f]{64}"$',
         )
         self.assertEqual(_FMU_RUNTIME_VERSION, __version__)

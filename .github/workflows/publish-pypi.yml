@@ -72,6 +72,8 @@ jobs:
           digest=$(sha256sum published.tar.gz | cut -d' ' -f1)
           test "$digest" = "$expected"
           sed -i -E "s|^  url .*|  url \"$url\"|; s|^  sha256 .*|  sha256 \"$digest\"|" "$formula"
+          grep -Fxq "  url \"$url\"" "$formula"
+          grep -Fxq "  sha256 \"$digest\"" "$formula"
           if git diff --quiet -- "$formula"; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
