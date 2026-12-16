@@ -568,6 +568,7 @@ USAGE_TEXT = """Usage:
   fmu doctor [--task T] [--json] [--fix] Check local components and permissions
   fmu onboard [--task T | --web]         Task-first onboarding CLI or local /setup workbench
   fmu extension install   Set up the Chrome bridge in ~/.fmu/extension
+  fmu repl [CODE|-|@FILE] Run Python inline, from stdin, or from a UTF-8 file
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
@@ -1376,7 +1377,7 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
     return 2
 
 
-_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close")
+_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close", "repl")
 
 
 def _run_shell(command: str, args: list[str], entry: Path) -> int:
@@ -1393,6 +1394,28 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
         from fmu.browser_cdp import _normalize_nav_url
 
         req.update(url=_normalize_nav_url(opts.url), mode="extension" if opts.chrome else "headless", diff=False)
+    elif command == "repl":
+        parser.add_argument("code", nargs="?", help="Inline Python, @file, or - for stdin (default when piped)")
+        parser.add_argument("-s", "--session-label", help="Chrome Agent tab group label")
+        parser.add_argument("--timeout", type=float, help="Pass a timeout in seconds with the REPL request")
+        opts = parser.parse_args(args)
+        code = opts.code
+        if code is None and sys.stdin.isatty():
+            parser.error("provide Python code, @file, or - for stdin")
+        if code is None or code == "-":
+            code = sys.stdin.read()
+        elif code.startswith("@"):
+            try:
+                code = Path(code[1:]).expanduser().read_text(encoding="utf-8")
+            except (OSError, UnicodeError, RuntimeError) as exc:
+                parser.error(f"cannot read {code[1:]}: {exc}")
+        if not code.strip():
+            parser.error("REPL code cannot be empty")
+        req = {"code": code}
+        if opts.session_label is not None:
+            req["sessionLabel"] = opts.session_label
+        if opts.timeout is not None:
+            req["timeout"] = opts.timeout
     elif command == "app":
         parser.add_argument("app")
         parser.add_argument("action", choices=["click"])
