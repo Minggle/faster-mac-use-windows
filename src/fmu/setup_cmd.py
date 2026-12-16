@@ -341,6 +341,7 @@ def run_setup(
         prog="fmu setup",
         description="Install the bundled browser-routing skill, Antigravity plugin, and optional Agent Autofill bundle.",
     )
+    parser.add_argument("--extension", action="store_true", help="Copy the Chrome bridge to ~/.fmu/extension")
     parser.add_argument("--antigravity", action="store_true", help="Install the Antigravity plugin (MCP + browser-routing skill + routing rule)")
     parser.add_argument("--claude", action="store_true", help="Install browser-routing into ~/.claude/skills/")
     parser.add_argument("--codex", action="store_true", help="Install browser-routing into ~/.codex/skills/")
@@ -404,7 +405,7 @@ def run_setup(
     targets_selected = any((args.antigravity, args.claude, args.codex, args.cursor, args.dsh, args.all))
     if args.skill_only and (targets_selected or args.mcp_config is not None):
         parser.error("--skill-only cannot be combined with --all, --mcp-config, or an agent target")
-    explicit = args.skill_only or targets_selected or (args.mcp_config is not None)
+    explicit = args.extension or args.skill_only or targets_selected or (args.mcp_config is not None)
 
     do_antigravity = args.antigravity or (args.all and (home / ".gemini").exists()) or (not explicit and (home / ".gemini").exists())
     do_claude = args.claude or ((args.all or not explicit) and (home / ".claude").exists())
@@ -420,7 +421,7 @@ def run_setup(
     written: list[str] = []
     notes: list[str] = []
 
-    if args.all or not explicit:
+    if args.extension or args.all or not explicit:
         from fmu.onboarding import copy_extension
 
         written.append(str(copy_extension(home, dry_run=args.dry_run)))

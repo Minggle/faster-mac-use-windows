@@ -28,7 +28,7 @@ from _bg_harness import EXT_LIB_DIR, run_bg_json, run_bg_node, spawn_bg_node  # 
 
 from fmu.browser_engine import _build_inline_files_payload  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
-from fmu.guard import BackgroundIntrusionGuard  # noqa: E402
+from guard import BackgroundIntrusionGuard  # noqa: E402
 from test_app_server import BenchWebServer  # noqa: E402
 
 
@@ -2828,7 +2828,7 @@ global.chrome = {
         with tempfile.TemporaryDirectory(prefix="fmu-ax-env-") as tmp:
             fake_bin = Path(tmp) / "fmu-ax"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-            marker = Path(f"{DEFAULT_SOCK}.bin")
+            marker = Path(f"{DEFAULT_SOCK}.boot.lock")
             saved_marker = marker.read_text(encoding="utf-8") if marker.exists() else None
             try:
                 eng = MacNativeEngine(socket_path=DEFAULT_SOCK)
@@ -5359,7 +5359,7 @@ class TestTraceReplay(unittest.TestCase):
                 self.assertEqual(spawned[-1][-3:], [str(ax_bin), "--daemon", str(sock)])
                 eng._cached_ax_bin = None
                 self.assertFalse(eng.ensure_daemon(), "daemon started by the same binary must be reused")
-                Path(f"{sock}.bin").write_text("/other/fmu-ax:1")
+                ax_bin.write_text("rebuilt binary")
                 eng._cached_ax_bin = None
                 self.assertTrue(eng.ensure_daemon(), "daemon started by another install must be replaced")
                 self.assertEqual(len(spawned), 2)
@@ -6654,8 +6654,7 @@ globalThis.chrome = {{
             (["setup", "--all", "--help"], "fmu setup", "fmu.setup_cmd.install_skill"),
         ]
         with (
-            mock.patch.object(cli, "_start_bg_update_check") as update_check,
-            mock.patch.object(cli, "_maybe_print_tty_update_notice") as update_notice,
+            mock.patch("fmu.update.update_hint") as update_notice,
             mock.patch.object(sys.stderr, "isatty", return_value=True),
         ):
             for args, usage, mutation in cases:
@@ -6670,7 +6669,6 @@ globalThis.chrome = {{
                     except SystemExit as exc:
                         self.assertEqual(exc.code, 0)
                     self.assertIn(usage, out.getvalue())
-            update_check.assert_not_called()
             update_notice.assert_not_called()
 
     def test_stop_gate_blocks_substring_and_mixed_payload_bypasses(self) -> None:

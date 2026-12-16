@@ -15,11 +15,12 @@ import tempfile
 import time
 
 import tiktoken
-from fmu.guard import human_hid_interacted_recently
 
 HERE = Path(__file__).resolve().parent
 RECIPES = HERE.parents[1] / "examples/cookbook"
+sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(RECIPES))
+from guard import human_hid_interacted_recently  # noqa: E402
 import client  # noqa: E402
 import native  # noqa: E402
 import orders  # noqa: E402

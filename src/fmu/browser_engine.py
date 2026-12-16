@@ -4449,9 +4449,9 @@ class BrowserEngine:
             st = self._ext_bridge.get_status()
             agent_tabs = TabLedger().summary()
             if req.get("format") == "json":
-                from fmu import RUNTIME_VERSION
+                from fmu import __version__
 
-                return json.dumps({"runtimeVersion": RUNTIME_VERSION, **st, "agentTabs": agent_tabs})
+                return json.dumps({"runtimeVersion": __version__, **st, "agentTabs": agent_tabs})
             fb = f' fallbackReason="{st["portFallbackReason"]}"' if st.get("portFallbackReason") else ""
             cli_info = st.get("client") if isinstance(st.get("client"), dict) else {}
             ver = f' version="{cli_info.get("version")}"' if cli_info.get("version") else ""

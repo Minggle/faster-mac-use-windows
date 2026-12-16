@@ -23,4 +23,4 @@ uvx faster-mac-use extension install
 - Operates logged-in Chrome tabs in a dedicated background tab group without stealing mouse focus or clobbering the macOS clipboard.
 - Exposes compact accessibility-tree & DOM/CDP selectors alongside native macOS AX control (`cua` MCP server + `fmu` CLI).
 - Supports zero-tab site adapters (`fmu site`) for fast structured reads before opening a browser tab.
-- Ships default-on detached background auto-update (`DISABLE_AUTOUPDATER=1` to opt out).
+- Run `fmu update --check` to check for a release and `fmu update` to upgrade. CLI and MCP hints use the last successful check.

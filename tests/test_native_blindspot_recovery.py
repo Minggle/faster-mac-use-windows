@@ -17,6 +17,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "benchmarks"))
 SRC_DIR = str(ROOT / "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
@@ -730,7 +731,7 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
         if require_screen_recording and not sr_permitted:
             self.skipTest("Screen Recording permission not granted in this test session")
 
-        from fmu.guard import BackgroundIntrusionGuard
+        from guard import BackgroundIntrusionGuard
 
         with tempfile.TemporaryDirectory(prefix="fmu-blindspot-e2e-") as tmp:
             tmp_path = Path(tmp)

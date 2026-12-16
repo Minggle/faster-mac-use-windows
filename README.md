@@ -249,7 +249,7 @@ uv tool install faster-mac-use      # or: pip install faster-mac-use
 
 Once installed globally, you can run `fmu setup --antigravity --use-installed-bin` or invoke `fmu` directly from the shell.
 
-**Automatic updates & skill/plugin sync:** Enabled by default for `uvx`, `uv tool`, `pipx`, and writable `pip` installs — `fmu` refreshes the package in a detached background worker (zero startup latency, offline-safe) and automatically re-syncs already-installed skills/plugins when a newer version boots (skipped on local `git` checkouts, Homebrew/system installs, and CI). Run `fmu update` (`fmu update --check` to check only) to upgrade immediately, or set `DISABLE_AUTOUPDATER=1` or `FMU_NO_AUTO_UPDATE=1` to opt out (`FMU_NO_UPDATE_CHECK=1` disables checks too). Claude Code users can also subscribe via the bundled native marketplace (`.claude-plugin/marketplace.json`).
+Run `fmu update --check` to check for a release. Run `fmu update` to upgrade and refresh your installed skills, plugins and Chrome bridge. Add `--no-setup` to update the package only. The CLI and MCP show hints from the last successful check. Set `FMU_NO_UPDATE_CHECK=1` to silence them. Claude Code users can also subscribe via the bundled native marketplace (`.claude-plugin/marketplace.json`).
 
 ### Chrome extension updates
 

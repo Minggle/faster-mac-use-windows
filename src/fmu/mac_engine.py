@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -506,66 +505,57 @@ class MacNativeEngine:
             ax_bin = _resolve_ax_binary()
             self._cached_ax_bin = ax_bin
             self._last_bin_check_mono = now_mono
-            if not ax_bin.is_file():
-                raise FileNotFoundError(f"Native binary not found at {ax_bin}")
             sock_path = Path(self.socket_path)
             sock_path.parent.mkdir(parents=True, exist_ok=True)
             boot_lock_path = Path(f"{self.socket_path}.boot.lock")
             with open(boot_lock_path, "a+", encoding="utf-8") as lock_fp:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-                try:
-                    owner_marker = Path(f"{self.socket_path}.bin")
-                    identity = hashlib.sha256(ax_bin.read_bytes()).hexdigest()
-                    if not force_restart and self._can_connect():
-                        try:
-                            if owner_marker.read_text(encoding="utf-8") == identity:
-                                return False
-                        except OSError:
-                            pass
-                    if self._daemon_proc and self._daemon_proc.poll() is None:
-                        self._daemon_proc.terminate()
-                    subprocess.run(
-                        ["pkill", "-f", _pkill_daemon_pattern(self.socket_path)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
-                    sock_path.unlink(missing_ok=True)
-                    launchctl_bin = Path("/bin/launchctl")
-                    spawn_cmd = (
-                        [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
-                        if launchctl_bin.is_file()
-                        else [str(ax_bin), "--daemon", self.socket_path]
-                    )
-                    spawn_env = None
-                    if self.socket_path == LIVE_SOCK:
-                        spawn_env = {
-                            k: v
-                            for k, v in os.environ.items()
-                            if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
-                        }
-                    proc = subprocess.Popen(
-                        spawn_cmd,
-                        env=spawn_env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        stdin=subprocess.DEVNULL,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                    reap_process_in_background(proc, name="fmu-ax-reaper")
-                    self._daemon_proc = proc
-                    owner_marker.write_text(identity, encoding="utf-8")
-                    for _ in range(80):
-                        if self._can_connect():
-                            return True
-                        time.sleep(0.02)
-                    return True
-                finally:
-                    try:
-                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+                # Share the running binary's metadata under the same lock used to launch it.
+                binary = ax_bin.stat()
+                identity = f"{binary.st_mtime_ns}:{binary.st_size}"
+                lock_fp.seek(0)
+                if not force_restart and self._can_connect() and lock_fp.read() == identity:
+                    return False
+                if self._daemon_proc and self._daemon_proc.poll() is None:
+                    self._daemon_proc.terminate()
+                subprocess.run(
+                    ["pkill", "-f", _pkill_daemon_pattern(self.socket_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                sock_path.unlink(missing_ok=True)
+                launchctl_bin = Path("/bin/launchctl")
+                spawn_cmd = (
+                    [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
+                    if launchctl_bin.is_file()
+                    else [str(ax_bin), "--daemon", self.socket_path]
+                )
+                spawn_env = None
+                if self.socket_path == LIVE_SOCK:
+                    spawn_env = {
+                        k: v
+                        for k, v in os.environ.items()
+                        if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
+                    }
+                proc = subprocess.Popen(
+                    spawn_cmd,
+                    env=spawn_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                reap_process_in_background(proc, name="fmu-ax-reaper")
+                self._daemon_proc = proc
+                lock_fp.truncate(0)
+                lock_fp.write(identity)
+                for _ in range(80):
+                    if self._can_connect():
+                        return True
+                    time.sleep(0.02)
+                return True
 
     def _can_connect(self) -> bool:
         if not Path(self.socket_path).exists():

@@ -81,7 +81,6 @@ jobs:
           import fmu.browser_engine
           import fmu.cli
           import fmu.cua_runtime
-          import fmu.guard
           import fmu.headlessify
           import fmu.mac_engine
           import fmu.prefs

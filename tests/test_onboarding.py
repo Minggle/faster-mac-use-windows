@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from fmu import RUNTIME_VERSION, __version__, cli, onboarding, setup_cmd, update
+from fmu import __version__, cli, onboarding, setup_cmd, update
 
 
 @pytest.mark.parametrize("name", ["fmu", "faster-mac-use"])
@@ -67,7 +67,7 @@ def test_shell_flow(tmp_path, request):
         run("--shutdown")
 
 
-def test_same_release_stale_daemon_is_replaced_before_first_request():
+def test_older_release_daemon_is_replaced_before_first_request():
     import socket
     import threading
 
@@ -93,7 +93,7 @@ def test_same_release_stale_daemon_is_replaced_before_first_request():
                         if req.get("shutdown_daemon"):
                             conn.sendall(b"# fmu daemon stopped\n")
                             return
-                        conn.sendall(json.dumps({"runtimeVersion": __version__}).encode() + b"\n")
+                        conn.sendall(json.dumps({"runtimeVersion": "0.9.0"}).encode() + b"\n")
 
         thread = threading.Thread(target=old_daemon, daemon=True)
         thread.start()
@@ -104,7 +104,7 @@ def test_same_release_stale_daemon_is_replaced_before_first_request():
             assert not thread.is_alive()
             assert received[-1] == {"shutdown_daemon": True}
             assert all(req.get("runtimeHandshake") for req in received[:-1])
-            assert first["runtimeVersion"] == RUNTIME_VERSION != __version__
+            assert first["runtimeVersion"] == __version__
             assert json.loads(cli.execute_via_daemon(status, binary, path))["port"] == first["port"]
         finally:
             cli.execute_via_daemon({"shutdown_daemon": True}, binary, path)
@@ -134,7 +134,8 @@ def test_extension_setup_and_resync(tmp_path):
     assert setup_cmd.run_setup(args) == 0
     assert (manifest.parent / "lib" / "state.js").is_file()
     manifest.write_text("{}")
-    assert "extension" in update._resync_installed_setup(tmp_path)["targets"]
+    for command in update._setup_args(tmp_path):
+        assert setup_cmd.run_setup(command[1:]) == 0
     assert json.loads(manifest.read_text())["version"] == __version__
 
 
@@ -172,7 +173,7 @@ def _run_doctor_isolated(
     bridge_status=None,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
-    status = bridge_status or {"connected": False, "runtimeVersion": RUNTIME_VERSION}
+    status = bridge_status or {"connected": False, "runtimeVersion": __version__}
     req_kwargs = (
         {"side_effect": request_side_effect}
         if request_side_effect is not None
@@ -472,7 +473,7 @@ def test_execute_via_daemon_tolerates_enotconn_on_shutdown_wr():
             pass
 
     with (
-        patch.object(cli, "_daemon_version", return_value=RUNTIME_VERSION),
+        patch.object(cli, "_daemon_version", return_value=__version__),
         patch.object(socket_mod, "socket", return_value=_FastCloseSocket()),
     ):
         out = cli.execute_via_daemon({"code": "tab.snapshot()"}, Path("fmu"), "/tmp/fake-fmu.sock")

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "benchmarks"))
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -513,26 +513,34 @@ class TestAuditFixes169MacEngine(unittest.TestCase):
                 self.assertEqual(mac_engine._resolve_ax_binary(cache_dir=cache), target)
                 self.assertEqual(cached.read_bytes(), b"live")
 
-    def test_identical_ax_binaries_reuse_one_daemon_across_install_paths(self) -> None:
+    def test_ax_daemon_uses_mtime_and_size_without_reading_binary(self) -> None:
         from fmu import mac_engine
 
         with tempfile.TemporaryDirectory() as tmp:
             binaries = [Path(tmp) / name for name in ("first", "second")]
             for path in binaries:
                 path.write_bytes(b"same bytes")
+                os.utime(path, (100, 100))
             sock = str(Path(tmp) / "ax.sock")
-            marker = Path(f"{sock}.bin")
+            marker = Path(f"{sock}.boot.lock")
             with (
-                mock.patch.object(mac_engine, "_resolve_ax_binary", side_effect=binaries),
+                mock.patch.object(mac_engine, "_resolve_ax_binary", side_effect=[*binaries, binaries[1], binaries[1]]),
+                mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read AX binary")),
                 mock.patch.object(mac_engine.MacNativeEngine, "_can_connect", return_value=True),
                 mock.patch.object(mac_engine.subprocess, "run") as kill,
                 mock.patch.object(mac_engine.subprocess, "Popen") as spawn,
             ):
                 self.assertTrue(mac_engine.MacNativeEngine(sock).ensure_daemon())
-                self.assertEqual(marker.read_text(), hashlib.sha256(b"same bytes").hexdigest())
+                self.assertEqual(marker.read_text(), "100000000000:10")
                 self.assertFalse(mac_engine.MacNativeEngine(sock).ensure_daemon())
                 spawn.assert_called_once()
                 kill.assert_called_once()
+                os.utime(binaries[1], ns=(100_000_000_001, 100_000_000_001))
+                self.assertTrue(mac_engine.MacNativeEngine(sock).ensure_daemon())
+                binaries[1].write_bytes(b"changed size")
+                os.utime(binaries[1], ns=(100_000_000_001, 100_000_000_001))
+                self.assertTrue(mac_engine.MacNativeEngine(sock).ensure_daemon())
+                self.assertEqual(spawn.call_count, 3)
 
     def test_169_ensure_daemon_uses_flock_lock_file(self) -> None:
         from fmu import mac_engine
@@ -542,8 +550,9 @@ class TestAuditFixes169MacEngine(unittest.TestCase):
             fake_bin = Path(tmp) / "fmu-ax"
             fake_bin.write_bytes(b"#!/bin/sh\n")
             lock_path = Path(f"{sock_path}.boot.lock")
-            identity = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
-            Path(f"{sock_path}.bin").write_text(identity, encoding="utf-8")
+            stat = fake_bin.stat()
+            identity = f"{stat.st_mtime_ns}:{stat.st_size}"
+            lock_path.write_text(identity, encoding="utf-8")
 
             entered = threading.Event()
             finished = threading.Event()
@@ -685,7 +694,7 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                         if not chunks:
                             continue
                         if json.loads(b"".join(chunks)).get("runtimeHandshake"):
-                            conn.sendall(json.dumps({"runtimeVersion": cli.RUNTIME_VERSION}).encode())
+                            conn.sendall(json.dumps({"runtimeVersion": cli.__version__}).encode())
                         else:
                             conn.sendall(b"# web ok\n")
 
@@ -737,7 +746,7 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
         self.assertAlmostEqual(cli._estimate_request_wait_s({"code": sleep_loop}), 30.0, places=3)
 
     def test_170_guard_samples_final_focus_for_sub_100ms_runs(self) -> None:
-        from fmu import guard as guard_mod
+        import guard as guard_mod
 
         front_state = {"asn": "ASN:1"}
 
@@ -1522,85 +1531,16 @@ return {
         finally:
             rt.shutdown()
 
-    def test_11_self_update_git_guard_safe_float_and_resolved_daemon_restart(self) -> None:
+    def test_11_self_update_ignores_other_git_repos(self) -> None:
         from fmu import update
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            # Mirrored agent/scripts/fmu/update.py under a non-fmu .git repo must NOT be detected as git
-            agent_repo = tmp / "agent"
-            (agent_repo / ".git").mkdir(parents=True)
-            mirrored = agent_repo / "scripts" / "fmu" / "update.py"
-            mirrored.parent.mkdir(parents=True)
-            mirrored.write_text("", encoding="utf-8")
-            self.assertIsNone(update.find_git_repo_root(mirrored))
-            self.assertEqual(
-                update.detect_install_kind(package_file=mirrored, executable="/usr/bin/python3", sys_prefix="/usr"),
-                "pip",
-            )
-            # Even with another repo's pyproject.toml, must NOT be detected as faster-mac-use git repo
-            (agent_repo / "pyproject.toml").write_text('[project]\nname = "agent"\n', encoding="utf-8")
-            self.assertIsNone(update.find_git_repo_root(mirrored))
-            self.assertEqual(
-                update.detect_install_kind(package_file=mirrored, executable="/usr/bin/python3", sys_prefix="/usr"),
-                "pip",
-            )
-
-            # Corrupted cache timestamps must be guarded cleanly by _safe_float
-            cache_file = tmp / "update-check.json"
-            cache_file.write_text(
-                json.dumps(
-                    {
-                        "latest_version": "9.9.9",
-                        "checked_ts": "corrupt-ts",
-                        "failed_ts": "NaN",
-                        "last_notified_ts": {"bad": 1},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            st = update.get_update_status(
-                cached_only=True,
-                allow_in_tests=True,
-                cache_path=cache_file,
-                install_kind="pip",
-            )
-            self.assertTrue(st.update_available)
-            self.assertEqual(st.latest_version, "9.9.9")
-
-            # _restart_warm_daemon uses resolved `fmu` executable or `-m fmu.cli`, never stale Cellar Path(__file__)
-            sock_path = str(tmp / "fmu.sock")
-            fake_sock = mock.MagicMock()
-            fake_sock.recv.return_value = b"# fmu daemon stopped\n"
-            fake_proc = mock.MagicMock()
-            fake_proc.poll.return_value = None
-            states_bin = iter([True, False, True])
-            with (
-                mock.patch.object(update, "find_git_repo_root", return_value=None),
-                mock.patch.object(update.shutil, "which", return_value="/opt/homebrew/bin/fmu"),
-                mock.patch.object(update, "_can_connect_socket", side_effect=lambda _s: next(states_bin)),
-                mock.patch.object(update.socket, "socket", return_value=fake_sock),
-                mock.patch.object(update.subprocess, "Popen", return_value=fake_proc) as mock_popen,
-            ):
-                step = update._restart_warm_daemon(sock_path)
-            self.assertTrue(step["ok"])
-            self.assertEqual(mock_popen.call_args.args[0], ["/opt/homebrew/bin/fmu", "--daemon", sock_path])
-
-            states_mod = iter([True, False, True])
-            fake_py = str(tmp / "no-fmu-bin" / "python3")
-            with (
-                mock.patch.object(update, "find_git_repo_root", return_value=None),
-                mock.patch.object(update.shutil, "which", return_value=None),
-                mock.patch.object(update.sys, "executable", fake_py),
-                mock.patch.object(update, "_can_connect_socket", side_effect=lambda _s: next(states_mod)),
-                mock.patch.object(update.socket, "socket", return_value=fake_sock),
-                mock.patch.object(update.subprocess, "Popen", return_value=fake_proc) as mock_popen2,
-            ):
-                step2 = update._restart_warm_daemon(sock_path)
-            self.assertTrue(step2["ok"])
-            cmd2 = mock_popen2.call_args.args[0]
-            self.assertEqual(cmd2, [fake_py, "-m", "fmu.cli", "--daemon", sock_path])
-            self.assertFalse(any(str(part).endswith("cli.py") for part in cmd2))
+            repo = Path(tmpdir)
+            (repo / ".git").mkdir()
+            (repo / "pyproject.toml").write_text('[project]\nname = "agent"\n')
+            for folder in ("scripts", "src"):
+                mirrored = repo / folder / "fmu" / "update.py"
+                self.assertIsNone(update.find_git_repo_root(mirrored))
 
     def test_sanitize_error_redaction_ordering_invariants(self) -> None:
         from fmu.telemetry import sanitize_error

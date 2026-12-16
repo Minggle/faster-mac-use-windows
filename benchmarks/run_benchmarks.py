@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "benchmarks"))
 
 from fmu.cua_runtime import FasterMacUseRuntime, MCP_TOOL_SCHEMA  # noqa: E402
-from fmu.guard import BackgroundIntrusionGuard  # noqa: E402
+from guard import BackgroundIntrusionGuard  # noqa: E402
 from test_app_server import BenchWebServer  # noqa: E402
 
 ENC = tiktoken.get_encoding("o200k_base")

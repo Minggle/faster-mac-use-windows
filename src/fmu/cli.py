@@ -11,7 +11,6 @@ import re
 import socket
 import subprocess
 import sys
-import threading
 import time
 from typing import Any
 
@@ -19,7 +18,7 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1])
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from fmu import RUNTIME_VERSION  # noqa: E402
+from fmu import ATTRIBUTION, __version__  # noqa: E402
 
 DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock")
 _CODE_WAIT_MS_RE = re.compile(
@@ -294,7 +293,7 @@ def execute_via_daemon(
     if req.get("shutdown_daemon"):
         if not can_connect_runtime_daemon(socket_path):
             return "# fmu daemon stopped"
-    elif (version := _daemon_version(socket_path)) != RUNTIME_VERSION:
+    elif (version := _daemon_version(socket_path)) != __version__:
         if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):
                 clear_user_stop()
@@ -308,7 +307,7 @@ def execute_via_daemon(
             try:
                 # Another CLI may have replaced it while we waited for the lock.
                 version = _daemon_version(socket_path)
-                if version is not None and version != RUNTIME_VERSION:
+                if version is not None and version != __version__:
                     execute_via_daemon({"shutdown_daemon": True}, fmu_bin_path, socket_path)
                     for _ in range(200):
                         if not can_connect_runtime_daemon(socket_path):
@@ -316,7 +315,7 @@ def execute_via_daemon(
                         time.sleep(0.025)
                     else:
                         raise TimeoutError("Stale fmu daemon did not shut down")
-                if version != RUNTIME_VERSION:
+                if version != __version__:
                     t_spawn0 = time.perf_counter()
                     proc = subprocess.Popen(
                         [sys.executable, str(fmu_bin_path), "--daemon", socket_path],
@@ -328,10 +327,7 @@ def execute_via_daemon(
                     )
                     try:
                         for _ in range(334):
-                            started = _daemon_version(socket_path)
-                            if started is not None:
-                                if started != RUNTIME_VERSION:
-                                    raise RuntimeError(f"Started fmu runtime {started}, expected {RUNTIME_VERSION}")
+                            if can_connect_runtime_daemon(socket_path):
                                 break
                             exit_code = proc.poll()
                             if exit_code is not None:
@@ -477,44 +473,15 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
         mid = msg.get("id")
         method = msg.get("method")
         if method == "initialize":
-            from fmu import ATTRIBUTION, __version__
+            from fmu.update import MCP_RELOAD_HINT, update_hint
 
             result: dict[str, Any] = {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "faster-mac-use", "title": ATTRIBUTION, "version": __version__},
             }
-            try:
-                from fmu.update import (
-                    get_update_status,
-                    is_update_check_disabled,
-                    maybe_sync_installed_setup_on_version_change,
-                    parse_version_tuple,
-                )
-
-                maybe_sync_installed_setup_on_version_change()
-                upd = get_update_status(cached_only=True)
-                auto_ver = upd.auto_updated_to
-                if auto_ver and parse_version_tuple(auto_ver) > parse_version_tuple(__version__):
-                    result["instructions"] = (
-                        f"faster-mac-use auto-updated to v{auto_ver} in the background "
-                        f"(running v{__version__}). {upd.mcp_reload_hint}"
-                    )
-                elif upd.update_available and upd.latest_version:
-                    result["instructions"] = (
-                        f"A newer version of faster-mac-use is available "
-                        f"(v{__version__} -> v{upd.latest_version}). "
-                        f"Briefly let the user know they can upgrade with `{upd.upgrade_command}`. "
-                        f"{upd.mcp_reload_hint}"
-                    )
-                if not is_update_check_disabled():
-                    threading.Thread(
-                        target=_run_bg_update_check_and_auto_update,
-                        args=(upd if upd.update_available else None,),
-                        daemon=True,
-                    ).start()
-            except (OSError, ValueError):
-                pass
+            if hint := update_hint():
+                result["instructions"] = f"{hint} {MCP_RELOAD_HINT}"
             resp = {
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -662,93 +629,6 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
     return True
 
 
-def _should_run_cli_auto_update(argv: list[str]) -> bool:
-    if len(argv) >= 2 and argv[1] in (
-        "mcp",
-        "--mcp",
-        "--daemon",
-        "daemon",
-        "update",
-        "--update",
-    ):
-        return False
-    return True
-
-
-def _run_bg_update_check_and_auto_update(cached_status: Any = None) -> None:
-    try:
-        from fmu.update import get_update_status, maybe_trigger_auto_update
-
-        if cached_status is not None and getattr(cached_status, "update_available", False):
-            maybe_trigger_auto_update(cached_status)
-        status = get_update_status()
-        if status.update_available:
-            maybe_trigger_auto_update(status)
-    except (ImportError, OSError, RuntimeError, ValueError):
-        return
-
-
-def _start_bg_update_check(*, run_sync: bool = False) -> threading.Thread | None:
-    if (
-        os.environ.get("PYTEST_CURRENT_TEST")
-        or os.environ.get("FMU_NO_UPDATE_CHECK", "").strip().lower() in {"1", "true", "yes"}
-        or os.environ.get("NO_UPDATE_NOTIFIER", "").strip().lower() in {"1", "true", "yes"}
-        or os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
-    ):
-        return None
-
-    def _worker() -> None:
-        try:
-            from fmu.update import get_update_status, maybe_sync_installed_setup_on_version_change
-
-            if run_sync:
-                maybe_sync_installed_setup_on_version_change()
-            cached = get_update_status(cached_only=True)
-            _run_bg_update_check_and_auto_update(cached if cached.update_available else None)
-        except (ImportError, OSError, RuntimeError, ValueError):
-            return
-
-    try:
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-        return thread
-    except RuntimeError:
-        return None
-
-
-def _maybe_print_tty_update_notice(bg_thread: threading.Thread | None = None) -> None:
-    if not sys.stderr.isatty():
-        return
-    try:
-        if bg_thread is not None:
-            bg_thread.join(timeout=0.05)
-        from fmu import __version__
-        from fmu.update import get_update_status, mark_update_notified, parse_version_tuple
-
-        upd = get_update_status(cached_only=True)
-        auto_ver = upd.auto_updated_to
-        if (
-            upd.should_notify
-            and auto_ver
-            and parse_version_tuple(auto_ver) > parse_version_tuple(__version__)
-        ):
-            sys.stderr.write(
-                f"Auto-updated: faster-mac-use v{__version__} -> v{auto_ver} in background · "
-                f"{upd.mcp_reload_hint}\n"
-            )
-            sys.stderr.flush()
-            mark_update_notified(auto_ver)
-        elif upd.should_notify and upd.latest_version:
-            sys.stderr.write(
-                f"Update available: faster-mac-use v{__version__} -> v{upd.latest_version} · "
-                f"{upd.upgrade_command}\n"
-            )
-            sys.stderr.flush()
-            mark_update_notified(upd.latest_version)
-    except (OSError, ValueError):
-        return
-
-
 def _run_update_cli(argv: list[str]) -> int:
     import argparse
 
@@ -763,7 +643,7 @@ def _run_update_cli(argv: list[str]) -> int:
     parser.add_argument(
         "--no-setup",
         action="store_true",
-        help="Skip re-syncing installed Antigravity/DSH plugin and browser-routing skill",
+        help="Skip refreshing installed skills, plugins and the Chrome bridge",
     )
     args = parser.parse_args(argv)
     result = run_update(check_only=args.check, resync_setup=not args.no_setup)
@@ -787,13 +667,7 @@ def _run_update_cli(argv: list[str]) -> int:
             sys.stdout.write(
                 f"faster-mac-use v{cur} (could not check latest version; install: {kind}).\n"
             )
-        return 0
-
-    if result.get("action_required"):
-        sys.stdout.write(f"{result.get('message')}\n")
-        if result.get("mcp_reload_hint"):
-            sys.stdout.write(f"Next: {result['mcp_reload_hint']}\n")
-        return 0
+        return 0 if result["ok"] else 1
 
     if result.get("ok"):
         sys.stdout.write(
@@ -803,7 +677,7 @@ def _run_update_cli(argv: list[str]) -> int:
         sys.stderr.write(f"Update failed: {result.get('error')}\n")
 
     for step in result.get("steps") or []:
-        state = "SKIPPED" if step.get("skipped") else ("OK" if step.get("ok") else "FAILED")
+        state = "OK" if step["ok"] else "FAILED"
         sys.stdout.write(f"  - {step.get('step')}: {state}\n")
 
     if result.get("ok"):
@@ -816,9 +690,8 @@ def _run_update_cli(argv: list[str]) -> int:
 
 
 def _run_status_cli(argv: list[str]) -> None:
-    from fmu import __version__
     from fmu.mac_engine import get_menubar_status
-    from fmu.update import get_update_status, mark_update_notified
+    from fmu.update import get_update_status
 
     menubar = get_menubar_status()
     upd = get_update_status()
@@ -827,23 +700,21 @@ def _run_status_cli(argv: list[str]) -> None:
             "version": __version__,
             "menubar": menubar,
             "daemon_running": can_connect_runtime_daemon(),
-            "update": upd.to_dict(),
+            "update": upd,
         }
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
         return
 
     print(menubar)
-    latest_label = upd.latest_version or "unknown"
-    avail_label = str(upd.update_available).lower()
+    latest = upd["latest_version"] or "unknown"
+    available = str(upd["update_available"]).lower()
     line = (
-        f'# fmu-update current="{upd.current_version}" latest="{latest_label}" '
-        f'available={avail_label} install="{upd.install_kind}"'
+        f'# fmu-update current="{__version__}" latest="{latest}" '
+        f'available={available} install="{upd["install_kind"]}"'
     )
-    if upd.update_available:
-        line += f' upgrade="{upd.upgrade_command}"'
+    if upd["update_available"]:
+        line += f' upgrade="{upd["upgrade_command"]}"'
     print(line)
-    if upd.should_notify and upd.latest_version:
-        mark_update_notified(upd.latest_version)
 
 
 def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
@@ -1610,8 +1481,6 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         sys.stdout.write(USAGE_TEXT)
         return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("-v", "--version", "version"):
-        from fmu import ATTRIBUTION, __version__
-
         sys.stdout.write(f"faster-mac-use {__version__}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n")
         return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--status", "status", "--menubar"):
@@ -1765,12 +1634,12 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
 def main(bin_path: Path | None = None) -> None:
     args = sys.argv[1:]
     help_requested = args[:1] == ["help"] or "-h" in args or "--help" in args
-    want_auto = not help_requested and _should_run_cli_auto_update(sys.argv)
-    want_notice = not help_requested and _should_emit_tty_update_notice(sys.argv)
-    bg_thread = _start_bg_update_check(run_sync=want_auto) if (want_auto or want_notice) else None
     rc = _dispatch_cli(bin_path, help_requested=help_requested)
-    if want_notice and rc == 0:
-        _maybe_print_tty_update_notice(bg_thread)
+    if rc == 0 and not help_requested and _should_emit_tty_update_notice(sys.argv):
+        from fmu.update import update_hint
+
+        if hint := update_hint():
+            print(hint, file=sys.stderr)
     if rc != 0:
         sys.exit(rc)
 

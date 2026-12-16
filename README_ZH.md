@@ -147,7 +147,7 @@ fmu opencli bilibili creator-stats BV1pFkrzkENm
 
 - 原生 Swift `AXObserver` 和 Apple Silicon `Vision.framework` OCR 仅支持 macOS（需要给终端开辅助功能权限）。
 - 操控已登录 Chrome 后台标签页需要加载仓库内附带的本地未打包 MV3 扩展（`~/.fmu/extension`）；无头模式 `headless` 无需扩展即可直接跑。
-- **后台自动更新与技能/插件同步默认开启**（支持 `uvx`、`uv tool`、`pipx` 和可写 `pip` 安装，本地 `git` 仓库、Homebrew 与 CI 自动跳过）；可随时运行 `fmu update` 立即更新，或设置 `DISABLE_AUTOUPDATER=1` / `FMU_NO_AUTO_UPDATE=1` 关闭自动更新。
+- 运行 `fmu update --check` 检查新版本，运行 `fmu update` 升级并同步已安装的技能、插件和 Chrome 桥接扩展。只想升级软件包时，加上 `--no-setup`。CLI 和 MCP 会根据上次检查的结果提示更新，设置 `FMU_NO_UPDATE_CHECK=1` 可关闭提示。
 
 ## 社区与开源协议
 

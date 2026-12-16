@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from fmu import RUNTIME_VERSION, __version__, mac_engine, onboarding, permissions, setup_web
+from fmu import __version__, mac_engine, onboarding, permissions, setup_web
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +36,7 @@ def _mock_doctor(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("FMU_CALLER_HOST", raising=False)
     monkeypatch.delenv("FMU_AX_PARENT_HOST", raising=False)
-    status = bridge_status or {"connected": False, "runtimeVersion": RUNTIME_VERSION}
+    status = bridge_status or {"connected": False, "runtimeVersion": __version__}
     menubar_kwargs = (
         {"side_effect": menubar_side_effect}
         if menubar_side_effect is not None
@@ -94,7 +94,7 @@ def test_fmu_t1_task_chrome_never_starts_fmu_ax_or_playwright(capsys, tmp_path, 
         ["--task", "chrome", "--json"],
         bridge_status={
             "connected": True,
-            "runtimeVersion": RUNTIME_VERSION,
+            "runtimeVersion": __version__,
             "wsUrl": "ws://127.0.0.1:19222/ext",
             "clients": [{"isDefault": True, "profileLabel": "Work", "version": __version__}],
         },

@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from fmu import RUNTIME_VERSION, __version__
+from fmu import __version__
 from fmu.cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
 from fmu.permissions import (
     APPLE_EVENTS_NOTE,
@@ -623,14 +623,14 @@ def collect_doctor_report(
         try:
             status = _bridge(entry)
             version = status["runtimeVersion"]
-            rt_ok = version == RUNTIME_VERSION
+            rt_ok = version == __version__
             check("Runtime", rt_ok, f"{DEFAULT_RUNTIME_SOCK} · v{version}")
             permissions["runtime"] = build_permission_entry(
                 state="ready" if rt_ok else "restart_required",
                 ok=rt_ok,
                 detail=f"{DEFAULT_RUNTIME_SOCK} · v{version}"
                 if rt_ok
-                else f"Runtime version mismatch (v{version} != v{RUNTIME_VERSION}); run fmu --shutdown",
+                else f"Runtime version mismatch (v{version} != v{__version__}); run fmu --shutdown",
                 next_action="" if rt_ok else "fmu --shutdown",
             )
             if check_chrome:
