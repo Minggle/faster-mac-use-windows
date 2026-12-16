@@ -2,11 +2,15 @@
 
 ## Unreleased
 
-- Record every FMU-opened Chrome tab in `~/.fmu/state/agent-tabs.json` (owner PID plus start time, session, parent tab, origin, last use) so ownership survives extension reloads and daemon restarts. Lost claims are restored only for unclaimed tabs on the same window and origin.
+- Record every FMU-opened Chrome tab in `~/.fmu/state/agent-tabs.json` (owner PID plus start time, session, parent tab, origin, last use) so ownership survives extension reloads and daemon restarts. Lost claims are restored only for unclaimed tabs (or the same owner's attach claim) on the same window and origin.
 - Reap tabs whose owning harness died (after `orphanGraceSec`, default 120 s, with a PID-reuse guard) or whose `fmu mcp` client exited (EOF, SIGTERM, SIGHUP or SIGINT, after `sessionEndGraceSec`, default 30 s). Keep, user-touched, active, pinned, audible, protected and dirty tabs are always spared.
 - Inherit FMU ownership for `openerTabId` children of FMU-opened tabs (`target=_blank`, `window.open`, OAuth popups) and stop adopting unclaimed tabs by group title.
 - Lower the default idle reap TTL to 30 minutes (`FMU_TAB_IDLE_TTL_MIN` or `tabCleanup.reapIdleSec` to override).
 - Add `fmu tabs status [--json]` and `fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]`.
+- Expire `captcha_handoff:*` keeps after `keepTtlSec` (default 45 minutes, `FMU_TAB_KEEP_TTL_MIN` or `tabCleanup.keepTtlSec` to override), recorded as `keepExpiresAt` in the claim and `keep_expires_at` in the ledger. A keep whose owner is verified dead past `orphanGraceSec` is released too. Active, pinned, audible, user-touched, protected, dirty and human tabs stay spared.
+- Retire idle-pruned sessions (`retireOwner`, limited to claims untouched since the session's last activity) and give new sessions a group title that no other owner still holds in the ledger, so a fresh session never merges into a stale agent group.
+- `closeTab`, `closeAgentTabs` and session binding now require an FMU `opened` claim or durable-ledger proof (same window and origin). A human tab dragged into an agent tab group is never adopted or closed by an unforced agent close.
+- `getBridgeStatus()` reports a read-only `agent-tabs tracked=N keep=K deadOwner=D` summary when the ledger is non-empty.
 
 ## 1.0.1 (2026-12-13)
 

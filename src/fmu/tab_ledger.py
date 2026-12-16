@@ -59,6 +59,36 @@ def owner_alive(pid: int, start: int) -> bool | None:
     return info is not None and (start <= 0 or info.start == start)
 
 
+def keep_status(entry: dict[str, Any], now: float, *, owner_dead_due: bool = False) -> str:
+    """`held` / `expired` (past `keep_expires_at`) / `released-owner-dead` (owner verified dead past grace) / ``."""
+    if not entry.get("keep_open"):
+        return ""
+    expires = float(entry.get("keep_expires_at") or 0)
+    if expires > 0 and now >= expires:
+        return "expired"
+    return "released-owner-dead" if owner_dead_due else "held"
+
+
+def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ledger rows as extension `restoreTabClaims` records (the durable proof that FMU opened the tab)."""
+    return [
+        {
+            "tabId": int(r["tab_id"]),
+            "windowId": r.get("window_id"),
+            "urlOrigin": r.get("url_origin"),
+            "owner": r.get("owner") or "",
+            "agent": r.get("session_id") or "",
+            "createdAt": int(float(r.get("opened_at") or 0) * 1000),
+            "lastUsedAt": int(float(r.get("last_used_at") or 0) * 1000),
+            "keep": bool(r.get("keep_open")),
+            "keepExpiresAt": int(float(r.get("keep_expires_at") or 0) * 1000),
+            "userTouched": bool(r.get("user_touched")),
+            "parentTabId": int(r.get("parent_tab_id") or 0),
+        }
+        for r in rows
+    ]
+
+
 def _host_key(pid: int, start: int) -> str:
     return f"{int(pid)}:{int(start)}"
 
@@ -127,6 +157,8 @@ class TabLedger:
         entry.setdefault("parent_tab_id", 0)
         entry.setdefault("url_origin", "")
         entry.setdefault("keep_open", False)
+        entry.setdefault("keep_expires_at", 0.0)
+        entry.setdefault("group_title", "")
         for key, val in fields.items():
             if val is not None:
                 entry[key] = val
@@ -144,6 +176,8 @@ class TabLedger:
         parent_tab_id: int | None = None,
         url: str | None = None,
         keep_open: bool | None = None,
+        keep_expires_at: float | None = None,
+        group_title: str | None = None,
         opened_at: float | None = None,
         last_used_at: float | None = None,
         now: float | None = None,
@@ -165,9 +199,37 @@ class TabLedger:
                     parent_tab_id=parent_tab_id,
                     url_origin=url_origin(url) if url is not None else None,
                     keep_open=keep_open,
+                    keep_expires_at=keep_expires_at,
+                    group_title=group_title or None,
                     last_used_at=cur if last_used_at is None else float(last_used_at),
                 )
             )
+
+    def reserved_labels(self, owner: str) -> set[str]:
+        """Tab group titles still recorded for other owners, so a fresh session never merges into a stale group."""
+        return {
+            str(e.get("group_title"))
+            for e in self._read()["tabs"].values()
+            if e.get("group_title") and str(e.get("owner") or "") != owner
+        }
+
+    def summary(self, now: float | None = None) -> dict[str, int]:
+        """Read-only counts for status surfaces; unlike `classify` it never mutates the ledger."""
+        cur = time.time() if now is None else float(now)
+        rows = list(self._read()["tabs"].values())
+        alive: dict[str, bool | None] = {}
+        dead = 0
+        for e in rows:
+            pid, start = int(e.get("owner_pid") or 0), int(e.get("owner_pid_start_time") or 0)
+            key = _host_key(pid, start)
+            if key not in alive:
+                alive[key] = owner_alive(pid, start)
+            dead += alive[key] is False
+        return {
+            "tracked": len(rows),
+            "keep": sum(keep_status(e, cur) == "held" for e in rows),
+            "deadOwner": dead,
+        }
 
     def remove(self, tab_ids: list[int] | set[int]) -> None:
         with self._locked() as data:
@@ -185,8 +247,9 @@ class TabLedger:
     def sync(self, live_tabs: list[dict[str, Any]], now: float | None = None) -> list[dict[str, Any]]:
         """Mirror the extension's FMU-opened claims and return ledger rows whose claim Chrome dropped.
 
-        A row is only offered for restore when the live tab has no claim at all and still sits in the same window
-        on the same origin, so a reused tab id after a browser restart cannot inherit ownership.
+        A row is only offered for restore when the live tab has no claim (or only a non-opened attach claim from the
+        same owner) and still sits in the same window on the same origin, so a reused tab id after a browser restart
+        cannot inherit ownership.
         """
         cur = time.time() if now is None else float(now)
         live = {int(t["tabId"]): t for t in live_tabs if isinstance(t, dict) and t.get("tabId") is not None}
@@ -212,6 +275,8 @@ class TabLedger:
                     parent_tab_id=int(t["parentTabId"]) if t.get("parentTabId") else None,
                     url_origin=url_origin(t.get("url")) or None,
                     keep_open=bool(t.get("keep")),
+                    keep_expires_at=float(t.get("keepExpiresAt") or 0) / 1000.0,
+                    group_title=str(t.get("groupTitle") or "") or None,
                     user_touched=bool(t.get("userTouched")),
                     last_used_at=used if used > 0 else None,
                 )
@@ -226,7 +291,7 @@ class TabLedger:
                 entry.pop("missing_since", None)
                 if (
                     not row.get("opened")
-                    and not row.get("claimed")
+                    and (not row.get("claimed") or (row.get("owner") and row.get("owner") == entry.get("owner")))
                     and entry.get("url_origin")
                     and url_origin(row.get("url")) == entry.get("url_origin")
                     and (entry.get("window_id") is None or row.get("windowId") == entry.get("window_id"))
@@ -276,7 +341,19 @@ class TabLedger:
                         status = "idle"
                     else:
                         status = "active"
-                out.append({**entry, "status": status, "idle_sec": int(idle), "owner_alive": alive, "orphan_due": due})
+                keep_state = keep_status(entry, cur, owner_dead_due=alive is False and due)
+                out.append(
+                    {
+                        **entry,
+                        "status": status,
+                        "idle_sec": int(idle),
+                        "owner_alive": alive,
+                        "orphan_due": due,
+                        "keep_state": keep_state,
+                        "keep_effective": keep_state == "held",
+                        "release_keep": keep_state in ("expired", "released-owner-dead"),
+                    }
+                )
             live_keys = {k for k, v in alive_cache.items() if v}
             for key in list(ended):
                 if key not in live_keys:

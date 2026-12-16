@@ -10,10 +10,12 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import socket
 import struct
 import tempfile
 import threading
 import time
+from typing import Callable, Iterable
 import zlib
 
 HARNESS_NAMES = {
@@ -67,7 +69,7 @@ def proc_cwd(pid: int) -> str:
     return buf.raw[152 : 152 + 1024].split(b"\0", 1)[0].decode("utf-8", "replace")
 
 
-def peer_pid(conn: object) -> int:
+def peer_pid(conn: socket.socket) -> int:
     """PID of the process on the other end of a connected AF_UNIX socket (macOS LOCAL_PEERPID)."""
     return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
 
@@ -209,7 +211,8 @@ class SessionRegistry:
         self._last_prune = 0.0
         self._last_idle_prune = 0.0
 
-    def client_for(self, ident: CallerIdentity) -> AgentClient:
+    def client_for(self, ident: CallerIdentity, reserved: Callable[[], Iterable[str]] | None = None) -> AgentClient:
+        """`reserved` yields tab group titles other owners still hold (tab ledger); only read for new clients."""
         with self._lock:
             client = self._by_owner.get(ident.owner)
             if client is None:
@@ -217,7 +220,7 @@ class SessionRegistry:
                 n = self._counters.get(stem, 0) + 1
                 self._counters[stem] = n
                 base_label = f"{ident.harness} · {ident.project}" if ident.project else ident.harness
-                taken = {c.label for c in self._by_owner.values()}
+                taken = {c.label for c in self._by_owner.values()} | set(reserved() if reserved else ())
                 label = base_label
                 suffix = 2
                 while label in taken:

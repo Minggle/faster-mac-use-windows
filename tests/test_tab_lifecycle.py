@@ -119,6 +119,27 @@ class TabLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(reg.by_short(c1.short_id))
         self.assertIsNone(reg.by_short(c2.short_id))
 
+    def test_new_session_label_avoids_groups_other_owners_hold_in_the_ledger(self) -> None:
+        reg = SessionRegistry()
+        start = proc_info(os.getpid()).start
+        stale = CallerIdentity("Antigravity", os.getpid(), start, "v18-prod")
+        mine = CallerIdentity("Antigravity", os.getpid(), start, "v18-polish")
+        ledger_groups = {"Antigravity · v18-prod": "antigravity:1:1:v18-prod", "Antigravity · v18-polish": mine.owner}
+        asked: list[str] = []
+
+        def reserved_for(owner: str):
+            def _fn() -> set[str]:
+                asked.append(owner)
+                return {title for title, o in ledger_groups.items() if o != owner}
+            return _fn
+
+        fresh = reg.client_for(stale, reserved=reserved_for(stale.owner))
+        self.assertEqual(fresh.label, "Antigravity · v18-prod 2", "a fresh session must not merge into a stale agent group")
+        own = reg.client_for(mine, reserved=reserved_for(mine.owner))
+        self.assertEqual(own.label, "Antigravity · v18-polish", "an owner may reuse the group it still holds")
+        reg.client_for(mine, reserved=reserved_for(mine.owner))
+        self.assertEqual(asked, [stale.owner, mine.owner], "the ledger is only read when a client is created")
+
     def test_headless_reaper_ttl_keep_lru_and_browser_shutdown(self) -> None:
         rt = FasterMacUseRuntime()
         try:
@@ -751,7 +772,7 @@ run().catch(e => { console.error(e); process.exit(1); });
         self.assertEqual(sorted(res["remainingTabIds"]), [902, 903, 904, 905, 906, 908, 910, 911, 912])
 
     def test_mv3_custom_group_persistence_forced_menubar_close_and_focus_guards(self) -> None:
-        """Persisted custom group titles survive claim loss; force:true closes protected agent tabs while keeping user tabs; in-flight popups & file choosers do not steal focus."""
+        """Persisted custom group titles survive claim loss; force:true closes protected agent tabs while keeping user tabs; a claimless group tab needs ledger proof; in-flight popups & file choosers do not steal focus."""
         preamble = """
 const localStore = {};
 const state = {
@@ -899,8 +920,15 @@ async function run() {
   const claim1007 = agentTabClaims.get(1007);
   const customGroupRecognized = await isAgentGroupId(20);
 
-  // 3. Forced menu-bar closeAgentTabs closes custom-group orphan (1002), kept agent tab (1003), opener (1005), and agent popups (1006, 1007), while keeping user tab (1001) and reopened user tab (1004)
+  // 3. Forced menu-bar closeAgentTabs closes kept agent tab (1003), opener (1005), and agent popups (1006, 1007), while keeping user tab (1001), reopened user tab (1004), and the claimless custom-group tab (1002)
   const forcedClose = await handleRpc({ id: 10, method: "closeAgentTabs", params: { force: true } });
+  const remainingAfterForced = state.tabs.map(t => t.id);
+
+  // 4. Durable-ledger proof (same window + origin) restores the lost claim, so 1002 closes too
+  const ledgerClose = await handleRpc({ id: 11, method: "closeAgentTabs", params: { force: true, ledgerClaims: [
+    { tabId: 1002, windowId: 100, urlOrigin: "https://book.cathaypacific.com", owner: "antigravity:1:2:rf", agent: "antigravity18" },
+    { tabId: 1001, windowId: 100, urlOrigin: "https://other.example.com", owner: "antigravity:1:2:rf" }
+  ] } });
 
   console.log("RESULT:" + JSON.stringify({
     storedGroupTitles: localStore[AGENT_GROUP_TITLES_KEY],
@@ -910,6 +938,8 @@ async function run() {
     claim1007Touched: Boolean(claim1007 && claim1007.userTouched),
     movedIds: state.movedCalls.map(m => m.id),
     forcedClosedIds: forcedClose.result.tabIds,
+    remainingAfterForced,
+    ledgerClosedIds: ledgerClose.result.tabIds,
     remainingTabIds: state.tabs.map(t => t.id)
   }));
   process.exit(0);
@@ -927,7 +957,9 @@ run().catch(e => { console.error(e); process.exit(1); });
         self.assertFalse(res["claim1006Touched"])
         self.assertFalse(res["claim1007Touched"])
         self.assertIn(1007, res["movedIds"])
-        self.assertEqual(sorted(res["forcedClosedIds"]), [1002, 1003, 1005, 1006, 1007])
+        self.assertEqual(sorted(res["forcedClosedIds"]), [1003, 1005, 1006, 1007])
+        self.assertEqual(sorted(res["remainingAfterForced"]), [1001, 1002, 1004], "group title alone is not ownership proof")
+        self.assertEqual(res["ledgerClosedIds"], [1002], "ledger proof with a mismatched origin (1001) is refused")
         self.assertEqual(sorted(res["remainingTabIds"]), [1001, 1004])
 
     def test_close_agent_tabs_forwards_force_flag(self) -> None:

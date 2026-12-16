@@ -2727,9 +2727,10 @@ global.chrome = {
                 self.rt.execute_for_client({"closeAgentTabs": True}, devin),
                 "# web agent tabs closed chrome=1 playwright=0",
             )
-            # Retired session leaves non-blank agent tab 508 open; a target=_blank child tab 509 opened from 508 (and later attached via getTab)
-            # AND a legacy Agent-group tab 504 reattached via reuseExisting must all still close on closeAgentTabs(all=True),
-            # while attached user tab 501 (in "Work") and reused user tab 502 (moved into "Agent", then ungrouped back out) stay open.
+            # Retired session leaves non-blank agent tab 508 open; it and a target=_blank child tab 509 opened from 508 (and later attached
+            # via getTab) still close on closeAgentTabs(all=True). Claimless tabs in agent-titled groups (legacy 504 reattached via
+            # reuseExisting, old 505) carry no FMU ownership proof and stay open, like attached user tab 501 (in "Work") and reused
+            # user tab 502 (moved into "Agent", then ungrouped back out).
             self.rt.execute_for_client(
                 {
                     "code": (
@@ -2746,14 +2747,14 @@ global.chrome = {
             self.rt.browser.retire_client(devin_client)
             pw_open = sum(1 for s in self.rt.browser._tabs.values() if not s.is_extension)
             close_out = self.rt.execute_for_client({"closeAgentTabs": True, "all": True}, codex)
-            self.assertEqual(close_out, f"# web agent tabs closed chrome=4 playwright={pw_open}")
+            self.assertEqual(close_out, f"# web agent tabs closed chrome=2 playwright={pw_open}")
             live_ctids = sorted(
                 getattr(s._raw_page, "chrome_tab_id", None) for s in self.rt.browser._tabs.values() if s.is_extension
             )
             self.assertEqual(live_ctids, [501], "attached user tab 501 must stay")
             after_state = json.loads(self.rt.execute({"code": 'return await cua.getTab("hertz.com").eval("__state__");'}))
-            self.assertEqual(sorted(after_state["removedIds"]), [503, 504, 505, 508, 509])
-            self.assertEqual(sorted(t["id"] for t in after_state["tabs"]), [501, 502, 506, 507])
+            self.assertEqual(sorted(after_state["removedIds"]), [503, 508, 509])
+            self.assertEqual(sorted(t["id"] for t in after_state["tabs"]), [501, 502, 504, 505, 506, 507])
             self.assertIn(502, after_state["ungroupedIds"], "reused user tab moved into Agent group must be ungrouped")
             # Tab 501 ran multiple executeBatch calls, yet runtimeInitEvals on tab 501 + tab 503 should be 2 total (1 per tab, not per batch!)
             self.assertEqual(harness_state["runtimeInitEvals"], 2)

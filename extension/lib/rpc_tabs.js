@@ -34,6 +34,9 @@ import {
   maybeAutoMuteTab,
   mergeCleanupPolicy,
   getProtectedCloseReason,
+  normalizeClaimRecord,
+  keepExpiryFor,
+  restoreTabClaims,
   findRecyclableBlankTab,
   findGroupWindowId,
   ensureAgentGroup,
@@ -803,15 +806,16 @@ export async function handleCloseTab(id, params) {
     return { id, result: { closed: false } };
   }
   await loadAgentTabClaims();
+  if (Array.isArray(params.ledgerClaims) && params.ledgerClaims.length > 0) {
+    await restoreTabClaims({ claims: params.ledgerClaims.filter(c => c && Number(c.tabId) === Number(targetId)) });
+  }
   const claim = agentTabClaims.get(targetId);
   let tabObj = null;
   if (chrome.tabs && typeof chrome.tabs.get === "function") {
     try { tabObj = await chrome.tabs.get(targetId); } catch (_) { tabObj = null; }
   }
+  // Only an FMU `opened` claim (live or restored from the durable ledger) proves ownership; group titles never do.
   let canClose = Boolean(force) || Boolean(claim && claim.opened);
-  if (!canClose && !claim && tabObj) {
-    canClose = await isAgentGroupId(tabObj.groupId);
-  }
   let protectedReason = "";
   if (canClose && !force) {
     protectedReason = await getProtectedCloseReason(targetId, tabObj, claim);
@@ -823,7 +827,7 @@ export async function handleCloseTab(id, params) {
   if (!canClose) {
     let ungrouped = false;
     const preserveClaim = Boolean(claim && (claim.opened || claim.userTouched || claim.keep));
-    if (!preserveClaim && tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
+    if (claim && !preserveClaim && tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
       try {
         markFmuGroupingTabs([targetId]);
         await chrome.tabs.ungroup([targetId]);
@@ -873,8 +877,11 @@ export async function handleCloseTab(id, params) {
 
 export async function handleCloseAgentTabs(id, params) {
   clearPendingPreview();
-  const { owner = "", groupTitle = "", agent = "", keepTabIds = [], tabIds: explicitTabIds = null, force = false } = params;
+  const { owner = "", groupTitle = "", agent = "", keepTabIds = [], tabIds: explicitTabIds = null, force = false, ledgerClaims = null } = params;
   await loadAgentTabClaims();
+  if (Array.isArray(ledgerClaims) && ledgerClaims.length > 0) {
+    await restoreTabClaims({ claims: ledgerClaims });
+  }
   const keepSet = new Set(
     (Array.isArray(keepTabIds) ? keepTabIds : [])
       .map(v => Number(v))
@@ -926,19 +933,16 @@ export async function handleCloseAgentTabs(id, params) {
             if (matches) matchingGroupIds.add(g.id);
           }
           if (matchingGroupIds.size > 0) {
+            // Group membership alone never makes a tab closable: unclaimed tabs (human tabs dragged into an agent
+            // group, or lost claims the ledger could not prove) stay put; attached human tabs are only ungrouped.
             for (const t of allTabs) {
               if (!t || t.id === undefined || !matchingGroupIds.has(t.groupId)) continue;
               const claim = agentTabClaims.get(t.id);
-              if (!claim) {
-                targetIds.add(t.id);
-              } else if (!claim.opened) {
-                if (claim.userTouched || claim.keep) {
-                  if (!owner || !claim.owner || claim.owner === owner) ungroupIds.push(t.id);
-                } else if (!owner && !claim.owner) {
-                  targetIds.add(t.id);
-                } else if (!owner || claim.owner === owner) {
-                  ungroupIds.push(t.id);
-                }
+              if (!claim || claim.opened) continue;
+              if (claim.userTouched || claim.keep) {
+                if (!owner || !claim.owner || claim.owner === owner) ungroupIds.push(t.id);
+              } else if (!owner || claim.owner === owner) {
+                ungroupIds.push(t.id);
               }
             }
           }
@@ -1051,9 +1055,10 @@ export async function handleCloseAgentTabs(id, params) {
 }
 
 export async function handleRetireOwner(id, params) {
-  const { owner, titles = [] } = params;
+  const { owner, titles = [], before = 0 } = params;
   await loadAgentTabClaims();
-  const owned = [...agentTabClaims].filter(([, c]) => c.owner === owner);
+  const cutoff = Number(before) || 0;
+  const owned = [...agentTabClaims].filter(([, c]) => c.owner === owner && (!cutoff || Number(c.lastUsedAt || 0) <= cutoff));
   const blankIds = [];
   const deadIds = [];
   const ungroupIds = [];
@@ -1129,9 +1134,11 @@ export async function handleSetTabKeep(id, params) {
   const nextKeep = params.keep !== undefined ? Boolean(params.keep) : true;
   const nextReason = nextKeep ? String(params.reason || params.keepReason || (prev && prev.keepReason) || "handoff") : "";
   const nextEphemeral = params.ephemeral !== undefined ? Boolean(params.ephemeral) : (nextKeep ? false : Boolean(prev && prev.ephemeral));
+  const nextKeepExpiresAt = nextKeep ? keepExpiryFor(nextReason, params.keepTtlSec) : 0;
   if (prev) {
     prev.keep = nextKeep;
     prev.keepReason = nextReason;
+    prev.keepExpiresAt = nextKeepExpiresAt;
     prev.ephemeral = nextEphemeral;
     prev.lastUsedAt = Date.now();
     await saveAgentTabClaims();
@@ -1139,10 +1146,11 @@ export async function handleSetTabKeep(id, params) {
     await claimTab(targetId, String(params.owner || ""), false, "", {
       keep: nextKeep,
       keepReason: nextReason,
+      keepTtlSec: params.keepTtlSec,
       ephemeral: nextEphemeral
     });
   }
-  return { id, result: { ok: true, tabId: targetId, keep: nextKeep, keepReason: nextReason, ephemeral: nextEphemeral } };
+  return { id, result: { ok: true, tabId: targetId, keep: nextKeep, keepReason: nextReason, keepExpiresAt: nextKeepExpiresAt, ephemeral: nextEphemeral } };
 }
 
 export async function handleSetTabMuted(id, params) {

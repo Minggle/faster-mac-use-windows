@@ -43,7 +43,8 @@ export const DEFAULT_CLEANUP_POLICY = {
   parkIdleSec: 1200,
   reapIdleSec: 1800,
   handoffCollapseIdleSec: 1800,
-  maxIdleAgentTabs: 12
+  maxIdleAgentTabs: 12,
+  keepTtlSec: 2700
 };
 export const swStartedAt = Date.now();
 export const BLANK_OR_ERROR_URL_RE = /^(?:$|about:blank|chrome:\/\/newtab\/?|chrome-error:\/\/|edge:\/\/newtab\/?)/i;

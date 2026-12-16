@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from fmu.prefs import get_tab_cleanup_policy
 from fmu.sessions import SessionRegistry
-from fmu.tab_ledger import TabLedger, sanitize_url
+from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url
 from fmu.mac_engine import (
     USER_STOPPED_ERROR,
     interruptible_sleep,
@@ -1259,6 +1259,7 @@ class BrowserEngine:
                         session_id=rpc_params["agent"],
                         url=actual_url,
                         keep=bool(keep),
+                        group_title=session_name,
                     )
                 sess.ensure_runtime()
                 return sess
@@ -1935,7 +1936,9 @@ class BrowserEngine:
         if sess is not None:
             try:
                 if sess.is_extension:
-                    res = sess._raw_page.close(force=force)
+                    ctid = getattr(sess._raw_page, "chrome_tab_id", None)
+                    proof = self._ledger_proof(chrome_ids={int(ctid)}) if ctid is not None else []
+                    res = sess._raw_page.close(force=force, ledger_claims=proof)
                     if isinstance(res, dict) and res.get("keptUserTab"):
                         return f"# web tab={tab_id} detached (kept user-opened tab)"
                 else:
@@ -1959,10 +1962,23 @@ class BrowserEngine:
                 params: dict[str, Any] = {"tabId": int(chrome_tab_id)}
                 if force:
                     params["force"] = True
+                proof = self._ledger_proof(chrome_ids={int(chrome_tab_id)})
+                if proof:
+                    params["ledgerClaims"] = proof
                 res = self._ext_bridge.call_rpc("closeTab", params, timeout=4.0)
                 if isinstance(res, dict) and res.get("keptUserTab"):
                     return f"# web tab={chrome_tab_id} detached (kept user-opened tab)"
         return f"# web tab={chrome_tab_id} closed"
+
+    @staticmethod
+    def _ledger_proof(*, chrome_ids: set[int] | None = None, owner: str | None = None) -> list[dict[str, Any]]:
+        """Durable-ledger ownership records for explicit closes, so a claim lost on extension reload still counts."""
+        rows = [
+            e
+            for tid, e in TabLedger().entries().items()
+            if (chrome_ids is None or tid in chrome_ids) and (not owner or e.get("owner") == owner)
+        ]
+        return ledger_claims_payload(rows)
 
     def close_agent_tabs(
         self,
@@ -2041,6 +2057,9 @@ class BrowserEngine:
                     params["tabIds"] = sorted(eff_only_chrome)
                 if force:
                     params["force"] = True
+                proof = self._ledger_proof(chrome_ids=eff_only_chrome, owner=params.get("owner"))
+                if proof:
+                    params["ledgerClaims"] = proof
                 res = self._ext_bridge.call_rpc("closeAgentTabs", params, timeout=10.0)
                 closed_chrome_ids = {int(t) for t in res.get("tabIds") or []}
                 closed_chrome = int(res.get("closedCount") or 0)
@@ -2072,16 +2091,23 @@ class BrowserEngine:
             self._tab_last_titles.pop(tid, None)
         return f"# web agent tabs closed chrome={closed_chrome} playwright={closed_pages}"
 
-    def retire_client(self, client: Any) -> None:
-        """Session ended: close its blank agent tabs, collapse its tab groups, and forget its fmu tab handles."""
-        self._run_sync(lambda: self._retire_client_inner(client))
+    def retire_client(self, client: Any, *, idle: bool = False) -> None:
+        """Session ended: close its blank agent tabs, collapse its tab groups, and forget its fmu tab handles.
 
-    def _retire_client_inner(self, client: Any) -> None:
+        Idle-pruned clients may come back under the same owner, so only claims untouched since their last activity
+        are retired.
+        """
+        self._run_sync(lambda: self._retire_client_inner(client, idle=idle))
+
+    def _retire_client_inner(self, client: Any, *, idle: bool = False) -> None:
         mine = {tid: sess for tid, sess in self._tabs.items() if self.in_scope(tid, client.short_id)}
         titles = sorted({client.label, *(str(sess.group_name) for sess in mine.values() if sess.group_name)})
         if self._ext_bridge_inst is not None and self._ext_bridge.is_connected():
+            params: dict[str, Any] = {"owner": client.owner, "titles": titles}
+            if idle:
+                params["before"] = int(float(client.last_active) * 1000)
             try:
-                self._ext_bridge.call_rpc("retireOwner", {"owner": client.owner, "titles": titles}, timeout=6.0)
+                self._ext_bridge.call_rpc("retireOwner", params, timeout=6.0)
             except _BROWSER_OPS_ERRORS:
                 pass
         for tid, sess in mine.items():
@@ -2273,6 +2299,7 @@ class BrowserEngine:
         keep: bool = True,
         reason: str = "",
         ephemeral: bool | None = None,
+        keep_ttl_sec: int | None = None,
     ) -> dict[str, Any]:
         sess = self._tabs.get(tab_id)
         if sess is None:
@@ -2294,6 +2321,8 @@ class BrowserEngine:
                 }
                 if ephemeral is not None:
                     params["ephemeral"] = sess.ephemeral
+                if keep_ttl_sec is not None and sess.keep:
+                    params["keepTtlSec"] = int(keep_ttl_sec)
                 self._ext_bridge.call_rpc("setTabKeep", params, timeout=4.0, check_stopped=False)
         return {
             "ok": True,
@@ -2574,28 +2603,25 @@ class BrowserEngine:
         restore = TabLedger().sync(tabs, now=now)
         if not restore:
             return []
-        claims = [
-            {
-                "tabId": int(r["tab_id"]),
-                "windowId": r.get("window_id"),
-                "urlOrigin": r.get("url_origin"),
-                "owner": r.get("owner") or "",
-                "agent": r.get("session_id") or "",
-                "createdAt": int(float(r.get("opened_at") or 0) * 1000),
-                "lastUsedAt": int(float(r.get("last_used_at") or 0) * 1000),
-                "keep": bool(r.get("keep_open")),
-                "userTouched": bool(r.get("user_touched")),
-                "parentTabId": int(r.get("parent_tab_id") or 0),
-            }
-            for r in restore
-        ]
         try:
-            res = self._ext_bridge.call_rpc("restoreTabClaims", {"claims": claims}, timeout=6.0, check_stopped=False)
+            res = self._ext_bridge.call_rpc(
+                "restoreTabClaims", {"claims": ledger_claims_payload(restore)}, timeout=6.0, check_stopped=False
+            )
         except _BROWSER_OPS_ERRORS:
             return []
         return [int(t) for t in (res or {}).get("restored") or []]
 
-    def record_ledger_tab(self, chrome_tab_id: int, *, owner: str, window_id: Any, session_id: str, url: str, keep: bool) -> None:
+    def record_ledger_tab(
+        self,
+        chrome_tab_id: int,
+        *,
+        owner: str,
+        window_id: Any,
+        session_id: str,
+        url: str,
+        keep: bool,
+        group_title: str | None = None,
+    ) -> None:
         try:
             TabLedger().record(
                 int(chrome_tab_id),
@@ -2604,6 +2630,7 @@ class BrowserEngine:
                 session_id=session_id,
                 url=url,
                 keep_open=bool(keep),
+                group_title=group_title,
             )
         except OSError:
             pass
@@ -2617,7 +2644,15 @@ class BrowserEngine:
         params = {
             "reason": reason,
             "dryRun": bool(dry_run),
-            "tabs": [{"tabId": int(r["tab_id"]), "owner": r.get("owner") or "", "urlOrigin": r.get("url_origin") or ""} for r in rows],
+            "tabs": [
+                {
+                    "tabId": int(r["tab_id"]),
+                    "owner": r.get("owner") or "",
+                    "urlOrigin": r.get("url_origin") or "",
+                    **({"releaseKeep": True} if r.get("release_keep") else {}),
+                }
+                for r in rows
+            ],
         }
         res = self._ext_bridge.call_rpc("reapAgentTabs", params, timeout=15.0, check_stopped=False)
         reaped = [r for r in (res or {}).get("reapedTabs") or [] if isinstance(r, dict)]
@@ -2637,7 +2672,10 @@ class BrowserEngine:
         return {"reapedTabs": reaped, "skipped": list((res or {}).get("skipped") or [])}
 
     def reap_ledger_orphans(self, *, policy: dict[str, Any] | None = None, now: float | None = None) -> dict[str, Any]:
-        """Dead-owner and ended-session reaper: only ledger rows past their grace period, never keep/touched tabs."""
+        """Dead-owner and ended-session reaper: ledger rows past their grace period, never held-keep or touched tabs.
+
+        A `keep` stops protecting a row once it passes `keep_expires_at` or its owner is verified dead past grace.
+        """
         pol = policy or get_tab_cleanup_policy()
         if pol.get("mode") != "safe-reap":
             return {"reapedTabs": [], "skipped": []}
@@ -2647,7 +2685,7 @@ class BrowserEngine:
             orphan_grace_sec=float(pol["orphanGraceSec"]),
             session_end_grace_sec=float(pol["sessionEndGraceSec"]),
         )
-        due = [r for r in rows if r["orphan_due"] and not r.get("keep_open") and not r.get("user_touched")]
+        due = [r for r in rows if r["orphan_due"] and not r["keep_effective"] and not r.get("user_touched")]
         return self._run_sync(lambda: self.reap_agent_tabs(due, reason="orphan-owner"))
 
     def agent_tabs_report(
@@ -2698,10 +2736,12 @@ class BrowserEngine:
                 counts["idle"] += 1
             else:
                 counts["orphaned"] += 1
-            if t.get("keep"):
+            keep_held = bool(t.get("keep")) and row["keep_state"] != "released-owner-dead"
+            if keep_held:
                 counts["keep"] += 1
             orphan = status.startswith("orphan")
-            protected = t.get("bucket") == "C" or bool(t.get("keep")) or bool(t.get("userTouched"))
+            keep_bucket = str(t.get("reason") or "").startswith("keep")
+            protected = (t.get("bucket") == "C" and not keep_bucket) or keep_held or bool(t.get("userTouched"))
             eligible = (orphan and row["orphan_due"]) if orphans_only else (orphan or status == "idle")
             reapable = eligible and not protected
             if reapable:
@@ -2720,9 +2760,11 @@ class BrowserEngine:
                     "ownerAlive": row.get("owner_alive"),
                     "session": row.get("session_id") or "",
                     "parentTabId": row.get("parent_tab_id") or 0,
-                    "keep": bool(t.get("keep")),
+                    "keep": keep_held,
+                    "keepState": row["keep_state"],
+                    "keepExpiresAt": int(float(row.get("keep_expires_at") or 0)),
                     "userTouched": bool(t.get("userTouched")),
-                    "protectedReason": t.get("reason") if t.get("bucket") == "C" else "",
+                    "protectedReason": t.get("reason") if t.get("bucket") == "C" and (keep_held or not keep_bucket) else "",
                     "reapable": reapable,
                 }
             )
@@ -4413,10 +4455,11 @@ class BrowserEngine:
 
         if req.get("bridgeStatus"):
             st = self._ext_bridge.get_status()
+            agent_tabs = TabLedger().summary()
             if req.get("format") == "json":
                 from fmu import __version__
 
-                return json.dumps({"runtimeVersion": __version__, **st})
+                return json.dumps({"runtimeVersion": __version__, **st, "agentTabs": agent_tabs})
             fb = f' fallbackReason="{st["portFallbackReason"]}"' if st.get("portFallbackReason") else ""
             cli_info = st.get("client") if isinstance(st.get("client"), dict) else {}
             ver = f' version="{cli_info.get("version")}"' if cli_info.get("version") else ""
@@ -4442,6 +4485,10 @@ class BrowserEngine:
                     def_s = " default=true" if c_info.get("isDefault") else ""
                     wids = c_info.get("windowIds") or []
                     lines.append(f"# profile id={pid_short}{lbl_s}{def_s} windows={wids}")
+            if agent_tabs["tracked"]:
+                lines.append(
+                    f"# agent-tabs tracked={agent_tabs['tracked']} keep={agent_tabs['keep']} deadOwner={agent_tabs['deadOwner']}"
+                )
             return "\n".join(lines)
 
         if req.get("reloadExtension"):
@@ -5580,6 +5627,7 @@ class BrowserEngine:
                         keep=True,
                         reason=cap_reason,
                         ephemeral=False,
+                        keep_ttl_sec=int(get_tab_cleanup_policy()["keepTtlSec"]),
                     )
                 except Exception:
                     sess.keep = True

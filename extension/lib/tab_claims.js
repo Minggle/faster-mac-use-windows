@@ -50,6 +50,7 @@ export function normalizeClaimRecord(raw, now = Date.now()) {
     userTouched: Boolean(base.userTouched),
     keep: Boolean(base.keep),
     keepReason: String(base.keepReason || ""),
+    keepExpiresAt: Number(base.keepExpiresAt) > 0 ? Number(base.keepExpiresAt) : 0,
     ephemeral: Boolean(base.ephemeral),
     allowAudio: Boolean(base.allowAudio),
     autoMuted: Boolean(base.autoMuted),
@@ -124,6 +125,27 @@ export async function isAgentGroupId(groupId) {
   }
 }
 
+export function keepExpiryFor(reason, ttlSec = undefined, now = Date.now()) {
+  const explicit = ttlSec !== undefined && ttlSec !== null && Number.isFinite(Number(ttlSec));
+  if (!explicit && !String(reason || "").startsWith("captcha_handoff:")) return 0;
+  const ttl = explicit ? Number(ttlSec) : Number(mergeCleanupPolicy().keepTtlSec);
+  return ttl > 0 ? now + ttl * 1000 : 0;
+}
+
+export function isKeepExpired(claim, now = Date.now()) {
+  return Boolean(claim && claim.keep && Number(claim.keepExpiresAt) > 0 && now >= Number(claim.keepExpiresAt));
+}
+
+export function isKeepHeld(claim, now = Date.now()) {
+  return Boolean(claim && claim.keep && !isKeepExpired(claim, now));
+}
+
+export function releaseClaimKeep(claim) {
+  claim.keep = false;
+  claim.keepReason = "";
+  claim.keepExpiresAt = 0;
+}
+
 export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   await loadAgentTabClaims();
   const now = Date.now();
@@ -133,6 +155,11 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   const nextKeepReason = m.keepReason !== undefined
     ? String(m.keepReason || "")
     : (nextKeep ? String((prev && prev.keepReason) || "") : "");
+  const nextKeepExpiresAt = !nextKeep
+    ? 0
+    : (m.keep !== undefined || m.keepTtlSec !== undefined
+      ? keepExpiryFor(nextKeepReason, m.keepTtlSec, now)
+      : Number((prev && prev.keepExpiresAt) || 0));
   const nextEphemeral = m.ephemeral !== undefined ? Boolean(m.ephemeral) : Boolean(prev && prev.ephemeral);
   const nextAllowAudio = m.allowAudio !== undefined ? Boolean(m.allowAudio) : Boolean(prev && prev.allowAudio);
   const nextAutoMuted = m.autoMuted !== undefined ? Boolean(m.autoMuted) : Boolean(prev && prev.autoMuted);
@@ -149,6 +176,7 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     userTouched: nextUserTouched,
     keep: nextKeep,
     keepReason: nextKeepReason,
+    keepExpiresAt: nextKeepExpiresAt,
     ephemeral: nextEphemeral,
     allowAudio: nextAllowAudio,
     autoMuted: nextAutoMuted,
@@ -174,11 +202,10 @@ export function touchAgentTab(tabId, now = Date.now()) {
 }
 
 export async function bindSessionTab(sessionId, tabId, owner, prevGroupId = undefined, agent = "", meta = null) {
+  // Binding never grants `opened`: only an existing FMU claim (or a ledger restore) proves FMU opened the tab,
+  // so a human tab dragged into an agent group stays a human tab.
   sessionTabs.set(sessionId, tabId);
-  await loadAgentTabClaims();
-  const prev = agentTabClaims.get(tabId);
-  const inheritedOpened = !prev && (await isAgentGroupId(prevGroupId));
-  await claimTab(tabId, owner, inheritedOpened, agent, meta);
+  await claimTab(tabId, owner, false, agent, meta);
 }
 
 export async function foreignTabIds(owner) {
@@ -249,7 +276,8 @@ export function mergeCleanupPolicy(override = null) {
     parkIdleSec: num("parkIdleSec"),
     reapIdleSec: num("reapIdleSec"),
     handoffCollapseIdleSec: num("handoffCollapseIdleSec"),
-    maxIdleAgentTabs: Math.floor(num("maxIdleAgentTabs"))
+    maxIdleAgentTabs: Math.floor(num("maxIdleAgentTabs")),
+    keepTtlSec: num("keepTtlSec")
   };
 }
 
@@ -294,7 +322,7 @@ export function classifyAgentTab(tab, claim, groupTitle, now, ownerActivityMap =
   if (tab.pinned) return { bucket: "C", reason: "pinned", idleSec, ownerIdleSec };
   if (tab.audible) return { bucket: "C", reason: "audible", idleSec, ownerIdleSec };
   if (claim.userTouched) return { bucket: "C", reason: "user-touched", idleSec, ownerIdleSec };
-  if (claim.keep) {
+  if (isKeepHeld(claim, now)) {
     return {
       bucket: "C",
       reason: claim.keepReason ? `keep:${claim.keepReason}` : "keep",
@@ -433,7 +461,7 @@ export async function getProtectedCloseReason(tabId, tabObj, claim) {
   }
   if (claim) {
     if (claim.userTouched) return "user-touched";
-    if (claim.keep) return claim.keepReason ? `keep:${claim.keepReason}` : "keep";
+    if (isKeepHeld(claim)) return claim.keepReason ? `keep:${claim.keepReason}` : "keep";
   }
   if (tabObj && (await checkTabHasPlayingMedia(tabId, tabObj))) {
     return "playing-media";
@@ -472,10 +500,13 @@ export async function sweepAgentTabsImpl(opts = {}) {
   }
 
   let claimsDirty = false;
-  for (const tid of Array.from(agentTabClaims.keys())) {
+  for (const [tid, claim] of Array.from(agentTabClaims.entries())) {
     if (!liveIds.has(tid)) {
       agentTabClaims.delete(tid);
       lastClaimTouchSavedAt.delete(tid);
+      claimsDirty = true;
+    } else if (!dryRun && isKeepExpired(claim, now)) {
+      releaseClaimKeep(claim);
       claimsDirty = true;
     }
   }
@@ -565,7 +596,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
         }
       }
       const freshClaim = agentTabClaims.get(tid);
-      if (!freshClaim || !freshClaim.opened || freshClaim.userTouched || freshClaim.keep || isTabInFlight(tid)) {
+      if (!freshClaim || !freshClaim.opened || freshClaim.userTouched || isKeepHeld(freshClaim, now) || isTabInFlight(tid)) {
         item.bucket = "C";
         item.reason = "recheck-protected";
         plannedReapIds.delete(tid);
@@ -746,8 +777,9 @@ export async function sweepAgentTabsImpl(opts = {}) {
       lastUsedAt: Number((item.claim && item.claim.lastUsedAt) || 0),
       parentTabId: Number((item.claim && item.claim.parentTabId) || 0),
       userTouched: Boolean(item.claim && item.claim.userTouched),
-      keep: Boolean(item.claim && item.claim.keep),
+      keep: Boolean(item.claim && isKeepHeld(item.claim, now)),
       keepReason: String((item.claim && item.claim.keepReason) || ""),
+      keepExpiresAt: Number((item.claim && item.claim.keepExpiresAt) || 0),
       ephemeral: Boolean(item.claim && item.claim.ephemeral),
       allowAudio: Boolean(item.claim && item.claim.allowAudio),
       autoMuted: Boolean(item.claim && item.claim.autoMuted),
@@ -772,7 +804,10 @@ export async function restoreTabClaims(opts = {}) {
   for (const rec of Array.isArray(opts.claims) ? opts.claims : []) {
     const tid = Number(rec && rec.tabId);
     if (!Number.isFinite(tid) || tid <= 0) continue;
-    if (agentTabClaims.has(tid)) {
+    const existing = agentTabClaims.get(tid);
+    // A non-opened attach claim from the same owner means the owner re-bound its own tab after the claim was lost.
+    const upgrade = Boolean(existing && !existing.opened && existing.owner && existing.owner === String(rec.owner || ""));
+    if (existing && !upgrade) {
       skipped.push({ tabId: tid, reason: "already-claimed" });
       continue;
     }
@@ -791,7 +826,16 @@ export async function restoreTabClaims(opts = {}) {
       skipped.push({ tabId: tid, reason: "window-changed" });
       continue;
     }
-    agentTabClaims.set(tid, normalizeClaimRecord({ ...rec, opened: true }));
+    const next = normalizeClaimRecord({ ...rec, opened: true });
+    if (upgrade) {
+      next.userTouched = next.userTouched || existing.userTouched;
+      if (existing.keep) {
+        next.keep = true;
+        next.keepReason = existing.keepReason;
+        next.keepExpiresAt = existing.keepExpiresAt;
+      }
+    }
+    agentTabClaims.set(tid, next);
     restored.push(tid);
   }
   if (restored.length > 0) await saveAgentTabClaims();
@@ -805,6 +849,7 @@ export async function reapAgentTabs(opts = {}) {
   const now = Date.now();
   const reapedTabs = [];
   const skipped = [];
+  const keepReleased = [];
   for (const rec of Array.isArray(opts.tabs) ? opts.tabs : []) {
     const tid = Number(rec && rec.tabId);
     if (!Number.isFinite(tid) || tid <= 0) continue;
@@ -821,7 +866,15 @@ export async function reapAgentTabs(opts = {}) {
     if (tab.pinned) { skip("pinned"); continue; }
     if (tab.audible) { skip("audible"); continue; }
     if (claim.userTouched) { skip("user-touched"); continue; }
-    if (claim.keep) { skip(claim.keepReason ? `keep:${claim.keepReason}` : "keep"); continue; }
+    if (claim.keep) {
+      // The daemon verified the owner PID dead past grace; a retired claim has an empty owner.
+      const ownerDead = Boolean(rec.releaseKeep && rec.owner && (!claim.owner || claim.owner === String(rec.owner)));
+      if (!isKeepExpired(claim, now) && !ownerDead) { skip(claim.keepReason ? `keep:${claim.keepReason}` : "keep"); continue; }
+      if (!dryRun) {
+        releaseClaimKeep(claim);
+        keepReleased.push(tid);
+      }
+    }
     if (isTabInFlight(tid)) { skip("in-flight"); continue; }
     if (hasActiveDownloadForTab(tid)) { skip("active-download"); continue; }
     const protectedReason = BLANK_OR_ERROR_URL_RE.test(url) ? "" : isProtectedPageUrlOrTitle(url, tab.title);
@@ -852,10 +905,11 @@ export async function reapAgentTabs(opts = {}) {
     }
     reapedTabs.push(entry);
   }
+  if (keepReleased.length > 0) await saveAgentTabClaims();
   if (!dryRun && reapedTabs.length > 0) {
     pushBridgeEvent({ type: "tabsReaped", tabs: reapedTabs });
   }
-  return { dryRun, reapedTabs, skipped };
+  return { dryRun, reapedTabs, skipped, keepReleased };
 }
 
 export async function sweepAgentTabs(opts = {}) {

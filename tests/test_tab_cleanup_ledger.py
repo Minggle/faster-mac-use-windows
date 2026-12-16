@@ -9,10 +9,13 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import unittest
@@ -198,6 +201,52 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertEqual(rows[22]["status"], "orphan-unowned")
         self.assertTrue(rows[22]["orphan_due"])
 
+    def test_keep_ttl_expiry_and_dead_owner_keep_release(self) -> None:
+        dead_owner = f"codex:{_dead_pid()}:5:proj"
+        tabs = [
+            _tab(71, "https://agent.example.com/captcha", opened=True, owner=self.live_owner, keep=True,
+                 keepExpiresAt=1060 * 1000, groupTitle="Devin · proj"),
+            _tab(72, "https://agent.example.com/handoff", opened=True, owner=self.live_owner, keep=True),
+            _tab(73, "https://agent.example.com/dead", opened=True, owner=dead_owner, keep=True),
+        ]
+        self.ledger.sync(tabs, now=1000.0)
+        entries = self.ledger.entries()
+        self.assertEqual(entries[71]["keep_expires_at"], 1060.0)
+        self.assertEqual(entries[71]["group_title"], "Devin · proj")
+        self.assertEqual(entries[72]["keep_expires_at"], 0.0)
+        first = self._classify(1030.0)
+        self.assertEqual([first[t]["keep_state"] for t in (71, 72, 73)], ["held", "held", "held"])
+        self.assertTrue(all(first[t]["keep_effective"] for t in (71, 72, 73)), "dead owners keep their keep during grace")
+        later = self._classify(1030.0 + 121.0)
+        self.assertEqual((later[71]["keep_state"], later[71]["release_keep"], later[71]["keep_effective"]), ("expired", True, False))
+        self.assertEqual(later[72]["keep_state"], "held", "keeps without a TTL never expire while the owner lives")
+        self.assertEqual((later[73]["keep_state"], later[73]["release_keep"]), ("released-owner-dead", True))
+        self.assertTrue(later[73]["orphan_due"])
+        tabs[0]["keep"] = False
+        tabs[0]["keepExpiresAt"] = 0
+        self.ledger.sync(tabs, now=1200.0)
+        self.assertEqual((self.ledger.entries()[71]["keep_open"], self.ledger.entries()[71]["keep_expires_at"]), (False, 0.0))
+
+    def test_reserved_labels_and_read_only_summary(self) -> None:
+        dead_owner = f"codex:{_dead_pid()}:5:proj"
+        self.ledger.record(81, owner=dead_owner, url="https://a.example.com", group_title="Antigravity 2", keep_open=True, now=1.0)
+        self.ledger.record(82, owner=self.live_owner, url="https://b.example.com", group_title="Devin · proj", now=1.0)
+        self.ledger.record(83, owner=self.live_owner, url="https://c.example.com", now=1.0)
+        self.assertEqual(self.ledger.reserved_labels(self.live_owner), {"Antigravity 2"})
+        self.assertEqual(self.ledger.reserved_labels(dead_owner), {"Devin · proj"})
+        before = self.path.read_text()
+        self.assertEqual(self.ledger.summary(now=2.0), {"tracked": 3, "keep": 1, "deadOwner": 1})
+        self.assertEqual(self.path.read_text(), before, "status summaries never start grace timers or rewrite the ledger")
+
+    def test_sync_offers_restore_for_same_owner_attach_claim_only(self) -> None:
+        self.ledger.record(91, owner=self.live_owner, window_id=90, url="https://agent.example.com/a", now=10.0)
+        self.ledger.record(92, owner=self.live_owner, window_id=90, url="https://agent.example.com/b", now=10.0)
+        live = [
+            _tab(91, "https://agent.example.com/a", claimed=True, owner=self.live_owner),
+            _tab(92, "https://agent.example.com/b", claimed=True, owner="codex:1:1:other"),
+        ]
+        self.assertEqual([r["tab_id"] for r in self.ledger.sync(live, now=20.0)], [91])
+
     def test_policy_defaults_and_env_ttl(self) -> None:
         with mock.patch.dict(os.environ, {"FMU_PREFS": str(Path(self._tmp.name) / "none.json")}, clear=False):
             os.environ.pop("FMU_TAB_IDLE_TTL_MIN", None)
@@ -208,6 +257,13 @@ class LedgerUnitTests(unittest.TestCase):
                 self.assertEqual(get_tab_cleanup_policy()["reapIdleSec"], 2700)
             finally:
                 os.environ.pop("FMU_TAB_IDLE_TTL_MIN", None)
+            os.environ.pop("FMU_TAB_KEEP_TTL_MIN", None)
+            self.assertEqual(get_tab_cleanup_policy()["keepTtlSec"], 2700, "captcha_handoff keeps default to 45 min")
+            os.environ["FMU_TAB_KEEP_TTL_MIN"] = "10"
+            try:
+                self.assertEqual(get_tab_cleanup_policy()["keepTtlSec"], 600)
+            finally:
+                os.environ.pop("FMU_TAB_KEEP_TTL_MIN", None)
 
 
 class RuntimeCleanupTests(unittest.TestCase):
@@ -236,7 +292,7 @@ class RuntimeCleanupTests(unittest.TestCase):
         self.rt.browser._ext_bridge_inst = bridge  # type: ignore[assignment]
         return bridge
 
-    def test_maintenance_reaps_dead_owner_tabs_but_spares_keep_touched_and_human(self) -> None:
+    def test_maintenance_reaps_dead_owner_tabs_releases_stale_keep_but_spares_touched_and_human(self) -> None:
         dead_owner = f"codex:{_dead_pid()}:99:proj"
         tabs = [
             _tab(31, "https://mail.example.com/inbox"),
@@ -250,11 +306,13 @@ class RuntimeCleanupTests(unittest.TestCase):
         self.assertNotIn("reapAgentTabs", [m for m, _ in bridge.calls], "first sighting of a dead owner only starts the grace timer")
         res = self.rt.run_maintenance_sweep(now_ms=int((t0 + 130) * 1000))
         reap_calls = [p for m, p in bridge.calls if m == "reapAgentTabs"]
-        self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap_calls], [[32]])
+        self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap_calls], [[32, 33]])
         self.assertEqual(reap_calls[0]["tabs"][0]["owner"], dead_owner)
-        self.assertEqual([r["tabId"] for r in res["orphanReap"]["reapedTabs"]], [32])
-        self.assertEqual(sorted(TabLedger().entries()), [33, 34])
-        self.assertEqual(sorted(t["tabId"] for t in bridge.tabs), [31, 33, 34])
+        self.assertNotIn("releaseKeep", reap_calls[0]["tabs"][0])
+        self.assertTrue(reap_calls[0]["tabs"][1]["releaseKeep"], "a keep whose owner is verified dead no longer protects")
+        self.assertEqual([r["tabId"] for r in res["orphanReap"]["reapedTabs"]], [32, 33])
+        self.assertEqual(sorted(TabLedger().entries()), [34])
+        self.assertEqual(sorted(t["tabId"] for t in bridge.tabs), [31, 34])
 
     def test_session_end_request_marks_host_and_next_request_cancels(self) -> None:
         ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
@@ -304,6 +362,84 @@ class RuntimeCleanupTests(unittest.TestCase):
         text = format_agent_tabs_report(rep)
         self.assertIn("idle_or_orphaned=66.7%", text)
 
+    def test_expired_keep_on_ended_session_is_reaped_with_release(self) -> None:
+        ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
+        t0 = time.time()
+        tabs = [
+            _tab(35, "https://agent.example.com/captcha", opened=True, owner=ident.owner, keep=True, bucket="C",
+                 reason="keep:captcha_handoff:turnstile", keepExpiresAt=int((t0 - 1) * 1000), lastUsedAt=int((t0 - 60) * 1000)),
+            _tab(36, "https://agent.example.com/handoff", opened=True, owner=ident.owner, keep=True, bucket="C",
+                 reason="keep:handoff", lastUsedAt=int((t0 - 60) * 1000)),
+        ]
+        bridge = self._install_bridge(tabs)
+        self.rt.run_maintenance_sweep(now_ms=int(t0 * 1000))
+        TabLedger().end_host(os.getpid(), self.me.start, now=t0)
+        self.rt.run_maintenance_sweep(now_ms=int((t0 + 31) * 1000))
+        reap = [p for m, p in bridge.calls if m == "reapAgentTabs"]
+        self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap], [[35]], "a live owner's unexpired keep still protects")
+        self.assertTrue(reap[0]["tabs"][0]["releaseKeep"])
+
+    def test_idle_prune_retires_owner_with_activity_cutoff(self) -> None:
+        bridge = self._install_bridge([])
+        start = self.me.start
+        idle_ident = CallerIdentity("Antigravity", os.getpid(), start, "idle-task")
+        back_ident = CallerIdentity("Antigravity", os.getpid(), start, "back-task")
+        idle = self.rt.browser.clients.client_for(idle_ident)
+        back = self.rt.browser.clients.client_for(back_ident)
+        idle.last_active = back.last_active = time.time() - 4000
+        self.rt.browser.clients._last_idle_prune = 0.0
+        self.rt.execute_for_client({"agentSessions": {"format": "json"}}, back_ident)
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(m == "retireOwner" for m, _ in bridge.calls):
+            time.sleep(0.02)
+        time.sleep(0.1)
+        retire = [p for m, p in bridge.calls if m == "retireOwner"]
+        self.assertEqual([p["owner"] for p in retire], [idle.owner], "a session coming back is never retired under itself")
+        self.assertEqual(retire[0]["before"], int(idle.last_active * 1000))
+        self.assertIn("Antigravity · idle-task", retire[0]["titles"])
+
+        swept = self.rt.browser.clients.client_for(CallerIdentity("Codex", os.getpid(), start, "sweep-task"))
+        swept.last_active = time.time() - 4000
+        res = self.rt.run_maintenance_sweep()
+        self.assertIn(swept.short_id, res["retiredIdleSessions"])
+        retire = [p for m, p in bridge.calls if m == "retireOwner"]
+        self.assertEqual(retire[-1]["owner"], swept.owner)
+        self.assertEqual(retire[-1]["before"], int(swept.last_active * 1000))
+
+    def test_fresh_session_label_skips_stale_ledger_group(self) -> None:
+        self._install_bridge([])
+        dead_owner = f"devin:{_dead_pid()}:3:proj"
+        TabLedger().record(37, owner=dead_owner, url="https://agent.example.com/x", group_title="Devin · proj", now=time.time())
+        ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
+        self.rt.execute_for_client({"agentSessions": {"format": "json"}}, ident)
+        self.assertEqual([c.label for c in self.rt.browser.clients.live()], ["Devin · proj 2"])
+
+    def test_explicit_close_paths_forward_ledger_proof(self) -> None:
+        owner = f"devin:{os.getpid()}:{self.me.start}:proj"
+        TabLedger().record(38, owner=owner, window_id=90, url="https://agent.example.com/a", now=time.time())
+        TabLedger().record(39, owner="codex:1:1:other", window_id=90, url="https://agent.example.com/b", now=time.time())
+        bridge = self._install_bridge([])
+        self.rt.browser.close_chrome_tab(38)
+        self.rt.browser.close_chrome_tab(40)
+        close_tab = [p for m, p in bridge.calls if m == "closeTab"]
+        self.assertEqual([c["tabId"] for c in close_tab[0]["ledgerClaims"]], [38])
+        self.assertEqual(close_tab[0]["ledgerClaims"][0]["urlOrigin"], "https://agent.example.com")
+        self.assertNotIn("ledgerClaims", close_tab[1], "no ledger row means no ownership proof")
+        client = self.rt.browser.clients.client_for(CallerIdentity("Devin", os.getpid(), self.me.start, "proj"))
+        self.rt.browser.close_agent_tabs(client.short_id)
+        cat = [p for m, p in bridge.calls if m == "closeAgentTabs"]
+        self.assertEqual([c["tabId"] for c in cat[0]["ledgerClaims"]], [38], "only the caller's own ledger rows are offered")
+
+    def test_bridge_status_reports_agent_tab_summary(self) -> None:
+        bridge = self._install_bridge([])
+        bridge.get_status = lambda: {  # type: ignore[attr-defined]
+            "connected": True, "port": 1, "preferredPort": 1, "wsUrl": "ws://x", "clientCount": 1, "client": {}
+        }
+        TabLedger().record(42, owner=f"codex:{_dead_pid()}:1:p", url="https://a.example.com", keep_open=True, now=time.time())
+        st = json.loads(self.rt.browser.execute_batch({"bridgeStatus": True, "format": "json"}))
+        self.assertEqual(st["agentTabs"], {"tracked": 1, "keep": 1, "deadOwner": 1})
+        self.assertIn("# agent-tabs tracked=1 keep=1 deadOwner=1", self.rt.browser.execute_batch({"bridgeStatus": True}))
+
     def test_restart_restores_lost_extension_claims_from_ledger(self) -> None:
         live_owner = f"devin:{os.getpid()}:{self.me.start}:proj"
         TabLedger().record(61, owner=live_owner, window_id=90, url="https://agent.example.com/a", now=time.time())
@@ -348,6 +484,69 @@ class CliTests(unittest.TestCase):
             if proc.stdout:
                 proc.stdout.close()
         self.assertIn("NOTIFIED", out)
+
+    def test_agy_cua_style_wrapper_notifies_session_end_on_eof_sigterm_and_sigint(self) -> None:
+        """`agy-cua mcp` wraps `fmu.cli.execute_traced` and calls `fmu.cli.main`; the exit hook must still fire."""
+        tmp = tempfile.mkdtemp(prefix="fmu-agy-", dir="/tmp")
+        sock_path = os.path.join(tmp, "rt.sock")
+        wrapper = Path(tmp) / "agy-cua"
+        wrapper.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+            "from pathlib import Path\n"
+            "import fmu.cli as _fmu_cli\n"
+            "_orig = _fmu_cli.execute_traced\n"
+            "_fmu_cli.execute_traced = lambda req, runner: _orig(req, runner)\n"
+            "_fmu_cli.main(Path(__file__).resolve())\n"
+        )
+        received: list[bytes] = []
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def _serve() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                with conn:
+                    received.append(conn.recv(4096))
+                    conn.sendall(b"# fmu session end recorded")
+
+        server = threading.Thread(target=_serve, daemon=True)
+        server.start()
+        env = {**os.environ, "FMU_RUNTIME_SOCK": sock_path, "FMU_NO_UPDATE_CHECK": "1"}
+        try:
+            for trigger, rc in (("eof", 0), (signal.SIGTERM, 128 + 15), (signal.SIGINT, 128 + 2)):
+                before = len(received)
+                proc = subprocess.Popen([sys.executable, str(wrapper), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=True, env=env)
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write('{"jsonrpc": "2.0", "id": 1, "method": "ping"}\n')
+                proc.stdin.flush()
+                self.assertIn('"id": 1', proc.stdout.readline(), "the MCP loop (and its signal handlers) is running")
+                if trigger == "eof":
+                    proc.stdin.close()
+                else:
+                    proc.send_signal(trigger)
+                self.assertEqual(proc.wait(timeout=20), rc, trigger)
+                proc.stdout.close()
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+                deadline = time.time() + 5
+                while time.time() < deadline and len(received) == before:
+                    time.sleep(0.02)
+                self.assertEqual(received[before:], [b'{"sessionEnd": true}\n'], trigger)
+        finally:
+            stop.set()
+            server.join(timeout=2)
+            srv.close()
+            Path(sock_path).unlink(missing_ok=True)
+            wrapper.unlink(missing_ok=True)
+            os.rmdir(tmp)
 
     def test_notify_session_end_never_spawns_a_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -517,6 +716,145 @@ class ExtensionCleanupTests(unittest.TestCase):
         self.assertEqual(res["c6"]["lastUsedAt"], 6)
         self.assertIsNone(res["c5"])
         self.assertEqual(res["c2owner"], "codex:1:1:p")
+
+    def test_keep_ttl_sets_expiry_and_sweep_releases_expired_keep(self) -> None:
+        res = self._run("""
+(async () => {
+  const owner = "codex:4242:77:proj";
+  await claimTab(2, owner, true, "codex1");
+  await claimTab(3, owner, true, "codex1");
+  await claimTab(4, owner, true, "codex1");
+  await handleRpc({ id: 1, method: "setCleanupPolicy", params: { policy: { keepTtlSec: 120 } } });
+  const t0 = Date.now();
+  const explicit = await handleRpc({ id: 2, method: "setTabKeep", params: { tabId: 2, keep: true, reason: "captcha_handoff:turnstile", keepTtlSec: 60 } });
+  const fromPolicy = await handleRpc({ id: 3, method: "setTabKeep", params: { tabId: 3, keep: true, reason: "captcha_handoff:recaptcha" } });
+  const handoff = await handleRpc({ id: 4, method: "setTabKeep", params: { tabId: 4, keep: true, reason: "handoff" } });
+  const protectedBefore = await getProtectedCloseReason(3, state.tabs.find(t => t.id === 3), agentTabClaims.get(3));
+  agentTabClaims.get(3).keepExpiresAt = Date.now() - 1;
+  const dry = await sweepAgentTabs({ dryRun: true, mode: "off" });
+  const keptAfterDry = agentTabClaims.get(3).keep;
+  const sweep = await sweepAgentTabs({ mode: "off" });
+  const rows = Object.fromEntries(sweep.tabs.map(t => [t.tabId, t]));
+  console.log("RESULT:" + JSON.stringify({
+    t0, explicit: explicit.result, fromPolicy: fromPolicy.result, handoff: handoff.result, protectedBefore,
+    dryRow3: Object.fromEntries(dry.tabs.map(t => [t.tabId, t]))[3], keptAfterDry,
+    c3: agentTabClaims.get(3), row2: rows[2], row3: rows[3], row4: rows[4]
+  }));
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+        t0 = res["t0"]
+        self.assertAlmostEqual(res["explicit"]["keepExpiresAt"] - t0, 60_000, delta=2_000)
+        self.assertAlmostEqual(res["fromPolicy"]["keepExpiresAt"] - t0, 120_000, delta=2_000, msg="captcha keeps fall back to keepTtlSec")
+        self.assertEqual(res["handoff"]["keepExpiresAt"], 0, "explicit handoff keeps have no TTL by default")
+        self.assertEqual(res["protectedBefore"], "keep:captcha_handoff:recaptcha")
+        self.assertFalse(res["dryRow3"]["keep"], "an expired keep no longer protects, even in a dry run")
+        self.assertTrue(res["keptAfterDry"], "dry runs never mutate claims")
+        self.assertEqual((res["c3"]["keep"], res["c3"]["keepReason"], res["c3"]["keepExpiresAt"]), (False, "", 0))
+        self.assertEqual(res["row3"]["bucket"], "B")
+        self.assertTrue(res["row2"]["keep"])
+        self.assertGreater(res["row2"]["keepExpiresAt"], 0)
+        self.assertTrue(res["row4"]["keep"])
+        self.assertEqual(res["row4"]["keepExpiresAt"], 0)
+
+    def test_reap_releases_expired_or_dead_owner_keep_but_spares_protected_and_human_tabs(self) -> None:
+        res = self._run("""
+(async () => {
+  const owner = "codex:4242:77:proj";
+  await claimTab(2, owner, true, "codex1", { keep: true, keepReason: "captcha_handoff:cloudflare_challenge" });
+  await claimTab(3, owner, true, "codex1", { keep: true, keepReason: "handoff" });
+  await claimTab(4, owner, true, "codex1", { keep: true, keepReason: "handoff" });
+  await claimTab(6, "", true, "codex1", { keep: true, keepReason: "handoff" });
+  agentTabClaims.get(2).keepExpiresAt = Date.now() - 1;
+  state.tabs.push({ id: 7, windowId: 90, groupId: 9, active: true, pinned: false, audible: false, discarded: false, title: "Active", url: "https://agent.example.com/active", status: "complete" });
+  await claimTab(7, owner, true, "codex1", { keep: true, keepReason: "handoff" });
+  state.tabs.push({ id: 8, windowId: 90, groupId: 9, active: false, pinned: false, audible: false, discarded: false, title: "Other owner", url: "https://agent.example.com/o", status: "complete" });
+  await claimTab(8, "codex:1:1:other", true, "codex9", { keep: true, keepReason: "handoff" });
+  const rec = (tabId, extra = {}) => ({ tabId, owner, urlOrigin: claimUrlOrigin(state.tabs.find(t => t.id === tabId).url), ...extra });
+  const dry = await handleRpc({ id: 1, method: "reapAgentTabs", params: { reason: "orphan-owner", dryRun: true, tabs: [rec(3, { releaseKeep: true })] } });
+  const keepAfterDry = agentTabClaims.get(3).keep;
+  const real = await handleRpc({ id: 2, method: "reapAgentTabs", params: { reason: "orphan-owner", tabs: [
+    rec(2), rec(3, { releaseKeep: true }), rec(4, { releaseKeep: true }), rec(5, { releaseKeep: true }),
+    rec(6, { releaseKeep: true }), rec(7, { releaseKeep: true }), rec(8, { releaseKeep: true }),
+    { ...rec(3), tabId: 1, releaseKeep: true }
+  ] } });
+  const noOwner = await handleRpc({ id: 3, method: "reapAgentTabs", params: { reason: "orphan-owner", tabs: [{ tabId: 8, releaseKeep: true, urlOrigin: "https://agent.example.com" }] } });
+  console.log("RESULT:" + JSON.stringify({ dry: dry.result, keepAfterDry, real: real.result, noOwner: noOwner.result,
+    removed: state.removedIds, c4keep: agentTabClaims.get(4).keep, c7keep: agentTabClaims.get(7).keep, c8keep: agentTabClaims.get(8).keep }));
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+        self.assertEqual([t["tabId"] for t in res["dry"]["reapedTabs"]], [3])
+        self.assertTrue(res["keepAfterDry"])
+        self.assertEqual(sorted(res["removed"]), [2, 3, 6], "expired keep, dead-owner keep, and a retired (ownerless) claim")
+        skipped = {s["tabId"]: s["reason"] for s in res["real"]["skipped"]}
+        self.assertEqual(skipped[4], "stateful-workspace", "Colab stays even after its keep is released")
+        self.assertEqual(skipped[5], "not-fmu-opened", "human tab dragged into the agent group")
+        self.assertEqual(skipped[1], "not-fmu-opened", "human tab")
+        self.assertEqual(skipped[7], "active-tab")
+        self.assertEqual(skipped[8], "owner-changed")
+        self.assertEqual(sorted(res["real"]["keepReleased"]), [2, 3, 4, 6])
+        self.assertFalse(res["c4keep"])
+        self.assertTrue(res["c7keep"], "active tabs are skipped before their keep is touched")
+        self.assertEqual({s["tabId"]: s["reason"] for s in res["noOwner"]["skipped"]}, {8: "keep:handoff"},
+                         "releaseKeep without the dead owner's identity is ignored")
+        self.assertTrue(res["c8keep"])
+
+    def test_explicit_close_and_bind_require_claim_or_ledger_proof(self) -> None:
+        res = self._run("""
+(async () => {
+  const owner = "codex:4242:77:proj";
+  await claimTab(2, owner, true, "codex1");
+  const closeHuman = await handleRpc({ id: 1, method: "closeTab", params: { tabId: 5 } });
+  await bindSessionTab("codex1:t9", 5, owner, 9, "codex1");
+  const c5 = { ...agentTabClaims.get(5) };
+  const closeBound = await handleRpc({ id: 2, method: "closeTab", params: { tabId: 5 } });
+  const closeAll = await handleRpc({ id: 3, method: "closeAgentTabs", params: {} });
+  const closeScoped = await handleRpc({ id: 4, method: "closeAgentTabs", params: { owner, groupTitle: "Codex · proj" } });
+  const fakeProof = await handleRpc({ id: 5, method: "closeTab", params: { tabId: 5, ledgerClaims: [
+    { tabId: 5, windowId: 90, urlOrigin: "https://agent.example.com", owner } ] } });
+  await bindSessionTab("codex1:t6", 6, owner, -1, "codex1");
+  const c6Bound = { ...agentTabClaims.get(6) };
+  const foreign = await restoreTabClaims({ claims: [{ tabId: 6, windowId: 90, urlOrigin: "https://agent.example.com", owner: "codex:1:1:other" }] });
+  const proofClose = await handleRpc({ id: 6, method: "closeTab", params: { tabId: 6, ledgerClaims: [
+    { tabId: 6, windowId: 90, urlOrigin: "https://agent.example.com", owner, agent: "codex1" } ] } });
+  console.log("RESULT:" + JSON.stringify({ closeHuman: closeHuman.result, c5, closeBound: closeBound.result,
+    closeAll: closeAll.result, closeScoped: closeScoped.result, fakeProof: fakeProof.result, c6Bound, foreign,
+    proofClose: proofClose.result, removed: state.removedIds, remaining: state.tabs.map(t => t.id) }));
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+        self.assertFalse(res["closeHuman"]["closed"])
+        self.assertTrue(res["closeHuman"]["keptUserTab"])
+        self.assertFalse(res["closeHuman"]["ungrouped"], "an unclaimed tab is not even regrouped")
+        self.assertFalse(res["c5"]["opened"], "binding a tab in an agent group never grants opened")
+        self.assertEqual(res["c5"]["owner"], "codex:4242:77:proj")
+        self.assertFalse(res["closeBound"]["closed"])
+        self.assertEqual(res["closeAll"]["tabIds"], [2])
+        self.assertEqual(res["closeScoped"]["tabIds"], [])
+        self.assertFalse(res["fakeProof"]["closed"], "ledger proof with a different origin is refused")
+        self.assertFalse(res["c6Bound"]["opened"])
+        self.assertEqual(res["foreign"]["skipped"], [{"tabId": 6, "reason": "already-claimed"}])
+        self.assertTrue(res["proofClose"]["closed"], "same-owner ledger proof upgrades the attach claim")
+        self.assertEqual(sorted(res["removed"]), [2, 6])
+        self.assertIn(5, res["remaining"])
+
+    def test_retire_owner_respects_activity_cutoff(self) -> None:
+        res = self._run("""
+(async () => {
+  const owner = "codex:4242:77:proj";
+  await claimTab(2, owner, true, "codex1");
+  await claimTab(3, owner, true, "codex1");
+  agentTabClaims.get(2).lastUsedAt = 1000;
+  agentTabClaims.get(3).lastUsedAt = 5000;
+  const r = await handleRpc({ id: 1, method: "retireOwner", params: { owner, titles: [], before: 2000 } });
+  console.log("RESULT:" + JSON.stringify({ r: r.result, c2: agentTabClaims.get(2), c3: agentTabClaims.get(3) }));
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+""")
+        self.assertEqual(res["c2"]["owner"], "", "untouched since the idle cutoff: ownerless, left to the idle TTL")
+        self.assertTrue(res["c2"]["opened"])
+        self.assertEqual(res["c3"]["owner"], "codex:4242:77:proj", "claims the returning session used are kept")
 
 
 if __name__ == "__main__":

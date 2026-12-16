@@ -4942,24 +4942,24 @@ class FasterMacUseRuntime:
 
     def execute_for_client(self, req: dict[str, Any], ident: CallerIdentity | None) -> str:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
+        from fmu.tab_ledger import TabLedger
+
         for dead in self.browser.clients.take_dead():
             self._pool.submit(self._retire_client, dead)
-        self._prune_idle_clients()
+        for idle in self._prune_idle_clients():
+            if ident is None or idle.owner != ident.owner:
+                self._pool.submit(self.browser.retire_client, idle, idle=True)
         if req.get("sessionEnd"):
             if ident is None:
                 return "# fmu session end ignored (unknown caller)"
-            from fmu.tab_ledger import TabLedger
-
             TabLedger().end_host(ident.host_pid, ident.host_start)
             self._seen_hosts.discard((ident.host_pid, ident.host_start))
             return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
         if ident is None:
             return self.execute(req)
-        client = self.browser.clients.client_for(ident)
+        client = self.browser.clients.client_for(ident, reserved=lambda: TabLedger().reserved_labels(ident.owner))
         host_key = (ident.host_pid, ident.host_start)
         if host_key not in self._seen_hosts:
-            from fmu.tab_ledger import TabLedger
-
             self._seen_hosts.add(host_key)
             TabLedger().clear_host(*host_key)
         from fmu.telemetry import reset_telemetry_context, set_telemetry_context
@@ -5039,6 +5039,8 @@ class FasterMacUseRuntime:
                 min_interval_s=0.0,
                 now=now_s,
             )
+            for client in idle_clients:
+                self.browser.retire_client(client, idle=True)
             retired_idle = [c.short_id for c in idle_clients]
             if isinstance(sweep_res.get("chrome"), dict):
                 sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(policy=pol or None, now=now_s)

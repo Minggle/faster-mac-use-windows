@@ -28,6 +28,7 @@ DEFAULT_TAB_CLEANUP_POLICY: dict[str, Any] = {
     "sessionIdleSec": 1800,
     "orphanGraceSec": 120,
     "sessionEndGraceSec": 30,
+    "keepTtlSec": 2700,
 }
 
 _VALID_CLEANUP_MODES = ("off", "park", "safe-reap")
@@ -50,6 +51,9 @@ def get_tab_cleanup_policy(override: dict[str, Any] | None = None) -> dict[str, 
     env_ttl = os.environ.get("FMU_TAB_IDLE_TTL_MIN", "").strip()
     if env_ttl.replace(".", "", 1).isdigit():
         policy["reapIdleSec"] = int(float(env_ttl) * 60)
+    env_keep_ttl = os.environ.get("FMU_TAB_KEEP_TTL_MIN", "").strip()
+    if env_keep_ttl.replace(".", "", 1).isdigit():
+        policy["keepTtlSec"] = int(float(env_keep_ttl) * 60)
     if isinstance(override, dict):
         for key in DEFAULT_TAB_CLEANUP_POLICY:
             if key in override and override[key] is not None:

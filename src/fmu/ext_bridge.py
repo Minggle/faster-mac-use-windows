@@ -2571,13 +2571,15 @@ class _ExtensionPageAdapter:
             {"tabId": self.chrome_tab_id, "expression": expr_str, "arg": arg},
         )
 
-    def close(self, *, force: bool = False) -> dict[str, Any]:
+    def close(self, *, force: bool = False, ledger_claims: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         if not self._closed:
             self._closed = True
             try:
                 params: dict[str, Any] = {"tabId": self.chrome_tab_id}
                 if force:
                     params["force"] = True
+                if ledger_claims:
+                    params["ledgerClaims"] = ledger_claims
                 res = self._bridge.call_rpc("closeTab", params, timeout=4.0)
                 return res if isinstance(res, dict) else {"closed": True}
             except _BROWSER_OPS_ERRORS:
