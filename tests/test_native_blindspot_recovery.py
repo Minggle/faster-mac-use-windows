@@ -293,24 +293,7 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
         self.assertIn("interruptibleSleep(ms: 120)", cap_body)
         self.assertNotIn("usleep(120_000)", cap_body)
 
-        shot_start = cap_end
-        shot_end = swift_src.index("func axTextFallback(", shot_start)
-        shot_body = swift_src[shot_start:shot_end]
-        self.assertIn("canReuseCachedCapture(", shot_body)
-        self.assertIn("requireExactWindow: requireExactWindow", shot_body)
-
-        ocr_start = swift_src.index("func performWindowOCRDetailed(")
-        ocr_end = swift_src.index("func performWindowOCR(", ocr_start)
-        ocr_body = swift_src[ocr_start:ocr_end]
-        self.assertIn("canReuseCachedCapture(", ocr_body)
-        self.assertIn("capturedWinID = pre.windowID", ocr_body)
-
-        # B3: Positive mutation tracking (only dispatched inputs mutate; no stepRefusedAction)
         exec_body = swift_src[exec_idx:]
-        self.assertIn("var stepDispatchedMutation = false", exec_body)
-        self.assertNotIn("stepRefusedAction", exec_body)
-        self.assertIn("gate.disprovedPriorSnapshot", exec_body)
-
         # B4: Continuity pre-check and named OCR honor req.ocr != false; settle checks Stop before post-settle OCR
         cont_start = exec_body.index("if continuityMode && hasSteps && !hasQuery")
         cont_end = exec_body.index("if let reason = continuityDisconnectedReason", cont_start)
@@ -323,10 +306,10 @@ class TestNativeBlindSpotContracts(unittest.TestCase):
         between_settle_and_ocr = exec_body[settle_call:post_ocr_branch]
         self.assertIn("MenuBarController.shared.checkStopped()", between_settle_and_ocr)
 
-        # B6: Explicit UID fails closed, blind recovery uses evaluateFreshBlindSpotClick,
+        # B6: Explicit UID fails closed, blind recovery uses a fresh exact-window capture,
         #     and read-only # ax_blind omits CGPreflightScreenCaptureAccess() and suppresses after recovery
         self.assertIn("let stepHasExplicitUid", exec_body)
-        self.assertIn("evaluateFreshBlindSpotClick(", exec_body)
+        self.assertIn("requireExactWindow: true", exec_body)
         final_blind_idx = exec_body.index("if case .axBlind(let blindReason, let chromeCount, let contentCount) = finalCoverage")
         final_blind_end = exec_body.index("if !stepErrors.isEmpty", final_blind_idx)
         final_blind_block = exec_body[final_blind_idx:final_blind_end]
@@ -477,13 +460,30 @@ precondition(
 let cs = CGColorSpaceCreateDeviceRGB()
 let ctx = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
 let dummyImg = ctx.makeImage()!
-let cap101 = WindowCapture(image: dummyImg, frame: winFrame, windowID: 101)
-let cap202 = WindowCapture(image: dummyImg, frame: winFrame, windowID: 202)
-let capNull = WindowCapture(image: dummyImg, frame: winFrame, windowID: kCGNullWindowID)
-precondition(canReuseCachedCapture(cached: cap101, targetWindowID: 101, requireExactWindow: true))
-precondition(!canReuseCachedCapture(cached: cap202, targetWindowID: 101, requireExactWindow: true), "Must refuse cached capture from sibling window")
-precondition(!canReuseCachedCapture(cached: capNull, targetWindowID: 101, requireExactWindow: true), "Must refuse cached capture with null windowID")
-precondition(!canReuseCachedCapture(cached: cap202, targetWindowID: 101, requireExactWindow: false), "Must refuse mismatched cached windowID even in non-exact mode")
+func token(_ id: CGWindowID = 101, _ frame: CGRect = winFrame, _ generation: UInt64 = 0) -> SnapshotToken {
+    SnapshotToken(windowId: id, frame: frame, generation: generation)
+}
+let cap101 = WindowCapture(image: dummyImg, token: token())
+let current: LiveWindow = (token(), "Doc A", true)
+let ax = AXSnapshot(token: token(), nodes: [], elements: [], prunedWebArea: false)
+precondition(cap101.token == ax.token)
+let saved = WindowSnapshots(ax: ax, pixels: cap101.token)
+precondition(saved.pixels?.rejection(at: current, expectedTitle: "Doc A", point: CGPoint(x: 200, y: 200)) == nil)
+precondition(saved.pixels?.rejection(at: current, expectedTitle: "Doc A", point: CGPoint(x: 42, y: 42)) == "target_out_of_bounds")
+let leftScreen = CGRect(x: -1440, y: -60, width: 800, height: 600)
+precondition(token(101, leftScreen).frame == leftScreen)
+precondition(ax.token.rejection(at: current, expectedTitle: "Doc A") == nil)
+for t in [ax.token, cap101.token] {
+    precondition(t.rejection(at: (token(202), "Doc A", true), expectedTitle: "Doc A") == "window_identity_changed")
+    precondition(t.rejection(at: (token(0), "Doc A", true), expectedTitle: "Doc A") == "window_identity_changed")
+    precondition(t.rejection(at: (token(), "Doc A", false), expectedTitle: "Doc A") == "app_not_alive")
+    precondition(t.rejection(at: (token(101, .zero), "Doc A", true), expectedTitle: "Doc A") == "window_unavailable")
+    precondition(t.rejection(at: (token(101, winFrame, 1), "Doc A", true), expectedTitle: "Doc A") == "snapshot_generation_changed")
+    for changed in [winFrame.offsetBy(dx: 1, dy: 0), winFrame.offsetBy(dx: 0, dy: -10),
+                    CGRect(x: 100, y: 100, width: 810, height: 600), CGRect(x: 100, y: 100, width: 800, height: 620)] {
+        precondition(t.rejection(at: (token(101, changed), "Doc A", true), expectedTitle: "Doc A") == "window_frame_changed")
+    }
+}
 
 // --- B3: Fresh capture disproving prior OCR snapshot invalidation ---
 let priorSnap = [
@@ -498,10 +498,21 @@ let swappedSnap = [
 let movedSnap = [
     NodeRecord(uid: "@o1", structKey: "o1", role: "ocr", label: "Export Canvas", value: "", enabled: true, x: 200, y: 160, w: 160, h: 30),
 ]
-precondition(!freshOCRDisprovedPriorSnapshot(priorRecords: priorSnap, freshRecords: sameSnap, freshCaptureSucceeded: true))
-precondition(freshOCRDisprovedPriorSnapshot(priorRecords: priorSnap, freshRecords: swappedSnap, freshCaptureSucceeded: true))
-precondition(freshOCRDisprovedPriorSnapshot(priorRecords: priorSnap, freshRecords: movedSnap, freshCaptureSucceeded: true))
-precondition(freshOCRDisprovedPriorSnapshot(priorRecords: priorSnap, freshRecords: [], freshCaptureSucceeded: false))
+let published = OCRSnapshot(token: cap101.token, records: priorSnap)
+func observe(_ records: [NodeRecord]?, result: OCRTargetMatch = .notFound) -> WindowSnapshots {
+    var state = WindowSnapshots(ax: ax, ocr: published)
+    state.observe(records.map { OCRSnapshot(token: token(), records: $0) }, result: result)
+    precondition(state.ocr?.records == priorSnap && state.ocr?.token == ax.token, "Private probes must never reassign @o1")
+    return state
+}
+precondition(observe(sameSnap).generation == 0)
+precondition(observe(swappedSnap).generation == 1)
+precondition(observe(movedSnap).generation == 1)
+precondition(observe([]).generation == 1)
+precondition(observe(nil).generation == 1)
+precondition(observe(nil, result: .stopped).generation == 0)
+precondition(observe(sameSnap, result: .stale("window_frame_changed")).generation == 1)
+precondition(observe(swappedSnap, result: .stopped).generation == 1)
 
 // --- B5: Role/subrole/geometry chrome classification + localized + small body-control negatives ---
 let chromeNodesEN = [
@@ -570,11 +581,7 @@ precondition(
 )
 
 // Unknown windowID consistency (REPRO4) & cleared title detection (REPRO5)
-let nullMeta = OCRSnapshotMeta(pid: 50, windowID: kCGNullWindowID, winTitle: "Doc A", frame: winFrame, mutatedSinceCapture: false)
-precondition(
-    evaluateOCRCacheFreshness(meta: nullMeta, currentPid: 50, liveWindowID: kCGNullWindowID, liveTitle: "Doc A", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_identity_changed")
-)
-let validMeta = OCRSnapshotMeta(pid: 50, windowID: 101, winTitle: "Doc A", frame: winFrame, mutatedSinceCapture: false)
+precondition(token(0).rejection(at: (token(0), "Doc A", true), expectedTitle: "Doc A") == "window_identity_changed")
 // R2: synthetic Quartz dictionaries are the only source of non-AX window evidence.
 func window(_ id: CGWindowID, pid: pid_t = 50, title: String = "Doc A", frame: CGRect = winFrame, visible: Bool = true) -> [String: Any] {
     [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: 0,
@@ -582,21 +589,20 @@ func window(_ id: CGWindowID, pid: pid_t = 50, title: String = "Doc A", frame: C
      kCGWindowBounds as String: frame.dictionaryRepresentation]
 }
 func checkIdentity(_ windows: [[String: Any]], ax: CGWindowID = 0, continuity: Bool = true,
-                   explicit: Bool = false, alive: Bool = true, meta: OCRSnapshotMeta = validMeta) -> OCRCacheStatus {
-    let id = liveOCRWindowID(pid: 50, live: (ax, "Doc A", winFrame, alive), continuityMode: continuity,
+                   explicit: Bool = false, alive: Bool = true, captured: SnapshotToken = token()) -> String? {
+    let id = resolvedWindowID(pid: 50, live: (ax, "Doc A", winFrame, alive), continuityMode: continuity,
                              hasExplicitWindowSelector: explicit, windowInfo: { windows })
-    return evaluateOCRCacheFreshness(meta: meta, currentPid: 50, liveWindowID: id, liveTitle: "Doc A",
-                                     liveFrame: winFrame, hasRecords: true)
+    return captured.rejection(at: (token(id), "Doc A", alive), expectedTitle: "Doc A")
 }
-let changed = OCRCacheStatus.stale(reason: "window_identity_changed")
+let changed = "window_identity_changed"
 let unique = [window(101), window(102, pid: 99)]
-precondition(checkIdentity(unique) == .fresh)
-precondition(checkIdentity([], ax: 101) == .fresh)
+precondition(checkIdentity(unique) == nil)
+precondition(checkIdentity([], ax: 101) == nil)
 precondition(checkIdentity(unique, ax: 102) == changed)
 precondition(checkIdentity(unique, continuity: false) == changed)
 precondition(checkIdentity(unique, explicit: true) == changed)
-precondition(checkIdentity(unique, alive: false) == changed)
-precondition(checkIdentity(unique, meta: nullMeta) == changed)
+precondition(checkIdentity(unique, alive: false) == "app_not_alive")
+precondition(checkIdentity(unique, captured: token(0)) == changed)
 precondition(checkIdentity([]) == changed)
 precondition(checkIdentity([window(102)]) == changed)
 precondition(checkIdentity([window(101, pid: 99)]) == changed)
@@ -604,21 +610,9 @@ precondition(checkIdentity([window(101), window(102)]) == changed)
 precondition(checkIdentity([window(101, title: "Doc B")]) == changed)
 precondition(checkIdentity([window(101, frame: winFrame.offsetBy(dx: 20, dy: 0))]) == changed)
 precondition(checkIdentity([window(101, visible: false)]) == changed)
-precondition(
-    evaluateOCRCacheFreshness(meta: validMeta, currentPid: 50, liveWindowID: 101, liveTitle: "", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_title_changed"),
-    "Cleared title must invalidate OCR cache"
-)
-precondition(
-    verifyLiveWindowBeforeDispatch(processAlive: true, capturedWindowID: 101, liveWindowID: 101, expectedTitle: "Doc A", liveTitle: "", capturedFrame: winFrame, liveFrame: winFrame, clickPoint: CGPoint(x: 200, y: 200)) == "window_title_changed",
-    "Cleared title must abort pre-dispatch check"
-)
-let untitledMeta = OCRSnapshotMeta(pid: 50, windowID: 101, winTitle: "", frame: winFrame, mutatedSinceCapture: false)
-precondition(
-    evaluateOCRCacheFreshness(meta: untitledMeta, currentPid: 50, liveWindowID: 101, liveTitle: "", liveFrame: winFrame, hasRecords: true) == .fresh
-)
-precondition(
-    evaluateOCRCacheFreshness(meta: untitledMeta, currentPid: 50, liveWindowID: 101, liveTitle: "Doc B", liveFrame: winFrame, hasRecords: true) == .stale(reason: "window_title_changed")
-)
+precondition(token().rejection(at: (token(), "", true), expectedTitle: "Doc A") == "window_title_changed")
+precondition(token().rejection(at: (token(), "", true), expectedTitle: "") == nil)
+precondition(token().rejection(at: current, expectedTitle: "") == "window_title_changed")
 
 // --- 1x/2x scale-invariant Vision bbox mapping on zero, nonzero, and negative multi-monitor origins ---
 let normBox = CGRect(x: 0.25, y: 0.70, width: 0.20, height: 0.10)
@@ -646,19 +640,32 @@ let ocrRecs = [
     NodeRecord(uid: "@o8", structKey: "o8", role: "ocr", label: "确认", value: "", enabled: true, x: 340, y: 340, w: 80, h: 30),
     NodeRecord(uid: "@o9", structKey: "o9", role: "ocr", label: "Offscreen", value: "", enabled: true, x: 1400, y: 900, w: 90, h: 30),
 ]
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Save", liveFrame: winFrame) == .notFound)
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Export", liveFrame: winFrame) == .notFound)
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "保存", liveFrame: winFrame) == .notFound)
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "导出", liveFrame: winFrame) == .notFound)
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "  export canvas ", liveFrame: winFrame) == .matched(ocrRecs[0]))
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: nil, name: " 确认导出 ", liveFrame: winFrame) == .matched(ocrRecs[2]))
-if case .ambiguous(_, let m) = matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "Duplicate", liveFrame: winFrame) {
-    precondition(m.count == 2)
-} else { preconditionFailure("Expected ambiguous EN") }
-if case .ambiguous(_, let m) = matchOCRTargetSafely(records: ocrRecs, uid: nil, name: "确认", liveFrame: winFrame) {
-    precondition(m.count == 2)
-} else { preconditionFailure("Expected ambiguous ZH") }
-precondition(matchOCRTargetSafely(records: ocrRecs, uid: "@o9", name: nil, liveFrame: winFrame) == .outOfBounds(ocrRecs[8]))
+let captured = OCRSnapshot(token: cap101.token, records: ocrRecs)
+func match(_ name: String? = nil, uid: String? = nil, snapshot: OCRSnapshot? = captured,
+           live: LiveWindow = current, continuity: Bool = false) -> OCRTargetMatch {
+    resolveOCRTarget(snapshot: { snapshot }, uid: uid, name: name, allowSubstring: continuity,
+                     expectedTitle: "Doc A", isStopped: { false }, readLive: { live })
+}
+for partial in ["Save", "Export", "保存", "导出"] { precondition(match(partial) == .notFound) }
+precondition(match("  export canvas ") == .matched(ocrRecs[0]))
+precondition(match(" 确认导出 ") == .matched(ocrRecs[2]))
+precondition(match("Export", continuity: true) == .matched(ocrRecs[0]))
+precondition(match("Duplicate") == .ambiguous(query: "duplicate", matches: Array(ocrRecs[4...5])))
+precondition(match("确认") == .ambiguous(query: "确认", matches: Array(ocrRecs[6...7])))
+precondition(match("Export Canvas|确认导出") == .ambiguous(query: "export canvas|确认导出", matches: [ocrRecs[0], ocrRecs[2]]))
+precondition(match(uid: "@o9") == .outOfBounds(ocrRecs[8]))
+precondition(match(uid: "@o5") == .matched(ocrRecs[4]))
+precondition(match("Export Canvas", uid: "@o999") == .notFound)
+precondition(match(uid: "@o1", snapshot: nil) == .stale("no_ocr_snapshot"))
+let duplicateUid = OCRSnapshot(token: token(), records: priorSnap + swappedSnap)
+precondition(match(uid: "@o1", snapshot: duplicateUid) == .ambiguous(query: "@o1", matches: priorSnap + swappedSnap))
+let invalidated = observe(swappedSnap)
+let afterMutation: LiveWindow = (token(101, winFrame, invalidated.generation), "Doc A", true)
+precondition(match(uid: "@o1", snapshot: invalidated.ocr, live: afterMutation) == .stale("mutated_since_ocr"))
+precondition(invalidated.ax!.token.rejection(at: afterMutation, expectedTitle: "Doc A") == "snapshot_generation_changed")
+precondition(match(uid: "@o1", live: (token(102), "Doc A", true)) == .stale("window_identity_changed"))
+precondition(match(uid: "@o1", live: (token(), "", true)) == .stale("window_title_changed"))
+precondition(match("Export", live: afterMutation, continuity: true) == .stale("mutated_since_ocr"))
 
 // --- Read-only # ax_blind formatting ---
 let firstNotice = formatAXBlindNotice(reason: "window_chrome_only", chromeNodeCount: 3, contentNodeCount: 0, screenRecordingPermitted: nil, includeHint: true)
@@ -668,93 +675,39 @@ precondition(warmNotice == "# ax_blind reason=\"window_chrome_only\" content_els
 let deniedNotice = formatAXBlindNotice(reason: "window_chrome_only", chromeNodeCount: 3, contentNodeCount: 0, screenRecordingPermitted: false, includeHint: true)
 precondition(deniedNotice.contains("screen_recording=denied") && deniedNotice.contains("no prompt"))
 
-// --- B4 & B6: Real production evaluateFreshBlindSpotClick exercising Stop before capture, after capture, immediately before dispatch, and live move/disappearance ---
-let tmpStop = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("fmu-prod-stop-\(UUID().uuidString).json")
-defer { try? FileManager.default.removeItem(at: tmpStop) }
-let isStoppedFromFile: () -> Bool = { FileManager.default.fileExists(atPath: tmpStop.path) }
-
-// 1. Stop BEFORE capture -> 0 captures, 0 live checks
-try? "{\"stopped\":true}\n".write(to: tmpStop, atomically: true, encoding: .utf8)
-var capCalls = 0
-var liveCalls = 0
-let resBefore = evaluateFreshBlindSpotClick(
-    rawName: "Export Canvas",
-    expectedTitle: "Canvas",
-    priorRecords: priorSnap,
-    isStopped: isStoppedFromFile,
-    performFreshCapture: { capCalls += 1; return (ocrRecs, winFrame, 101, true) },
-    readLiveIdentity: { liveCalls += 1; return (101, "Canvas", winFrame, true) }
-)
-precondition(resBefore.result == .stopped && capCalls == 0 && liveCalls == 0)
-precondition(!resBefore.disprovedPriorSnapshot)
-try? FileManager.default.removeItem(at: tmpStop)
-
-// 2. Stop AFTER capture before live check/dispatch -> 1 capture, 0 live checks, .stopped
-capCalls = 0; liveCalls = 0
-let resAfterCap = evaluateFreshBlindSpotClick(
-    rawName: "Export Canvas",
-    expectedTitle: "Canvas",
-    priorRecords: priorSnap,
-    isStopped: isStoppedFromFile,
-    performFreshCapture: {
-        capCalls += 1
-        try? "{\"stopped\":true}\n".write(to: tmpStop, atomically: true, encoding: .utf8)
-        return (ocrRecs, winFrame, 101, true)
-    },
-    readLiveIdentity: { liveCalls += 1; return (101, "Canvas", winFrame, true) }
-)
-precondition(resAfterCap.result == .stopped && capCalls == 1 && liveCalls == 0)
-precondition(resAfterCap.disprovedPriorSnapshot, "A completed capture still disproves the old snapshot")
-try? FileManager.default.removeItem(at: tmpStop)
-
-// 3. Stop IMMEDIATELY before dispatch (during live identity recheck) -> .stopped
-capCalls = 0; liveCalls = 0
-let resPreDispatch = evaluateFreshBlindSpotClick(
-    rawName: "Export Canvas",
-    expectedTitle: "Canvas",
-    priorRecords: priorSnap,
-    isStopped: isStoppedFromFile,
-    performFreshCapture: { capCalls += 1; return (ocrRecs, winFrame, 101, true) },
-    readLiveIdentity: {
-        liveCalls += 1
-        try? "{\"stopped\":true}\n".write(to: tmpStop, atomically: true, encoding: .utf8)
-        return (101, "Canvas", winFrame, true)
+// Stop before capture, after capture and during live recheck. No action is
+// eligible at any of these points, even when OCR found a unique target.
+for stopAt in 0...3 {
+    var captures = 0
+    var checks = 0
+    var stopped = stopAt == 0
+    var fresh: OCRSnapshot?
+    let result = resolveOCRTarget(
+        snapshot: {
+            captures += 1
+            stopped = stopAt == 1
+            fresh = captured
+            return fresh
+        }, uid: nil, name: "Export Canvas", expectedTitle: "Doc A",
+        isStopped: { stopped }, readLive: {
+            checks += 1
+            stopped = stopAt == 2
+            return current
+        }
+    )
+    precondition(captures == (stopAt == 0 ? 0 : 1))
+    precondition(checks == (stopAt < 2 ? 0 : 1))
+    precondition(result == (stopAt == 3 ? .matched(ocrRecs[0]) : .stopped))
+    if stopped {
+        var state = WindowSnapshots(ocr: published)
+        state.observe(fresh, result: result)
+        precondition(state.generation == (stopAt == 0 ? 0 : 1))
     }
-)
-precondition(resPreDispatch.result == .stopped && capCalls == 1 && liveCalls == 1)
-try? FileManager.default.removeItem(at: tmpStop)
-
-// 4. Mid-OCR move / disappearance -> .liveRecheckFailed
-let resMoved = evaluateFreshBlindSpotClick(
-    rawName: "Export Canvas",
-    expectedTitle: "Canvas",
-    priorRecords: priorSnap,
-    isStopped: isStoppedFromFile,
-    performFreshCapture: { (ocrRecs, winFrame, 101, true) },
-    readLiveIdentity: { (101, "Canvas", CGRect(x: 160, y: 100, width: 800, height: 600), true) }
-)
-precondition(resMoved.result == .liveRecheckFailed(reason: "window_frame_changed"))
-
-let resVanished = evaluateFreshBlindSpotClick(
-    rawName: "Export Canvas",
-    expectedTitle: "Canvas",
-    priorRecords: priorSnap,
-    isStopped: isStoppedFromFile,
-    performFreshCapture: { (ocrRecs, winFrame, 101, true) },
-    readLiveIdentity: { (kCGNullWindowID, "Canvas", .zero, true) }
-)
-precondition(resVanished.result == .liveRecheckFailed(reason: "window_identity_changed"))
-
-// 5. Clean unstopped match -> .matched
-let resClean = evaluateFreshBlindSpotClick(
-    rawName: "Export Canvas",
-    expectedTitle: "Canvas",
-    priorRecords: priorSnap,
-    isStopped: isStoppedFromFile,
-    performFreshCapture: { (ocrRecs, winFrame, 101, true) },
-    readLiveIdentity: { (101, "Canvas", winFrame, true) }
-)
-precondition(resClean.result == .matched(ocrRecs[0], capturedWindowID: 101, capturedFrame: winFrame))
+}
+let moved = token(101, winFrame.offsetBy(dx: 60, dy: 0))
+precondition(match("Export Canvas", live: (moved, "Doc A", true)) == .stale("window_frame_changed"))
+precondition(match("Export Canvas", live: (token(0, .zero), "Doc A", true)) == .stale("window_identity_changed"))
+precondition(match("Export Canvas", live: (token(), "Doc A", false)) == .stale("app_not_alive"))
 """,
             ]
         )

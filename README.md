@@ -283,7 +283,6 @@ The warm daemon reads each caller's PID over the Unix socket (`LOCAL_PEERPID`) a
 python3 tests/test_fmu.py
 python3 tests/test_headlessify.py
 python3 tests/test_opencli_relay.py
-python3 tests/test_doc_contracts.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 python3 benchmarks/run_captcha_benchmark.py --repeat 3 --strict
 ```

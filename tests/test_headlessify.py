@@ -856,6 +856,17 @@ class TestHeadlessifyHardeningAndAttribution(unittest.TestCase):
             os.environ["FMU_PERF_LOG_DIR"] = self._prev_log_dir
         self._tmp.cleanup()
 
+    def test_starter_site_adapters_secret_free(self) -> None:
+        import yaml
+
+        site_files = sorted((ROOT / "sites").glob("*.yaml"))
+        self.assertGreaterEqual(len(site_files), 8)
+        for path in site_files:
+            with self.subTest(adapter=path.name):
+                data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                self.assertIsInstance(data, dict)
+                self.assertEqual(audit_adapter_for_secrets(data), [])
+
     def test_sensitive_query_scrub_audit_and_auto_learn_filters(self) -> None:
         ev = scrub_network_event(
             {
