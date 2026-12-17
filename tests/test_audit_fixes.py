@@ -654,7 +654,8 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                 ]
             }
         )
-        self.assertAlmostEqual(est, 17.0, places=3)
+        # The conditional wait without a timeout uses the page's five-second default.
+        self.assertAlmostEqual(est, 12 + 3 + 5 + 2, places=3)
 
         # Verify wait estimation runs BEFORE socket connect/sendall
         with tempfile.TemporaryDirectory() as tmp:

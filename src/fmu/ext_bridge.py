@@ -2515,17 +2515,24 @@ class _ExtensionPageAdapter:
                 "tabId": self.chrome_tab_id,
                 "runtimeVersion": _FMU_RUNTIME_VERSION,
             }
+            # A stale extension must receive no executable steps. Only a peer
+            # that disables replay can unwrap and acknowledge this batch.
+            guarded = rpc_payload.pop("guarded", False)
+            if guarded:
+                rpc_payload["guardedSteps"] = rpc_payload.pop("steps", [])
             if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
                 rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
             try:
                 res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
             except Exception as exc:
-                if "No runtimeJs available" in str(exc):
+                if not guarded and "No runtimeJs available" in str(exc):
                     self._bridge.invalidate_runtime_js(tab_id=self.chrome_tab_id)
                     rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
                     res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
                 else:
                     raise
+            if guarded and (not isinstance(res, dict) or res.get("guarded") is not True):
+                raise RuntimeError("Extension lacks condition waits. Refresh and reload when idle.")
             if isinstance(res, dict):
                 if not batch_arg.get("skipSnapshot"):
                     escs = res.get("escalations")

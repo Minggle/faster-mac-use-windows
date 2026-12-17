@@ -473,7 +473,8 @@ def test_execute_via_daemon_tolerates_enotconn_on_shutdown_wr():
             pass
 
     with (
-        patch.object(cli, "_daemon_version", return_value=__version__),
+        patch.object(cli, "_daemon_handshake", return_value=(__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(socket_mod, "socket", return_value=_FastCloseSocket()),
     ):
         out = cli.execute_via_daemon({"code": "tab.snapshot()"}, Path("fmu"), "/tmp/fake-fmu.sock")

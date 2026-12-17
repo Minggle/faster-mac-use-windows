@@ -4,8 +4,14 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+import math
 import re
+import socket
+import struct
 from typing import Any
+
+listener_deadline: ContextVar[float | None] = ContextVar("listener_deadline", default=None)
 
 _HAS_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -62,8 +68,14 @@ _SHORTHAND_STEP_VERBS: tuple[tuple[str, str], ...] = (
 )
 
 
+_WAIT_CONDITIONS = frozenset((
+    "text", "anyText", "selector", "url", "gone", "textGone", "selectorGone",
+    "js", "expr", "changeJs", "changeExpr", "captchaClear", "captcha_clear",
+))
+
+
 def _normalize_waitfor_timeout_fields(step: dict[str, Any]) -> dict[str, Any]:
-    sop = str(step.get("op") or step.get("action") or "").lower()
+    sop = str(step.get("op") or step.get("action") or "").strip().lower()
     if sop in ("waitforeval", "wait_for_eval", "waitforchange", "wait_for_change"):
         out = dict(step)
         out["op"] = "waitFor"
@@ -75,22 +87,25 @@ def _normalize_waitfor_timeout_fields(step: dict[str, Any]) -> dict[str, Any]:
                     out[expr_key] = str(out.pop(alias))
                     break
         step = out
-        sop = "waitfor"
-    if sop not in ("waitfor", "wait_for", "waituntil"):
+    elif sop in ("waitfor", "wait_for", "waituntil") or (
+        sop == "wait" and (step.get("required") or ("ms" not in step and not _WAIT_CONDITIONS.isdisjoint(step)))
+    ):
+        if step.get("op") != "waitFor":
+            step = {**step, "op": "waitFor"}
+    else:
         return step
-    if "timeoutMs" in step:
+    if step.get("timeoutMs") is not None:
         return step
     if "timeout_ms" in step and step["timeout_ms"] is not None:
         out = dict(step)
         out["timeoutMs"] = max(0, int(round(float(out.pop("timeout_ms")))))
         return out
-    if "timeout_s" in step or "timeoutSeconds" in step:
+    if step.get("timeout_s") is not None or step.get("timeoutSeconds") is not None:
         out = dict(step)
         raw_s = out.pop("timeout_s", None)
         if raw_s is None:
             raw_s = out.pop("timeoutSeconds", None)
-        if raw_s is not None:
-            out["timeoutMs"] = max(0, int(round(float(raw_s) * 1000.0)))
+        out["timeoutMs"] = max(0, int(round(float(raw_s) * 1000.0)))
         return out
     if "timeout" in step and step["timeout"] is not None:
         try:
@@ -141,3 +156,52 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
             out.setdefault(param_key, raw_val)
         return _normalize_step_aliases(out)
     return step
+
+
+def step_wait_ms(step: dict[str, Any], *, guarded: bool = False) -> float:
+    """Use the normalized step the runtime sees, including zero and the page default."""
+    op = str(step.get("op") or step.get("action") or "").strip().lower()
+    if op == "waitfor":
+        keys = ("timeoutMs", "ms")
+    elif op in ("wait", "sleep", "delay", "settle"):
+        keys = ("ms",)
+    elif guarded:
+        return 0.0
+    else:
+        keys = ("timeoutMs", "timeout", "ms")
+    for key in keys:
+        value = step.get(key)
+        if value is None:
+            continue
+        try:
+            ms = float(value)
+        except (TypeError, ValueError, OverflowError):
+            ms = math.nan
+        if not math.isfinite(ms):
+            if guarded:
+                raise ValueError("[WAIT_FAILED] Cannot determine the guarded wait duration")
+            continue
+        if op == "waitfor":
+            return min(120000.0, max(0.0, ms))
+        if ms > 0:
+            return ms
+    if op == "waitfor":
+        return 5000.0
+    return 0.0
+
+
+def peer_pid(conn: socket.socket) -> int:
+    """PID of the process on the other end of a connected AF_UNIX socket (macOS LOCAL_PEERPID)."""
+    return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
+
+
+def requires_condition_wait(req: dict[str, Any]) -> bool:
+    # Handle methods fail at attribute lookup on an older interpreter.
+    # Structured steps instead need a capable peer before dispatch.
+    macro = req.get("saveMacro")
+    if isinstance(macro, dict) and requires_condition_wait(macro):
+        return True
+    return any(
+        normalize_step_dict(step).get("required")
+        for step in req.get("steps") or [] if isinstance(step, dict)
+    ) or any(requires_condition_wait(sub) for sub in req.get("parallel") or [] if isinstance(sub, dict))

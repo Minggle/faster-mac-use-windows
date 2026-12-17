@@ -170,7 +170,7 @@ _FMU_RUNTIME_VERSION = "1.0.2"
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
   const FMU_RUNTIME_VERSION = "1.0.2";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION) return true;
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.conditionWaits) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -195,6 +195,7 @@ IN_PAGE_RUNTIME_JS = r"""
   const uidToMeta = store.uidToMeta || (store.uidToMeta = new Map());
   const agentStates = store.agentStates;
   const virtualTools = store.virtualTools;
+  store.waitDocument ||= Math.random().toString(36).slice(2);
   const ocrTargets = store.ocrTargets;
   const waiters = store.waiters || (store.waiters = new Set());
 
@@ -290,7 +291,9 @@ IN_PAGE_RUNTIME_JS = r"""
     if (!tools) return 0;
     const list = Array.isArray(tools) ? tools : Object.values(tools);
     for (const t of list) {
-      if (t && t.name && Array.isArray(t.steps)) {
+      if (t?.name && Array.isArray(t.guardedSteps)) {
+        virtualTools.delete(String(t.name));
+      } else if (t && t.name && Array.isArray(t.steps)) {
         virtualTools.set(String(t.name), {
           name: String(t.name),
           description: String(t.description || ""),
@@ -2383,6 +2386,8 @@ IN_PAGE_RUNTIME_JS = r"""
     return folded !== pl ? pageFolded.includes(folded) : pageFolded.includes(pl);
   }
 
+  class CspCompileError extends Error {}
+
   function isCspEvalError(err) {
     const msg = String((err && err.message) || err || "");
     return Boolean(
@@ -2453,6 +2458,29 @@ IN_PAGE_RUNTIME_JS = r"""
     return parts.length > 0 ? ` [${parts.join(", ")}]` : "";
   }
 
+  // Serialized along with the read so CSP fallback observes the same document
+  // and deadline. A truthy envelope ends polling even for false, null or 0.
+  async function sampleCondition(read, token, deadline, typed) {
+    const current = () => window.__fmuStore?.waitDocument === token && !window.__fmuStore.navigating;
+    if (!current()) return { waitError: "wait interrupted by navigation" };
+    const left = deadline - performance.now();
+    const timeout = { waitError: "wait timed out" };
+    if (left <= 0) return timeout;
+    let timer;
+    try {
+      const value = await Promise.race([
+        read().then(v => typeof v === "function" ? v() : v),
+        new Promise(resolve => { timer = setTimeout(() => resolve(timeout), left); })
+      ]);
+      if (!current()) return { waitError: "wait interrupted by navigation" };
+      if (value === timeout || performance.now() >= deadline) return timeout;
+      if (typed ? value === undefined : !value) return false;
+      return { confirmed: true, value: typed ? value : true };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function waitForCondition(s, intendedUrl = "", waitOpts = {}) {
     if (typeof waitOpts === "boolean") waitOpts = { defaultHandoff: waitOpts };
     const defaultCaptchaHandoff = Boolean(waitOpts.defaultHandoff);
@@ -2463,7 +2491,7 @@ IN_PAGE_RUNTIME_JS = r"""
     const requireVisible = String(s.state || "visible").toLowerCase() !== "attached";
     const wantUrl = s.url !== undefined ? String(s.url) : "";
     const wantSel = s.selector !== undefined ? String(s.selector) : "";
-    const wantJs = s.js !== undefined ? String(s.js) : (s.expr !== undefined ? String(s.expr) : "");
+    let wantJs = s.js !== undefined ? String(s.js) : (s.expr !== undefined ? String(s.expr) : "");
     const wantChangeJs = s.changeJs !== undefined ? String(s.changeJs) : (s.changeExpr !== undefined ? String(s.changeExpr) : "");
     const customIntervalMs = s.intervalMs != null ? Math.max(50, Math.min(Number(s.intervalMs) || 250, 5000)) : 0;
     const invertFlag = s.gone === true || String(s.state || "").toLowerCase() === "hidden" || String(s.state || "").toLowerCase() === "detached";
@@ -2474,9 +2502,9 @@ IN_PAGE_RUNTIME_JS = r"""
     const captchaClearNorm = String(rawCaptchaClear || "").toLowerCase();
     const wantCaptchaClear = rawCaptchaClear === true || captchaClearNorm === "true" || captchaClearNorm === "clear";
     const rawCaptchaHandoff = s.captchaHandoff !== undefined ? s.captchaHandoff : s.captcha_handoff;
-    const autoCaptchaHandoff = rawCaptchaHandoff === undefined || rawCaptchaHandoff === null
+    const autoCaptchaHandoff = !s.required && (rawCaptchaHandoff === undefined || rawCaptchaHandoff === null
       ? Boolean(defaultCaptchaHandoff)
-      : !(rawCaptchaHandoff === false || ["false", "0", "no", "off"].includes(String(rawCaptchaHandoff).toLowerCase()));
+      : !(rawCaptchaHandoff === false || ["false", "0", "no", "off"].includes(String(rawCaptchaHandoff).toLowerCase())));
     const rawCaptchaHandoffTimeout = s.captchaHandoffTimeoutMs ?? s.captcha_handoff_timeout_ms;
     const captchaHandoffTimeoutNum = Number(rawCaptchaHandoffTimeout ?? 120000);
     const captchaHandoffTimeoutMs = Math.max(0, Math.min(Number.isFinite(captchaHandoffTimeoutNum) ? captchaHandoffTimeoutNum : 120000, 120000));
@@ -2515,6 +2543,19 @@ IN_PAGE_RUNTIME_JS = r"""
     if (wantChangeJs) descParts.push("js change");
     if (fallbackTarget) descParts.push(JSON.stringify(fallbackTarget));
     const desc = descParts.join(", ") || "condition";
+
+    const t0 = performance.now();
+    let waitDeadline = t0 + timeoutMs;
+    if (s.required) {
+      if (!Number.isFinite(timeoutMs)) throw new Error("invalid waitFor timeout");
+      if (!descParts.length) throw new Error("required waitFor needs a condition");
+      if (wantJs) {
+        const expr = wantJs.trim().replace(/;+$/, "");
+        wantJs = `(${sampleCondition})(async () => (
+${expr}
+), ${JSON.stringify(store.waitDocument)}, ${waitDeadline}, ${!!s.readValue})`;
+      }
+    }
 
     if ((wantJs || wantChangeJs) && store.strictCsp) {
       return {
@@ -2605,7 +2646,7 @@ IN_PAGE_RUNTIME_JS = r"""
             lastEvalRaw = toCloneableEval(jsRes);
           }
         } catch (err) {
-          if (isCspEvalError(err)) {
+          if (err instanceof CspCompileError) {
             store.strictCsp = true;
             cspEscalation = { code: wantJs, change: false };
             return false;
@@ -2626,7 +2667,7 @@ IN_PAGE_RUNTIME_JS = r"""
           lastEvalOutput = curStr;
           lastEvalRaw = toCloneableEval(curVal);
         } catch (err) {
-          if (isCspEvalError(err)) {
+          if (err instanceof CspCompileError) {
             store.strictCsp = true;
             cspEscalation = { code: wantChangeJs, change: true };
             return false;
@@ -2634,7 +2675,8 @@ IN_PAGE_RUNTIME_JS = r"""
           return false;
         }
       }
-      return true;
+      // A long task may unblock a selector or text match after its timer expired.
+      return !s.required || !!lastEvalRaw?.waitError || performance.now() < waitDeadline;
     };
 
     const rawFailOn = s.failOn !== undefined ? s.failOn : s.abortOn;
@@ -2664,8 +2706,6 @@ IN_PAGE_RUNTIME_JS = r"""
       return "";
     };
 
-    const t0 = performance.now();
-    let waitDeadline = t0 + timeoutMs;
     let captchaHandoffActive = false;
     let captchaHandoffDeadline = 0;
     let captchaHandoffStartedAt = 0;
@@ -2762,8 +2802,9 @@ IN_PAGE_RUNTIME_JS = r"""
       if (wokenByMutation) {
         pollMs = 50;
         const sinceLast = performance.now() - lastCheckAt;
-        if (sinceLast < 60) {
-          const waitRem = Math.min(60 - sinceLast, Math.max(0, timeoutMs - (performance.now() - t0)));
+        const minInterval = s.required ? 16 : 60;
+        if (sinceLast < minInterval) {
+          const waitRem = Math.min(minInterval - sinceLast, Math.max(0, timeoutMs - (performance.now() - t0)));
           if (waitRem > 0) await new Promise(r => setTimeout(r, waitRem));
           if (store.navigating) return { navigating: true };
         }
@@ -3087,6 +3128,7 @@ IN_PAGE_RUNTIME_JS = r"""
       const interpolatedSteps = interpolateTemplate(vTool.steps, callArgs);
       const subRes = await executeBatch({
         agent: "macro",
+        virtualMacro: true,
         steps: interpolatedSteps,
         skipSnapshot: true,
         settle: true
@@ -3363,15 +3405,8 @@ IN_PAGE_RUNTIME_JS = r"""
         break;
       } catch (synErr) {
         lastSyntaxErr = synErr;
-        const msg = String((synErr && synErr.message) || synErr || "");
-        if (
-          (synErr && synErr.name === "EvalError")
-          || msg.includes("Content Security Policy")
-          || msg.includes("unsafe-eval")
-          || msg.includes("TrustedScript")
-        ) {
-          throw synErr;
-        }
+        if (isCspEvalError(synErr)) throw new CspCompileError(synErr.message);
+        if (synErr.name !== "SyntaxError") throw synErr;
       }
     }
     if (!fn) throw lastSyntaxErr || new SyntaxError("Invalid JavaScript in eval()");
@@ -3380,6 +3415,9 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   async function executeBatch(req) {
+    if (req.macroDocument && req.macroDocument !== store.waitDocument) {
+      throw new Error("Guarded macro interrupted by navigation");
+    }
     const tBatchStart = performance.now();
     store.navigating = false;
     if (req.strictCsp) {
@@ -3578,6 +3616,10 @@ IN_PAGE_RUNTIME_JS = r"""
       return rawStep;
     }
 
+    if (req.virtualMacro && steps.some(step => normalizeStepInPage(step).required)) {
+      throw new Error("Required waits must run through the host");
+    }
+
     if (steps.length > 0) {
       for (const mount of queryAllDeep("[data-fmu-upload-mount]")) mount.remove();
       for (const old of Array.from(queryAllDeep("[data-fmu-upload-uid]"))) {
@@ -3680,6 +3722,9 @@ IN_PAGE_RUNTIME_JS = r"""
             });
             continue;
           }
+          if (wRes.ok && s.required && wRes.evalOutput === undefined) {
+            rawEvalValues.push({ confirmed: true });
+          }
           if (wRes.ok && wRes.evalOutput !== undefined) {
             evalOutputs.push(wRes.evalOutput);
             if (req.returnRawEval) rawEvalValues.push(wRes.evalRaw);
@@ -3739,7 +3784,7 @@ IN_PAGE_RUNTIME_JS = r"""
         if (op === "eval" || op === "evaluate") {
           const code = String(s.code ?? s.js ?? s.script ?? s.expression ?? s.expr ?? stepValue ?? "");
           if (store.strictCsp) {
-            escalations.push({ step: stepNum, reason: "eval_csp", code, cached: true, maxChars: s.maxChars });
+            escalations.push({ step: stepNum, reason: "eval_csp", code, guarded: req.guarded, macroDocument: req.macroDocument, cached: true, maxChars: s.maxChars });
             continue;
           }
           try {
@@ -3747,15 +3792,9 @@ IN_PAGE_RUNTIME_JS = r"""
             if (res !== undefined) evalOutputs.push(safeStringifyEval(res));
             if (req.returnRawEval) rawEvalValues.push(toCloneableEval(res));
           } catch (evalErr) {
-            const msg = String((evalErr && evalErr.message) || evalErr || "");
-            if (
-              (evalErr && evalErr.name === "EvalError")
-              || msg.includes("Content Security Policy")
-              || msg.includes("unsafe-eval")
-              || msg.includes("TrustedScript")
-            ) {
+            if (evalErr instanceof CspCompileError) {
               store.strictCsp = true;
-              escalations.push({ step: stepNum, reason: "eval_csp", code, maxChars: s.maxChars });
+              escalations.push({ step: stepNum, reason: "eval_csp", code, guarded: req.guarded, macroDocument: req.macroDocument, maxChars: s.maxChars });
             } else {
               throw evalErr;
             }
@@ -4035,6 +4074,7 @@ IN_PAGE_RUNTIME_JS = r"""
           el.dispatchEvent(new Event("change", { bubbles: true }));
         }
       } catch (err) {
+        if (req.guarded && (op === "eval" || op === "evaluate")) throw err;
         errors.push(`step ${stepNum} (${op}): ${err.message || err}`);
       }
     }
@@ -4337,6 +4377,7 @@ IN_PAGE_RUNTIME_JS = r"""
 
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
+    conditionWaits: true,
     executeBatch,
     inspectCaptchaChallenge,
     extractCaptchaSolveInfo,

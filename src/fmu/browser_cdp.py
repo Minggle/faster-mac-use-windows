@@ -485,68 +485,74 @@ _OCR_LINE_RE = re.compile(
 )
 
 
-def eval_step_via_cdp(sess: BrowserTabSession, raw_code: str) -> tuple[bool, Any]:
+def eval_step_via_cdp(sess: BrowserTabSession, raw_code: str, macro_document: str | None = None) -> tuple[bool, Any]:
     candidates = _build_js_eval_candidates(raw_code)
+    if macro_document:
+        check = (f"if (window.__fmuStore?.waitDocument !== {json.dumps(macro_document)}) "
+                 "throw new Error('Guarded macro interrupted by navigation');\n")
+        candidates = [check + body for body in candidates]
 
-    def _send(expr_body: str) -> tuple[bool, Any]:
-        wrapped = (
-            "(async () => {\n"
-            "  const __fmuRun = async () => {\n"
-            f"{expr_body}\n"
-            "  };\n"
-            "  const __rawVal = await __fmuRun();\n"
-            "  const __val = typeof __rawVal === 'function' ? await __rawVal() : __rawVal;\n"
-            "  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, raw: null };\n"
-            "  if (__val === null || typeof __val === 'string' || typeof __val === 'number' || typeof __val === 'boolean') {\n"
-            "    return { __fmuEvalBox: true, hasValue: true, raw: __val };\n"
-            "  }\n"
-            "  if (typeof __val === 'bigint') {\n"
-            "    return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
-            "  }\n"
-            "  try {\n"
-            "    const __seen = new WeakSet();\n"
-            "    const __s = JSON.stringify(__val, (_k, v) => {\n"
-            "      if (typeof v === 'bigint') return String(v);\n"
-            "      if (v && typeof v === 'object') { if (__seen.has(v)) return '[Circular]'; __seen.add(v); }\n"
-            "      return v;\n"
-            "    });\n"
-            "    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, raw: JSON.parse(__s) };\n"
-            "  } catch (_) {}\n"
-            "  return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
-            "})()"
-        )
-        cdp_res = sess._raw_cdp.send(
-            "Runtime.evaluate",
-            {
-                "expression": wrapped,
-                "awaitPromise": True,
-                "returnByValue": True,
-            },
-        )
-        if isinstance(cdp_res, dict) and cdp_res.get("exceptionDetails"):
-            exc_det = cdp_res["exceptionDetails"]
-            res_obj = cdp_res.get("result") or {}
-            desc = res_obj.get("description") or exc_det.get("text") or "Runtime.evaluate error"
-            raise RuntimeError(str(desc))
-        if isinstance(cdp_res, dict) and isinstance(cdp_res.get("result"), dict):
-            val = cdp_res["result"].get("value")
-            if isinstance(val, dict) and val.get("__fmuEvalBox") is True:
-                return bool(val.get("hasValue")), val.get("raw")
-            if "value" in cdp_res["result"]:
-                return True, val
-        return False, None
+    # Parse ambiguous forms without invoking them. Even a SyntaxError can
+    # come from running valid code that has already changed the page.
+    expr_body = candidates[-1]
+    for candidate in candidates[:-1]:
+        probe = sess._raw_cdp.send("Runtime.evaluate", {
+            "expression": f"void (async () => {{\n{candidate}\n}})",
+            "throwOnSideEffect": True,
+        })
+        error = probe.get("exceptionDetails")
+        if not error:
+            expr_body = candidate
+            break
+        exc = error.get("exception") or {}
+        if exc.get("className") != "SyntaxError":
+            raise RuntimeError(exc.get("description") or error.get("text") or "Could not parse eval")
 
-    last_err: Exception | None = None
-    for idx, cand in enumerate(candidates):
-        try:
-            return _send(cand)
-        except Exception as exc:
-            last_err = exc
-            if idx + 1 < len(candidates) and "SyntaxError" in str(exc):
-                continue
-            raise
-    if last_err is not None:
-        raise last_err
+    wrapped = (
+        "(async () => {\n"
+        "  const __fmuRun = async () => {\n"
+        f"{expr_body}\n"
+        "  };\n"
+        "  const __rawVal = await __fmuRun();\n"
+        "  const __val = typeof __rawVal === 'function' ? await __rawVal() : __rawVal;\n"
+        "  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, raw: null };\n"
+        "  if (__val === null || typeof __val === 'string' || typeof __val === 'number' || typeof __val === 'boolean') {\n"
+        "    return { __fmuEvalBox: true, hasValue: true, raw: __val };\n"
+        "  }\n"
+        "  if (typeof __val === 'bigint') {\n"
+        "    return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
+        "  }\n"
+        "  try {\n"
+        "    const __seen = new WeakSet();\n"
+        "    const __s = JSON.stringify(__val, (_k, v) => {\n"
+        "      if (typeof v === 'bigint') return String(v);\n"
+        "      if (v && typeof v === 'object') { if (__seen.has(v)) return '[Circular]'; __seen.add(v); }\n"
+        "      return v;\n"
+        "    });\n"
+        "    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, raw: JSON.parse(__s) };\n"
+        "  } catch (_) {}\n"
+        "  return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
+        "})()"
+    )
+    cdp_res = sess._raw_cdp.send(
+        "Runtime.evaluate",
+        {
+            "expression": wrapped,
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+    )
+    if isinstance(cdp_res, dict) and cdp_res.get("exceptionDetails"):
+        exc_det = cdp_res["exceptionDetails"]
+        res_obj = cdp_res.get("result") or {}
+        desc = res_obj.get("description") or exc_det.get("text") or "Runtime.evaluate error"
+        raise RuntimeError(str(desc))
+    if isinstance(cdp_res, dict) and isinstance(cdp_res.get("result"), dict):
+        val = cdp_res["result"].get("value")
+        if isinstance(val, dict) and val.get("__fmuEvalBox") is True:
+            return bool(val.get("hasValue")), val.get("raw")
+        if "value" in cdp_res["result"]:
+            return True, val
     return False, None
 
 

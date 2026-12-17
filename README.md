@@ -137,6 +137,22 @@ return await tab.prepareAutofill("checkout");
 return await tab.applyAutofill(matchedRows, approvedValues).diff();
 ```
 
+### Wait for a value or require a condition
+
+In CLI or MCP `code`, use a **read-only** page expression with `tab.waitForValue`. FMU polls while it returns JavaScript `undefined` and returns the first JSON value, including `0`, `false`, `""` or `null`. A timeout raises an error. Never put a click, submission or other write inside the expression.
+
+```python
+# After one Review click on the orders fixture, read its status as soon as it appears.
+status = tab.waitForValue("document.querySelector('p')?.textContent || undefined", 5000)
+print(status)
+```
+
+Use `tab.requireWait("Ready", 5000).click("Continue")` to stop on timeout, interrupted navigation or cancellation. For JavaScript, pass one read-only predicate with `tab.requireWait(js="window.ready", timeoutMs=5000)`. The condition resolves before the next action, including host operations. Earlier actions remain in effect. Ordinary `waitFor` and `waitForEval` are best effort.
+
+In structured CLI or MCP web `steps`, use `{"waitFor":{"text":"Ready","required":true}}`. The client checks the daemon before sending these steps. Inside `code`, use the dedicated methods above. Older interpreters can ignore flags embedded in code. Update the daemon and Chrome extension when idle before using guarded macros. Keep their steps literal and in one document, without nested tools or arguments. Check the page before retrying any uncertain action.
+
+For a long wait hidden in a saved macro or bound method, allow time for the entire request. For example, use `fmu repl --timeout 90 't.callTool("checked").diff()'` for a macro with a 60-second wait. In JSON CLI requests or MCP `cua` arguments, put `"timeout": 90` alongside `code` or `steps`. This extends the automatic response window in **seconds** (up to 180), leaving the page's `timeoutMs` unchanged. FMU rejects a guard that cannot fit in the remaining time with five seconds for the reply. A literal guarded macro is checked before its first action. Check for earlier effects before splitting a long request.
+
 ### Autonomous CAPTCHA Solving & Same-Tab Handoff
 
 FMU detects rendered reCAPTCHA, hCaptcha, Cloudflare challenge/Turnstile, FunCaptcha/Arkose, GeeTest, Friendly Captcha, MTCaptcha, DataDome, AWS WAF, and common CAPTCHA interstitials from inside the page, and **solves checkbox-stage reCAPTCHA/hCaptcha/Turnstile autonomously where they stand** — the same in-page solving model browser-use ships in its cloud browser, running locally in your real Chrome. No solver API key needed for checkbox solving, no agent branching: ordinary `waitFor` does it.

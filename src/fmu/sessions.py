@@ -10,13 +10,14 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-import socket
 import struct
 import tempfile
 import threading
 import time
 from typing import Callable, Iterable
 import zlib
+
+from fmu.request import peer_pid as peer_pid
 
 HARNESS_NAMES = {
     "devin": "Devin",
@@ -67,11 +68,6 @@ def proc_cwd(pid: int) -> str:
     if _libproc.proc_pidinfo(pid, _PROC_PIDVNODEPATHINFO, ctypes.c_uint64(0), buf, _VNODEPATHINFO_SIZE) != _VNODEPATHINFO_SIZE:
         return ""
     return buf.raw[152 : 152 + 1024].split(b"\0", 1)[0].decode("utf-8", "replace")
-
-
-def peer_pid(conn: socket.socket) -> int:
-    """PID of the process on the other end of a connected AF_UNIX socket (macOS LOCAL_PEERPID)."""
-    return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
 
 
 _NON_WORKSPACE_MARKERS = (

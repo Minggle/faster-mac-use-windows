@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 import ast
+from contextvars import copy_context
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -551,6 +552,7 @@ class TabHandle:
         self.profile = profile
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
+        self._guarded_next = False
         self._force_ocr: bool = False
         init_req: dict[str, Any] = {
             "agent": agent_id,
@@ -772,6 +774,35 @@ class TabHandle:
         timeoutMs: int | float | dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> TabHandle:
+        step = self._wait_step(condition, timeoutMs, kwargs)
+        if step.get("required"):
+            raise ValueError("[WAIT_FAILED] use tab.requireWait(...) for a required condition")
+        self._pending_steps.append(step)
+        return self
+
+    wait_for = waitFor
+    waitUntil = waitFor
+
+    def requireWait(
+        self,
+        condition: str | list[str] | dict[str, Any] | None = None,
+        timeoutMs: int | float | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> TabHandle:
+        """Confirm before queuing any dependent action, even an immediate host call."""
+        step = self._wait_step(condition, timeoutMs, kwargs)
+        self._pending_steps.append({**step, "op": "waitFor", "required": True})
+        if self.flush() == USER_STOPPED_ERROR:
+            raise RuntimeError(USER_STOPPED_ERROR)
+        self._guarded_next = True
+        return self
+
+    def _wait_step(
+        self,
+        condition: str | list[str] | dict[str, Any] | None,
+        timeoutMs: int | float | dict[str, Any] | None,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
         self._fresh = False
         step: dict[str, Any] = {"op": "waitFor"}
         if isinstance(condition, dict):
@@ -821,11 +852,7 @@ class TabHandle:
             elif step.get("timeout") is not None:
                 tv = float(step.pop("timeout"))
                 step["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
-        self._pending_steps.append(step)
-        return self
-
-    wait_for = waitFor
-    waitUntil = waitFor
+        return step
 
     def waitForEval(
         self,
@@ -836,6 +863,32 @@ class TabHandle:
         return self.waitFor({"js": str(code)}, timeoutMs, **kwargs)
 
     wait_for_eval = waitForEval
+
+    def waitForValue(self, code: str, timeoutMs: int = 5000, *, intervalMs: int | None = None) -> Any:
+        """Poll a read-only JS expression or function. Only undefined means pending."""
+        self._fresh = False
+        if self.has_pending():
+            self._guarded_next = True
+        self._flush_pending_for_read()
+        step = {
+            "op": "waitFor", "timeoutMs": max(1, int(timeoutMs)), "js": str(code),
+            "required": True, "readValue": True, "captchaSolve": False, "captchaHandoff": False,
+        }
+        if intervalMs is not None:
+            step["intervalMs"] = max(50, int(intervalMs))
+        result = self.runtime.browser.evaluate_value(
+            code="", agent=self.agent_id, session=self.tab_id, mode=self.mode,
+            session_name=self.session_name, window=self.window, window_id=self.window_id,
+            chrome_tab_id=self.chrome_tab_id, require_extension=self.require_extension,
+            step_override=step,
+        )
+        if is_user_stopped():
+            raise RuntimeError(USER_STOPPED_ERROR)
+        if not isinstance(result, dict) or "value" not in result:
+            raise RuntimeError("[WAIT_FAILED] waitForValue interrupted or missing a serializable value")
+        return result["value"]
+
+    wait_for_value = waitForValue
 
     def waitForChange(
         self,
@@ -980,6 +1033,9 @@ class TabHandle:
             if not isinstance(st, dict):
                 return False
             op = str(st.get("op") or st.get("action") or "").strip().lower()
+            if self._guarded_next and op == "eval":
+                # Flush deferred evals before sending a dependent operation.
+                return False
             if st.get("files") or op in (
                 "upload",
                 "goto",
@@ -991,6 +1047,8 @@ class TabHandle:
                 "resetviewport",
                 "errors",
                 "clearerrors",
+                "webmcp",
+                "calltool",
                 "close",
             ):
                 return False
@@ -1041,6 +1099,9 @@ class TabHandle:
             eval_kwargs["reuse_existing"] = True
         if fused_pre:
             eval_kwargs["pre_steps"] = fused_pre
+        if self._guarded_next:
+            eval_kwargs["guarded"] = True
+            self._guarded_next = False
         val = self.runtime.browser.evaluate_value(**eval_kwargs)
         return "" if val is None else str(val)
 
@@ -1072,6 +1133,7 @@ class TabHandle:
             sess_cur.cua._materialize_deferred_handles(exclude=self)
         init_url: str | None = None
         fused_pre: list[dict[str, Any]] | None = None
+        guarded = self._guarded_next
         if self._can_fuse_into_value_eval():
             if self._uninitialized:
                 self._uninitialized = False
@@ -1113,6 +1175,9 @@ class TabHandle:
             eval_kwargs["pre_steps"] = fused_pre
         if cap is not None:
             eval_kwargs["max_chars"] = cap
+        if guarded:
+            eval_kwargs["guarded"] = True
+            self._guarded_next = False
         val = self.runtime.browser.evaluate_value(**eval_kwargs)
         if cap is not None and cap > 0 and isinstance(val, str) and len(val) > cap:
             return val[:cap]
@@ -1572,6 +1637,9 @@ class TabHandle:
         if self._pending_steps:
             payload["steps"] = list(self._pending_steps)
             self._pending_steps.clear()
+        if self._guarded_next:
+            payload["_guarded"] = True
+            self._guarded_next = False
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
             self._initial_state = out
@@ -2402,7 +2470,7 @@ class CuaNamespace:
         lines = [f"# macros count={len(items)}"]
         for m in items:
             lines.append(
-                f'@macro name="{m.get("name")}" domain="{m.get("domain")}" steps={len(m.get("steps") or [])}'
+                f'@macro name="{m.get("name")}" domain="{m.get("domain")}" steps={len(m.get("steps") or m.get("guardedSteps") or [])}'
             )
         return "\n".join(lines)
 
@@ -3067,6 +3135,9 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "waitFor",
         "wait_for",
         "waitUntil",
+        "requireWait",
+        "waitForValue",
+        "wait_for_value",
         "waitForCaptchaClear",
         "wait_for_captcha_clear",
         "waitForCaptcha",
@@ -3456,7 +3527,7 @@ def _rewrite_js_length(expr: str) -> str:
         pos = 0
 
 
-_RAW_EVAL_CALL_RE = re.compile(r"\.(?:eval|evaluate|evalValue|evaluateValue|evaluate_value)\s*\(")
+_RAW_EVAL_CALL_RE = re.compile(r"\.(?:eval|evaluate|evalValue|evaluateValue|evaluate_value|waitForValue|wait_for_value)\s*\(")
 _RAW_JS_FN_START_RE = re.compile(
     r"^(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[a-zA-Z_$][a-zA-Z0-9_$]*\s*=>)"
 )
@@ -3719,7 +3790,7 @@ def _repair_broken_quoted_eval_arg(code: str, arg_start: int, ws_end: int) -> tu
 
 def _quote_raw_eval_callbacks(code: str) -> str:
     """Wrap unquoted JS callbacks/IIFEs and repair unescaped nested quotes in `.eval(...)` before REPL parsing."""
-    if "eval" not in code:
+    if not _RAW_EVAL_CALL_RE.search(code):
         return code
     out: list[str] = []
     n = len(code)
@@ -4782,7 +4853,7 @@ class FasterMacUseRuntime:
                 req_copy = dict(sub_req)
                 if not req_copy.get("agent") and not req_copy.get("cursor"):
                     req_copy["agent"] = f"agent-{idx + 1}"
-                futures.append((req_copy["agent"], self._pool.submit(_run_subtask, req_copy)))
+                futures.append((req_copy["agent"], self._pool.submit(copy_context().run, _run_subtask, req_copy)))
             parts: list[str] = []
             for aid, fut in futures:
                 try:
@@ -5467,7 +5538,7 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
             if req.get("runtimeHandshake"):
                 from fmu import __version__
 
-                conn.sendall((json.dumps({"runtimeVersion": __version__}) + "\n").encode())
+                conn.sendall((json.dumps({"runtimeVersion": __version__, "conditionWaits": True}) + "\n").encode())
                 return
             if req.get("shutdown_daemon"):
                 conn.sendall(b"# fmu daemon stopped\n")
@@ -5479,8 +5550,18 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 except OSError:
                     pass
                 return
-            ident = resolve_caller(peer_pid(conn), label=str(req.get("sessionLabel") or "").strip() or None)
-            resp = runtime.execute_for_client(req, ident)
+            from time import monotonic
+            from fmu.cli import listener_timeout_s
+            from fmu.request import listener_deadline
+
+            # Include caller lookup, queueing and earlier actions in the same
+            # window. A retained handle must use the current caller's deadline.
+            token = listener_deadline.set(monotonic() + listener_timeout_s(req, include_uploads=False))
+            try:
+                ident = resolve_caller(peer_pid(conn), label=str(req.get("sessionLabel") or "").strip() or None)
+                resp = runtime.execute_for_client(req, ident)
+            finally:
+                listener_deadline.reset(token)
             conn.sendall((resp + "\n").encode("utf-8"))
         except Exception as exc:
             try:

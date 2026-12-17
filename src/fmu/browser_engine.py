@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 import base64
+from contextvars import copy_context
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ from urllib.parse import urlparse
 from typing import Any, Callable
 
 from fmu.prefs import get_tab_cleanup_policy
+from fmu.request import listener_deadline, step_wait_ms
 from fmu.sessions import SessionRegistry
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.mac_engine import (
@@ -113,6 +116,62 @@ def headless_executable() -> str | None:
         else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     )
     return chrome_bin if Path(chrome_bin).is_file() else None
+
+
+def _required_wait(step: dict[str, Any]) -> bool:
+    return isinstance(step, dict) and bool(step.get("required")) and step.get("op") == "waitFor"
+
+
+def _check_guard_budget(steps: list[dict[str, Any]]) -> None:
+    """Leave five seconds of the listener window for the response."""
+    deadline = listener_deadline.get()
+    if deadline is None:
+        return
+    wait_ms = sum(step_wait_ms(step, guarded=True) for step in steps)
+    if time.monotonic() + wait_ms / 1000 + 5 > deadline:
+        raise RuntimeError(
+            "[WAIT_FAILED] Insufficient listener time for guarded steps. "
+            "Set a larger top-level timeout in seconds or split the request."
+        )
+
+
+def _tool_name(step: dict[str, Any]) -> str:
+    if isinstance(step, dict) and str(step.get("op") or step.get("action") or "").strip().lower() in ("webmcp", "calltool"):
+        return str(step.get("tool") or step.get("name") or step.get("target") or "")
+    return ""
+
+
+def _guarded_macro_steps(macro: dict[str, Any]) -> list[dict[str, Any]]:
+    # Previous releases stored shorthand and long-form steps together.
+    steps = macro.get("guardedSteps") or macro.get("steps") or []
+    normalized = [normalize_step_dict(step) for step in steps]
+    return normalized if macro.get("guardedSteps") or any(_required_wait(step) for step in normalized) else []
+
+
+def _validate_guarded_macro(steps: list[dict[str, Any]]) -> None:
+    if any(_tool_name(step) for step in steps):
+        raise ValueError("[WAIT_FAILED] guarded macros cannot contain nested tools")
+    if any(
+        step.get("files") or str(step.get("op") or step.get("action")).strip().lower()
+        in ("goto", "navigate", "open", "close", "upload")
+        for step in steps
+    ):
+        raise ValueError("[WAIT_FAILED] guarded macros must stay in one document")
+
+
+def _confirmed_wait(sess: BrowserTabSession, res: dict[str, Any]) -> dict[str, Any]:
+    if is_user_stopped():
+        raise RuntimeError(USER_STOPPED_ERROR)
+    if res.get("errors"):
+        raise RuntimeError("[WAIT_FAILED] " + "; ".join(map(str, res["errors"])))
+    values = res.get("rawEvalValues") or []
+    result = values[-1] if values and isinstance(values[-1], dict) else {}
+    if result.get("waitError"):
+        sess._runtime_ensured = False
+        raise RuntimeError("[WAIT_FAILED] " + str(result["waitError"]))
+    if res.get("didNavigate") or result.get("confirmed") is not True:
+        raise RuntimeError("[WAIT_FAILED] required wait interrupted before confirmation")
+    return result
 
 
 class BrowserEngine:
@@ -467,6 +526,16 @@ class BrowserEngine:
             return False
         return True
 
+    def _record_tab_steps(self, tab_id: str, steps: list[dict[str, Any]]) -> None:
+        recorded = self._last_tab_steps.setdefault(tab_id, [])
+        recorded.extend(steps)
+        if len(recorded) > 40:
+            # Preserve an overflow marker if truncating would orphan guarded actions.
+            guard = next((step for step in recorded[:-40] if _required_wait(step)), None)
+            del recorded[:-40]
+            if guard:
+                recorded.insert(0, guard)
+
     def save_macro(
         self,
         name: str,
@@ -493,10 +562,18 @@ class BrowserEngine:
             recorded = self._last_tab_steps.get(target_tid) or []
             if not recorded and self._last_tab_steps:
                 recorded = next(iter(self._last_tab_steps.values()), [])
+            if len(recorded) > 40:
+                raise ValueError("[WAIT_FAILED] too many guarded steps to record safely")
             steps = list(recorded)
         if not steps:
             raise ValueError(f"No steps provided or recorded for macro '{clean_name}'")
 
+        normalized = _guarded_macro_steps({"steps": steps})
+        guarded = bool(normalized)
+        if guarded:
+            _validate_guarded_macro(normalized)
+        elif self._guarded_tools(steps):
+            raise ValueError("[WAIT_FAILED] cannot nest guarded tools")
         if not domain:
             ref_url = self._tab_last_urls.get(target_tid)
             if not ref_url and self._tab_last_urls:
@@ -516,7 +593,8 @@ class BrowserEngine:
             "name": clean_name,
             "domain": domain_key,
             "description": str(description or f"Auto-synthesized Virtual WebMCP macro ({len(steps)} steps)"),
-            "steps": list(steps),
+            # A page-only or older macro executor cannot safely run this sequence.
+            ("guardedSteps" if guarded else "steps"): normalized if guarded else list(steps),
             "updatedAt": round(time.time(), 3),
         }
         existing[clean_name] = entry
@@ -533,7 +611,7 @@ class BrowserEngine:
                         )
                     except _BROWSER_OPS_ERRORS:
                         pass
-        return entry
+        return {**entry, "steps": normalized} if guarded else entry
 
     def get_macros_for_url(self, url: str | None) -> list[dict[str, Any]]:
         domain_key = self._domain_from_url(url)
@@ -546,7 +624,11 @@ class BrowserEngine:
                     data = json.loads(f.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
                         for mname, mval in data.items():
-                            if isinstance(mval, dict) and mval.get("steps"):
+                            if isinstance(mval, dict) and (mval.get("steps") or mval.get("guardedSteps")):
+                                guarded = _guarded_macro_steps(mval)
+                                if guarded:
+                                    mval.pop("steps", None)
+                                    mval["guardedSteps"] = guarded
                                 macros_by_name[mname] = mval
                 except (OSError, json.JSONDecodeError, ValueError):
                     pass
@@ -712,7 +794,7 @@ class BrowserEngine:
             fn = _wrapped_fn
         ev = threading.Event()
         box: list[Any] = []
-        self._cmd_q.put((fn, ev, box))
+        self._cmd_q.put((partial(copy_context().run, fn), ev, box))
         ev.wait()
         if box[1] is not None:
             raise box[1]
@@ -2925,8 +3007,10 @@ class BrowserEngine:
             )
         return "\n".join(lines)
 
-    def _eval_step_via_cdp(self, sess: BrowserTabSession, raw_code: str) -> tuple[bool, Any]:
-        return eval_step_via_cdp(sess, raw_code)
+    def _eval_step_via_cdp(
+        self, sess: BrowserTabSession, raw_code: str, macro_document: str | None = None,
+    ) -> tuple[bool, Any]:
+        return eval_step_via_cdp(sess, raw_code, macro_document)
 
     def _handle_eval_escalations(
         self,
@@ -2962,11 +3046,13 @@ class BrowserEngine:
                 except ValueError:
                     pass
                 try:
-                    has_val, val = self._eval_step_via_cdp(sess, str(esc.get("code") or ""))
+                    has_val, val = self._eval_step_via_cdp(sess, str(esc.get("code") or ""), esc.get("macroDocument"))
                     if has_val:
                         eval_outs.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
                     raw_vals.append(val if has_val else None)
                 except Exception as exc:
+                    if esc.get("guarded") or esc.get("macroDocument"):
+                        raise RuntimeError(f"[WAIT_FAILED] guarded eval interrupted: {exc}") from exc
                     step_no = esc.get("step", 1)
                     errs.append(f"step {step_no} (eval): {exc}")
             elif reason == "wait_eval_csp":
@@ -3477,6 +3563,7 @@ class BrowserEngine:
         *,
         tab_id: str,
     ) -> dict[str, Any]:
+        guarded = payload.get("guarded", False)
         prev_url = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
         orig_steps = list(payload.get("steps") or [])
         can_cdp_click = (not sess.is_extension) and (sess._raw_cdp is not None)
@@ -3529,8 +3616,14 @@ class BrowserEngine:
                     p = {**p, "strictCsp": True}
             try:
                 out = sess._raw_page.evaluate("req => window.__fmu.executeBatch(req)", p)
-                return _sync_out_meta(out)
             except Exception as inner_exc:
+                if guarded:
+                    sess._runtime_ensured = False
+                    if USER_STOPPED_ERROR in str(inner_exc):
+                        raise
+                    raise RuntimeError(
+                        f"[WAIT_FAILED] guarded batch interrupted, completion uncertain: {inner_exc}"
+                    ) from inner_exc
                 msg = str(inner_exc)
                 if (
                     "window.__fmu" in msg
@@ -3543,6 +3636,9 @@ class BrowserEngine:
                     out = sess._raw_page.evaluate("req => window.__fmu.executeBatch(req)", p)
                     return _sync_out_meta(out)
                 raise
+            if guarded and (not isinstance(out, dict) or out.get("didNavigate") or out.get("navigated")):
+                raise RuntimeError("[WAIT_FAILED] guarded batch interrupted, completion uncertain")
+            return _sync_out_meta(out)
 
         if sess.is_extension:
             cur_payload = payload
@@ -3552,7 +3648,7 @@ class BrowserEngine:
                 try:
                     res = _invoke(cur_payload)
                 except Exception as exc:
-                    if _cont > 0 or not _is_navigation_error(exc) or sess._raw_page.is_closed():
+                    if guarded or _cont > 0 or not _is_navigation_error(exc) or sess._raw_page.is_closed():
                         raise
                     time.sleep(0.08)
                     nav_trigger_idx = next(
@@ -3629,7 +3725,7 @@ class BrowserEngine:
             try:
                 res = _invoke(slice_payload)
             except Exception as exc:
-                if not _is_navigation_error(exc) or sess._raw_page.is_closed():
+                if guarded or not _is_navigation_error(exc) or sess._raw_page.is_closed():
                     raise
                 self._settle_playwright_navigation(sess, prev_url, tab_id)
                 prev_url = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
@@ -3699,7 +3795,7 @@ class BrowserEngine:
                     elif isinstance(cdp_input, dict):
                         self._dispatch_cdp_input(sess, cdp_input)
                 except Exception as click_exc:
-                    if not _is_navigation_error(click_exc):
+                    if guarded or not _is_navigation_error(click_exc):
                         acc_errors.append(f"step {step_offset} ({action_label}): {click_exc}")
                 try:
                     if not sess._raw_page.is_closed():
@@ -3815,10 +3911,13 @@ class BrowserEngine:
         require_extension: bool = False,
         step_override: dict[str, Any] | None = None,
         pre_steps: list[dict[str, Any]] | None = None,
+        guarded: bool = False,
         max_chars: int | None = None,
     ) -> Any:
         if is_user_stopped():
             raise RuntimeError(USER_STOPPED_ERROR)
+
+        guarded = guarded or bool(step_override and _required_wait(step_override))
 
         def _cap_return_val(val: Any) -> tuple[Any, str, bool]:
             if val is None:
@@ -3913,6 +4012,8 @@ class BrowserEngine:
                 norm_pre = [normalize_step_dict(dict(ps)) for ps in (pre_steps or []) if isinstance(ps, dict)]
                 step_item = normalize_step_dict(dict(step_override)) if step_override is not None else {"op": "eval", "code": str(code)}
                 all_steps = [*norm_pre, step_item]
+                if guarded:
+                    _check_guard_budget(all_steps)
                 op_name = str(step_item.get("op") or "eval").lower()
                 ops_list = [str(st.get("op") or st.get("action") or "").lower() for st in all_steps if (st.get("op") or st.get("action"))]
                 cur_host = ""
@@ -3921,7 +4022,7 @@ class BrowserEngine:
                 except ValueError:
                     pass
                 bridge_kind = "mv3" if sess.is_extension else ("cdp" if self._is_cdp_chrome else "playwright")
-                if not norm_pre and op_name in ("eval", "evaluate") and cur_host and cur_host in self._strict_csp_hosts:
+                if not guarded and not norm_pre and op_name in ("eval", "evaluate") and cur_host and cur_host in self._strict_csp_hosts:
                     t_esc0 = time.perf_counter()
                     try:
                         has_val, val = self._eval_step_via_cdp(sess, str(step_item.get("code") or code))
@@ -3981,6 +4082,7 @@ class BrowserEngine:
                     {
                         "agent": agent_id,
                         "steps": all_steps,
+                        **({"guarded": True} if guarded else {}),
                         "settle": bool(norm_pre),
                         "skipSnapshot": True,
                         "returnRawEval": True,
@@ -4046,6 +4148,10 @@ class BrowserEngine:
                 if was_trunc:
                     ev_rec2["truncated_eval"] = True
                 record_perf_event(ev_rec2)
+                if _required_wait(step_item):
+                    if was_trunc:
+                        raise RuntimeError("[WAIT_FAILED] value exceeds FMU_MAX_EVAL_CHARS")
+                    return _confirmed_wait(sess, res)
                 if errs:
                     raise RuntimeError("; ".join(str(e) for e in errs))
                 return ret_val
@@ -4054,6 +4160,8 @@ class BrowserEngine:
             try:
                 return _run_once(False)
             except Exception as exc:
+                if guarded:
+                    raise
                 msg = str(exc)
                 if any(
                     tok in msg
@@ -4421,14 +4529,35 @@ class BrowserEngine:
                 return self._execute_batch_with_retry(req)
         return self._run_sync(lambda: self._execute_batch_with_retry(req))
 
+    def _guarded_tools(self, steps: list[dict[str, Any]]) -> set[str]:
+        # The domain can change while the prefix runs. Identify possible host
+        # boundaries by name, but never select a macro body from a cached URL.
+        names = {_tool_name(s) for s in steps} - {""}
+        if not names:
+            return set()
+        macros = self.list_macros()
+        guarded = {m["name"] for m in macros if _guarded_macro_steps(m)}
+        while guarded:
+            parents = {m["name"] for m in macros if any(_tool_name(s) in guarded for s in m.get("steps", []))}
+            if parents <= guarded:
+                break
+            guarded.update(parents)
+        return names & guarded
+
     def _execute_batch_with_retry(self, req: dict[str, Any]) -> str:
         t0 = time.perf_counter()
+        guarded_tools = self._guarded_tools(req["steps"]) if req.get("steps") else None
+        if guarded_tools:
+            req = {**req, "_guarded": True, "_guarded_tools": guarded_tools}
         try:
             return self._execute_batch_inner(req)
         except Exception as exc:
             msg = str(exc)
             if USER_STOPPED_ERROR in msg or is_user_stopped():
                 return USER_STOPPED_ERROR
+            # Retrying an entire guarded batch could replay a mutation before the wait.
+            if req.get("_guarded") or any(_required_wait(normalize_step_dict(s)) for s in req.get("steps") or [] if isinstance(s, dict)):
+                raise
             if "MV3 extension not connected on ws://" in msg:
                 record_perf_event(
                     {
@@ -4884,9 +5013,10 @@ class BrowserEngine:
                 except _BROWSER_OPS_ERRORS:
                     pass
             active_for_pipe = [s for s in steps if (s.get("op") or s.get("action")) != "close"]
-            has_pipe_boundaries = any(
+            has_pipe_boundaries = req.get("_guarded") or any(
                 (
                     s.get("files")
+                    or _required_wait(s)
                     or str(s.get("op") or s.get("action") or "").lower()
                     in (
                         "upload",
@@ -4985,27 +5115,117 @@ class BrowserEngine:
             else:
                 _prepare_existing_session()
 
+        guarded = bool(req.get("_guarded")) or any(_required_wait(step) for step in steps)
+        guarded_tools = req.get("_guarded_tools") or ()
+
+        def _run_steps(chunk: list[dict[str, Any]], document: str | None) -> str:
+            if guarded:
+                _check_guard_budget(chunk)
+            return self._execute_batch_session(
+                sess=sess, req=req, t0=t0, agent_id=agent_id, tab_id=tab_id, mode=mode,
+                require_ext=require_ext, steps=chunk, mb_op=mb_op, done_payload=done_payload,
+                guarded=guarded, macro_document=document,
+            )
+
+        def _dispatch(batch: list[dict[str, Any]], document: str | None = None) -> str:
+            if guarded:
+                # A literal macro's waits become known only after resolving its
+                # domain and body. Check the whole batch before its first effect.
+                _check_guard_budget(batch)
+            # A page may defer evaluation to CDP. Never send the suffix (including
+            # host actions or close) until that fallback has actually finished.
+            start = 0
+            outputs = []
+            after_eval = False
+            for i, step in enumerate(batch):
+                name = _tool_name(step) if guarded_tools else ""
+                if not _required_wait(step) and name not in guarded_tools:
+                    # A strict page can defer an entire run of evals to CDP. Finish
+                    # them in order before a later click or other page operation.
+                    if guarded:
+                        is_eval = str(step.get("op") or step.get("action")).strip().lower() in ("eval", "evaluate")
+                        if after_eval and not is_eval:
+                            outputs.append(_run_steps(batch[start:i], document))
+                            start = i
+                        after_eval = is_eval
+                    continue
+                after_eval = False
+                if i > start:
+                    outputs.append(_run_steps(batch[start:i], document))
+                if is_user_stopped():
+                    raise RuntimeError(USER_STOPPED_ERROR)
+                if name:
+                    # A just-navigated extension tab may not have run its first batch yet.
+                    sess.ensure_runtime(force=sess.is_extension)
+                    url, token = sess._raw_page.evaluate("() => [location.href, window.__fmuStore.waitDocument]")
+                    macro = next((m for m in self.get_macros_for_url(url) if m["name"] == name), None)
+                    if not macro or not token:
+                        raise RuntimeError("[WAIT_FAILED] macro unavailable in this document")
+                    body = macro.get("guardedSteps")
+                    if not body:
+                        if any(_tool_name(s) for s in macro.get("steps") or []):
+                            raise ValueError("[WAIT_FAILED] cannot nest guarded tools")
+                        start = i
+                        continue
+                    _validate_guarded_macro(body)
+                    if step.get("args") or step.get("arguments") or step.get("value") or step.get("text"):
+                        raise ValueError("[WAIT_FAILED] guarded macros require literal steps")
+                    outputs.append(_dispatch(body, token))
+                else:
+                    self._require_condition(sess, step, agent_id, tab_id, document)
+                    self._record_tab_steps(tab_id, [step])
+                start = i + 1
+            if start < len(batch) or not outputs or _required_wait(batch[-1]):
+                outputs.append(_run_steps(batch[start:], document))
+            return "\n".join(outputs)
+
         def _run_batch_locked() -> str:
-            sess._exec_lock.acquire()
-            try:
-                return self._execute_batch_session(
-                    sess=sess,
-                    req=req,
-                    t0=t0,
-                    agent_id=agent_id,
-                    tab_id=tab_id,
-                    mode=mode,
-                    require_ext=require_ext,
-                    steps=steps,
-                    mb_op=mb_op,
-                    done_payload=done_payload,
-                )
-            finally:
-                sess._exec_lock.release()
+            with sess._exec_lock:
+                return _dispatch(steps)
 
         if not sess.is_extension and self._worker_tid and threading.get_ident() != self._worker_tid:
             return self._run_sync(_run_batch_locked)
         return _run_batch_locked()
+
+    def _require_condition(
+        self, sess: BrowserTabSession, step: dict[str, Any], agent_id: str, tab_id: str,
+        macro_document: str | None = None,
+    ) -> None:
+        if is_user_stopped():
+            raise RuntimeError(USER_STOPPED_ERROR)
+        if step.get("optional"):
+            raise ValueError("[WAIT_FAILED] waitFor cannot be both required and optional")
+        if step.get("readValue") or "changeJs" in step or "changeExpr" in step:
+            raise ValueError("[WAIT_FAILED] use a single JS predicate for a required waitFor")
+        for key in ("anyText", "text"):
+            value = step.get(key)
+            if key == "anyText" and value is not None and not isinstance(value, list):
+                raise ValueError("[WAIT_FAILED] anyText requires a list of conditions")
+            if isinstance(value, list) and (not value or any(not isinstance(x, str) or not x.strip() for x in value)):
+                raise ValueError("[WAIT_FAILED] required waitFor needs nonempty text conditions")
+        js_keys = ("js", "expr")
+        other_keys = (
+            "target", "uid", "ref", "name", "value", "text", "anyText", "selector", "url",
+            "textGone", "selectorGone", "captchaClear", "captcha_clear",
+        )
+        js_count = sum(bool(step.get(k)) for k in js_keys)
+        has_other = any(str(step.get(k) or "").strip() for k in other_keys) or (
+            isinstance(step.get("gone"), str) and step["gone"].strip()
+        )
+        if not (js_count or has_other):
+            raise ValueError("[WAIT_FAILED] required waitFor needs a condition")
+        # Strict-policy fallback evaluates just one JS expression, not sibling conditions.
+        if js_count and (has_other or step.get("failOn") or step.get("abortOn") or js_count > 1):
+            raise ValueError("[WAIT_FAILED] use a single JS predicate for a required waitFor")
+        sess.ensure_runtime()
+        _check_guard_budget([step])
+        res = self._eval_batch_handling_navigation(
+            sess, {"agent": agent_id, "steps": [step], "skipSnapshot": True, "defaultCaptchaHandoff": False,
+                   "guarded": True, "returnRawEval": True, "macroDocument": macro_document},
+            tab_id=tab_id,
+        )
+        self._handle_eval_escalations(sess, res, agent_id=agent_id, skip_snapshot=True)
+        _confirmed_wait(sess, res)
 
     def _execute_batch_session(
         self,
@@ -5020,7 +5240,12 @@ class BrowserEngine:
         steps: list[dict[str, Any]],
         mb_op: str,
         done_payload: dict[str, Any],
+        guarded: bool = False,
+        macro_document: str | None = None,
     ) -> str:
+        guard_options: dict[str, Any] = {"guarded": True} if guarded else {}
+        if macro_document:
+            guard_options["macroDocument"] = macro_document
         sess.touch()
         sess.enable_background_focus_emulation()
         sess.start_playwright_screencast()
@@ -5076,10 +5301,7 @@ class BrowserEngine:
             )
         ]
         if recordable_steps:
-            prev_rec = self._last_tab_steps.setdefault(tab_id, [])
-            prev_rec.extend(recordable_steps)
-            if len(prev_rec) > 40:
-                del prev_rec[:-40]
+            self._record_tab_steps(tab_id, recordable_steps)
             if sess._net_capture_active:
                 input_vals = [
                     str(st.get("value") if st.get("value") is not None else st.get("text") or "").strip()
@@ -5187,6 +5409,7 @@ class BrowserEngine:
                         res = self._eval_batch_handling_navigation(
                             sess,
                             {
+                                **guard_options,
                                 "agent": agent_id,
                                 "steps": pre_steps,
                                 "virtualTools": virtual_tools,
@@ -5248,6 +5471,7 @@ class BrowserEngine:
                         res = self._eval_batch_handling_navigation(
                             sess,
                             {
+                                **guard_options,
                                 "agent": agent_id,
                                 "steps": pre_steps,
                                 "virtualTools": virtual_tools,
@@ -5301,6 +5525,7 @@ class BrowserEngine:
                         res = self._eval_batch_handling_navigation(
                             sess,
                             {
+                                **guard_options,
                                 "agent": agent_id,
                                 "steps": pre_steps,
                                 "virtualTools": virtual_tools,
@@ -5332,6 +5557,12 @@ class BrowserEngine:
                             had_pre_on_current_page = False
                         else:
                             had_pre_on_current_page = True
+                    if macro_document:
+                        current = sess._raw_page.evaluate(
+                            "() => !window.__fmuStore?.navigating && window.__fmuStore?.waitDocument"
+                        )
+                        if current != macro_document:
+                            raise RuntimeError("[WAIT_FAILED] guarded macro interrupted by navigation")
                     t_esc0 = time.perf_counter()
                     try:
                         if b_op == "screenshot":
@@ -5359,6 +5590,8 @@ class BrowserEngine:
                         elif b_op == "clearerrors":
                             sess.clear_diagnostics()
                     except Exception as host_exc:
+                        if macro_document:
+                            raise RuntimeError(f"[WAIT_FAILED] guarded macro interrupted: {host_exc}") from host_exc
                         combined_errors.append(f"step {b_idx + 1} ({b_op}): {host_exc}")
                     escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                 else:
@@ -5372,6 +5605,7 @@ class BrowserEngine:
                     res = self._eval_batch_handling_navigation(
                         sess,
                         {
+                            **guard_options,
                             "agent": agent_id,
                             "steps": pre_steps,
                             "virtualTools": virtual_tools,
@@ -5472,6 +5706,7 @@ class BrowserEngine:
             res = self._eval_batch_handling_navigation(
                 sess,
                 {
+                    **guard_options,
                     "agent": agent_id,
                     "steps": post_steps,
                     "virtualTools": self.get_macros_for_url(sess.last_url) if navigated_in_batch else virtual_tools,
@@ -5556,6 +5791,7 @@ class BrowserEngine:
                     res_cont = self._eval_batch_handling_navigation(
                         sess,
                         {
+                            **guard_options,
                             "agent": agent_id,
                             "steps": rem_steps,
                             "stepOffset": int(res.get("nextStepIndex") or 0),
@@ -5585,6 +5821,7 @@ class BrowserEngine:
                 res = self._eval_batch_handling_navigation(
                     sess,
                     {
+                        **guard_options,
                         "agent": agent_id,
                         "steps": active_steps,
                         "virtualTools": virtual_tools,

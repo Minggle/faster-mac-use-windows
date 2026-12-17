@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +24,7 @@ _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )
 _CODE_WAIT_CALL_RE = re.compile(r"\b(?:waitFor|wait_for|waitUntil)\s*\(")
+_CODE_CONDITION_WAIT_RE = re.compile(r"\b(?:requireWait|waitForValue|wait_for_value)\s*\(")
 _CODE_GOTO_CALL_RE = re.compile(r"\b(?:goto|navigate)\s*\(")
 _CODE_SLEEP_S_RE = re.compile(r"\btime\.sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)")
 _CODE_LOOP_RE = re.compile(r"\b(?:for|while)\b")
@@ -78,35 +78,10 @@ def _estimate_upload_bytes(req: dict[str, Any]) -> int:
     return total_bytes
 
 
-def _parse_wait_ms(val: Any) -> float:
-    if isinstance(val, bool) or val is None:
-        return 0.0
-    try:
-        ms = float(val)
-    except (TypeError, ValueError):
-        return 0.0
-    return ms if math.isfinite(ms) and ms > 0.0 else 0.0
-
-
-def _step_wait_ms(st_item: dict[str, Any]) -> float:
-    for key in ("timeoutMs", "timeout", "ms", "wait", "waitFor", "wait_for"):
-        val = st_item.get(key)
-        if isinstance(val, dict):
-            for sub_key in ("timeoutMs", "timeout", "ms"):
-                ms = _parse_wait_ms(val.get(sub_key))
-                if ms > 0.0:
-                    return ms
-        else:
-            ms = _parse_wait_ms(val)
-            if ms > 0.0:
-                return ms
-    return 0.0
-
-
 # waitFor can escalate into the autonomous CAPTCHA pipeline (click, local
 # vision, solver service, then same-tab handoff), which outlives the step's own
 # timeout; the CLI must keep listening for the daemon's answer.
-_CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve_captcha", "waitforcaptchaclear", "captchatiles", "captcha_tiles", "click"}
+_CAPTCHA_SOLVE_OPS = {"waitfor", "solvecaptcha", "solve_captcha", "waitforcaptchaclear", "captchatiles", "captcha_tiles", "click"}
 _CAPTCHA_PIPELINE_ALLOWANCE_S = 300.0
 
 
@@ -125,34 +100,84 @@ def _estimate_code_loop_multiplier(code_str: str, loop_count: int) -> float:
     return min(40.0, max(base, float(max_range_iters)))
 
 
-def _estimate_request_wait_s(req: dict[str, Any]) -> float:
+def _condition_wait_budget(code: str) -> float:
+    """Sum sequential waits once per call, including the steps before a condition."""
+    import ast
+
+    try:
+        tree = ast.parse(code.strip())
+    except (SyntaxError, RecursionError):
+        return 120.0
+    total = 0.0
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        name = call.func.attr
+        if name == "sleep" and isinstance(call.func.value, ast.Name) and call.func.value.id == "time":
+            # Counted separately in seconds with the other time.sleep calls.
+            continue
+        fixed = name in ("wait", "sleep")
+        condition = name in (
+            "requireWait", "waitForValue", "wait_for_value", "waitFor", "wait_for", "waitUntil",
+            "waitForEval", "wait_for_eval", "waitForChange", "wait_for_change",
+        )
+        keys = ("ms",) if fixed else ("timeoutMs", "timeout_ms", "timeout_s", "timeoutSeconds", "timeout")
+        keyword = next((k for k in call.keywords if k.arg in keys), None)
+        pos = 0 if fixed else 1
+        timeout = keyword.value if keyword else (call.args[pos] if len(call.args) > pos else None)
+        if not (fixed or condition or keyword):
+            continue
+        if isinstance(timeout, ast.Constant) and type(timeout.value) in (int, float):
+            ms = timeout.value
+            if keyword and (keyword.arg in ("timeout_s", "timeoutSeconds") or (keyword.arg == "timeout" and 0 < ms <= 120)):
+                ms *= 1000
+            total += min(120000, max(0, ms)) / 1000
+        elif (
+            timeout is None
+            and not any(isinstance(arg, ast.Starred) for arg in call.args)
+            and all(k.arg for k in call.keywords)
+            and (fixed or name in ("waitForValue", "wait_for_value") or (call.args and isinstance(call.args[0], ast.Constant)))
+        ):
+            total += 0.25 if fixed else 5
+        else:
+            total += 120
+    return total
+
+
+def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
     extra_s = 0.0
     steps = req.get("steps")
-    if isinstance(steps, list):
-        for st_item in steps:
-            if isinstance(st_item, dict):
-                extra_s += _step_wait_ms(st_item) / 1000.0
-        if any(
-            isinstance(st, dict)
-            and str(st.get("op") or st.get("action") or "").lower() in _CAPTCHA_SOLVE_OPS
-            and st.get("captchaHandoff") is not False
-            for st in steps
-        ):
+    if isinstance(steps, list) and steps:
+        from fmu.request import normalize_step_dict, step_wait_ms
+
+        allow_handoff = False
+        for raw in steps:
+            if not isinstance(raw, dict):
+                continue
+            step = normalize_step_dict(raw)
+            extra_s += step_wait_ms(step) / 1000.0
+            # Keep the existing explicit-operation handoff allowance. Required
+            # waits stop on failure and never enter that pipeline.
+            if (
+                (raw.get("op") or raw.get("action"))
+                and str(step.get("op") or step.get("action")).lower() in _CAPTCHA_SOLVE_OPS
+                and not step.get("required")
+                and step.get("captchaHandoff") is not False
+            ):
+                allow_handoff = True
+        if allow_handoff:
             extra_s += _CAPTCHA_PIPELINE_ALLOWANCE_S
     code_str = str(req.get("code") or "")
     if code_str:
-        code_wait_s = 0.0
-        explicit_wait_matches = 0
-        for m in _CODE_WAIT_MS_RE.finditer(code_str):
-            raw_ms = m.group(1) or m.group(2)
-            if raw_ms:
-                explicit_wait_matches += 1
-                code_wait_s += min(30.0, float(raw_ms) / 1000.0)
+        if _CODE_CONDITION_WAIT_RE.search(code_str):
+            code_wait_s = _condition_wait_budget(code_str)
+        else:
+            matches = list(_CODE_WAIT_MS_RE.finditer(code_str))
+            code_wait_s = sum(min(30.0, float(m.group(1) or m.group(2)) / 1000.0) for m in matches)
+            wait_calls = len(_CODE_WAIT_CALL_RE.findall(code_str))
+            code_wait_s += max(0, wait_calls - len(matches)) * 8.0
         for m in _CODE_SLEEP_S_RE.finditer(code_str):
             code_wait_s += min(30.0, float(m.group(1)))
-        wait_calls = len(_CODE_WAIT_CALL_RE.findall(code_str))
-        if wait_calls > explicit_wait_matches:
-            code_wait_s += (wait_calls - explicit_wait_matches) * 8.0
         goto_calls = len(_CODE_GOTO_CALL_RE.findall(code_str))
         if goto_calls > 0:
             code_wait_s += goto_calls * 5.0
@@ -161,14 +186,24 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
             if loop_count >= 1:
                 code_wait_s *= _estimate_code_loop_multiplier(code_str, loop_count)
             extra_s += min(155.0, code_wait_s)
-    upload_bytes = _estimate_upload_bytes(req)
+    upload_bytes = _estimate_upload_bytes(req) if include_uploads else 0
     if upload_bytes > 0:
         extra_s += max(30.0, (upload_bytes / (20 * 1024 * 1024)) + 30.0)
     par = req.get("parallel")
     if isinstance(par, list) and par:
-        sub_waits = [_estimate_request_wait_s(sub) for sub in par if isinstance(sub, dict)]
+        sub_waits = [_estimate_request_wait_s(sub, include_uploads=include_uploads) for sub in par if isinstance(sub, dict)]
         extra_s = max(extra_s, 30.0, (max(sub_waits) + 15.0) if sub_waits else 30.0)
     return extra_s
+
+
+def listener_timeout_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
+    """The daemon cannot rely on file sizes from the client's working directory."""
+    extra_s = _estimate_request_wait_s(req, include_uploads=include_uploads)
+    limit = 600.0 if extra_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S or (include_uploads and _estimate_upload_bytes(req)) else 180.0
+    # An explicit total can extend the window for waits known only at execution.
+    total = req.get("timeout")
+    declared = min(180.0, total) if isinstance(total, (int, float)) and total > 0 else 0.0
+    return min(limit, max(45.0, 25.0 + extra_s, declared))
 
 
 def can_connect_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> bool:
@@ -185,20 +220,26 @@ def can_connect_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> bool:
         return False
 
 
-def _daemon_version(socket_path: str) -> str | None:
-    """New daemons answer directly. Older ones understand JSON bridge status."""
+def _daemon_handshake(socket_path: str, check_peer: bool) -> tuple[str | None, int | None]:
+    """Older daemons understand JSON bridge status but cannot enforce guarded actions."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(5)
         try:
             conn.connect(socket_path)
         except (FileNotFoundError, ConnectionRefusedError):
-            return None
+            return None, None
+        pid = None
+        if check_peer:
+            from fmu.request import peer_pid
+
+            pid = peer_pid(conn)
         conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
         with conn.makefile("r", encoding="utf-8") as response:
             reply = response.readline()
     if reply.startswith("# fmu-web bridge"):
-        return ""
-    return str(json.loads(reply).get("runtimeVersion") or "")
+        return "", None
+    info = json.loads(reply)
+    return str(info.get("runtimeVersion") or ""), pid if info.get("conditionWaits") is True else None
 
 
 def execute_via_daemon(
@@ -289,11 +330,19 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    extra_wait_s = _estimate_request_wait_s(req)
+    check_peer = False
+    if req.get("steps") or req.get("saveMacro") or req.get("parallel"):
+        from fmu.request import requires_condition_wait
+
+        check_peer = requires_condition_wait(req) and not req.get("shutdown_daemon")
+    timeout_budget_s = listener_timeout_s(req)
     if req.get("shutdown_daemon"):
+        version, pid = __version__, None
         if not can_connect_runtime_daemon(socket_path):
             return "# fmu daemon stopped"
-    elif (version := _daemon_version(socket_path)) != __version__:
+    else:
+        version, pid = _daemon_handshake(socket_path, check_peer)
+    if version != __version__:
         if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):
                 clear_user_stop()
@@ -306,7 +355,7 @@ def execute_via_daemon(
             fcntl.flock(spawn_lock_fp.fileno(), fcntl.LOCK_EX)
             try:
                 # Another CLI may have replaced it while we waited for the lock.
-                version = _daemon_version(socket_path)
+                version, pid = _daemon_handshake(socket_path, check_peer)
                 if version is not None and version != __version__:
                     execute_via_daemon({"shutdown_daemon": True}, fmu_bin_path, socket_path)
                     for _ in range(200):
@@ -338,6 +387,8 @@ def execute_via_daemon(
                     finally:
                         if proc.returncode is None:
                             reap_process_in_background(proc, name="fmu-daemon-reaper")
+                    if check_peer:
+                        _, pid = _daemon_handshake(socket_path, True)
                     from fmu.telemetry import record_perf_event
 
                     record_perf_event(
@@ -356,15 +407,20 @@ def execute_via_daemon(
                 except OSError:
                     pass
 
+    if check_peer and pid is None:
+        return "Error: [WAIT_FAILED] Runtime lacks condition waits. Update and restart when idle."
     payload = (json.dumps(req) + "\n").encode("utf-8")
-    max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 or extra_wait_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S else 180.0
-    timeout_budget_s = min(max_budget_s, max(45.0, 25.0 + extra_wait_s))
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connected_to_daemon = False
     try:
         s.settimeout(1.5)
         s.connect(socket_path)
         connected_to_daemon = True
+        if check_peer:
+            from fmu.request import peer_pid
+
+            if peer_pid(s) != pid:
+                return "Error: [WAIT_FAILED] Runtime changed before dispatch"
         s.sendall(payload)
         try:
             s.shutdown(socket.SHUT_WR)
@@ -388,7 +444,14 @@ def execute_via_daemon(
             if not buf:
                 break
             chunks.append(buf)
-        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+        result = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if result in (
+            "Error: 'TabHandle' object has no attribute 'requireWait'",
+            "Error: 'TabHandle' object has no attribute 'waitForValue'",
+            "Error: 'TabHandle' object has no attribute 'wait_for_value'",
+        ):
+            return "Error: [WAIT_FAILED] Runtime lacks condition waits. Update and restart when idle."
+        return result
     except TimeoutError:
         raise
     except OSError:
@@ -538,7 +601,7 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 continue
             try:
                 text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
-                is_err = text.startswith("Error: [USER_STOPPED]")
+                is_err = text.startswith(("Error: [USER_STOPPED]", "Error: [WAIT_FAILED]"))
             except Exception as exc:
                 text = f"Error: {exc}"
                 is_err = True
@@ -1652,8 +1715,9 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         return 0
 
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
-    print(execute_traced(req, lambda r: execute_via_daemon(r, entry)))
-    return 0
+    out = execute_traced(req, lambda r: execute_via_daemon(r, entry))
+    print(out)
+    return int(out.startswith("Error: [WAIT_FAILED]"))
 
 
 def main(bin_path: Path | None = None) -> None:

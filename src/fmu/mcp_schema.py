@@ -22,9 +22,10 @@ MCP_TOOL_SCHEMA = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "Use indented Python for loops and control flow. Run page JavaScript in tab.evalValue(...). tab.id identifies any tab, tab.chromeTabId is numeric or None. app.snapshot() reads full AX, app.diff() returns changes; on # ax_blind canvas apps, use app.ocr() (if permitted) or ask the user before optional handoff to an exposed host computer-use tool or manual Skydive."},
+            "code": {"type": "string", "description": "Use indented Python for loops and control flow. Run page JavaScript in tab.evalValue(...). tab.waitForValue(readOnlyJS, timeoutMs) returns the first value other than undefined. tab.requireWait(condition, timeoutMs) stops on failure. tab.id identifies any tab, tab.chromeTabId is numeric or None. app.snapshot() reads full AX, app.diff() returns changes; on # ax_blind canvas apps, use app.ocr() (if permitted) or ask the user before optional handoff to an exposed host computer-use tool or manual Skydive."},
             "agent": {"type": "string", "description": "Optional sub-agent cursor ID"},
             "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
+            "timeout": {"type": "number", "description": "Total response window in seconds for long indirect waits, up to 180. Can extend the automatic window without changing the page condition deadline."},
             "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},
             "closeAgentTabs": {"type": ["boolean", "object"]},
             "cleanupTabs": {"type": ["boolean", "object"], "description": "Run safe Park/Reap sweep ({dryRun, forceSafeReap, mode})"},
@@ -72,7 +73,7 @@ MCP_TOOL_SCHEMA = {
             "diff": {"type": "boolean"},
             "fullTable": {"type": "boolean"},
             "fullPage": {"type": "boolean"},
-            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value})"},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value}). In structured web steps only, set required:true on waitFor to stop later steps on failure."},
             "reset": {"type": "boolean"},
         },
     },

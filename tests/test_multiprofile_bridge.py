@@ -604,6 +604,66 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual([m for m, _ in first.calls], ["createBrowserTab", "executeBatch", "createBrowserTab"])
         self.assertFalse(second.calls)
 
+    def test_proxy_waits_before_forwarding_dependent_steps(self) -> None:
+        first, second = self._make_two_profiles()
+        owner = BrowserEngine()
+        owner._ext_bridge_inst = self.bridge
+        self.addCleanup(owner.shutdown)
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        proxy = ExtensionWebSocketBridge(preferred_port=0)
+        engine._ext_bridge_inst = proxy
+        proxy.preferred_port = self.bridge.port
+        dispatch = first._dispatch
+        batches = []
+        compatible = True
+
+        def mv3(method, params):
+            result = dispatch(method, params)
+            if method == "createBrowserTab":
+                self.assertNotIn("batchReq", params)
+            if method == "executeBatch":
+                self.assertNotIn("steps", params)
+                if not compatible:
+                    return result
+                ops = [step["op"] for step in params["guardedSteps"]]
+                batches.append(ops)
+                result.update(timings={"execMs": 1}, lines=[], errors=[], guarded=True)
+                if ops == ["waitFor"]:
+                    step = params["guardedSteps"][0]
+                    if step.get("readValue") or step.get("target") == "ready":
+                        result["rawEvalValues"] = [{"confirmed": True, "value": 0}]
+                    else:
+                        result["errors"] = ["step 1 (waitFor): timed out"]
+            return result
+
+        def forward(request, timeout):
+            return owner.execute_batch(request)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(proxy, "daemon_bridge_status", return_value=True), \
+                mock.patch.object(proxy, "_daemon_request", side_effect=forward), \
+                mock.patch.object(first, "_dispatch", side_effect=mv3):
+            req = {"session": "guarded", "mode": "extension", "profile": first.profile_id,
+                   "url": "https://fixture.invalid/", "ocr": False}
+            gate = {"op": "waitFor", "target": "missing", "required": True}
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                engine.execute_batch({**req, "steps": [gate, {"click": "Submit"}]})
+            self.assertEqual(batches, [["waitFor"]])
+            gate["target"] = "ready"
+            engine.execute_batch({**req, "steps": [gate, {"click": "Submit"}]})
+            self.assertEqual(batches, [["waitFor"], ["waitFor"], ["click"]])
+            self.assertEqual(engine.evaluate_value(
+                "", session="guarded", mode="extension", step_override={
+                    "op": "waitFor", "js": "0", "required": True, "readValue": True,
+                },
+            ), {"confirmed": True, "value": 0})
+            compatible = False
+            with self.assertRaisesRegex(RuntimeError, "Extension lacks condition waits"):
+                engine.execute_batch({**req, "steps": [{"eval": "first()"}, gate, {"click": "Submit"}]})
+            self.assertEqual(batches.count(["click"]), 1)
+        self.assertFalse(second.calls)
+
     def test_create_tab_window_routing_and_get_tab_search(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 

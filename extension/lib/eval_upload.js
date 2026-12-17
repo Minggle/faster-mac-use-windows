@@ -136,33 +136,38 @@ export function buildEvalCandidates(rawCode) {
   return out;
 }
 
-export async function evalStepCodeOnTab(tabId, rawCode) {
+export async function evalStepCodeOnTab(tabId, rawCode, macroDocument) {
   const candidates = buildEvalCandidates(rawCode);
-  let lastErr = null;
-  for (let i = 0; i < candidates.length; i++) {
-    const body = candidates[i];
-    const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __rawVal = await __fmuRun();\n  const __val = typeof __rawVal === "function" ? await __rawVal() : __rawVal;\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
-    try {
-      const val = await evalInTab(tabId, expr, true);
-      if (val && typeof val === "object" && val.__fmuEvalBox === true) {
-        return val;
-      }
-      if (val === undefined) {
-        return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
-      }
-      const txt = typeof val === "string" ? val : JSON.stringify(val);
-      return { __fmuEvalBox: true, hasValue: true, text: txt, raw: val };
-    } catch (err) {
-      lastErr = err;
-      const msg = String((err && err.message) || err || "");
-      if (i + 1 < candidates.length && msg.includes("SyntaxError")) {
-        continue;
-      }
-      throw err;
+  // Ask the renderer to parse each form without invoking it. A SyntaxError
+  // from the invocation below may follow effects and must never trigger replay.
+  let body = candidates.at(-1);
+  for (const candidate of candidates.slice(0, -1)) {
+    const probe = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
+      expression: `void (async () => {\n${candidate}\n})`,
+      throwOnSideEffect: true
+    });
+    const error = probe.exceptionDetails;
+    if (!error) {
+      body = candidate;
+      break;
+    }
+    if (error.exception?.className !== "SyntaxError") {
+      throw new Error(error.exception?.description || error.text || "Could not parse eval");
     }
   }
-  if (lastErr) throw lastErr;
-  return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
+  if (macroDocument) {
+    body = `if (window.__fmuStore?.waitDocument !== ${JSON.stringify(macroDocument)}) throw new Error("Guarded macro interrupted by navigation");\n${body}`;
+  }
+  const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __rawVal = await __fmuRun();\n  const __val = typeof __rawVal === "function" ? await __rawVal() : __rawVal;\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
+  const val = await evalInTab(tabId, expr, true);
+  if (val && typeof val === "object" && val.__fmuEvalBox === true) {
+    return val;
+  }
+  if (val === undefined) {
+    return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
+  }
+  const txt = typeof val === "string" ? val : JSON.stringify(val);
+  return { __fmuEvalBox: true, hasValue: true, text: txt, raw: val };
 }
 
 export function buildUploadCandidateSelectors(selector) {
