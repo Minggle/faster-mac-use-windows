@@ -17,7 +17,13 @@ Pull requests back to this repository are welcome.
 ## Project guidance
 
 - Run `python3 tests/test_fmu.py` directly (`tests/` has no `__init__.py`).
-- After editing `src/fmu/` or `extension/`, sync to `/Users/lfan/Project/agent/scripts/fmu/`, reload the MV3 extension (`./bin/fmu '{"reloadExtension": true}'`) and daemon (`./bin/fmu --shutdown`), and confirm `cua.getBridgeStatus()` reports `connected=true`.
+- Test CLI-only changes locally with `./bin/fmu` and the relevant tests. Consult `DESIGN.md` for UI work, `PRODUCT.md` for product decisions and `PERF_REVIEW_PLAYBOOK.md` for performance work when available.
+- With an editable uv tool install, the CLI and the daemon it starts load the checkout recorded in `direct_url.json` (verified with FMU 1.0.2). Editable metadata can lag the code. Check the CLI with `fmu --version` and compare the recorded source with the import path using the launcher's Python.
+  ```sh
+  py=$(head -n 1 "$(command -v fmu)" | cut -c3-)
+  "$py" -I -c 'from importlib.metadata import distribution; import fmu; print(distribution("faster-mac-use").read_text("direct_url.json"), fmu.__file__)'
+  ```
+- After deploying daemon changes, run `fmu --shutdown` so the next request starts the new code. For MV3 changes, refresh a copied extension with `fmu setup --extension` and reload the updated extension with `fmu '{"reloadExtension": true}'`. On a configured Chrome bridge, verify `runtimeVersion` and `connected=true` with `fmu '{"bridgeStatus": true, "format": "json"}'`.
 - Field latency/token telemetry: `./bin/fmu --perf 7` (`~/.fmu/logs/perf-*.jsonl`).
 - CAPTCHA regression gates: `python3 benchmarks/run_captcha_benchmark.py --strict` (check the exit code, not just the printed accuracy); real-site solve rate: `python3 benchmarks/run_captcha_realsite_benchmark.py --trials 2 [--only turnstile,recaptcha]` (needs the daemon + MV3 bridge; repeated reCAPTCHA runs degrade profile reputation, so space them out).
 - Free local reCAPTCHA image solving lives in an isolated venv: `fmu setup --captcha-vision` (worker: `src/fmu/captcha_vision_worker.py`, round log: `~/.fmu/logs/captcha-vision-rounds.jsonl`).
