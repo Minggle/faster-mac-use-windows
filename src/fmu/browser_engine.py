@@ -2572,7 +2572,7 @@ class BrowserEngine:
             except _BROWSER_OPS_ERRORS:
                 chrome_res = None
             if chrome_res is not None and not dry_run and isinstance(chrome_res.get("tabs"), list):
-                self._sync_tab_ledger(chrome_res["tabs"], now=cur_now_s)
+                chrome_res["tabs"] = self._sync_tab_ledger(chrome_res["tabs"], now=cur_now_s)
 
         return {
             "mode": "safe-reap" if force_safe_reap else policy["mode"],
@@ -2582,18 +2582,26 @@ class BrowserEngine:
             "headless": headless_res,
         }
 
-    def _sync_tab_ledger(self, tabs: list[dict[str, Any]], *, now: float | None = None) -> list[int]:
-        """Mirror FMU-opened claims into the durable ledger and re-seed claims the extension lost on reload."""
-        restore = TabLedger().sync(tabs, now=now)
+    def _sync_tab_ledger(self, tabs: list[dict[str, Any]], *, now: float) -> list[dict[str, Any]]:
+        """Mirror live claims and return the extension's current view after any restore."""
+        ledger = TabLedger()
+        restore = ledger.sync(tabs, now=now)
         if not restore:
-            return []
+            return tabs
         try:
             res = self._ext_bridge.call_rpc(
                 "restoreTabClaims", {"claims": ledger_claims_payload(restore)}, timeout=6.0, check_stopped=False
             )
+            if not (res or {}).get("restored"):
+                return tabs
+            # Restore can pick up a user activation that the ledger never saw.
+            fresh = self._ext_bridge.call_rpc(
+                "sweepTabs", {"dryRun": True, "mode": "off", "nowMs": int(now * 1000)}, timeout=10.0, check_stopped=False
+            )
         except _BROWSER_OPS_ERRORS:
-            return []
-        return [int(t) for t in (res or {}).get("restored") or []]
+            return tabs
+        ledger.sync(fresh["tabs"], now=now)
+        return fresh["tabs"]
 
     def record_ledger_tab(
         self,
@@ -2650,7 +2658,13 @@ class BrowserEngine:
             self._prune_chrome_tabs(reaped)
         return {"reapedTabs": reaped, "skipped": list((res or {}).get("skipped") or [])}
 
-    def reap_ledger_orphans(self, *, policy: dict[str, Any] | None = None, now: float | None = None) -> dict[str, Any]:
+    def reap_ledger_orphans(
+        self,
+        *,
+        live_tabs: list[dict[str, Any]] | None = None,
+        policy: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
         """Dead-owner and ended-session reaper: ledger rows past their grace period, respecting keeps and human touches.
 
         A `keep` stops protecting a row once it passes `keep_expires_at` or its owner is verified dead past grace.
@@ -2664,6 +2678,9 @@ class BrowserEngine:
             orphan_grace_sec=float(pol["orphanGraceSec"]),
             session_end_grace_sec=float(pol["sessionEndGraceSec"]),
         )
+        if live_tabs is not None:
+            opened = {tab_key(t.get("profileId") or "", t["tabId"]) for t in live_tabs if t.get("opened")}
+            rows = [row for row in rows if tab_key(row["profile_id"], row["tab_id"]) in opened]
         due = [
             r for r in rows if r["orphan_due"] and not r["keep_effective"]
             and (not r.get("user_touched") or r["release_touch"])
@@ -2687,7 +2704,7 @@ class BrowserEngine:
         live = list((sweep.get("chrome") or {}).get("tabs") or [])
         ledger = TabLedger()
         if live:
-            self._run_sync(lambda: self._sync_tab_ledger(live, now=cur))
+            live = self._run_sync(lambda: self._sync_tab_ledger(live, now=cur))
         rows = {
             tab_key(r["profile_id"], r["tab_id"]): r
             for r in ledger.classify(

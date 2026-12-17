@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import signal
 import socket
 import stat
@@ -28,7 +29,7 @@ sys.path.insert(0, str(ROOT / "src"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _bg_harness import run_bg_node  # noqa: E402
+from _bg_harness import run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu import cli  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime, format_agent_tabs_report  # noqa: E402
@@ -66,6 +67,10 @@ def _tab(tab_id: int, url: str, *, opened: bool = False, claimed: bool | None = 
     return row
 
 
+def _identity(tab: dict[str, Any]) -> tuple[str, int]:
+    return tab.get("profileId", ""), tab["tabId"]
+
+
 class _FakeBridge:
     def __init__(self, tabs: list[dict[str, Any]]) -> None:
         self.tabs = tabs
@@ -90,16 +95,24 @@ class _FakeBridge:
         if method == "sweepTabs":
             return {"mode": "safe-reap", "dryRun": True, "policy": {}, "counts": {}, "tabs": self.tabs, "reapedTabs": []}
         if method == "reapAgentTabs":
-            live = {t["tabId"]: t for t in self.tabs}
+            live = {_identity(t): t for t in self.tabs}
             reaped = [
-                {"tabId": r["tabId"], "url": live[r["tabId"]]["url"], "title": "", "reason": p["reason"], "closedAt": 1}
+                {"profileId": r["profileId"], "tabId": r["tabId"], "url": live[_identity(r)]["url"],
+                 "title": "", "reason": p["reason"], "closedAt": 1}
                 for r in p["tabs"]
-                if r["tabId"] in live
+                if _identity(r) in live
             ]
             if not p.get("dryRun"):
-                self.tabs = [t for t in self.tabs if t["tabId"] not in {r["tabId"] for r in reaped}]
+                closed = {_identity(r) for r in reaped}
+                self.tabs = [t for t in self.tabs if _identity(t) not in closed]
             return {"dryRun": bool(p.get("dryRun")), "reapedTabs": reaped, "skipped": []}
         if method == "restoreTabClaims":
+            # The next sweep sees restored claims. The previous RPC snapshot stays unchanged.
+            claims = {_identity(c): c for c in p["claims"]}
+            self.tabs = [
+                dict(t, **claims[_identity(t)], opened=True, claimed=True) if _identity(t) in claims else t
+                for t in self.tabs
+            ]
             return {"restored": [c["tabId"] for c in p["claims"]], "skipped": []}
         return {}
 
@@ -204,6 +217,36 @@ class LedgerUnitTests(unittest.TestCase):
         ]
         restore = self.ledger.sync(live, now=20.0)
         self.assertEqual([r["tab_id"] for r in restore], [7])
+
+    def test_randomized_reconnect_preserves_only_matching_identities(self) -> None:
+        rng = random.Random(410)
+        url = "https://agent.example.com/"
+        opened = [
+            _tab(tid, url, profileId=profile, opened=True, owner=self.live_owner)
+            for profile in ("work", "home") for tid in range(1, 21)
+        ]
+        self.ledger.sync(opened, now=1000)
+        # One profile disconnects. The other still reports a human tab, so its missing claims age out.
+        online = [_tab(99, url, profileId="home")]
+        self.ledger.sync(online, now=1001)
+        self.ledger.sync(online, now=1001 + MISSING_DROP_SEC)
+        expected = set()
+        reconnect = []
+        for profile, tid in map(_identity, opened):
+            event = rng.choice(("lost", "attach", "foreign", "moved", "navigated"))
+            row = _tab(tid, url + "next", profileId=profile)
+            if event == "moved":
+                row["windowId"] += 1
+            elif event == "navigated":
+                row["url"] = "https://human.example.com/"
+            elif event in ("attach", "foreign"):
+                row.update(claimed=True, owner=self.live_owner if event == "attach" else "other:2:3:x")
+            if profile == "work" and event in ("lost", "attach"):
+                expected.add((profile, tid))
+            reconnect.append(row)
+        rng.shuffle(reconnect)
+        restored = self.ledger.sync(reconnect, now=2000)
+        self.assertCountEqual([(r["profile_id"], r["tab_id"]) for r in restored], expected)
 
     def test_dead_owner_orphan_grace_and_pid_reuse_guard(self) -> None:
         dead = _dead_pid()
@@ -311,6 +354,7 @@ class RuntimeCleanupTests(unittest.TestCase):
                 "FMU_TAB_LEDGER": str(Path(self._tmp.name) / "agent-tabs.json"),
                 "FMU_CLOSED_TABS_LOG": str(Path(self._tmp.name) / "closed_tabs.jsonl"),
                 "FMU_PREFS": str(Path(self._tmp.name) / "prefs.json"),
+                "FMU_BRIDGE_PORT": "0",
             },
         )
         self._env.start()
@@ -370,6 +414,76 @@ class RuntimeCleanupTests(unittest.TestCase):
         reap = [p["tabs"] for method, p in bridge.calls if method == "reapAgentTabs"]
         self.assertEqual([[r["tabId"] for r in batch] for batch in reap], [[2], [2]])
         self.assertEqual(reap[-1][0]["releaseTouchAt"], t0 * 1000)
+
+    @mock.patch("fmu.tab_ledger.proc_info", return_value=None)
+    def test_randomized_cleanup_after_reconnect_and_takeover(self, _dead: mock.Mock) -> None:
+        engine = self.rt.browser
+        url = "https://agent.example.com/handoff"
+        start = 10_000
+        for seed in range(410, 418):
+            os.environ["FMU_TAB_LEDGER"] = str(Path(self._tmp.name) / f"ledger-{seed}.json")
+            rng = random.Random(seed)
+            # Two profiles reuse every numeric tab ID. The owner is already dead at first sight.
+            expires = {
+                (profile, tid): start + rng.choice((10, 30, 60))
+                for profile in ("work", "home") for tid in range(1, 7)
+            }
+            bridge = self._install_bridge([
+                _tab(tid, url, opened=True, profileId=profile, owner="codex:42:77:p",
+                     userTouched=True, touchKind="captcha-handoff", userTouchedAt=start * 1000,
+                     keep=True, keepExpiresAt=expiry * 1000, bucket="C", reason="user-touched")
+                for (profile, tid), expiry in expires.items()
+            ])
+            engine.agent_tabs_report(now=start)
+            taken = set()
+            for elapsed in (5, 60, 129, 130, 149, 150, 179, 180):
+                now = start + elapsed
+                with self.subTest(seed=seed, elapsed=elapsed):
+                    profile = rng.choice(("home", "work"))
+                    for i, tab in enumerate(bridge.tabs):
+                        if tab["profileId"] == profile:
+                            # Chrome lost this profile's session claims on reconnect.
+                            bridge.tabs[i] = _tab(tab["tabId"], url, profileId=profile)
+                        elif rng.randrange(5) == 0:
+                            tab.update(touchKind="human", userTouchedAt=now * 1000)
+                            taken.add(_identity(tab))
+                    rng.shuffle(bridge.tabs)
+                    # Only untouched handoffs become eligible, exactly 120s after expiry.
+                    due = {key for key, expiry in expires.items() if now >= expiry + 120} - taken
+                    bridge.calls.clear()
+                    first = engine.agent_tabs_report(now=now, cleanup=True)
+                    again = engine.agent_tabs_report(now=now, cleanup=True)
+                    requests = [_identity(t) for m, p in bridge.calls if m == "reapAgentTabs" for t in p["tabs"]]
+                    self.assertTrue(taken.isdisjoint(requests))
+                    self.assertEqual(again["reaped"], [])
+                    self.assertCountEqual(requests, due)
+                    self.assertCountEqual(map(_identity, first["reaped"]), due)
+                    for key in due:
+                        del expires[key]
+                    self.assertCountEqual(map(_identity, bridge.tabs), expires.keys())
+
+    @mock.patch("fmu.tab_ledger.proc_info", return_value=None)
+    def test_maintenance_uses_live_ownership_after_restore(self, _dead: mock.Mock) -> None:
+        # The extension sees a user activation while claims are lost, before the daemon reconnects.
+        bridge = self.rt.browser._ext_bridge
+        proc = spawn_bg_node(_CHROME_FIXTURE, relay_port=bridge.port, body="""
+for (const fn of state.listeners.onActivated) fn({tabId: 3, windowId: 90});
+state.tabs.find(t => t.id === 6).windowId = 91;
+""")
+        self.addCleanup(stop_bg_node, proc)
+        self.assertTrue(bridge.wait_connected(3))
+        ledger = TabLedger()
+        for tid in (2, 3, 6):
+            ledger.record(tid, owner="codex:42:77:p", window_id=90, url="https://agent.example.com/", now=1000)
+        ledger.classify(1000, idle_sec=1800, orphan_grace_sec=120, session_end_grace_sec=30)
+        with mock.patch.object(bridge, "call_rpc", wraps=bridge.call_rpc) as rpc:
+            first = self.rt.run_maintenance_sweep(now_ms=1120000)["orphanReap"]
+            again = self.rt.run_maintenance_sweep(now_ms=1120000)["orphanReap"]
+        requested = [r["tabId"] for call in rpc.call_args_list if call.args[0] == "reapAgentTabs" for r in call.args[1]["tabs"]]
+        self.assertEqual(requested, [2])
+        self.assertEqual([t["tabId"] for t in first["reapedTabs"]], [2])
+        self.assertEqual(again["reapedTabs"], [])
+        self.assertTrue(ledger.entries()[":3"]["user_touched"])
 
     def test_session_end_request_marks_host_and_next_request_cancels(self) -> None:
         ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
@@ -612,7 +726,7 @@ class CliTests(unittest.TestCase):
             self.assertFalse(Path(sock).exists())
 
 
-_EXT_PREAMBLE = """
+_CHROME_FIXTURE = """
 const state = {
   tabs: [
     { id: 1, windowId: 90, groupId: -1, active: true, pinned: false, audible: false, discarded: false, title: "Human Mail", url: "https://mail.example.com/inbox", status: "complete" },
@@ -628,13 +742,6 @@ const state = {
   bridgeEvents: [],
   listeners: { onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }
 };
-globalThis.WebSocket = class {
-  constructor() { this.readyState = 1; }
-  send(msg) { state.bridgeEvents.push(JSON.parse(msg)); }
-  close() {}
-};
-globalThis.WebSocket.OPEN = 1;
-globalThis.WebSocket.CONNECTING = 0;
 const removeTab = (id) => {
   state.removedIds.push(id);
   state.tabs = state.tabs.filter(t => t.id !== id);
@@ -675,6 +782,17 @@ globalThis.chrome = {
     onEvent: { addListener: () => {} }
   }
 };
+"""
+
+
+_EXT_PREAMBLE = _CHROME_FIXTURE + """
+globalThis.WebSocket = class {
+  constructor() { this.readyState = 1; }
+  send(msg) { state.bridgeEvents.push(JSON.parse(msg)); }
+  close() {}
+};
+globalThis.WebSocket.OPEN = 1;
+globalThis.WebSocket.CONNECTING = 0;
 """
 
 
