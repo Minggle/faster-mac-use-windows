@@ -475,6 +475,30 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual(skipped["skipped"][0]["profileId"], "prof-5")
         self.assertEqual(len(first.calls), count)
 
+    def test_empty_profile_is_reported_but_failed_sweep_is_not(self) -> None:
+        first, second = self._make_two_profiles()
+        first.tabs.clear()
+        call = self.bridge._call_rpc_on_client
+
+        def fail_second(client, method, *args, **kwargs):
+            if client.profile_id == second.profile_id and method == "sweepTabs":
+                raise ConnectionError("fixture disconnected")
+            return call(client, method, *args, **kwargs)
+
+        with mock.patch.object(self.bridge, "_call_rpc_on_client", side_effect=fail_second):
+            result = self.bridge.call_rpc("sweepTabs", {"dryRun": True})
+        self.assertEqual(result["tabs"], [])
+        self.assertEqual(result["sweptProfiles"], [first.profile_id])
+
+    def test_explicit_close_ack_retires_only_the_receiving_profiles_id(self) -> None:
+        first, _ = self._make_two_profiles()
+        events = []
+        self.bridge.on_event = events.append
+        self.bridge.call_rpc("listTabs", {})
+        self.bridge.call_rpc("closeTab", {"tabId": 102})
+        removed = [(e["profileId"], e["tabId"]) for e in events if e["type"] == "tabRemoved"]
+        self.assertEqual(removed, [(first.profile_id, 102)])
+
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 

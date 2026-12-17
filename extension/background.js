@@ -149,6 +149,26 @@ chrome.tabs.onRemoved.addListener(tabId => {
   return releaseTabClaims([tabId]);
 });
 
+function recordUserTouch(tabId, reason) {
+  const claim = agentTabClaims.get(tabId);
+  if (claim) {
+    const ungrouped = reason === "ungrouped" && claim.opened;
+    if (ungrouped) claim.opened = false;
+    if (!markUserTouch(claim, reason) && !ungrouped) return;
+    void saveAgentTabClaims();
+  } else {
+    // The daemon may still hold the claim after an extension reload.
+    recentlyActivatedTabIds.add(tabId);
+    if (recentlyActivatedTabIds.size > 512) recentlyActivatedTabIds.delete(recentlyActivatedTabIds.values().next().value);
+  }
+  pushBridgeEvent({
+    type: "tabUserTouched", tabId, reason,
+    touchKind: claim ? claim.touchKind : "human",
+    userTouchedAt: claim ? claim.userTouchedAt : Date.now(),
+    keepExpiresAt: claim ? claim.keepExpiresAt : 0
+  });
+}
+
 if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.addListener === "function") {
   chrome.tabs.onActivated.addListener(activeInfo => {
     if (!activeInfo || activeInfo.tabId === undefined) return;
@@ -165,18 +185,9 @@ if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.add
     if (activeInfo.windowId !== undefined) {
       lastActiveTabByWindow.set(activeInfo.windowId, tid);
     }
-    recentlyActivatedTabIds.add(tid);
-    if (recentlyActivatedTabIds.size > 512) {
-      const oldest = recentlyActivatedTabIds.values().next().value;
-      if (oldest !== undefined) recentlyActivatedTabIds.delete(oldest);
-    }
     void (async () => {
       await loadAgentTabClaims();
-      const claim = agentTabClaims.get(tid);
-      if (claim && claim.opened && markUserTouch(claim, "activated")) {
-        await saveAgentTabClaims();
-        pushBridgeEvent({ type: "tabUserTouched", tabId: tid, reason: "activated" });
-      }
+      recordUserTouch(tid, "activated");
     })();
   });
 }
@@ -184,7 +195,7 @@ if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.add
 if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === "function") {
   chrome.tabs.onCreated.addListener(tab => {
     if (!tab || tab.id === undefined) return;
-    removedTabIds.delete(tab.id);
+    const reused = removedTabIds.delete(tab.id);
     const createdActive = Boolean(tab.active || recentlyActivatedTabIds.has(Number(tab.id)));
     const createdUrl = String(tab.pendingUrl || tab.url || "");
     const openerInFlight = tab.openerTabId !== undefined && isTabInFlight(tab.openerTabId);
@@ -194,6 +205,11 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
     void (async () => {
       await loadAgentTabClaims();
       const openerClaim = tab.openerTabId !== undefined ? agentTabClaims.get(tab.openerTabId) : null;
+      // Refuse an in-flight restore for the last occupant before awaiting group or opener lookups.
+      if (reused && !openerInFlight && (!openerClaim?.opened || openerClaim.userTouched)) {
+        await claimTab(tab.id, "", false, "", { userTouched: true });
+        return;
+      }
       if (openerClaim && createdUrl) {
         const info = extractUrlOriginInfo(createdUrl);
         if (info.url && info.url !== "about:blank") {
@@ -221,6 +237,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
         inheritedAgent = (openerClaim && openerClaim.agent) || "";
         shouldClaim = true;
       }
+      if (!shouldClaim && openerTab && !removedTabIds.has(tab.id)) recordUserTouch(tab.id, "human-opener");
       if (shouldClaim && !removedTabIds.has(tab.id)) {
         const userForeground = createdActive || recentlyActivatedTabIds.has(Number(tab.id));
         if (userForeground && !openerInFlight && !fmuChild) {
@@ -365,6 +382,7 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
       void (async () => {
         await loadAgentTabClaims();
         const claim = agentTabClaims.get(tabId);
+        recordUserTouch(tabId, "unmuted");
         if (claim) {
           if (!claim.allowAudio || claim.autoMuted) {
             claim.allowAudio = true;
@@ -373,7 +391,7 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
             pushBridgeEvent({ type: "tabUserUnmuted", tabId });
           }
         } else if (tab && (await isAgentGroupId(tab.groupId))) {
-          await claimTab(tabId, "", true, "", { allowAudio: true, autoMuted: false });
+          await claimTab(tabId, "", false, "", { allowAudio: true, autoMuted: false });
           pushBridgeEvent({ type: "tabUserUnmuted", tabId });
         }
       })();
@@ -382,31 +400,15 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
       void maybeAutoMuteTab(tabId, tab || null);
     }
     if (changeInfo && changeInfo.pinned === true) {
-      const claim = agentTabClaims.get(tabId);
-      if (claim && claim.opened && markUserTouch(claim, "pinned")) {
-        void saveAgentTabClaims();
-        pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "pinned" });
-      }
+      recordUserTouch(tabId, "pinned");
     }
     if (changeInfo && changeInfo.groupId !== undefined && !isFmuGroupingTab(tabId)) {
-      const claim = agentTabClaims.get(tabId);
-      if (claim && claim.opened) {
-        if (changeInfo.groupId === -1) {
-          claim.opened = false;
-          markUserTouch(claim, "ungrouped");
-          void saveAgentTabClaims();
-          pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "ungrouped" });
-        } else {
-          void (async () => {
-            if (!(await isAgentGroupId(changeInfo.groupId))) {
-              const cur = agentTabClaims.get(tabId);
-              if (cur && cur.opened && markUserTouch(cur, "regrouped")) {
-                await saveAgentTabClaims();
-                pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "regrouped" });
-              }
-            }
-          })();
-        }
+      if (changeInfo.groupId === -1) {
+        recordUserTouch(tabId, "ungrouped");
+      } else {
+        void (async () => {
+          if (!(await isAgentGroupId(changeInfo.groupId))) recordUserTouch(tabId, "regrouped");
+        })();
       }
     }
   });

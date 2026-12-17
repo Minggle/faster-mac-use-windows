@@ -133,6 +133,7 @@ class BrowserEngine:
         self._strict_csp_hosts: set[str] = set()
         self._mac_engine_inst: Any = None
         self._state_lock = threading.RLock()
+        self._removed_during_sweep: set[str] | None = None
         self._ext_bridge_inst: ExtensionWebSocketBridge | None = None
         self._ext_self_id: str = ""
         self._bridge_lock = threading.Lock()
@@ -232,6 +233,9 @@ class BrowserEngine:
         keys = {tab_key(r.get("profileId") or "", r["tabId"]) for r in records if r.get("tabId") is not None}
         removed = False
         with self._state_lock:
+            if self._removed_during_sweep is not None:
+                self._removed_during_sweep.update(keys)
+            TabLedger().remove(keys)
             for tid, session in list(self._tabs.items()):
                 page = session._raw_page
                 if session.is_extension and tab_key(getattr(page, "profile_id", ""), page.chrome_tab_id) in keys:
@@ -258,6 +262,12 @@ class BrowserEngine:
             except (TypeError, ValueError):
                 return
             reason = str(msg.get("reason") or "user-touched")
+            TabLedger().user_touch(
+                tab_key(msg.get("profileId") or "", chrome_tid),
+                msg.get("touchKind") or "human",
+                int(msg.get("userTouchedAt") or 0),
+                int(msg.get("keepExpiresAt") or 0),
+            )
             with self._state_lock:
                 for s_v in list(self._tabs.values()):
                     if (s_v.is_extension and getattr(s_v._raw_page, "chrome_tab_id", None) == chrome_tid
@@ -2057,6 +2067,7 @@ class BrowserEngine:
                 closed_recs = res.get("closedTabs") or []
                 if isinstance(closed_recs, list) and closed_recs:
                     self._record_closed_tabs(closed_recs)
+                    self._prune_chrome_tabs(closed_recs)
         closed_pages = 0
         for tid, sess in list(self._tabs.items()):
             if sess.is_extension:
@@ -2512,6 +2523,7 @@ class BrowserEngine:
         force_safe_reap: bool = False,
         now_ms: int | None = None,
         policy_override: dict[str, Any] | None = None,
+        live_tabs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return self._run_sync(
             lambda: self._sweep_tabs_inner(
@@ -2520,6 +2532,7 @@ class BrowserEngine:
                 force_safe_reap=force_safe_reap,
                 now_ms=now_ms,
                 policy_override=policy_override,
+                live_tabs=live_tabs,
             )
         )
 
@@ -2531,6 +2544,7 @@ class BrowserEngine:
         force_safe_reap: bool = False,
         now_ms: int | None = None,
         policy_override: dict[str, Any] | None = None,
+        live_tabs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         override = dict(policy_override or {})
         if mode is not None:
@@ -2561,6 +2575,8 @@ class BrowserEngine:
                 rpc_params["mode"] = mode
             if now_ms is not None:
                 rpc_params["nowMs"] = int(now_ms)
+            # Removals can arrive on the bridge thread while Chrome is building a pre-close snapshot.
+            self._removed_during_sweep = set()
             try:
                 raw_res = self._ext_bridge.call_rpc("sweepTabs", rpc_params, timeout=10.0, check_stopped=False)
                 if isinstance(raw_res, dict):
@@ -2569,11 +2585,15 @@ class BrowserEngine:
                     if not dry_run and isinstance(reaped_list, list) and reaped_list:
                         self._record_closed_tabs(reaped_list)
                         self._prune_chrome_tabs(reaped_list)
+                    profiles = raw_res.pop("sweptProfiles", None)
+                    if (not dry_run or live_tabs is not None) and isinstance(raw_res.get("tabs"), list):
+                        current = self._sync_tab_ledger(raw_res["tabs"], now=cur_now_s, profiles=profiles)
+                        if live_tabs is not None:
+                            live_tabs.extend(current)
             except _BROWSER_OPS_ERRORS:
                 chrome_res = None
-            if chrome_res is not None and not dry_run and isinstance(chrome_res.get("tabs"), list):
-                chrome_res["tabs"] = self._sync_tab_ledger(chrome_res["tabs"], now=cur_now_s)
-
+            finally:
+                self._removed_during_sweep = None
         return {
             "mode": "safe-reap" if force_safe_reap else policy["mode"],
             "dryRun": bool(dry_run),
@@ -2582,16 +2602,32 @@ class BrowserEngine:
             "headless": headless_res,
         }
 
-    def _sync_tab_ledger(self, tabs: list[dict[str, Any]], *, now: float) -> list[dict[str, Any]]:
-        """Mirror live claims and return the extension's current view after any restore."""
+    def _sync_tab_ledger(
+        self, tabs: list[dict[str, Any]], *, now: float, profiles: list[str] | None
+    ) -> list[dict[str, Any]]:
+        """Plan from surviving tabs without overwriting the original sweep's rows and counts."""
         ledger = TabLedger()
-        restore = ledger.sync(tabs, now=now)
+
+        def sync(
+            rows: list[dict[str, Any]], swept: list[str] | None
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            with self._state_lock:
+                removed = self._removed_during_sweep
+                if removed:
+                    rows = [t for t in rows if tab_key(t.get("profileId") or "", t["tabId"]) not in removed]
+                return rows, ledger.sync(rows, now=now, swept_profiles=swept)
+
+        tabs, restore = sync(tabs, profiles)
         if not restore:
             return tabs
         try:
             res = self._ext_bridge.call_rpc(
                 "restoreTabClaims", {"claims": ledger_claims_payload(restore)}, timeout=6.0, check_stopped=False
             )
+            ledger.remove({
+                tab_key(r.get("profileId") or "", r["tabId"]) for r in (res or {}).get("skipped", [])
+                if r["reason"] in ("missing", "origin-changed", "window-changed", "already-claimed")
+            })
             if not (res or {}).get("restored"):
                 return tabs
             # Restore can pick up a user activation that the ledger never saw.
@@ -2600,8 +2636,13 @@ class BrowserEngine:
             )
         except _BROWSER_OPS_ERRORS:
             return tabs
-        ledger.sync(fresh["tabs"], now=now)
-        return fresh["tabs"]
+        refreshed = fresh.get("sweptProfiles")
+        current, _ = sync(fresh["tabs"], refreshed)
+        # Retain previously opened tabs from a profile that failed only the refresh.
+        # The extension checks their claims again before closing.
+        if refreshed is not None:
+            current = current + [t for t in tabs if (t.get("profileId") or "") not in refreshed]
+        return current
 
     def record_ledger_tab(
         self,
@@ -2644,6 +2685,8 @@ class BrowserEngine:
                     "tabId": int(r["tab_id"]),
                     "owner": r.get("owner") or "",
                     "urlOrigin": r.get("url_origin") or "",
+                    "windowId": r.get("window_id"),
+                    "lastUsedAt": round(float(r.get("last_used_at") or 0) * 1000),
                     **({"releaseKeep": True} if r.get("release_keep") else {}),
                     **({"releaseTouchAt": r["user_touched_at"]} if r.get("release_touch") else {}),
                 }
@@ -2654,7 +2697,6 @@ class BrowserEngine:
         reaped = [r for r in (res or {}).get("reapedTabs") or [] if isinstance(r, dict)]
         if reaped and not dry_run:
             self._record_closed_tabs(reaped)
-            TabLedger().remove({tab_key(r.get("profileId") or "", r["tabId"]) for r in reaped})
             self._prune_chrome_tabs(reaped)
         return {"reapedTabs": reaped, "skipped": list((res or {}).get("skipped") or [])}
 
@@ -2700,11 +2742,9 @@ class BrowserEngine:
         pol = get_tab_cleanup_policy()
         idle_sec = float(idle_minutes) * 60.0 if idle_minutes is not None else float(pol["reapIdleSec"])
         cur = time.time() if now is None else float(now)
-        sweep = self.sweep_tabs(dry_run=True)
-        live = list((sweep.get("chrome") or {}).get("tabs") or [])
+        live: list[dict[str, Any]] = []
+        self.sweep_tabs(dry_run=True, now_ms=int(cur * 1000), live_tabs=live)
         ledger = TabLedger()
-        if live:
-            live = self._run_sync(lambda: self._sync_tab_ledger(live, now=cur))
         rows = {
             tab_key(r["profile_id"], r["tab_id"]): r
             for r in ledger.classify(
@@ -2742,7 +2782,7 @@ class BrowserEngine:
                 counts["keep"] += 1
             orphan = status.startswith("orphan")
             keep_bucket = str(t.get("reason") or "").startswith("keep")
-            touch_held = bool(t.get("userTouched")) and not row["release_touch"]
+            touch_held = row.get("user_touched") and not row["release_touch"]
             other_guard = t.get("bucket") == "C" and not keep_bucket and t.get("reason") != "user-touched"
             protected = other_guard or keep_held or touch_held
             eligible = (orphan and row["orphan_due"]) if orphans_only else (orphan or status == "idle")
@@ -2767,9 +2807,9 @@ class BrowserEngine:
                     "keep": keep_held,
                     "keepState": row["keep_state"],
                     "keepExpiresAt": int(float(row.get("keep_expires_at") or 0)),
-                    "userTouched": bool(t.get("userTouched")),
-                    "touchKind": t.get("touchKind") or "",
-                    "userTouchedAt": t.get("userTouchedAt") or 0,
+                    "userTouched": bool(row.get("user_touched")),
+                    "touchKind": row.get("touch_kind") or "",
+                    "userTouchedAt": row.get("user_touched_at") or 0,
                     "protectedReason": t.get("reason") if t.get("bucket") == "C" and protected else "",
                     "reapable": reapable,
                 }

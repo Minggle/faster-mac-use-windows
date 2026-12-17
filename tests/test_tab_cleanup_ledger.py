@@ -93,7 +93,8 @@ class _FakeBridge:
         p = dict(params or {})
         self.calls.append((method, p))
         if method == "sweepTabs":
-            return {"mode": "safe-reap", "dryRun": True, "policy": {}, "counts": {}, "tabs": self.tabs, "reapedTabs": []}
+            return {"mode": "safe-reap", "dryRun": p["dryRun"], "policy": {}, "counts": {}, "tabs": self.tabs,
+                    "sweptProfiles": sorted({_identity(t)[0] for t in self.tabs}), "reapedTabs": []}
         if method == "reapAgentTabs":
             live = {_identity(t): t for t in self.tabs}
             reaped = [
@@ -217,6 +218,30 @@ class LedgerUnitTests(unittest.TestCase):
         ]
         restore = self.ledger.sync(live, now=20.0)
         self.assertEqual([r["tab_id"] for r in restore], [7])
+
+    def test_late_snapshot_cannot_shorten_a_newer_handoff_or_roll_back_last_use(self) -> None:
+        tab = _tab(7, "https://agent.example.com/", opened=True, owner=self.live_owner, lastUsedAt=1000000,
+                   userTouched=True, touchKind="captcha-handoff", userTouchedAt=1000000, keepExpiresAt=1060000)
+        self.ledger.sync([tab], now=1000)
+        dead = {"alive_fn": lambda *_: False}
+        self._classify(1000, **dead)
+        self.ledger.user_touch(":7", "captcha-handoff", 1110000, 1200000)
+        self.ledger.sync([{**tab, "lastUsedAt": 900000}], now=1120)
+        row = self._classify(1180, **dead)[7]
+        self.assertEqual(row["last_used_at"], 1000)
+        self.assertEqual(row["user_touched_at"], 1110000)
+        self.assertFalse(row["release_touch"])
+        self.assertTrue(self._classify(1320, **dead)[7]["release_touch"])
+
+    def test_missing_ledger_row_cannot_be_revived_by_a_matching_human_tab(self) -> None:
+        url = "https://agent.example.com/"
+        self.ledger.record(7, profile_id="work", owner=self.live_owner, window_id=90, url=url, now=1000)
+        self.ledger.sync([_tab(9, url, profileId="work")], now=1100)
+        self.assertIn("missing_since", self.ledger.entries()["work:7"])
+        # A ledger written before the bridge tracked complete profile queries can contain this marker.
+        restored = self.ledger.sync([_tab(7, url, profileId="work")], now=1120, swept_profiles=["work"])
+        self.assertEqual(restored, [])
+        self.assertNotIn("work:7", self.ledger.entries())
 
     def test_randomized_reconnect_preserves_only_matching_identities(self) -> None:
         rng = random.Random(410)
@@ -484,6 +509,74 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         self.assertEqual([t["tabId"] for t in first["reapedTabs"]], [2])
         self.assertEqual(again["reapedTabs"], [])
         self.assertTrue(ledger.entries()[":3"]["user_touched"])
+
+    @mock.patch("fmu.tab_ledger.proc_info", return_value=None)
+    def test_reconnect_never_reclaims_a_replacement_or_takeover(self, _dead: mock.Mock) -> None:
+        url = "https://news.example/a"
+        engine = self.rt.browser
+        for path in ("manual", "background"):
+            def cleanup(now: int) -> list[tuple[str, int]]:
+                if path == "manual":
+                    return list(map(_identity, engine.agent_tabs_report(now=now, cleanup=True)["reaped"]))
+                result = self.rt.run_maintenance_sweep(now_ms=now * 1000)
+                return list(map(_identity, result["chrome"]["reapedTabs"] + result["orphanReap"]["reapedTabs"]))
+
+            for case in ("removed", "reaped", "late", "empty", "moved", "navigated", "foreign", "takeover", "partial"):
+                with self.subTest(path=path, case=case):
+                    os.environ["FMU_TAB_LEDGER"] = str(Path(self._tmp.name) / f"{path}-{case}.json")
+                    ledger = TabLedger()
+                    work = _tab(7, url, profileId="work", opened=True, owner="codex:41:77:p",
+                                userTouched=True, touchKind="captcha-handoff", userTouchedAt=1000000,
+                                keepExpiresAt=1060000)
+                    home = _tab(7, url, profileId="home", opened=True, owner=work["owner"])
+                    bridge = self._install_bridge([work, home])
+                    engine.agent_tabs_report(now=1000)
+                    replacement = _tab(7, "https://news.example/human", profileId="work")
+                    if case == "removed":
+                        engine._on_extension_event({"type": "tabRemoved", "profileId": "work", "tabId": 7})
+                    elif case in ("reaped", "late"):
+                        # The sweep returns a pre-close snapshot even after the removal event.
+                        def stale_sweep(method, params, **kwargs):
+                            self.assertEqual(method, "sweepTabs")
+                            reaped = [work] if case == "reaped" else []
+                            if reaped:
+                                engine._on_extension_event({"type": "tabsReaped", "tabs": reaped})
+                            else:
+                                engine._on_extension_event({"type": "tabRemoved", "profileId": "work", "tabId": 7})
+                            return {"tabs": [work], "reapedTabs": reaped, "sweptProfiles": ["work"]}
+
+                        with mock.patch.object(bridge, "call_rpc", side_effect=stale_sweep):
+                            self.rt.run_maintenance_sweep(now_ms=1100000)
+                        self.assertNotIn("work:7", ledger.entries())
+                    elif case == "takeover":
+                        engine._on_extension_event({"type": "tabUserTouched", "profileId": "work", "tabId": 7,
+                                                    "reason": "activated", "touchKind": "human", "userTouchedAt": 1176000})
+                        # An older sweep reply must not roll back the newer event.
+                        ledger.sync([work], now=1177)
+                        self.assertEqual(ledger.entries()["work:7"]["user_touched_at"], 1176000)
+                    elif case not in ("empty", "partial"):
+                        change = {"moved": {"windowId": 91}, "navigated": {"url": "https://other.example/"},
+                                  "foreign": {"claimed": True, "owner": "other:52:77:p"}}[case]
+                        bridge.tabs = [{**replacement, **change}]
+                        engine.agent_tabs_report(now=1100)
+                    if case == "empty":
+                        with mock.patch.object(bridge, "call_rpc", return_value={"tabs": [], "sweptProfiles": ["work"]}):
+                            engine.agent_tabs_report(now=1100)
+                    bridge.tabs = [replacement, home]
+                    if case == "partial":
+                        # Only work answers the refresh. Home can still perform the final ownership check.
+                        rpc = bridge.call_rpc
+
+                        def fail_home_refresh(method, params, **kwargs):
+                            if method == "sweepTabs" and params.get("mode") == "off":
+                                return {"tabs": bridge.tabs[:1], "sweptProfiles": ["work"]}
+                            return rpc(method, params, **kwargs)
+
+                        bridge.call_rpc = fail_home_refresh
+                    expected = [("home", 7), ("work", 7)] if case == "partial" else [("home", 7)]
+                    self.assertCountEqual(cleanup(1180), expected)
+                    self.assertEqual(cleanup(1181), [])
+                    self.assertEqual(list(map(_identity, bridge.tabs)), [] if case == "partial" else [("work", 7)])
 
     def test_session_end_request_marks_host_and_next_request_cancels(self) -> None:
         ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
@@ -873,6 +966,88 @@ process.exit(0);
         self.assertEqual(res["unverified"]["reapedTabs"], [])
         self.assertEqual(res["removed"], [2])
         self.assertEqual([r["tabId"] for r in res["after"]["skipped"]], [3, 6])
+
+    def test_touch_events_survive_claim_loss_and_unmute_does_not_grant_ownership(self) -> None:
+        res = self._run("""
+let now = 1000000;
+Date.now = () => now;
+const owner = "codex:41:77:p";
+await claimTab(2, owner, true, "", {keep:true, keepReason:"captcha_handoff:test", keepTtlSec:60});
+const activate = async () => {
+  for (const fn of state.listeners.onActivated) fn({tabId:2, windowId:90});
+  await new Promise(setImmediate);
+};
+await activate();
+now = 1176000;
+await activate();
+for (const fn of state.listeners.onUpdated) {
+  fn(3, {groupId:-1}, state.tabs.find(t => t.id === 3));
+  fn(5, {mutedInfo:{muted:false, reason:"user"}}, state.tabs.find(t => t.id === 5));
+}
+await new Promise(setImmediate);
+await restoreTabClaims({claims:[{tabId:3, owner, windowId:90, urlOrigin:"https://agent.example.com"}]});
+await reapAgentTabs({tabs:[{tabId:3, owner}, {tabId:5}]});
+console.log("RESULT:" + JSON.stringify({
+  touches: state.bridgeEvents.filter(e => e.type === "tabUserTouched").map(e => [e.tabId,e.touchKind,e.userTouchedAt]),
+  opened: Boolean(agentTabClaims.get(5)?.opened), removed: state.removedIds
+}));
+process.exit(0);
+""")
+        self.assertEqual(res["removed"], [])
+        self.assertFalse(res["opened"])
+        self.assertIn([2, "captcha-handoff", 1000000], res["touches"])
+        self.assertIn([2, "human", 1176000], res["touches"])
+        self.assertIn([3, "human", 1176000], res["touches"])
+
+    def test_restore_and_reap_preserve_newer_activity(self) -> None:
+        res = self._run("""
+Date.now = () => 3000000;
+const rec = {tabId:2, owner:"codex:52:77:p", windowId:90, urlOrigin:"https://agent.example.com", lastUsedAt:1000000};
+await bindSessionTab("s", 2, rec.owner);
+await restoreTabClaims({claims:[rec]});
+const last = agentTabClaims.get(2).lastUsedAt;
+await sweepAgentTabs({nowMs:3001000});
+await reapAgentTabs({tabs:[rec]});
+console.log("RESULT:" + JSON.stringify({last, removed:state.removedIds}));
+process.exit(0);
+""")
+        self.assertEqual(res["last"], 3000000)
+        self.assertEqual(res["removed"], [])
+
+    def test_stale_restore_cannot_claim_a_new_tab_with_the_removed_id(self) -> None:
+        res = self._run("""
+const rec = {tabId:2, owner:"codex:41:77:p", windowId:90, urlOrigin:"https://agent.example.com"};
+await claimTab(2, rec.owner, true);
+const replacement = {...state.tabs.find(t => t.id === 2), openerTabId:1, url:rec.urlOrigin+"/human"};
+await chrome.tabs.remove(2);
+await new Promise(setImmediate);
+state.tabs.push(replacement);
+for (const fn of state.listeners.onCreated) fn(replacement);
+const {restored} = await restoreTabClaims({claims:[rec]});
+await reapAgentTabs({tabs:[rec]});
+console.log("RESULT:" + JSON.stringify({restored, removed:state.removedIds}));
+process.exit(0);
+""")
+        self.assertEqual(res["restored"], [])
+        self.assertEqual(res["removed"], [2], "only the original tab was removed")
+
+    def test_user_activation_during_dom_check_stops_both_reapers(self) -> None:
+        res = self._run("""
+const owner = "codex:41:77:p";
+Date.now = () => 1000000;
+for (const id of [2,3]) await claimTab(id, owner, true);
+chrome.scripting.executeScript = async ({target}) => {
+  for (const fn of state.listeners.onActivated) fn({tabId:target.tabId, windowId:90});
+  await new Promise(setImmediate);
+  return [{result:{safe:true, reason:"clean"}}];
+};
+await reapAgentTabs({tabs:[{tabId:2,owner}]});
+await sweepAgentTabs({mode:"safe-reap", policy:{reapIdleSec:1800}, nowMs:3000000});
+console.log("RESULT:" + JSON.stringify({touched:[2,3].map(id => agentTabClaims.get(id)?.userTouched), removed:state.removedIds}));
+process.exit(0);
+""")
+        self.assertEqual(res["touched"], [True, True])
+        self.assertEqual(res["removed"], [])
 
     def test_reap_agent_tabs_rechecks_ownership_and_safety(self) -> None:
         res = self._run("""

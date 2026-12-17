@@ -1293,6 +1293,14 @@ class ExtensionWebSocketBridge:
                     client.sent_runtime_version = rt_ver
                 elif isinstance(res.get("batchError"), str) and "No runtimeJs available" in res["batchError"]:
                     client.sent_runtime_version = ""
+        if method == "sweepTabs" and isinstance(res, dict) and isinstance(res.get("tabs"), list):
+            # A successful empty query is evidence too. Failed profiles never enter this list.
+            res["sweptProfiles"] = [client.profile_id]
+        if method == "closeTab" and isinstance(res, dict) and res.get("closed") and "tabId" in send_params:
+            # The close reply is authoritative even if onRemoved was lost during reconnect.
+            self._drop_tab_route(send_params["tabId"], only_client_id=client.client_id)
+            if self.on_event is not None:
+                self.on_event({"type": "tabRemoved", "profileId": client.profile_id, "tabId": send_params["tabId"]})
         if isinstance(res, dict) and client.profile_id:
             if method in ("createBrowserTab", "getTab", "getTabInfo", "reopenTab"):
                 res["profileId"] = client.profile_id
@@ -2016,6 +2024,7 @@ class ExtensionWebSocketBridge:
 
         if method == "sweepTabs":
             merged_counts: dict[str, int] = {}
+            swept_profiles: list[str] = []
             parked_ids: list[Any] = []
             collapsed_ids: list[Any] = []
             reaped_tabs: list[Any] = []
@@ -2045,6 +2054,7 @@ class ExtensionWebSocketBridge:
                     collapsed_ids.extend(res.get("collapsedGroupIds") or [])
                     reaped_tabs.extend(res.get("reapedTabs") or [])
                     all_tabs.extend(res.get("tabs") or [])
+                    swept_profiles.extend(res.get("sweptProfiles", []))
             if not any_ok and first_err is not None:
                 raise first_err
             return {
@@ -2054,6 +2064,7 @@ class ExtensionWebSocketBridge:
                 "collapsedGroupIds": collapsed_ids,
                 "reapedTabs": reaped_tabs,
                 "tabs": all_tabs,
+                "sweptProfiles": swept_profiles,
             }
 
         if method == "setCleanupPolicy":

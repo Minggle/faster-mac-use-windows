@@ -4987,12 +4987,14 @@ class FasterMacUseRuntime:
         for dead in self.browser.clients.take_dead(min_interval_s=0.0):
             if not dry_run:
                 self._retire_client(dead)
+        live: list[dict[str, Any]] = []
         sweep_res = self.browser.sweep_tabs(
             dry_run=dry_run,
             mode=mode,
             force_safe_reap=force_safe_reap,
             now_ms=now_ms,
             policy_override=policy_override,
+            live_tabs=live if not dry_run else None,
         )
         retired_idle: list[str] = []
         if not dry_run:
@@ -5007,9 +5009,7 @@ class FasterMacUseRuntime:
                 self.browser.retire_client(client, idle=True)
             retired_idle = [c.short_id for c in idle_clients]
             if isinstance(sweep_res.get("chrome"), dict):
-                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(
-                    live_tabs=sweep_res["chrome"]["tabs"], policy=pol or None, now=now_s
-                )
+                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(live_tabs=live, policy=pol or None, now=now_s)
             self._prune_closed_tab_handles()
         sweep_res["retiredIdleSessions"] = retired_idle
         return sweep_res

@@ -93,7 +93,7 @@ def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "userTouchedAt": int(r.get("user_touched_at") or 0),
             "parentTabId": int(r.get("parent_tab_id") or 0),
         }
-        for r in rows
+        for r in rows if "missing_since" not in r
     ]
 
 
@@ -258,6 +258,22 @@ class TabLedger:
             for key in keys:
                 data["tabs"].pop(key, None)
 
+    @staticmethod
+    def _touch(entry: dict[str, Any], kind: str, at: int, expires: int = 0) -> None:
+        # Human takeover is final. A delayed snapshot cannot downgrade it to a timed handoff.
+        if entry.get("user_touched"):
+            if entry.get("touch_kind") != "captcha-handoff" or (kind == "captcha-handoff" and at < entry["user_touched_at"]):
+                return
+        entry.update(user_touched=True, touch_kind=kind or "human", user_touched_at=at)
+        if kind == "captcha-handoff" and expires:
+            entry["keep_expires_at"] = expires / 1000.0
+
+    def user_touch(self, key: str, kind: str, at: int, expires: int) -> None:
+        with self._locked() as data:
+            entry = data["tabs"].get(key)
+            if entry is not None:
+                self._touch(entry, kind, at, expires)
+
     def end_host(self, pid: int, start: int, now: float | None = None) -> None:
         with self._locked() as data:
             data["endedHosts"][_host_key(pid, start)] = time.time() if now is None else float(now)
@@ -266,19 +282,20 @@ class TabLedger:
         with self._locked() as data:
             return data["endedHosts"].pop(_host_key(pid, start), None) is not None
 
-    def sync(self, live_tabs: list[dict[str, Any]], now: float | None = None) -> list[dict[str, Any]]:
+    def sync(
+        self, live_tabs: list[dict[str, Any]], now: float | None = None, *, swept_profiles: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Mirror the extension's FMU-opened claims and return ledger rows whose claim Chrome dropped.
 
-        A row is only offered for restore when the live tab has no claim (or only a non-opened attach claim from the
-        same owner) and still sits in the same window on the same origin, so a reused tab id after a browser restart
-        cannot inherit ownership.
+        Only complete profile queries prove absence. A conflicting owner, window or origin retires the old
+        identity even if a later observation matches again. Same-owner reattachments retain their newer use time.
         """
         cur = time.time() if now is None else float(now)
         live = {
             tab_key(t.get("profileId") or "", t["tabId"]): t
             for t in live_tabs if isinstance(t, dict) and t.get("tabId") is not None
         }
-        profiles = {t.get("profileId") or "" for t in live.values()}
+        profiles = {t.get("profileId") or "" for t in live.values()} if swept_profiles is None else swept_profiles
         restore: list[dict[str, Any]] = []
         with self._locked() as data:
             tabs = data["tabs"]
@@ -294,6 +311,9 @@ class TabLedger:
                 used = float(t.get("lastUsedAt") or 0) / 1000.0
                 if created > 0 and "opened_at" not in entry:
                     entry["opened_at"] = created
+                expires = int(t.get("keepExpiresAt") or 0)
+                if t.get("userTouched"):
+                    self._touch(entry, str(t.get("touchKind") or ""), int(t.get("userTouchedAt") or 0), expires)
                 self._apply(
                     entry,
                     tab_id=tid,
@@ -306,32 +326,41 @@ class TabLedger:
                     parent_tab_id=int(t["parentTabId"]) if t.get("parentTabId") else None,
                     url_origin=url_origin(t.get("url")) or None,
                     keep_open=bool(t.get("keep")),
-                    keep_expires_at=float(t.get("keepExpiresAt") or 0) / 1000.0,
+                    keep_expires_at=None if entry.get("touch_kind") == "captcha-handoff" else expires / 1000.0,
                     group_title=str(t.get("groupTitle") or "") or None,
                     keep_reason=str(t.get("keepReason") or ""),
-                    user_touched=bool(t.get("userTouched")),
-                    touch_kind=str(t.get("touchKind") or ""),
-                    user_touched_at=int(t.get("userTouchedAt") or 0),
-                    last_used_at=used if used > 0 else None,
+                    last_used_at=used if used > entry.get("last_used_at", 0) else None,
                 )
             for key, entry in list(tabs.items()):
-                if entry.get("profile_id") and entry["profile_id"] not in profiles:
+                if entry["profile_id"] not in profiles:
                     continue  # A disconnected profile is not evidence its tabs closed.
                 row = live.get(key)
                 if row is None:
+                    # A complete profile query, even an empty one, rules out the old identity.
+                    # Incremental records from the same instant can arrive one tab at a time.
+                    if swept_profiles is None and cur <= entry.get("opened_at", 0):
+                        continue
                     since = float(entry.setdefault("missing_since", cur))
-                    if cur - since >= MISSING_DROP_SEC:
+                    if swept_profiles is not None or cur - since >= MISSING_DROP_SEC:
                         tabs.pop(key, None)
                     continue
-                entry.pop("missing_since", None)
+                if row.get("opened"):
+                    continue
                 if (
-                    not row.get("opened")
+                    "missing_since" not in entry
+                    and not row.get("userTouched")
                     and (not row.get("claimed") or (row.get("owner") and row.get("owner") == entry.get("owner")))
                     and entry.get("url_origin")
                     and url_origin(row.get("url")) == entry.get("url_origin")
                     and (entry.get("window_id") is None or row.get("windowId") == entry.get("window_id"))
                 ):
+                    used = float(row.get("lastUsedAt") or 0) / 1000.0
+                    if used > entry.get("last_used_at", 0):
+                        entry["last_used_at"] = used
                     restore.append(dict(entry))
+                else:
+                    # A later navigation back to the old origin cannot undo a contradiction.
+                    del tabs[key]
         return restore
 
     def classify(

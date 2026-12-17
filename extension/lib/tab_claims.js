@@ -548,6 +548,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
     entries.push({
       tab: t,
       claim,
+      lastUsedAt: claim && claim.lastUsedAt,
       group: g,
       groupTitle: gTitle,
       bucket: cls.bucket,
@@ -611,8 +612,10 @@ export async function sweepAgentTabsImpl(opts = {}) {
           continue;
         }
       }
-      const freshClaim = agentTabClaims.get(tid);
-      if (!freshClaim || !freshClaim.opened || freshClaim.userTouched || isKeepHeld(freshClaim, now) || isTabInFlight(tid)) {
+      const stillIdle = () => agentTabClaims.get(tid) === item.claim && item.claim.opened
+        && item.claim.lastUsedAt === item.lastUsedAt && !item.claim.userTouched && !isKeepHeld(item.claim, now);
+      if (!stillIdle() || isTabInFlight(tid) || liveTab.windowId !== item.tab.windowId
+          || claimUrlOrigin(liveTab.url || liveTab.pendingUrl) !== claimUrlOrigin(item.tab.url || item.tab.pendingUrl)) {
         item.bucket = "C";
         item.reason = "recheck-protected";
         plannedReapIds.delete(tid);
@@ -637,7 +640,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
       }
       item.action = dryRun ? "would-reap" : "reaped";
       if (!dryRun) {
-        const closed = await closeChromeTabIgnoringBeforeUnload(tid, liveTab);
+        const closed = await closeChromeTabIgnoringBeforeUnload(tid, liveTab, stillIdle);
         if (closed) {
           reapedIdSet.add(tid);
           attachedDebuggers.delete(tid);
@@ -659,6 +662,9 @@ export async function sweepAgentTabsImpl(opts = {}) {
           };
           reapedTabs.push(rec);
           counts.reaped += 1;
+        } else {
+          item.action = "keep";
+          plannedReapIds.delete(tid);
         }
       } else {
         reapedTabs.push({
@@ -822,17 +828,16 @@ export async function restoreTabClaims(opts = {}) {
   for (const rec of Array.isArray(opts.claims) ? opts.claims : []) {
     const tid = Number(rec && rec.tabId);
     if (!Number.isFinite(tid) || tid <= 0) continue;
-    const existing = agentTabClaims.get(tid);
-    // A non-opened attach claim from the same owner means the owner re-bound its own tab after the claim was lost.
-    const upgrade = Boolean(existing && !existing.opened && existing.owner && existing.owner === String(rec.owner || ""));
-    if (existing && !upgrade) {
-      skipped.push({ tabId: tid, reason: "already-claimed" });
-      continue;
-    }
     let tab = null;
     try { tab = await chrome.tabs.get(tid); } catch (_) { tab = null; }
-    if (!tab) {
+    if (!tab || removedTabIds.has(tid)) {
       skipped.push({ tabId: tid, reason: "missing" });
+      continue;
+    }
+    // Recheck after the await. A same-owner rebind can carry more recent activity than the ledger.
+    const existing = agentTabClaims.get(tid);
+    if (existing && (existing.opened || existing.userTouched || !existing.owner || existing.owner !== rec.owner)) {
+      skipped.push({ tabId: tid, reason: "already-claimed" });
       continue;
     }
     const origin = claimUrlOrigin(tab.url || tab.pendingUrl);
@@ -845,8 +850,9 @@ export async function restoreTabClaims(opts = {}) {
       continue;
     }
     const next = normalizeClaimRecord({ ...rec, opened: true });
-    if (recentlyActivatedTabIds.has(tid) || (upgrade && existing.userTouched)) markUserTouch(next, "attached");
-    if (upgrade) {
+    if (recentlyActivatedTabIds.has(tid)) markUserTouch(next, "attached");
+    if (existing) {
+      next.lastUsedAt = Math.max(next.lastUsedAt, existing.lastUsedAt);
       if (existing.keep) {
         next.keep = true;
         next.keepReason = existing.keepReason;
@@ -878,6 +884,9 @@ export async function reapAgentTabs(opts = {}) {
     const claim = agentTabClaims.get(tid);
     if (!claim || !claim.opened) { skip("not-fmu-opened"); continue; }
     if (rec.owner && claim.owner && claim.owner !== String(rec.owner)) { skip("owner-changed"); continue; }
+    if (rec.windowId != null && tab.windowId !== rec.windowId) { skip("window-changed"); continue; }
+    const lastUsedAt = claim.lastUsedAt;
+    if (rec.lastUsedAt > 0 && lastUsedAt > rec.lastUsedAt) { skip("claim-changed"); continue; }
     const url = String(tab.url || tab.pendingUrl || "");
     if (rec.urlOrigin && claimUrlOrigin(url) !== String(rec.urlOrigin)) { skip("origin-changed"); continue; }
     if (tab.active) { skip("active-tab"); continue; }
@@ -906,7 +915,9 @@ export async function reapAgentTabs(opts = {}) {
     if (protectedReason) { skip(protectedReason); continue; }
     const domCheck = await checkTabDomSafeToClose(tid, tab);
     if (!domCheck.safe) { skip(domCheck.reason); continue; }
-    if (agentTabClaims.get(tid) !== claim || touchProtected() || (!dryRun && isKeepHeld(claim, now))) {
+    const stillEligible = () => agentTabClaims.get(tid) === claim && claim.opened && claim.lastUsedAt === lastUsedAt
+      && !touchProtected() && (dryRun || !isKeepHeld(claim, now));
+    if (!stillEligible() || isTabInFlight(tid)) {
       skip("claim-changed");
       continue;
     }
@@ -923,7 +934,7 @@ export async function reapAgentTabs(opts = {}) {
       reapedTabs.push(entry);
       continue;
     }
-    if (!(await closeChromeTabIgnoringBeforeUnload(tid, tab))) { skip("close-failed"); continue; }
+    if (!(await closeChromeTabIgnoringBeforeUnload(tid, tab, stillEligible))) { skip("close-failed"); continue; }
     attachedDebuggers.delete(tid);
     debuggerLastUsedAt.delete(tid);
     verifiedRendererTabs.delete(tid);
@@ -1073,8 +1084,8 @@ export async function ensureAgentGroup(tabId, sessionName = "Agent", color = "bl
   }
 }
 
-export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
-  if (tabId === undefined || tabId === null) return false;
+export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null, canClose = null) {
+  if (tabId === undefined || tabId === null || (canClose && (isTabInFlight(tabId) || !canClose()))) return false;
   closingTabIds.add(tabId);
   stopLiveScreencast(tabId);
   try {
@@ -1105,6 +1116,7 @@ export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
         } catch (err) {
           console.warn("[fmu] closeTab pre-close dialog dismiss skipped:", err && err.message ? err.message : err);
         }
+        if (canClose && !canClose()) return false;
         await withTimeout(
           chrome.debugger.sendCommand({ tabId }, "Page.close", {}),
           1500,
@@ -1119,6 +1131,7 @@ export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null) {
     }
     if (chrome.tabs && typeof chrome.tabs.remove === "function") {
       try {
+        if (canClose && !canClose()) return false;
         await withTimeout(chrome.tabs.remove(tabId), 2000, "chrome.tabs.remove timed out");
         return true;
       } catch (_) {
