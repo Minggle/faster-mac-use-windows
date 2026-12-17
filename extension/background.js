@@ -158,8 +158,7 @@ function recordUserTouch(tabId, reason) {
     void saveAgentTabClaims();
   } else {
     // The daemon may still hold the claim after an extension reload.
-    recentlyActivatedTabIds.add(tabId);
-    if (recentlyActivatedTabIds.size > 512) recentlyActivatedTabIds.delete(recentlyActivatedTabIds.values().next().value);
+    recentlyActivatedTabIds.set(tabId, { ...recentlyActivatedTabIds.get(tabId), activated: true });
   }
   pushBridgeEvent({
     type: "tabUserTouched", tabId, reason,
@@ -195,8 +194,12 @@ if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.add
 if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === "function") {
   chrome.tabs.onCreated.addListener(tab => {
     if (!tab || tab.id === undefined) return;
-    const reused = removedTabIds.delete(tab.id);
-    const createdActive = Boolean(tab.active || recentlyActivatedTabIds.has(Number(tab.id)));
+    removedTabIds.delete(tab.id);
+    const createdActive = Boolean(tab.active);
+    // Tell the daemon before any async opener lookup. Keep local evidence for
+    // disconnected creation and already in-flight restores until removal or an FMU open.
+    recentlyActivatedTabIds.set(tab.id, { created: true });
+    pushBridgeEvent({ type: "tabCreated", tabId: tab.id });
     const createdUrl = String(tab.pendingUrl || tab.url || "");
     const openerInFlight = tab.openerTabId !== undefined && isTabInFlight(tab.openerTabId);
     if (openerInFlight) {
@@ -204,12 +207,11 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
     }
     void (async () => {
       await loadAgentTabClaims();
-      const openerClaim = tab.openerTabId !== undefined ? agentTabClaims.get(tab.openerTabId) : null;
-      // Refuse an in-flight restore for the last occupant before awaiting group or opener lookups.
-      if (reused && !openerInFlight && (!openerClaim?.opened || openerClaim.userTouched)) {
-        await claimTab(tab.id, "", false, "", { userTouched: true });
-        return;
+      // A cached claim can belong to the previous occupant if onRemoved was missed.
+      if (recentlyActivatedTabIds.get(tab.id)?.created && agentTabClaims.delete(tab.id)) {
+        void saveAgentTabClaims();
       }
+      const openerClaim = tab.openerTabId !== undefined ? agentTabClaims.get(tab.openerTabId) : null;
       if (openerClaim && createdUrl) {
         const info = extractUrlOriginInfo(createdUrl);
         if (info.url && info.url !== "about:blank") {
@@ -237,9 +239,8 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
         inheritedAgent = (openerClaim && openerClaim.agent) || "";
         shouldClaim = true;
       }
-      if (!shouldClaim && openerTab && !removedTabIds.has(tab.id)) recordUserTouch(tab.id, "human-opener");
       if (shouldClaim && !removedTabIds.has(tab.id)) {
-        const userForeground = createdActive || recentlyActivatedTabIds.has(Number(tab.id));
+        const userForeground = createdActive || recentlyActivatedTabIds.get(tab.id)?.activated;
         if (userForeground && !openerInFlight && !fmuChild) {
           if (inAgentGroup) {
             await claimTab(tab.id, "", false, "", { userTouched: true });

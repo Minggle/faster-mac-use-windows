@@ -250,7 +250,9 @@ class BrowserEngine:
 
     def _on_extension_event(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
-        if mtype == "tabRemoved":
+        if mtype in ("tabRemoved", "tabCreated"):
+            # Creation supersedes the old identity even when the previous
+            # browser session never delivered onRemoved.
             self._prune_chrome_tabs([msg])
             return
         if mtype == "tabUserTouched":
@@ -264,7 +266,7 @@ class BrowserEngine:
             reason = str(msg.get("reason") or "user-touched")
             TabLedger().user_touch(
                 tab_key(msg.get("profileId") or "", chrome_tid),
-                msg.get("touchKind") or "human",
+                msg.get("touchKind") or ("" if reason == "activated" else "human"),
                 int(msg.get("userTouchedAt") or 0),
                 int(msg.get("keepExpiresAt") or 0),
             )
@@ -2626,7 +2628,7 @@ class BrowserEngine:
             )
             ledger.remove({
                 tab_key(r.get("profileId") or "", r["tabId"]) for r in (res or {}).get("skipped", [])
-                if r["reason"] in ("missing", "origin-changed", "window-changed", "already-claimed")
+                if r["reason"] in ("missing", "replaced", "unverified", "origin-changed", "window-changed", "already-claimed")
             })
             if not (res or {}).get("restored"):
                 return tabs

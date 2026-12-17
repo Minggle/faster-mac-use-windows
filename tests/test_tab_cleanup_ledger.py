@@ -243,6 +243,52 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertEqual(restored, [])
         self.assertNotIn("work:7", self.ledger.entries())
 
+    def test_fresh_open_resets_the_previous_occupant_but_reattach_preserves_takeover(self) -> None:
+        url = "https://news.example/a"
+        old = _tab(7, url, profileId="work", opened=True, owner=self.live_owner, userTouched=True,
+                   touchKind="human", userTouchedAt=1050000, createdAt=1000000, keep=True, parentTabId=5)
+        self.ledger.sync([old], now=1050)
+        attach = _tab(7, url, profileId="work", claimed=True, owner=self.live_owner, lastUsedAt=1178000)
+        restored, = self.ledger.sync([attach], now=1178)
+        self.assertEqual((restored["opened_at"], restored["last_used_at"], restored["touch_kind"]), (1000, 1178, "human"))
+        # A real new open can even have the same owner, window and origin.
+        fresh = self.ledger.record(7, profile_id="work", owner=self.live_owner, window_id=90, url=url, now=1179)
+        self.assertEqual(fresh["opened_at"], 1179)
+        self.assertFalse(fresh.get("user_touched") or fresh.get("keep_open") or fresh.get("parent_tab_id"))
+        # A popup opened while disconnected can reach the daemon through a sweep alone.
+        self.ledger.sync([{**old, "createdAt": 1179000, "userTouchedAt": 1180000}], now=1180)
+        popup = _tab(7, url, profileId="work", opened=True, owner=self.live_owner, explicitOpen=True, createdAt=1200000)
+        self.ledger.sync([popup], now=1201)
+        current = self.ledger.entries()["work:7"]
+        self.assertEqual(current["opened_at"], 1200)
+        self.assertFalse(current.get("user_touched") or current.get("parent_tab_id"))
+
+    def test_legacy_activation_waits_for_a_newer_timed_handoff(self) -> None:
+        tab = _tab(7, "https://news.example/", opened=True, owner=self.live_owner, userTouched=True,
+                   touchKind="captcha-handoff", userTouchedAt=1000000, keepExpiresAt=1060000)
+        dead = {"alive_fn": lambda *_: False}
+        self.ledger.sync([tab], now=1000)
+        self._classify(1000, **dead)
+        self.ledger.user_touch(":7", "", 0, 0)
+        self.ledger.sync([tab], now=1059)  # an older snapshot cannot authorize release
+        self.assertFalse(self._classify(1180, **dead)[7]["release_touch"])
+        self.ledger.sync([{**tab, "userTouchedAt": 1059000}], now=1180)
+        self.assertTrue(self._classify(1180, **dead)[7]["release_touch"])
+        self.ledger.user_touch(":7", "human", 1181000, 0)
+        self.ledger.sync([{**tab, "userTouchedAt": 1059000}], now=1182)
+        self.assertFalse(self._classify(1200, **dead)[7]["release_touch"])
+
+    def test_anonymous_open_needs_evidence_from_the_current_claim(self) -> None:
+        url = "https://news.example/a"
+        self.ledger.record(7, owner=self.live_owner, window_id=90, url=url, now=1000)
+        claim = _tab(7, url, opened=True, allowAudio=True, createdAt=1179000)
+        self.ledger.sync([claim], now=1180)
+        self.assertNotIn(":7", self.ledger.entries(), "legacy unmute cannot borrow a prior occupant's proof")
+        self.ledger.sync([{**claim, "explicitOpen": True}], now=1181)
+        restored, = self.ledger.sync([_tab(7, url)], now=1182)
+        self.assertEqual(restored["opened_at"], 1179)
+        self.assertTrue(restored["explicit_open"])
+
     def test_randomized_reconnect_preserves_only_matching_identities(self) -> None:
         rng = random.Random(410)
         url = "https://agent.example.com/"
@@ -509,6 +555,41 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         self.assertEqual([t["tabId"] for t in first["reapedTabs"]], [2])
         self.assertEqual(again["reapedTabs"], [])
         self.assertTrue(ledger.entries()[":3"]["user_touched"])
+
+    @mock.patch("fmu.tab_ledger.proc_info", return_value=None)
+    def test_creation_and_legacy_unmute_retire_proof_in_only_one_profile(self, _dead: mock.Mock) -> None:
+        url = "https://news.example/a"
+        engine = self.rt.browser
+        for path in ("manual", "background"):
+            for case in ("created", "legacy-unmute", "legacy-unmute-cold"):
+                with self.subTest(path=path, case=case):
+                    os.environ["FMU_TAB_LEDGER"] = str(Path(self._tmp.name) / f"{path}-{case}.json")
+                    ledger = TabLedger()
+                    owner = "codex:41:77:p"
+                    work = _tab(7, url, profileId="work", opened=True, owner=owner if case == "created" else "",
+                                groupId=55, groupTitle="Agent", allowAudio=True, createdAt=1000000, lastUsedAt=1000000)
+                    # Old unmute claims persisted opened=true, but no owner, session or parent.
+                    legacy = {"profile_id": "work", "tab_id": 7, "window_id": 90, "opened_at": 1000,
+                              "url_origin": "https://news.example", "session_id": "", "owner": work["owner"]}
+                    ledger.path.write_text(json.dumps({"version": 2, "tabs": {"work:7": legacy}}))
+                    bridge = self._install_bridge([work])
+                    if case == "created":
+                        engine._on_extension_event({"type": "tabCreated", "profileId": "work", "tabId": 7})
+                    elif case == "legacy-unmute":
+                        engine.agent_tabs_report(now=1178)
+                        self.assertNotIn("work:7", json.loads(ledger.path.read_text())["tabs"])
+                    self.assertEqual([r for r in engine._ledger_proof() if r["profileId"] == "work"], [])
+                    ledger.record(7, profile_id="home", owner=owner, window_id=90, url=url, now=1000)
+                    ledger.classify(1178, idle_sec=1800, orphan_grace_sec=120, session_end_grace_sec=30)
+                    bridge.tabs = [_tab(7, url, profileId="work"), _tab(7, url, profileId="home")]
+                    for now, expected in ((2801, [("home", 7)]), (2802, [])):
+                        if path == "manual":
+                            closed = engine.agent_tabs_report(now=now, cleanup=True)["reaped"]
+                        else:
+                            closed = self.rt.run_maintenance_sweep(now_ms=now * 1000)["orphanReap"]["reapedTabs"]
+                        self.assertEqual(list(map(_identity, closed)), expected)
+                        self.assertEqual(list(map(_identity, bridge.tabs)), [("work", 7)])
+                        self.assertNotIn("work:7", ledger.entries())
 
     @mock.patch("fmu.tab_ledger.proc_info", return_value=None)
     def test_reconnect_never_reclaims_a_replacement_or_takeover(self, _dead: mock.Mock) -> None:
@@ -1030,6 +1111,60 @@ process.exit(0);
 """)
         self.assertEqual(res["restored"], [])
         self.assertEqual(res["removed"], [2], "only the original tab was removed")
+
+    def test_observed_birth_blocks_older_proof_even_without_removal_or_opener(self) -> None:
+        res = self._run("""
+const owner = "codex:41:77:p";
+const urlOrigin = "https://news.example";
+await bindSessionTab("s", 3, owner);
+for (const fn of state.listeners.onActivated) fn({tabId:3, windowId:90});
+await new Promise(setImmediate);
+const ids = [7, 8, 9];
+for (const id of ids) {
+  const tab = {id, windowId:90, groupId:-1, url:urlOrigin+"/human", ...(id===7 ? {openerTabId:3} : {})};
+  state.tabs.push(tab);
+  for (const fn of state.listeners.onCreated) fn(tab);
+}
+await new Promise(setImmediate);
+await claimTab(9, owner, true, "codex1");
+const tabs = ids.map(tabId => ({tabId, owner, urlOrigin, windowId:90, createdAt:1000000}));
+const {restored} = await restoreTabClaims({claims:tabs});
+await reapAgentTabs({tabs});
+await reapAgentTabs({tabs});
+console.log("RESULT:" + JSON.stringify({restored, removed:state.removedIds,
+  born:state.bridgeEvents.filter(e => e.type === "tabCreated").map(e => e.tabId)}));
+process.exit(0);
+""")
+        self.assertEqual(res["restored"], [])
+        self.assertEqual(res["removed"], [9])
+        self.assertEqual(res["born"], [7, 8, 9])
+
+    def test_new_identity_supersedes_cached_claim_and_legacy_unmute(self) -> None:
+        res = self._run("""
+const owner = "codex:41:77:p";
+Date.now = () => 1000000;
+await claimTab(2, owner, true);
+await claimTab(3, owner, true, "", {userTouched:true});
+agentTabClaims.set(5, normalizeClaimRecord({opened:true, owner:"", agent:"", allowAudio:true}));
+for (const fn of state.listeners.onActivated) fn({tabId:6, windowId:90});
+await new Promise(setImmediate);
+Date.now = () => 1179000;
+for (const id of [2,3,6]) {
+  for (const fn of state.listeners.onCreated) fn(state.tabs.find(t => t.id === id));
+}
+await new Promise(setImmediate);
+await claimTab(3, owner, true);
+await claimTab(6, "", true, "", {allowAudio:true});
+agentTabClaims.set(6, normalizeClaimRecord(agentTabClaims.get(6)));
+const fresh = {...agentTabClaims.get(3)};
+await reapAgentTabs({tabs:[{tabId:2,owner},{tabId:3,owner}]});
+await sweepAgentTabs({mode:"safe-reap", nowMs:3000000});
+console.log("RESULT:" + JSON.stringify({fresh, removed:state.removedIds}));
+process.exit(0);
+""")
+        self.assertEqual(res["removed"], [3, 6])
+        self.assertEqual(res["fresh"]["createdAt"], 1179000)
+        self.assertFalse(res["fresh"]["userTouched"])
 
     def test_user_activation_during_dom_check_stops_both_reapers(self) -> None:
         res = self._run("""

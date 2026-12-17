@@ -41,9 +41,12 @@ import { stopLiveScreencast } from "./screencast.js";
 
 export function normalizeClaimRecord(raw, now = Date.now()) {
   const base = raw && typeof raw === "object" ? raw : {};
+  // Older unmute handlers could mark an anonymous human tab as opened.
+  const proven = base.explicitOpen || base.owner || base.agent || base.parentTabId;
   return {
     owner: String(base.owner || ""),
-    opened: Boolean(base.opened),
+    opened: Boolean(base.opened && proven),
+    explicitOpen: Boolean(base.explicitOpen),
     agent: String(base.agent || ""),
     createdAt: Number(base.createdAt) > 0 ? Number(base.createdAt) : now,
     lastUsedAt: Number(base.lastUsedAt) > 0 ? Number(base.lastUsedAt) : (Number(base.createdAt) > 0 ? Number(base.createdAt) : now),
@@ -164,7 +167,7 @@ export function markUserTouch(claim, reason, now = Date.now()) {
 export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   await loadAgentTabClaims();
   const now = Date.now();
-  const prev = agentTabClaims.get(tabId);
+  const prev = opened ? undefined : agentTabClaims.get(tabId);
   const m = meta && typeof meta === "object" ? meta : {};
   const nextKeep = m.keep !== undefined ? Boolean(m.keep) : Boolean(prev && prev.keep);
   const nextKeepReason = m.keepReason !== undefined
@@ -179,11 +182,13 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   const nextAllowAudio = m.allowAudio !== undefined ? Boolean(m.allowAudio) : Boolean(prev && prev.allowAudio);
   const nextAutoMuted = m.autoMuted !== undefined ? Boolean(m.autoMuted) : Boolean(prev && prev.autoMuted);
   const nextUserTouched = Boolean((prev && prev.userTouched)
-    || (m.userTouched !== undefined ? m.userTouched : recentlyActivatedTabIds.has(Number(tabId))));
+    || (m.userTouched !== undefined ? m.userTouched : recentlyActivatedTabIds.get(Number(tabId))?.activated));
+  if (opened) recentlyActivatedTabIds.delete(Number(tabId));
   const nextParentTabId = Number(m.parentTabId) > 0 ? Number(m.parentTabId) : Number((prev && prev.parentTabId) || 0);
   agentTabClaims.set(tabId, {
     owner: owner || (prev ? prev.owner : ""),
     opened: Boolean(opened || (prev && prev.opened)),
+    explicitOpen: Boolean(opened || prev?.explicitOpen),
     agent: agent || (prev && prev.agent) || "",
     createdAt: (prev && Number(prev.createdAt) > 0) ? Number(prev.createdAt) : now,
     lastUsedAt: now,
@@ -792,6 +797,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
       idleSec: item.idleSec,
       ownerIdleSec: item.ownerIdleSec,
       opened: Boolean(item.claim && item.claim.opened),
+      ...(item.claim?.explicitOpen ? { explicitOpen: true } : {}),
       claimed: Boolean(item.claim),
       owner: String((item.claim && item.claim.owner) || ""),
       agent: String((item.claim && item.claim.agent) || ""),
@@ -834,6 +840,10 @@ export async function restoreTabClaims(opts = {}) {
       skipped.push({ tabId: tid, reason: "missing" });
       continue;
     }
+    if (recentlyActivatedTabIds.get(tid)?.created) {
+      skipped.push({ tabId: tid, reason: "replaced" });
+      continue;
+    }
     // Recheck after the await. A same-owner rebind can carry more recent activity than the ledger.
     const existing = agentTabClaims.get(tid);
     if (existing && (existing.opened || existing.userTouched || !existing.owner || existing.owner !== rec.owner)) {
@@ -850,7 +860,11 @@ export async function restoreTabClaims(opts = {}) {
       continue;
     }
     const next = normalizeClaimRecord({ ...rec, opened: true });
-    if (recentlyActivatedTabIds.has(tid)) markUserTouch(next, "attached");
+    if (!next.opened) {
+      skipped.push({ tabId: tid, reason: "unverified" });
+      continue;
+    }
+    if (recentlyActivatedTabIds.get(tid)?.activated) markUserTouch(next, "attached");
     if (existing) {
       next.lastUsedAt = Math.max(next.lastUsedAt, existing.lastUsedAt);
       if (existing.keep) {

@@ -76,7 +76,9 @@ export const erasedAgentDownloadIds = new Set();
 export const fetchEnabledTabs = new Set();
 export const closingTabIds = new Set();
 export const navigatingTabIds = new Set();
-export const recentlyActivatedTabIds = new Set();
+// Remember activation separately from creation while a tab has no opened claim.
+// Creation invalidates older ledger proof, but isn't itself a user touch.
+export const recentlyActivatedTabIds = new Map();
 export const pendingBridgeAcks = new Map();
 
 export const extState = {

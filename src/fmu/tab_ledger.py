@@ -73,6 +73,11 @@ def tab_key(profile_id: str, tab_id: int) -> str:
     return f"{profile_id}:{int(tab_id)}"
 
 
+def _has_open_proof(entry: dict[str, Any]) -> bool:
+    # Older unmute handlers marked human tabs opened with no owner, agent or parent.
+    return bool(entry.get("owner") or entry.get("session_id") or entry.get("parent_tab_id") or entry.get("explicit_open"))
+
+
 def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Ledger rows as extension `restoreTabClaims` records (the durable proof that FMU opened the tab)."""
     return [
@@ -83,6 +88,7 @@ def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "urlOrigin": r.get("url_origin"),
             "owner": r.get("owner") or "",
             "agent": r.get("session_id") or "",
+            **({"explicitOpen": True} if r.get("explicit_open") else {}),
             "createdAt": int(float(r.get("opened_at") or 0) * 1000),
             "lastUsedAt": int(float(r.get("last_used_at") or 0) * 1000),
             "keep": bool(r.get("keep_open")),
@@ -93,7 +99,7 @@ def ledger_claims_payload(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "userTouchedAt": int(r.get("user_touched_at") or 0),
             "parentTabId": int(r.get("parent_tab_id") or 0),
         }
-        for r in rows if "missing_since" not in r
+        for r in rows if "missing_since" not in r and _has_open_proof(r)
     ]
 
 
@@ -203,9 +209,11 @@ class TabLedger:
         last_used_at: float | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
+        """Record a fresh FMU open. Only sync handles reattachment to an existing tab."""
         cur = time.time() if now is None else float(now)
         with self._locked() as data:
-            entry = data["tabs"].setdefault(tab_key(profile_id, tab_id), {})
+            entry: dict[str, Any] = {"explicit_open": True}
+            data["tabs"][tab_key(profile_id, tab_id)] = entry
             if opened_at is not None:
                 entry["opened_at"] = float(opened_at)
             return dict(
@@ -262,7 +270,9 @@ class TabLedger:
     def _touch(entry: dict[str, Any], kind: str, at: int, expires: int = 0) -> None:
         # Human takeover is final. A delayed snapshot cannot downgrade it to a timed handoff.
         if entry.get("user_touched"):
-            if entry.get("touch_kind") != "captcha-handoff" or (kind == "captcha-handoff" and at < entry["user_touched_at"]):
+            if "pending_activation_after" in entry and (kind == "human" or at > entry["pending_activation_after"]):
+                del entry["pending_activation_after"]
+            elif entry.get("touch_kind") != "captcha-handoff" or (kind == "captcha-handoff" and at < entry["user_touched_at"]):
                 return
         entry.update(user_touched=True, touch_kind=kind or "human", user_touched_at=at)
         if kind == "captcha-handoff" and expires:
@@ -272,6 +282,10 @@ class TabLedger:
         with self._locked() as data:
             entry = data["tabs"].get(key)
             if entry is not None:
+                # Old MV3 activation events have no provenance. Protect immediately,
+                # but let a newer timestamped snapshot identify a genuine handoff.
+                if not kind and not at and entry.get("touch_kind") == "captcha-handoff":
+                    entry["pending_activation_after"] = entry["user_touched_at"]
                 self._touch(entry, kind, at, expires)
 
     def end_host(self, pid: int, start: int, now: float | None = None) -> None:
@@ -306,9 +320,17 @@ class TabLedger:
                 legacy = tab_key("", tid)
                 if key != legacy and legacy in tabs and t.get("owner") and tabs[legacy].get("owner") == t["owner"]:
                     tabs.setdefault(key, tabs.pop(legacy))
+                # Pre-reload sweeps can still come from the old unmute handler.
+                if not (t.get("owner") or t.get("agent") or t.get("parentTabId") or t.get("explicitOpen")):
+                    tabs.pop(key, None)
+                    continue
                 entry = tabs.setdefault(key, {})
                 created = float(t.get("createdAt") or 0) / 1000.0
                 used = float(t.get("lastUsedAt") or 0) / 1000.0
+                # A newly opened popup may first be reported on reconnect. A
+                # restored claim carries the original creation time instead.
+                if t.get("explicitOpen") and created > entry.get("opened_at", 0):
+                    entry.clear()
                 if created > 0 and "opened_at" not in entry:
                     entry["opened_at"] = created
                 expires = int(t.get("keepExpiresAt") or 0)
@@ -318,6 +340,7 @@ class TabLedger:
                     entry,
                     tab_id=tid,
                     profile_id=t.get("profileId") or "",
+                    explicit_open=t.get("explicitOpen"),
                     owner=str(t.get("owner") or ""),
                     now=cur,
                     window_id=t.get("windowId"),
@@ -348,6 +371,7 @@ class TabLedger:
                     continue
                 if (
                     "missing_since" not in entry
+                    and _has_open_proof(entry)
                     and not row.get("userTouched")
                     and (not row.get("claimed") or (row.get("owner") and row.get("owner") == entry.get("owner")))
                     and entry.get("url_origin")
