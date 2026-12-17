@@ -155,6 +155,18 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertTrue(required <= set(reloaded), required - set(reloaded))
         self.assertNotIn("q=1", self.path.read_text())
 
+    def test_remove_only_persists_matching_keys_once(self) -> None:
+        for profile in ("one", "two"):
+            self.ledger.record(7, profile_id=profile)
+        self.ledger.record(8, profile_id="one")
+        with mock.patch.object(self.ledger, "_write", wraps=self.ledger._write) as write:
+            self.ledger.remove({"one:9"})
+            write.assert_not_called()
+            self.ledger.remove({"one:7", "one:8", "one:9"})
+            self.ledger.remove({"one:7"})
+            write.assert_called_once()
+        self.assertEqual(list(self.ledger.entries()), ["two:7"])
+
     def test_v1_migration_and_profile_collisions(self) -> None:
         self.path.parent.mkdir()
         self.path.write_text(json.dumps({"version": 1, "tabs": {"7": {
@@ -723,6 +735,52 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         reap = [p for m, p in bridge.calls if m == "reapAgentTabs"]
         self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap], [[35]], "a live owner's unexpired keep still protects")
         self.assertTrue(reap[0]["tabs"][0]["releaseKeep"])
+
+    def test_idle_scan_only_when_due_and_retries_after_failure(self) -> None:
+        prune = self.rt._prune_idle_clients
+        with mock.patch.object(self.rt.browser, "active_session_short_ids", return_value=set()) as scan:
+            prune(now=100)
+            prune(now=109.999)
+            prune(now=110, idle_sec=0)
+            scan.assert_called_once()
+            scan.side_effect = RuntimeError("busy scan failed")
+            with self.assertRaisesRegex(RuntimeError, "busy scan failed"):
+                prune(now=110)
+            scan.side_effect = None
+            prune(now=110)
+            prune(now=112, min_interval_s=2)
+            prune(now=112, min_interval_s=0)
+            self.assertEqual(scan.call_count, 5)
+
+    def test_idle_scan_rechecks_activity_and_concurrent_prune(self) -> None:
+        clients = self.rt.browser.clients
+        ident = CallerIdentity("Codex", os.getpid(), self.me.start, "back")
+        client = clients.client_for(ident)
+        client.last_active = 1
+        started, resume = threading.Event(), threading.Event()
+
+        def scan() -> set[str]:
+            started.set()
+            self.assertTrue(resume.wait(5))
+            return set()
+
+        with mock.patch.object(self.rt.browser, "active_session_short_ids", scan):
+            pending = self.rt._pool.submit(self.rt._prune_idle_clients, idle_sec=10, now=100)
+            self.assertTrue(started.wait(5))
+            try:
+                # A second sweep sees a busy tab while the first is probing.
+                self.assertEqual(clients.take_idle(10, {client.short_id}, now=100), [])
+            finally:
+                resume.set()
+            self.assertEqual(pending.result(timeout=5), [])
+
+        def returning() -> set[str]:
+            clients.client_for(ident)
+            return set()
+
+        with mock.patch.object(self.rt.browser, "active_session_short_ids", returning):
+            self.assertEqual(self.rt._prune_idle_clients(idle_sec=10, now=110), [])
+        self.assertIs(clients.by_short(client.short_id), client)
 
     def test_idle_prune_retires_owner_with_activity_cutoff(self) -> None:
         bridge = self._install_bridge([])

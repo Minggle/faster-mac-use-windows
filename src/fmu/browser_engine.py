@@ -33,7 +33,7 @@ from fmu.telemetry import (
     set_telemetry_context,
 )
 from fmu.browser_runtime_js import (
-    IN_PAGE_RUNTIME_JS,
+    IN_PAGE_RUNTIME_JS as IN_PAGE_RUNTIME_JS,
     _FMU_RUNTIME_VERSION,
     _IFRAME_PROBE_JS as _IFRAME_PROBE_JS,
     _UID_BOXES_JS as _UID_BOXES_JS,
@@ -90,6 +90,7 @@ from fmu.ext_bridge import (
     ExtensionWebSocketBridge,
     _ExtensionCdpAdapter,
     _ExtensionPageAdapter,
+    _prepare_extension_batch,
     _WS_GUID as _WS_GUID,
     _build_inline_files_payload as _build_inline_files_payload,
 )
@@ -1152,37 +1153,13 @@ class BrowserEngine:
                     rpc_params["reattach"] = True
                 create_timeout = 15.0
                 if isinstance(initial_batch_req, dict):
-                    b_req = dict(initial_batch_req)
-                    if not _preview_enabled():
-                        b_req["skipPreview"] = True
-                    step_wait_s = 0.0
-                    norm_b_steps: list[Any] = []
-                    for st in b_req.get("steps") or []:
-                        if isinstance(st, dict):
-                            st_norm = normalize_step_dict(st)
-                            sop = str(st_norm.get("op") or st_norm.get("action") or "").lower()
-                            if sop in ("waitfor", "wait_for", "waituntil"):
-                                step_wait_s += max(
-                                    0.2,
-                                    float(st_norm.get("timeoutMs") or st_norm.get("timeout") or st_norm.get("ms") or 5000) / 1000.0,
-                                )
-                            elif sop in ("wait", "sleep", "delay", "settle"):
-                                step_wait_s += max(0.0, float(st_norm.get("ms") or 30) / 1000.0)
-                            norm_b_steps.append(st_norm)
-                        else:
-                            norm_b_steps.append(st)
-                    if norm_b_steps:
-                        b_req["steps"] = norm_b_steps
+                    b_req, step_wait_s = _prepare_extension_batch(initial_batch_req)
                     if effective_url and effective_url != "about:blank":
                         b_req["intendedUrl"] = _normalize_nav_url(effective_url)
                     b_req.setdefault("defaultCaptchaHandoff", True)
                     b_req.setdefault("captchaSolverAvailable", self._captcha_solver_available(agent_vision=True))
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
-                    if self._ext_bridge.needs_runtime_js(
-                        tab_id=chrome_tab_id, window_id=window_id, runtime_version=_FMU_RUNTIME_VERSION
-                    ):
-                        rpc_params["runtimeJs"] = IN_PAGE_RUNTIME_JS
                     create_timeout = max(24.0, step_wait_s + 20.0)
                 t_create_rpc0 = time.perf_counter()
                 ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=create_timeout)

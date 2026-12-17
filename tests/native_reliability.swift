@@ -153,6 +153,14 @@ case "coverage":
     precondition(output.contains("group \"Toolbar\"") && output.contains("image \"Info\""), output)
     let count = output.split(separator: "\n").filter { $0.hasPrefix("@a") }.count
     precondition(count == 102 && count <= 115)
+case "order":
+    _ = node("button", "After sheets")
+    let sheet = node("sheet", "First")
+    _ = node("button", "Nested", parent: sheet)
+    _ = node("dialog", "Second")
+    let order = run().split(separator: "\n").filter { $0.hasPrefix("@a") }
+    precondition(order.count == 4 && order[0].contains("First") && order[1].contains("Nested")
+                 && order[2].contains("Second") && order[3].contains("After sheets"))
 case "limits":
     for i in 0..<299 { _ = node("button", "Button \(i)") }
     let group = node("group", "More", "AXPress")

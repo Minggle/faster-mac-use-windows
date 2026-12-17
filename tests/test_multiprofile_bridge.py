@@ -265,6 +265,8 @@ class _MockMv3ProfileClient:
                 "title": f"{self.name}:{url}",
             }
             self.tabs.append(rec)
+            if "batchReq" in params:
+                return {**rec, "batchResult": {"ok": True}}
             return rec
         if method == "closeTab":
             tid = int(params["tabId"])
@@ -565,6 +567,22 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertFalse(b1_again["hadRuntimeJs"])
         self.assertFalse(b2_again["hadRuntimeJs"])
 
+    def test_fused_creation_supplies_runtime_once_per_selected_client(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}):
+            for profile in (first, second, first, second):
+                session = engine._create_tab_inner(
+                    mode="extension", profile=profile.profile_id, initial_batch_req={"steps": [{"wait": 10}]},
+                )
+                self.assertEqual(session._prefetched_batch[0], {"ok": True})
+        for profile in (first, second):
+            calls = [p for method, p in profile.calls if method == "createBrowserTab"]
+            self.assertEqual([bool(p.get("runtimeJs")) for p in calls], [True, False])
+            self.assertEqual(calls[1]["batchReq"]["steps"], [{"op": "wait", "ms": 10}])
+
     def test_create_tab_window_routing_and_get_tab_search(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 
@@ -660,6 +678,9 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual(self.bridge.connected_client_count(), 1)
         res_p5 = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
         self.assertEqual(res_p5["profile"], "Profile 5")
+        batch = {"tabId": 201, "runtimeVersion": "v-test"}
+        self.assertTrue(self.bridge.call_rpc("executeBatch", batch)["hadRuntimeJs"])
+        self.assertFalse(self.bridge.call_rpc("executeBatch", batch)["hadRuntimeJs"])
 
         # Same profileId reconnect replaces only the stale duplicate socket for prof-5
         profile5_reconn = _MockMv3ProfileClient(
@@ -679,6 +700,7 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual(self.bridge.connected_client_count(), 1)
         res_reconn = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
         self.assertEqual(res_reconn["profile"], "Profile 5 Reconn")
+        self.assertTrue(self.bridge.call_rpc("executeBatch", batch)["hadRuntimeJs"])
 
     # Keep browser RPCs from launching a native menu bar worker during the daemon lock tests.
     @mock.patch.dict(os.environ, {"FMU_MENUBAR": "0"})

@@ -263,6 +263,10 @@ class SessionRegistry:
                 self._by_short.pop(c.short_id, None)
             return dead
 
+    def idle_prune_due(self, min_interval_s: float, now: float | None = None) -> bool:
+        with self._lock:
+            return (time.time() if now is None else now) - self._last_idle_prune >= min_interval_s
+
     def take_idle(
         self,
         idle_sec: float,

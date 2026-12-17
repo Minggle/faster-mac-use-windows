@@ -1214,9 +1214,6 @@ run().catch(e => { console.error(e); process.exit(1); });
                 def wait_connected(self, timeout: float = 2.0) -> bool:
                     return True
 
-                def needs_runtime_js(self, **kwargs: Any) -> bool:
-                    return False
-
                 def call_rpc(
                     self,
                     method: str,

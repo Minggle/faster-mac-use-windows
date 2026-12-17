@@ -612,7 +612,7 @@ class MacNativeEngine:
         if "steps" in req and req["steps"] is not None:
             if not isinstance(req["steps"], list):
                 return "Error: 'steps' must be a JSON array of step objects"
-            from fmu.browser_engine import normalize_step_dict
+            from fmu.request import normalize_step_dict
 
             norm_steps_list: list[dict[str, Any]] = []
             for idx, st in enumerate(req["steps"]):

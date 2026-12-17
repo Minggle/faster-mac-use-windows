@@ -149,11 +149,15 @@ class TabLedger:
             raise
 
     @contextmanager
-    def _locked(self) -> Iterator[dict[str, Any]]:
+    def _locked_data(self) -> Iterator[dict[str, Any]]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(f"{self.path}.lock", "a+", encoding="utf-8") as lock_fp:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-            data = self._read()
+            yield self._read()
+
+    @contextmanager
+    def _edit(self) -> Iterator[dict[str, Any]]:
+        with self._locked_data() as data:
             before = json.dumps(data, sort_keys=True)
             yield data
             if json.dumps(data, sort_keys=True) != before:
@@ -211,7 +215,7 @@ class TabLedger:
     ) -> dict[str, Any]:
         """Record a fresh FMU open. Only sync handles reattachment to an existing tab."""
         cur = time.time() if now is None else float(now)
-        with self._locked() as data:
+        with self._edit() as data:
             entry: dict[str, Any] = {"explicit_open": True}
             data["tabs"][tab_key(profile_id, tab_id)] = entry
             if opened_at is not None:
@@ -262,9 +266,13 @@ class TabLedger:
         }
 
     def remove(self, keys: set[str]) -> None:
-        with self._locked() as data:
+        with self._locked_data() as data:
+            tabs = data["tabs"]
+            before = len(tabs)
             for key in keys:
-                data["tabs"].pop(key, None)
+                tabs.pop(key, None)
+            if len(tabs) != before:
+                self._write(data)
 
     @staticmethod
     def _touch(entry: dict[str, Any], kind: str, at: int, expires: int = 0) -> None:
@@ -279,7 +287,7 @@ class TabLedger:
             entry["keep_expires_at"] = expires / 1000.0
 
     def user_touch(self, key: str, kind: str, at: int, expires: int) -> None:
-        with self._locked() as data:
+        with self._edit() as data:
             entry = data["tabs"].get(key)
             if entry is not None:
                 # Old MV3 activation events have no provenance. Protect immediately,
@@ -289,11 +297,11 @@ class TabLedger:
                 self._touch(entry, kind, at, expires)
 
     def end_host(self, pid: int, start: int, now: float | None = None) -> None:
-        with self._locked() as data:
+        with self._edit() as data:
             data["endedHosts"][_host_key(pid, start)] = time.time() if now is None else float(now)
 
     def clear_host(self, pid: int, start: int) -> bool:
-        with self._locked() as data:
+        with self._edit() as data:
             return data["endedHosts"].pop(_host_key(pid, start), None) is not None
 
     def sync(
@@ -311,7 +319,7 @@ class TabLedger:
         }
         profiles = {t.get("profileId") or "" for t in live.values()} if swept_profiles is None else swept_profiles
         restore: list[dict[str, Any]] = []
-        with self._locked() as data:
+        with self._edit() as data:
             tabs = data["tabs"]
             for key, t in live.items():
                 if not t.get("opened"):
@@ -400,7 +408,7 @@ class TabLedger:
         """Label every ledger row active / idle / orphan-* and mark which rows are due for an orphan reap."""
         cur = time.time() if now is None else float(now)
         out: list[dict[str, Any]] = []
-        with self._locked() as data:
+        with self._edit() as data:
             ended = data["endedHosts"]
             alive_cache: dict[str, bool | None] = {}
             for entry in data["tabs"].values():

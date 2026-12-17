@@ -490,7 +490,9 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         elif method == "tools/list":
-            from fmu.cua_runtime import MCP_TOOL_SCHEMA
+            # Load the client transport here so the first tools/call stays warm.
+            from fmu import mac_engine  # noqa: F401
+            from fmu.mcp_schema import MCP_TOOL_SCHEMA
 
             resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [MCP_TOOL_SCHEMA]}}
             sys.stdout.write(json.dumps(resp) + "\n")
@@ -1391,7 +1393,7 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
         target.add_argument("--chrome", action="store_true", help="Use logged-in Chrome via the extension")
         target.add_argument("--headless", action="store_true", help="Use isolated Chromium (default)")
         opts = parser.parse_args(args)
-        from fmu.browser_cdp import _normalize_nav_url
+        from fmu.request import _normalize_nav_url
 
         req.update(url=_normalize_nav_url(opts.url), mode="extension" if opts.chrome else "headless", diff=False)
     elif command == "repl":

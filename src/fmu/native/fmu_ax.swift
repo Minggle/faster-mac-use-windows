@@ -1140,7 +1140,7 @@ func walkAXTree(
     let state = EngineState.shared
 
     while !stack.isEmpty && records.count < maxElements && visited < 2800 {
-        let el = stack.removeFirst()
+        let el = stack.removeLast()
         let elHash = CFHash(el)
         if !visitedHashes.insert(elHash).inserted {
             continue
@@ -1235,9 +1235,10 @@ func walkAXTree(
                         others.append(ch)
                     }
                 }
-                stack.insert(contentsOf: sheets + others, at: 0)
+                stack.append(contentsOf: others.reversed())
+                stack.append(contentsOf: sheets.reversed())
             } else {
-                stack.insert(contentsOf: children, at: 0)
+                stack.append(contentsOf: children.reversed())
             }
         }
     }

@@ -84,6 +84,43 @@ def _call_is_user_stopped() -> bool:
     return bool(is_user_stopped())
 
 
+def _prepare_extension_batch(
+    request: dict[str, Any], page: _ExtensionPageAdapter | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Normalize fused and standalone batches with the same wait budget."""
+    batch = dict(request)
+    if not _preview_enabled():
+        batch["skipPreview"] = True
+    wait_s = 0.0
+    steps: list[Any] = []
+    for raw in batch.get("steps") or []:
+        if not isinstance(raw, dict):
+            steps.append(raw)
+            continue
+        step = normalize_step_dict(raw)
+        op = str(step.get("op") or step.get("action") or "").lower()
+        if op in ("waitfor", "wait_for", "waituntil"):
+            ms = step.get("timeoutMs") or step.get("timeout") or step.get("ms") or 5000
+            wait_s += max(0.2, float(ms) / 1000.0)
+        elif op in ("wait", "sleep", "delay", "settle"):
+            wait_s += max(0.0, float(step.get("ms") or 30) / 1000.0)
+        files = step.get("files") or (step.get("value") if op == "upload" else None)
+        if (
+            page is not None and files and "inlineFiles" not in step and not batch.get("skipSnapshot")
+            and page._bridge.allow_file_scheme_access_for_tab(page.chrome_tab_id) is not True
+        ):
+            paths = [files] if isinstance(files, (str, Path)) else files
+            inline, skipped = _call_build_inline_files_payload([os.path.abspath(os.path.expanduser(str(f))) for f in paths])
+            if inline:
+                step = {**step, "inlineFiles": inline}
+            elif skipped:
+                step = {**step, "inlineSkipped": skipped}
+        steps.append(step)
+    if steps:
+        batch["steps"] = steps
+    return batch, wait_s
+
+
 class _BridgeClient:
     """One connected MV3 Chrome extension WebSocket client (one Chrome profile)."""
 
@@ -555,30 +592,6 @@ class ExtensionWebSocketBridge:
         val = str(value or "")
         for c in self._snapshot_clients():
             c.sent_runtime_version = val
-
-    def needs_runtime_js(
-        self,
-        *,
-        tab_id: int | None = None,
-        window_id: int | None = None,
-        runtime_version: str = _FMU_RUNTIME_VERSION,
-    ) -> bool:
-        target: _BridgeClient | None = None
-        if tab_id is not None:
-            with self._route_lock:
-                cid = self._tab_to_client.get(int(tab_id))
-            target = self._get_client(cid)
-        if target is None and window_id is not None:
-            with self._route_lock:
-                cid = self._window_to_client.get(int(window_id))
-            target = self._get_client(cid)
-        if target is None:
-            clients = self._snapshot_clients()
-            if len(clients) == 1:
-                target = clients[0]
-            else:
-                return True
-        return target.sent_runtime_version != str(runtime_version)
 
     def invalidate_runtime_js(self, *, tab_id: int | None = None) -> None:
         if tab_id is not None:
@@ -1566,6 +1579,10 @@ class ExtensionWebSocketBridge:
         client_id: str | None = None,
     ) -> Any:
         if self.daemon_bridge_status() is True:
+            # A proxy may run different code. Forward the caller's bundle as before.
+            if (method in ("executeBatch", "createBrowserTab") and params
+                    and params.get("runtimeVersion") == _FMU_RUNTIME_VERSION and "runtimeJs" not in params):
+                params = {**params, "runtimeJs": IN_PAGE_RUNTIME_JS}
             request = {"_bridgeRpc": {
                 "port": self.preferred_port, "method": method, "params": params,
                 "timeout": timeout, "client_id": client_id,
@@ -2471,51 +2488,13 @@ class _ExtensionPageAdapter:
                 {"tabId": self.chrome_tab_id, "expression": expr_str, "runtimeInit": True},
             )
         if "window.__fmu.executeBatch" in expr_str and isinstance(arg, dict):
-            batch_arg = dict(arg)
-            if not _preview_enabled():
-                batch_arg["skipPreview"] = True
-            step_wait_s = 0.0
-            norm_steps: list[Any] = []
-            for st in batch_arg.get("steps") or []:
-                if isinstance(st, dict):
-                    st_norm = normalize_step_dict(st)
-                    sop = str(st_norm.get("op") or st_norm.get("action") or "").lower()
-                    if sop in ("waitfor", "wait_for", "waituntil"):
-                        step_wait_s += max(
-                            0.2,
-                            float(st_norm.get("timeoutMs") or st_norm.get("timeout") or st_norm.get("ms") or 5000) / 1000.0,
-                        )
-                    elif sop in ("wait", "sleep", "delay", "settle"):
-                        step_wait_s += max(0.0, float(st_norm.get("ms") or 30) / 1000.0)
-                    raw_files = st_norm.get("files") or (st_norm.get("value") if sop == "upload" else None)
-                    if (
-                        raw_files
-                        and "inlineFiles" not in st_norm
-                        and not batch_arg.get("skipSnapshot")
-                        and self._bridge.allow_file_scheme_access_for_tab(self.chrome_tab_id) is not True
-                    ):
-                        flist = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
-                        ]
-                        inline_f, inline_skipped = _call_build_inline_files_payload(flist)
-                        if inline_f:
-                            st_norm = {**st_norm, "inlineFiles": inline_f}
-                        elif inline_skipped:
-                            st_norm = {**st_norm, "inlineSkipped": inline_skipped}
-                    norm_steps.append(st_norm)
-                else:
-                    norm_steps.append(st)
-            if norm_steps:
-                batch_arg["steps"] = norm_steps
+            batch_arg, step_wait_s = _prepare_extension_batch(arg, self)
             rpc_timeout = max(18.0, step_wait_s + 12.0)
             rpc_payload: dict[str, Any] = {
                 **batch_arg,
                 "tabId": self.chrome_tab_id,
                 "runtimeVersion": _FMU_RUNTIME_VERSION,
             }
-            if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
-                rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
             try:
                 res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
             except Exception as exc:
