@@ -33,7 +33,7 @@ from fmu.telemetry import (
     set_telemetry_context,
 )
 from fmu.browser_runtime_js import (
-    IN_PAGE_RUNTIME_JS as IN_PAGE_RUNTIME_JS,
+    IN_PAGE_RUNTIME_JS,
     _FMU_RUNTIME_VERSION,
     _IFRAME_PROBE_JS as _IFRAME_PROBE_JS,
     _UID_BOXES_JS as _UID_BOXES_JS,
@@ -1160,6 +1160,10 @@ class BrowserEngine:
                     b_req.setdefault("captchaSolverAvailable", self._captcha_solver_available(agent_vision=True))
                     rpc_params["batchReq"] = b_req
                     rpc_params["runtimeVersion"] = _FMU_RUNTIME_VERSION
+                    if self._ext_bridge.needs_runtime_js(
+                        tab_id=chrome_tab_id, window_id=window_id, runtime_version=_FMU_RUNTIME_VERSION
+                    ):
+                        rpc_params["runtimeJs"] = IN_PAGE_RUNTIME_JS
                     create_timeout = max(24.0, step_wait_s + 20.0)
                 t_create_rpc0 = time.perf_counter()
                 ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=create_timeout)

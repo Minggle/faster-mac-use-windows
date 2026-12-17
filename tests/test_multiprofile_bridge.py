@@ -29,6 +29,7 @@ for p in (SRC, TESTS_DIR):
 
 from _bg_harness import spawn_bg_node, stop_bg_node  # noqa: E402
 from fmu.browser_engine import BrowserEngine  # noqa: E402
+from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS  # noqa: E402
 from fmu.cli import can_connect_runtime_daemon  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
 from fmu.ext_bridge import ExtensionWebSocketBridge  # noqa: E402
@@ -265,8 +266,6 @@ class _MockMv3ProfileClient:
                 "title": f"{self.name}:{url}",
             }
             self.tabs.append(rec)
-            if "batchReq" in params:
-                return {**rec, "batchResult": {"ok": True}}
             return rec
         if method == "closeTab":
             tid = int(params["tabId"])
@@ -567,21 +566,43 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertFalse(b1_again["hadRuntimeJs"])
         self.assertFalse(b2_again["hadRuntimeJs"])
 
-    def test_fused_creation_supplies_runtime_once_per_selected_client(self) -> None:
+    def test_fused_creation_after_failed_other_version_proxy_batch(self) -> None:
         first, second = self._make_two_profiles()
         engine = BrowserEngine()
         self.addCleanup(engine.shutdown)
         engine._ext_bridge_inst = self.bridge
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}):
-            for profile in (first, second, first, second):
-                session = engine._create_tab_inner(
-                    mode="extension", profile=profile.profile_id, initial_batch_req={"steps": [{"wait": 10}]},
-                )
-                self.assertEqual(session._prefetched_batch[0], {"ok": True})
-        for profile in (first, second):
-            calls = [p for method, p in profile.calls if method == "createBrowserTab"]
-            self.assertEqual([bool(p.get("runtimeJs")) for p in calls], [True, False])
-            self.assertEqual(calls[1]["batchReq"]["steps"], [{"op": "wait", "ms": 10}])
+        dispatch = first._dispatch
+        cached = ""
+
+        def mv3(method, params):
+            nonlocal cached
+            # execute_batch.js caches a supplied bundle before checking tab liveness.
+            cached = params.get("runtimeJs") or cached
+            result = dispatch(method, params)
+            if method == "createBrowserTab":
+                result["batchResult"] = {"current": cached == IN_PAGE_RUNTIME_JS}
+            return result
+
+        def create():
+            session = engine._create_tab_inner(
+                mode="extension", profile=first.profile_id, initial_batch_req={"steps": [{"wait": 10}]},
+            )
+            self.assertEqual(session._prefetched_batch[0], {"current": True})
+            return session._raw_page.chrome_tab_id
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(first, "_dispatch", side_effect=mv3):
+            tab = create()
+            first.tabs.remove(first._find_tab(tab))
+            with self.assertRaisesRegex(RuntimeError, "No tab"):
+                engine.execute_batch({"_bridgeRpc": {
+                    "port": self.bridge.port, "method": "executeBatch", "timeout": 3, "client_id": None,
+                    "params": {"tabId": tab, "runtimeVersion": "other", "runtimeJs": "other source"},
+                }})
+            self.assertEqual(cached, "other source")
+            create()
+        self.assertEqual([m for m, _ in first.calls], ["createBrowserTab", "executeBatch", "createBrowserTab"])
+        self.assertFalse(second.calls)
 
     def test_create_tab_window_routing_and_get_tab_search(self) -> None:
         default_prof, profile5 = self._make_two_profiles()

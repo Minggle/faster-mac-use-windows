@@ -593,6 +593,30 @@ class ExtensionWebSocketBridge:
         for c in self._snapshot_clients():
             c.sent_runtime_version = val
 
+    def needs_runtime_js(
+        self,
+        *,
+        tab_id: int | None = None,
+        window_id: int | None = None,
+        runtime_version: str = _FMU_RUNTIME_VERSION,
+    ) -> bool:
+        target: _BridgeClient | None = None
+        if tab_id is not None:
+            with self._route_lock:
+                cid = self._tab_to_client.get(int(tab_id))
+            target = self._get_client(cid)
+        if target is None and window_id is not None:
+            with self._route_lock:
+                cid = self._window_to_client.get(int(window_id))
+            target = self._get_client(cid)
+        if target is None:
+            clients = self._snapshot_clients()
+            if len(clients) == 1:
+                target = clients[0]
+            else:
+                return True
+        return target.sent_runtime_version != str(runtime_version)
+
     def invalidate_runtime_js(self, *, tab_id: int | None = None) -> None:
         if tab_id is not None:
             with self._route_lock:
@@ -1579,10 +1603,6 @@ class ExtensionWebSocketBridge:
         client_id: str | None = None,
     ) -> Any:
         if self.daemon_bridge_status() is True:
-            # A proxy may run different code. Forward the caller's bundle as before.
-            if (method in ("executeBatch", "createBrowserTab") and params
-                    and params.get("runtimeVersion") == _FMU_RUNTIME_VERSION and "runtimeJs" not in params):
-                params = {**params, "runtimeJs": IN_PAGE_RUNTIME_JS}
             request = {"_bridgeRpc": {
                 "port": self.preferred_port, "method": method, "params": params,
                 "timeout": timeout, "client_id": client_id,
@@ -2495,6 +2515,8 @@ class _ExtensionPageAdapter:
                 "tabId": self.chrome_tab_id,
                 "runtimeVersion": _FMU_RUNTIME_VERSION,
             }
+            if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
+                rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
             try:
                 res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
             except Exception as exc:
