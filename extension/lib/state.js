@@ -5,6 +5,9 @@ export const DEFAULT_RELAY_URL = "ws://127.0.0.1:19222/ext";
 export const sessionGroups = new Map();
 export const ensureAgentGroupChains = new Map();
 export const sessionTabs = new Map();
+// A recycle reply may be lost after we sent it. These implicit aliases
+// belong to the agent slot only, never to a subsequent human occupant.
+export const recycledAliases = new Map();
 export const attachedDebuggers = new Set();
 export const debuggerLastUsedAt = new Map();
 export const verifiedRendererTabs = new Map();
@@ -34,6 +37,7 @@ export const fmuRestoringTabIds = new Set();
 export const fmuSuppressTouchUntil = new Map();
 export const fileChooserInterceptSeq = new Map();
 export const fmuGroupingUntil = new Map();
+export const pendingGroupChecks = new Map();
 export const inFlightRpcCounts = new Map();
 export const lastClaimTouchSavedAt = new Map();
 export const CLAIM_TOUCH_SAVE_INTERVAL_MS = 30000;
@@ -76,6 +80,8 @@ export const erasedAgentDownloadIds = new Set();
 export const fetchEnabledTabs = new Set();
 export const closingTabIds = new Set();
 export const navigatingTabIds = new Set();
+// Active only while dispatching an inline or continued recycle RPC.
+export const recycleChecks = new Map();
 // Remember activation separately from creation while a tab has no opened claim.
 // Creation invalidates older ledger proof, but isn't itself a user touch.
 export const recentlyActivatedTabIds = new Map();
@@ -222,20 +228,28 @@ export function pushBridgeEvent(payload) {
   }
 }
 
-export function markFmuGroupingTabs(tabIds, holdMs = 500) {
-  const until = Date.now() + holdMs;
+export function markFmuGroupingTabs(tabIds, target = -1) {
+  // A newly allocated group has no ID until tabs.group resolves. Its own
+  // event can arrive before that, while the group still has no title.
+  const change = { target, until: Date.now() + 500 };
+  if (target instanceof Promise) {
+    change.until = Infinity;
+    target.then(id => {
+      change.target = id;
+      change.until = Date.now() + 500;
+    }, () => { change.until = 0; });
+  }
   for (const tid of Array.isArray(tabIds) ? tabIds : [tabIds]) {
     if (tid !== undefined && tid !== null) {
-      fmuGroupingUntil.set(Number(tid), until);
+      fmuGroupingUntil.set(Number(tid), change);
     }
   }
 }
 
-export function isFmuGroupingTab(tabId) {
-  const until = fmuGroupingUntil.get(Number(tabId)) || 0;
-  if (until > Date.now()) return true;
-  if (until > 0) fmuGroupingUntil.delete(Number(tabId));
-  return false;
+export function fmuGroupingTarget(tabId) {
+  const change = fmuGroupingUntil.get(tabId);
+  fmuGroupingUntil.delete(tabId);
+  if (change && change.until > Date.now()) return change.target;
 }
 
 export function isTabInFlight(tabId) {

@@ -3,12 +3,19 @@
 import {
   sessionGroups,
   sessionTabs,
+  recycledAliases,
   attachedDebuggers,
   debuggerLastUsedAt,
   verifiedRendererTabs,
   initializedRuntimeTabs,
   agentTabClaims,
+  recentlyActivatedTabIds,
+  pendingGroupChecks,
+  removedTabIds,
+  tabNavGenerations,
+  isTabInFlight,
   navigatingTabIds,
+  recycleChecks,
   extState,
   bumpTabNavGeneration,
   pushBridgeEvent,
@@ -20,13 +27,15 @@ import {
   withTimeout,
   isDiscardedTab
 } from "./state.js";
-import { waitForTabLoad, ensureDebuggerAndFocusEmulation, enableFetchDownloadInterception } from "./debugger.js";
+import { waitForTabLoad, ensureDebuggerAndFocusEmulation, enableFetchDownloadInterception, detachDebugger } from "./debugger.js";
 import { stopLiveScreencast, startLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
 import {
   loadAgentTabClaims,
   saveAgentTabClaims,
   isAgentGroupTitle,
   isAgentGroupId,
+  isKeepHeld,
+  hasActiveDownloadForTab,
   claimTab,
   bindSessionTab,
   foreignTabIds,
@@ -38,11 +47,52 @@ import {
   keepExpiryFor,
   restoreTabClaims,
   findRecyclableBlankTab,
+  recyclableBlank,
   findGroupWindowId,
   ensureAgentGroup,
   closeChromeTabIgnoringBeforeUnload
 } from "./tab_claims.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction, looksLikeDirectDownloadUrl } from "./downloads.js";
+
+// An MV3 reply can race the ledger's human-touch event. Never publish a
+// provisional session alias. A replaced claim invalidates its receipt too.
+const pendingRecycles = new WeakMap();
+// A split request may continue after the create/reattach response. Tie its
+// remaining RPCs to this exact claim, including across same-owner rebinds.
+const continuations = new WeakMap();
+
+export function checkRecycleTarget(tabId, token) {
+  const claim = agentTabClaims.get(tabId);
+  const target = continuations.get(claim);
+  if (!target || target.token !== token || sessionTabs.get(target.sessionId) !== tabId
+      || claim.owner !== target.owner || !claim.opened || claim.userTouched
+      || pendingGroupChecks.has(tabId) || removedTabIds.has(tabId)) {
+    throw new Error("Tab reuse interrupted: target ownership changed");
+  }
+}
+
+function bindRecycledTab(sessionId, tabId) {
+  const previous = sessionTabs.get(sessionId);
+  if (previous === tabId) return;
+  recycledAliases.get(previous)?.delete(sessionId);
+  if (!recycledAliases.has(tabId)) recycledAliases.set(tabId, new Set());
+  recycledAliases.get(tabId).add(sessionId);
+  sessionTabs.set(sessionId, tabId);
+}
+
+export async function finishTabRecycle(id, { tabId, token, accepted }) {
+  const claim = agentTabClaims.get(tabId);
+  const pending = pendingRecycles.get(claim);
+  if (!pending || pending.token !== token) return { id, result: { bound: false } };
+  pendingRecycles.delete(claim);
+  const { sessionId, previous, attached, ownership } = pending;
+  const bound = accepted && ownership.owned() && sessionTabs.get(sessionId) === previous;
+  if (bound) {
+    bindRecycledTab(sessionId, tabId);
+    continuations.set(claim, { sessionId, token, owner: claim.owner });
+  } else if (attached && !isTabInFlight(tabId)) await detachDebugger(tabId);
+  return { id, result: { bound } };
+}
 
 export async function handleCreateBrowserTab(id, params, runSubRpc) {
   clearPendingPreview();
@@ -112,7 +162,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     }
   };
 
-  const finalizeCreateTabResult = async (baseRes) => {
+  const finalizeCreateTabResult = async (baseRes, requireCurrent = null) => {
     if (params.batchReq && baseRes && baseRes.tabId !== undefined) {
       const subResp = await runSubRpc({
         id,
@@ -123,7 +173,8 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
           runtimeVersion: params.runtimeVersion,
           batchReq: params.batchReq
         }
-      });
+      }, baseRes.recycled, requireCurrent);
+      requireCurrent?.();
       if (subResp && subResp.error) {
         return { id, result: { ...baseRes, batchError: String(subResp.error.message || subResp.error) } };
       }
@@ -145,6 +196,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     return { id, result: baseRes };
   };
 
+  const previous = sessionTabs.get(sessionId);
   const foreign = await foreignTabIds(owner);
   if (explicitChromeTabId !== undefined && explicitChromeTabId !== null) {
     const targetCid = Number(explicitChromeTabId);
@@ -187,8 +239,14 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
 
   if (reattach && (!url || url === "about:blank")) {
     let reattachedTab = null;
-    if (sessionTabs.has(sessionId)) {
-      const savedId = sessionTabs.get(sessionId);
+    const savedId = sessionTabs.get(sessionId);
+    const recycled = recycledAliases.get(savedId)?.has(sessionId);
+    const canResume = () => {
+      const claim = agentTabClaims.get(savedId);
+      return sessionTabs.get(sessionId) === savedId && recycledAliases.get(savedId)?.has(sessionId)
+        && claim?.opened && claim.owner === owner && !claim.userTouched && !pendingGroupChecks.has(savedId);
+    };
+    if (savedId !== undefined && (!recycled || canResume())) {
       const cand = allTabs.find(t => t.id === savedId) || null;
       if (cand && !isDiscardedTab(cand)) {
         reattachedTab = cand;
@@ -204,7 +262,9 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     if (!reattachedTab || String(reattachedTab.url || "") === "about:blank") {
       const { groupId: existingGid } = await findGroupWindowId(sessionName, explicitWindowId);
       if (existingGid !== undefined) {
-        const groupTabs = allTabs.filter(t => t.groupId === existingGid && !isDiscardedTab(t));
+        const groupTabs = allTabs.filter(t => t.groupId === existingGid && !isDiscardedTab(t)
+          && !agentTabClaims.get(t.id)?.userTouched && !pendingGroupChecks.has(t.id)
+          && !pendingRecycles.has(agentTabClaims.get(t.id)));
         const nonBlank = groupTabs.filter(t => {
           const u = String(t.url || t.pendingUrl || "");
           return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
@@ -218,12 +278,26 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     }
     if (reattachedTab && reattachedTab.id !== undefined) {
       const prevGroupId = reattachedTab.groupId;
-      const groupId = await ensureAgentGroup(reattachedTab.id, sessionName, color, reattachedTab.windowId);
-      await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+      let recycleGuard;
+      const requireCurrent = recycled && reattachedTab.id === savedId ? () => {
+        if (recycleGuard) checkRecycleTarget(savedId, recycleGuard);
+        else if (!canResume()) throw new Error("Tab reuse interrupted during reattachment");
+      } : null;
+      const groupId = await ensureAgentGroup(reattachedTab.id, sessionName, color, reattachedTab.windowId, requireCurrent);
+      if (requireCurrent) {
+        const claim = await claimTab(savedId, owner, false, agent, hasClaimMeta ? claimMeta : null, requireCurrent);
+        requireCurrent();
+        recycleGuard = crypto.randomUUID();
+        continuations.set(claim, { sessionId, token: recycleGuard, owner });
+        checkRecycleTarget(savedId, recycleGuard);
+      } else {
+        await bindSessionTab(sessionId, reattachedTab.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
+      }
       await applyCreateAudioPolicy(reattachedTab.id, reattachedTab);
       if (params.focusEmulation !== false) {
         try { await ensureDebuggerAndFocusEmulation(reattachedTab.id); } catch (err) { console.warn("[fmu] reattachedTab debugger attach skipped:", err && err.message ? err.message : err); }
       }
+      requireCurrent?.();
       return await finalizeCreateTabResult({
         tabId: reattachedTab.id,
         windowId: reattachedTab.windowId,
@@ -231,9 +305,10 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
         sessionName,
         reused: true,
         reattached: true,
+        ...(recycleGuard ? { recycleGuard } : {}),
         url: reattachedTab.url || reattachedTab.pendingUrl || "about:blank",
         title: reattachedTab.title || ""
-      });
+      }, requireCurrent);
     }
   }
 
@@ -407,29 +482,41 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
   }
   const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
   if (trackDownloadAction) beginAgentDownloadAction(null, navUrl);
+  let reuse = null;
+  let recycled = false;
   try {
     let tab = null;
-    let recycled = false;
     if (recycle !== false && navUrl && navUrl !== "about:blank") {
-      const blankCand = await findRecyclableBlankTab(owner, sessionName, targetWindowId);
-      if (blankCand && blankCand.id !== undefined) {
-        try {
-          initializedRuntimeTabs.delete(blankCand.id);
-          bumpTabNavGeneration(blankCand.id);
-          rememberAgentTabUrl(blankCand.id, navUrl);
-          if (params.focusEmulation !== false && chrome.debugger && typeof chrome.debugger.sendCommand === "function") {
-            try {
-              await withTimeout(ensureDebuggerAndFocusEmulation(blankCand.id), 1500, "debugger attach timed out");
-              await enableFetchDownloadInterception(blankCand.id);
-            } catch (err) {
-              console.warn("[fmu] recycled tab pre-nav debugger attach skipped:", err && err.message ? err.message : err);
-            }
+      const candidate = await findRecyclableBlankTab(owner, sessionName, targetWindowId);
+      if (candidate) {
+        const { id: tid, windowId, groupId } = candidate.tab;
+        reuse = watchClaim(tid, candidate.claim);
+        if (reuse.current() && !isTabInFlight(tid) && params.focusEmulation !== false && chrome.debugger?.sendCommand) {
+          try {
+            await withTimeout(ensureDebuggerAndFocusEmulation(tid, reuse), 1500, "debugger attach timed out");
+            if (reuse.current()) await enableFetchDownloadInterception(tid);
+          } catch (err) {
+            console.warn("[fmu] recycled tab pre-nav debugger attach skipped:", err && err.message ? err.message : err);
           }
-          await chrome.tabs.update(blankCand.id, { url: navUrl, active: false });
-          tab = blankCand;
+        }
+        // The query only selected a candidate. Verify the live slot immediately
+        // before dispatch. Once submitted, even an error cannot justify a replay.
+        const live = await chrome.tabs.get(tid).catch(() => null);
+        if (recyclableBlank(live) && live.id === tid && live.windowId === windowId && live.groupId === groupId
+            && reuse.current() && !isTabInFlight(tid)) {
           recycled = true;
-        } catch (_) {
-          tab = null;
+          navigatingTabIds.add(tid);
+          initializedRuntimeTabs.delete(tid);
+          bumpTabNavGeneration(tid);
+          rememberAgentTabUrl(tid, navUrl);
+          tab = await chrome.tabs.update(tid, { url: navUrl, active: false }) || live;
+          if (tab.windowId !== windowId || tab.groupId !== groupId || tab.active || tab.pinned) {
+            throw new Error("tab changed during navigation");
+          }
+        } else {
+          reuse.abandoned = true;
+          if (reuse.attached && !isTabInFlight(tid)) await detachDebugger(tid);
+          reuse = null;
         }
       }
     }
@@ -474,18 +561,28 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     const effectiveCreateMeta = recycled && explicitAllowAudio === undefined
       ? { ...claimMeta, allowAudio: false, autoMuted: false }
       : (hasClaimMeta ? claimMeta : null);
-    await claimTab(tab.id, owner, true, agent, effectiveCreateMeta);
+    let ownership = reuse;
+    const requireCurrent = recycled ? () => {
+      if (!ownership.owned() || (ownership === reuse && isKeepHeld(ownership.claim))
+          || sessionTabs.get(sessionId) !== previous) {
+        throw new Error("tab ownership changed");
+      }
+    } : null;
+    requireCurrent?.();
+    if (!recycled) await claimTab(tab.id, owner, true, agent, effectiveCreateMeta);
     const effectiveWinId = tab.windowId !== undefined ? tab.windowId : targetWindowId;
-    const groupId = await ensureAgentGroup(tab.id, sessionName, color, effectiveWinId);
-    await bindSessionTab(sessionId, tab.id, owner, undefined, agent, effectiveCreateMeta);
+    const groupId = await ensureAgentGroup(tab.id, sessionName, color, effectiveWinId, requireCurrent);
+    requireCurrent?.();
+    if (!recycled) await bindSessionTab(sessionId, tab.id, owner, undefined, agent, effectiveCreateMeta);
     if (params.focusEmulation !== false && params.skipPreview !== true) {
       startLiveScreencast(tab.id);
     }
     if (navUrl && navUrl !== "about:blank") {
       await waitForTabLoad(tab.id, timeoutMs, navUrl);
+      requireCurrent?.();
     }
     if (params.focusEmulation !== false) {
-      try { await withTimeout(ensureDebuggerAndFocusEmulation(tab.id), 2500, "debugger attach timed out"); } catch (err) { console.warn("[fmu] created tab debugger attach skipped:", err && err.message ? err.message : err); }
+      try { await withTimeout(ensureDebuggerAndFocusEmulation(tab.id, reuse), 2500, "debugger attach timed out"); } catch (err) { console.warn("[fmu] created tab debugger attach skipped:", err && err.message ? err.message : err); }
     }
     let finalUrl = tab.pendingUrl || tab.url || url;
     let finalTitle = tab.title || "";
@@ -499,13 +596,25 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
           finalTitle = refreshedTab.title || finalTitle;
         }
       } catch (err) {
+        if (recycled) throw err;
         console.warn("[fmu] created tab refresh skipped:", err && err.message ? err.message : err);
       }
     }
+    // Publish the new binding only after the last asynchronous setup step.
+    // A recycled slot still belongs to its previous claim until this handoff.
+    if (recycled) {
+      if (latestTab.active || latestTab.pinned || latestTab.windowId !== effectiveWinId || latestTab.groupId !== groupId) {
+        throw new Error("tab changed during setup");
+      }
+      const claim = await claimTab(tab.id, owner, true, agent, effectiveCreateMeta, requireCurrent);
+      ownership = watchClaim(tab.id, claim);
+      requireCurrent();
+    }
     await applyCreateAudioPolicy(tab.id, latestTab);
+    requireCurrent?.();
     rememberAgentTabUrl(tab.id, finalUrl);
     stopLiveScreencast(tab.id);
-    return await finalizeCreateTabResult({
+    const response = await finalizeCreateTabResult({
       tabId: tab.id,
       windowId: effectiveWinId,
       groupId,
@@ -513,8 +622,27 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       ...(recycled ? { recycled: true } : {}),
       url: finalUrl,
       title: finalTitle
-    });
+    }, requireCurrent);
+    if (recycled) {
+      requireCurrent();
+      if (params.deferRecycleBinding) {
+        const token = crypto.randomUUID();
+        pendingRecycles.set(ownership.claim, { token, sessionId, previous, attached: reuse.attached, ownership });
+        response.result.recycleToken = token;
+        response.result.recycleGuard = token;
+      } else {
+        bindRecycledTab(sessionId, tab.id);
+      }
+    }
+    return response;
+  } catch (err) {
+    if (!recycled) throw err;
+    reuse.abandoned = true;
+    stopLiveScreencast(reuse.tid);
+    if (reuse.attached) await detachDebugger(reuse.tid);
+    throw new Error("Tab reuse interrupted after navigation dispatch: " + (err.message || err));
   } finally {
+    if (recycled) navigatingTabIds.delete(reuse.tid);
     if (trackDownloadAction) endAgentDownloadAction();
   }
 }
@@ -567,6 +695,7 @@ export async function handleNavigate(id, params) {
     if (!skipPreview) {
       startLiveScreencast(tabId);
     }
+    recycleChecks.get(tabId)?.();
     await chrome.tabs.update(tabId, { url: navUrl, active: false });
     if (navUrl && navUrl !== "about:blank") {
       await waitForTabLoad(tabId, timeoutMs, navUrl, prevUrl);
@@ -797,6 +926,41 @@ export async function handleGetTabInfo(id, params) {
   }
 }
 
+// Capture the object as well as mutable activity. Rebinding can replace a
+// claim with the same owner and timestamp while Chrome is answering a lookup.
+function watchClaim(tid, claim) {
+  const { owner, opened, lastUsedAt } = claim;
+  const generation = tabNavGenerations.get(tid);
+  const owned = () => agentTabClaims.get(tid) === claim && claim.owner === owner
+    && claim.opened === opened && claim.lastUsedAt === lastUsedAt && !claim.userTouched
+    && !removedTabIds.has(tid) && !(opened && recentlyActivatedTabIds.get(tid)?.created)
+    && !pendingGroupChecks.has(tid);
+  const current = () => owned() && tabNavGenerations.get(tid) === generation
+    && !isKeepHeld(claim) && !hasActiveDownloadForTab(tid);
+  return { tid, claim, owned, current };
+}
+
+// A sibling close or a group lookup may have outlived the original membership.
+async function ungroupAttached(candidates) {
+  if (!candidates.length || typeof chrome.tabs.ungroup !== "function") return [];
+  const attached = await Promise.all(candidates.map(async ({ item, groupId, windowId }) => {
+    if (!item.current()) return;
+    const live = await chrome.tabs.get(item.tid).catch(() => null);
+    if (live && live.groupId === groupId && live.windowId === windowId) return item;
+  }));
+  const ready = attached.filter(item => item?.current() && !isTabInFlight(item.tid));
+  if (!ready.length) return [];
+  const ids = ready.map(item => item.tid);
+  try {
+    markFmuGroupingTabs(ids);
+    await chrome.tabs.ungroup(ids);
+    return ready;
+  } catch (err) {
+    console.warn("[fmu] ungroup skipped:", err && err.message ? err.message : err);
+    return [];
+  }
+}
+
 export async function handleCloseTab(id, params) {
   clearPendingPreview();
   const { tabId, sessionId, force = false } = params;
@@ -810,6 +974,7 @@ export async function handleCloseTab(id, params) {
     await restoreTabClaims({ claims: params.ledgerClaims.filter(c => c && Number(c.tabId) === Number(targetId)) });
   }
   const claim = agentTabClaims.get(targetId);
+  const item = claim && watchClaim(targetId, claim);
   let tabObj = null;
   if (chrome.tabs && typeof chrome.tabs.get === "function") {
     try { tabObj = await chrome.tabs.get(targetId); } catch (_) { tabObj = null; }
@@ -819,6 +984,7 @@ export async function handleCloseTab(id, params) {
   let protectedReason = "";
   if (canClose && !force) {
     protectedReason = await getProtectedCloseReason(targetId, tabObj, claim);
+    if (!protectedReason && !item.current()) protectedReason = "claim-changed";
     if (protectedReason) {
       canClose = false;
     }
@@ -826,15 +992,9 @@ export async function handleCloseTab(id, params) {
   stopLiveScreencast(targetId);
   if (!canClose) {
     let ungrouped = false;
-    const preserveClaim = Boolean(claim && (claim.opened || claim.userTouched || claim.keep));
-    if (claim && !preserveClaim && tabObj && (await isAgentGroupId(tabObj.groupId)) && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
-      try {
-        markFmuGroupingTabs([targetId]);
-        await chrome.tabs.ungroup([targetId]);
-        ungrouped = true;
-      } catch (err) {
-        console.warn("[fmu] closeTab ungroup skipped:", err && err.message ? err.message : err);
-      }
+    if (item && !claim.opened && item.current() && tabObj && await isAgentGroupId(tabObj.groupId)) {
+      const detached = await ungroupAttached([{ item, groupId: tabObj.groupId, windowId: tabObj.windowId }]);
+      ungrouped = detached.length > 0;
     }
     if (attachedDebuggers.has(targetId) && chrome.debugger && typeof chrome.debugger.detach === "function") {
       try { await chrome.debugger.detach({ tabId: targetId }); } catch (err) { console.warn("[fmu] closeTab debugger detach skipped:", err && err.message ? err.message : err); }
@@ -843,8 +1003,8 @@ export async function handleCloseTab(id, params) {
     debuggerLastUsedAt.delete(targetId);
     verifiedRendererTabs.delete(targetId);
     initializedRuntimeTabs.delete(targetId);
-    if (!preserveClaim) {
-      await releaseTabClaims([targetId]);
+    if (item && !claim.opened && item.current()) {
+      await releaseTabClaims([targetId], new Map([[targetId, claim]]));
     }
     if (sessionId) sessionTabs.delete(sessionId);
     for (const [sid, tid] of sessionTabs) {
@@ -860,13 +1020,13 @@ export async function handleCloseTab(id, params) {
       }
     };
   }
-  const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj);
+  const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj, force ? null : item.current);
   if (closed) {
     attachedDebuggers.delete(targetId);
     debuggerLastUsedAt.delete(targetId);
     verifiedRendererTabs.delete(targetId);
     initializedRuntimeTabs.delete(targetId);
-    await releaseTabClaims([targetId]);
+    await releaseTabClaims([targetId], new Map([[targetId, claim]]));
     if (sessionId) sessionTabs.delete(sessionId);
     for (const [sid, tid] of sessionTabs) {
       if (tid === targetId) sessionTabs.delete(sid);
@@ -893,8 +1053,10 @@ export async function handleCloseAgentTabs(id, params) {
   const matchesAgent = (claimAgent) => Boolean(
     agent && claimAgent && (claimAgent === agent || claimAgent.startsWith(`${agent}.`))
   );
+  const claims = new Map(agentTabClaims);
+  const watched = new Map();
   const targetIds = new Set(
-    [...agentTabClaims]
+    [...claims]
       .filter(([, c]) => {
         if (!c.opened) return false;
         if (agent) {
@@ -905,6 +1067,11 @@ export async function handleCloseAgentTabs(id, params) {
       })
       .map(([tabId]) => tabId)
   );
+  if (!force) {
+    for (const [tid, claim] of claims) {
+      if (targetIds.has(tid) || !claim.opened) watched.set(tid, watchClaim(tid, claim));
+    }
+  }
   const ungroupIds = [];
   let liveTabIds = null;
   const liveTabById = new Map();
@@ -914,7 +1081,7 @@ export async function handleCloseAgentTabs(id, params) {
       const allTabs = (await chrome.tabs.query({})) || [];
       liveTabIds = new Set(allTabs.filter(t => t && t.id !== undefined).map(t => t.id));
       for (const t of allTabs) {
-        if (t && t.id !== undefined) liveTabById.set(t.id, t);
+        if (t && t.id !== undefined) liveTabById.set(t.id, { ...t });
       }
       if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
         const allGroups = (await chrome.tabGroups.query({})) || [];
@@ -979,7 +1146,8 @@ export async function handleCloseAgentTabs(id, params) {
       }
       if (liveTab) liveTabById.set(tid, liveTab);
       const freshClaim = agentTabClaims.get(tid) || null;
-      const protectedReason = await getProtectedCloseReason(tid, liveTab, freshClaim);
+      const protectedReason = await getProtectedCloseReason(tid, liveTab, freshClaim)
+        || (!watched.get(tid).current() ? "claim-changed" : "");
       if (protectedReason) {
         targetIds.delete(tid);
         keptCount += 1;
@@ -990,12 +1158,18 @@ export async function handleCloseAgentTabs(id, params) {
   const filteredUngroupIds = ungroupIds.filter(tid => !keepSet.has(tid) && (explicitSet === null || explicitSet.has(tid)));
   const tabIds = [...targetIds];
   const closedAt = Date.now();
-  const removals = await Promise.allSettled(tabIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid, liveTabById.get(tid) || null)));
+  const removals = await Promise.allSettled(tabIds.map(tid =>
+    closeChromeTabIgnoringBeforeUnload(tid, liveTabById.get(tid) || null, force ? null : watched.get(tid).current)
+  ));
   const closedIds = [];
   const closedTabs = [];
   for (let i = 0; i < tabIds.length; i++) {
     const tid = tabIds[i];
     const ok = removals[i] && removals[i].status === "fulfilled" && Boolean(removals[i].value);
+    if (!ok && !force && !watched.get(tid).current()) {
+      keptCount += 1;
+      protectedTabs.push({ tabId: tid, reason: "claim-changed" });
+    }
     if (ok) {
       closedIds.push(tid);
       const snap = liveTabById.get(tid);
@@ -1020,7 +1194,16 @@ export async function handleCloseAgentTabs(id, params) {
     pushBridgeEvent({ type: "tabsReaped", tabs: closedTabs });
   }
   let ungroupedCount = 0;
-  if (filteredUngroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
+  if (filteredUngroupIds.length && !force) {
+    const attached = [];
+    for (const tid of filteredUngroupIds) {
+      const item = watched.get(tid);
+      if (!item || item.claim.opened) continue;
+      const { groupId, windowId } = liveTabById.get(tid);
+      attached.push({ item, groupId, windowId });
+    }
+    ungroupedCount = (await ungroupAttached(attached)).length;
+  } else if (filteredUngroupIds.length && typeof chrome.tabs.ungroup === "function") {
     try {
       markFmuGroupingTabs(filteredUngroupIds);
       await chrome.tabs.ungroup(filteredUngroupIds);
@@ -1032,11 +1215,11 @@ export async function handleCloseAgentTabs(id, params) {
   const closedIdSet = new Set(closedIds);
   const pruneIds = [...closedIds];
   if (liveTabIds) {
-    for (const tid of agentTabClaims.keys()) {
-      if (!liveTabIds.has(tid)) pruneIds.push(tid);
+    for (const tid of claims.keys()) {
+      if (!liveTabIds.has(tid) && !pendingGroupChecks.has(tid)) pruneIds.push(tid);
     }
   }
-  await releaseTabClaims(pruneIds);
+  await releaseTabClaims(pruneIds, claims);
   for (const [sid, tid] of sessionTabs) {
     if (closedIdSet.has(tid)) sessionTabs.delete(sid);
   }
@@ -1058,41 +1241,56 @@ export async function handleRetireOwner(id, params) {
   const { owner, titles = [], before = 0 } = params;
   await loadAgentTabClaims();
   const cutoff = Number(before) || 0;
-  const owned = [...agentTabClaims].filter(([, c]) => c.owner === owner && (!cutoff || Number(c.lastUsedAt || 0) <= cutoff));
-  const blankIds = [];
-  const deadIds = [];
-  const ungroupIds = [];
-  for (const [tid, claim] of owned) {
+  // Snapshot before the first lookup. A touch mutates a claim in place, while a
+  // new binding replaces it even when the owner and timestamp are identical.
+  const owned = [];
+  for (const [tid, claim] of agentTabClaims) {
+    if (claim.owner !== owner || (cutoff && Number(claim.lastUsedAt || 0) > cutoff)) continue;
+    const item = watchClaim(tid, claim);
+    owned.push({ tid, claim, current: () => item.current() && !isTabInFlight(tid) });
+  }
+  const isBlank = url => !url || url === "about:blank" || url.startsWith("chrome://newtab");
+  const canRemove = tab => !tab.active && !tab.pinned && !tab.audible && isBlank(tab.url) && isBlank(tab.pendingUrl);
+  const blanks = [];
+  const ungroup = [];
+  const release = [];
+  const drop = [];
+  for (const item of owned) {
+    const { tid, claim, current } = item;
     try {
       const t = await chrome.tabs.get(tid);
+      if (!current()) continue;
       if (claim.opened) {
-        const u = String(t.url || t.pendingUrl || "");
-        if (!u || u === "about:blank" || u.startsWith("chrome://newtab")) blankIds.push(tid);
+        if (canRemove(t)) blanks.push({ item, windowId: t.windowId, groupId: t.groupId });
+        else if (!isBlank(t.url || t.pendingUrl)) release.push(item);
       } else if (await isAgentGroupId(t.groupId)) {
-        ungroupIds.push(tid);
+        ungroup.push({ item, groupId: t.groupId, windowId: t.windowId });
+      } else {
+        drop.push(item);
       }
     } catch (_) {
-      deadIds.push(tid);
+      drop.push(item);
     }
   }
-  await Promise.allSettled(blankIds.map(tid => closeChromeTabIgnoringBeforeUnload(tid)));
-  if (ungroupIds.length > 0 && chrome.tabs && typeof chrome.tabs.ungroup === "function") {
-    try {
-      markFmuGroupingTabs(ungroupIds);
-      await chrome.tabs.ungroup(ungroupIds);
-    } catch (err) {
-      console.warn("[fmu] closeTabGroup ungroup skipped:", err && err.message ? err.message : err);
+  let closedCount = 0;
+  await Promise.allSettled(blanks.map(async ({ item, windowId, groupId }) => {
+    const live = await chrome.tabs.get(item.tid);
+    if (!item.current() || live.windowId !== windowId || live.groupId !== groupId || !canRemove(live)) return;
+    // Passing the checked blank avoids another await between validation and remove.
+    if (await closeChromeTabIgnoringBeforeUnload(item.tid, live)) {
+      closedCount++;
+      drop.push(item);
     }
-  }
-  const dropIds = new Set([...blankIds, ...deadIds]);
+  }));
+  if (ungroup.length) drop.push(...await ungroupAttached(ungroup));
   let changed = false;
-  for (const [tid, claim] of owned) {
-    if (dropIds.has(tid) || !claim.opened) {
-      changed = agentTabClaims.delete(tid) || changed;
-    } else {
-      agentTabClaims.set(tid, { ...normalizeClaimRecord(claim), owner: "", opened: true, agent: claim.agent || "" });
-      changed = true;
-    }
+  for (const { tid, current } of drop) {
+    if (current()) changed = agentTabClaims.delete(tid) || changed;
+  }
+  for (const { tid, claim, current } of release) {
+    if (!current()) continue;
+    agentTabClaims.set(tid, { ...normalizeClaimRecord(claim), owner: "", opened: true, agent: claim.agent || "" });
+    changed = true;
   }
   if (changed) await saveAgentTabClaims();
   let collapsed = 0;
@@ -1107,7 +1305,7 @@ export async function handleRetireOwner(id, params) {
     }
     sessionGroups.delete(title);
   }
-  return { id, result: { closedCount: blankIds.length, collapsed } };
+  return { id, result: { closedCount, collapsed } };
 }
 
 export async function handleSetCleanupPolicy(id, params) {
@@ -1124,12 +1322,13 @@ export async function handleSetCleanupPolicy(id, params) {
   return { id, result: { ok: true, policy: extState.lastCleanupPolicy } };
 }
 
-export async function handleSetTabKeep(id, params) {
+export async function handleSetTabKeep(id, params, requireCurrent) {
   const targetId = Number(params.tabId);
   if (!Number.isFinite(targetId) || targetId <= 0) {
     throw new Error("setTabKeep requires a valid numeric 'tabId'");
   }
   await loadAgentTabClaims();
+  requireCurrent?.();
   const prev = agentTabClaims.get(targetId);
   const nextKeep = params.keep !== undefined ? Boolean(params.keep) : true;
   const nextReason = nextKeep ? String(params.reason || params.keepReason || (prev && prev.keepReason) || "handoff") : "";
@@ -1153,7 +1352,7 @@ export async function handleSetTabKeep(id, params) {
   return { id, result: { ok: true, tabId: targetId, keep: nextKeep, keepReason: nextReason, keepExpiresAt: nextKeepExpiresAt, ephemeral: nextEphemeral } };
 }
 
-export async function handleSetTabMuted(id, params) {
+export async function handleSetTabMuted(id, params, requireCurrent) {
   const targetId = Number(params.tabId);
   if (!Number.isFinite(targetId) || targetId <= 0) {
     throw new Error("setTabMuted requires a valid numeric 'tabId'");
@@ -1164,6 +1363,7 @@ export async function handleSetTabMuted(id, params) {
   }
   const updated = await chrome.tabs.update(targetId, { muted: nextMuted });
   await loadAgentTabClaims();
+  requireCurrent?.();
   const prev = agentTabClaims.get(targetId);
   const nextAllowAudio = !nextMuted;
   if (prev) {

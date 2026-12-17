@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT / "src"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _bg_harness import run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
+from _bg_harness import run_bg_json, run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu import cli  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime, format_agent_tabs_report  # noqa: E402
@@ -274,6 +274,16 @@ class LedgerUnitTests(unittest.TestCase):
         current = self.ledger.entries()["work:7"]
         self.assertEqual(current["opened_at"], 1200)
         self.assertFalse(current.get("user_touched") or current.get("parent_tab_id"))
+
+    def test_late_recycle_reply_cannot_overwrite_human_evidence(self) -> None:
+        self.ledger.record(2, profile_id="p", owner=self.live_owner)
+        self.ledger.user_touch("p:2", "human", 1000, 0)
+        before = self.ledger.entries()
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.ledger.record(2, profile_id="p", owner=self.live_owner, recycled=True)
+        self.assertEqual(self.ledger.entries(), before)
+        self.assertFalse(self.ledger.record(2, profile_id="q", owner=self.live_owner, recycled=True).get("user_touched"))
+        self.assertFalse(self.ledger.record(2, profile_id="p", owner=self.live_owner).get("user_touched"))
 
     def test_legacy_activation_waits_for_a_newer_timed_handoff(self) -> None:
         tab = _tab(7, "https://news.example/", opened=True, owner=self.live_owner, userTouched=True,
@@ -808,6 +818,86 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         retire = [p for m, p in bridge.calls if m == "retireOwner"]
         self.assertEqual(retire[-1]["owner"], swept.owner)
         self.assertEqual(retire[-1]["before"], int(swept.last_active * 1000))
+
+    def test_idle_scan_overlapping_request_keeps_session_until_next_scan(self) -> None:
+        ident = CallerIdentity("Codex", os.getpid(), self.me.start, "busy")
+        browser = self.rt.browser
+        entered, resume = threading.Event(), threading.Event()
+
+        def execute(req):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return req["agent"]
+
+        with mock.patch.object(self.rt, "execute", execute):
+            pending = self.rt._pool.submit(self.rt.execute_for_client, {"code": "1"}, ident)
+            try:
+                self.assertTrue(entered.wait(5))
+                client, = browser.clients.live()
+                now = client.last_active + 60
+                prune = self.rt._prune_idle_clients
+                self.assertEqual(prune(idle_sec=10, now=now, min_interval_s=0), [])
+
+                def scan():
+                    # The request publishes its page after the tab snapshot but before commit.
+                    resume.set()
+                    self.assertEqual(pending.result(5), client.short_id)
+                    return set()
+
+                with mock.patch.object(browser, "active_session_short_ids", scan):
+                    self.assertEqual(prune(idle_sec=10, now=now, min_interval_s=0), [])
+                self.assertIs(browser.clients.by_short(client.short_id), client)
+                self.assertEqual(prune(idle_sec=10, now=now, min_interval_s=0), [client])
+            finally:
+                resume.set()
+                pending.result(5)
+
+    def test_idle_retirement_rechecks_headless_page_on_worker(self) -> None:
+        browser = self.rt.browser
+        client = browser.clients.client_for(CallerIdentity("Codex", os.getpid(), self.me.start, "late"))
+        tid = client.short_id + ".sub:t1"
+        page = mock.Mock()
+        page.is_closed.return_value = False
+        session = mock.Mock(is_extension=False, group_name=client.label, _raw_page=page)
+        with mock.patch.object(browser, "_raw_browser", mock.Mock()), mock.patch.dict(browser._tabs, {tid: session}):
+            browser.retire_client(client, idle=True)
+            page.close.assert_not_called()
+            self.assertIs(browser._tabs[tid], session)
+            browser.retire_client(client)
+            page.close.assert_called_once_with()
+            self.assertNotIn(tid, browser._tabs)
+
+    def test_retirement_events_keep_human_and_other_profile_ledger_rows(self) -> None:
+        owner = "codex:4242:77:proj"
+        ledger = TabLedger()
+        for profile in ("one", "two"):
+            for tid in (2, 3):
+                ledger.record(tid, profile_id=profile, owner=owner, now=100)
+        events = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:4242:77:proj";
+for (const id of [2, 3]) {
+  (await chrome.tabs.get(id)).url = "about:blank";
+  await claimTab(id, owner, true);
+}
+const get = chrome.tabs.get;
+chrome.tabs.get = async id => {
+  const tab = {...await get(id)};
+  if (id === 3) {
+    const pinned = await get(2);
+    pinned.pinned = true;
+    for (const fn of state.listeners.onUpdated) fn(2, {pinned:true}, pinned);
+  }
+  return tab;
+};
+await handleRpc({id:1, method:"retireOwner", params:{owner}});
+return state.bridgeEvents.filter(event => ["tabRemoved", "tabUserTouched"].includes(event.type));
+""")
+        for event in events:
+            self.rt.browser._on_extension_event({**event, "profileId": "one"})
+        rows = ledger.entries()
+        self.assertEqual(set(rows), {"one:2", "two:2", "two:3"})
+        self.assertEqual(rows["one:2"]["touch_kind"], "human")
+        self.assertFalse(rows["two:2"].get("touch_kind"))
 
     def test_fresh_session_label_skips_stale_ledger_group(self) -> None:
         self._install_bridge([])
@@ -1428,6 +1518,543 @@ process.exit(0);
         self.assertEqual(res["c2"]["owner"], "", "untouched since the idle cutoff: ownerless, left to the idle TTL")
         self.assertTrue(res["c2"]["opened"])
         self.assertEqual(res["c3"]["owner"], "codex:4242:77:proj", "claims the returning session used are kept")
+
+    def test_recycle_checks_user_move_before_navigation_and_before_binding(self) -> None:
+        for when in ("unchanged", "before", "during", "after", "lost"):
+            with self.subTest(when=when):
+                row = run_bg_json(_EXT_PREAMBLE + "const when=" + json.dumps(when) + ";", """
+const t = state.tabs[1], owner = "fixture", calls = [];
+t.url = "about:blank";
+await claimTab(2, owner, true);
+await bindSessionTab("old", 2, owner);
+chrome.storage.session.set = async o => Object.assign(state.storage, structuredClone(o));
+let complete;
+const pending = new Promise(r => { complete = r; });
+const get = chrome.tabGroups.get;
+chrome.tabGroups.get = id => id === 8 ? pending : get(id);
+function move() {
+  t.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(2, {groupId:8}, t);
+}
+chrome.debugger.attach = async ({tabId}) => {
+  if (tabId === 2 && when === "during") move();
+};
+chrome.debugger.detach = async ({tabId}) => calls.push("detach " + tabId);
+chrome.tabs.update = async (id, opts) => {
+  calls.push("navigate " + id);
+  Object.assign(t, opts);
+  if (when === "lost") throw Error("lost reply");
+  if (when === "after") move();
+  return {...t};
+};
+chrome.tabs.create = async opts => {
+  calls.push("create");
+  const tab = {...t, ...opts, id:7, groupId:-1};
+  state.tabs.push(tab);
+  return tab;
+};
+chrome.tabs.group = async ({tabIds:[id]}) => {
+  calls.push("group " + id);
+  (await chrome.tabs.get(id)).groupId = 9;
+  return 9;
+};
+if (when === "before") move();
+const reply = await handleRpc({id:1, method:"createBrowserTab", params:{
+  owner, sessionId:"next", sessionName:"Codex · proj", windowId:90,
+  url:"https://fixture.invalid/next", skipPreview:true
+}});
+complete({title:"Personal"});
+await new Promise(setImmediate);
+return {calls, bindings:Object.fromEntries(sessionTabs), group:t.groupId, url:t.url,
+  error:reply.error || "", saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched};
+""")
+                if when == "unchanged":
+                    self.assertEqual(row["calls"], ["navigate 2", "group 2"])
+                    self.assertEqual(row["bindings"]["next"], 2)
+                    continue
+                if when in ("after", "lost"):
+                    self.assertIn("interrupted", row["error"])
+                    self.assertEqual(row["calls"], ["navigate 2", "detach 2"])
+                    self.assertEqual(row["bindings"], {"old": 2})
+                else:
+                    prefix = ["detach 2"] if when == "during" else []
+                    self.assertEqual(row["calls"], prefix + ["create", "group 7"])
+                    self.assertEqual(row["bindings"], {"old": 2, "next": 7})
+                    self.assertEqual(row["url"], "about:blank")
+                if when != "lost":
+                    self.assertEqual(row["group"], 8)
+                    self.assertTrue(row["saved"])
+
+    def _recycle_handoff(self, when: str, fused: bool = False) -> dict[str, Any]:
+        return run_bg_json(_EXT_PREAMBLE + "const [when,fused]=" + json.dumps([when, fused]) + ";", """
+state.tabs = state.tabs.slice(0, 3);
+state.groups.push({id:8, title:"Personal", windowId:90});
+const tab = state.tabs[1], owner = "fixture", calls = [];
+tab.url = "about:blank";
+await claimTab(2, owner, true);
+await bindSessionTab("prior", 2, owner);
+if (when === "attached") attachedDebuggers.add(2);
+let complete;
+const lookup = new Promise(r => { complete = r; });
+const get = chrome.tabGroups.get;
+chrome.tabGroups.get = id => id === 8 && when.endsWith("pending") ? lookup : get(id);
+async function move() {
+  tab.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(2, {groupId:8}, tab);
+  await new Promise(setImmediate);
+}
+chrome.tabs.update = async (id, opts) => {
+  if (opts.muted !== undefined) {
+    calls.push("mute " + id);
+    return {mutedInfo:{muted:opts.muted}};
+  }
+  calls.push("navigate " + id);
+  return Object.assign(await chrome.tabs.get(id), opts);
+};
+chrome.tabs.group = async ({tabIds:[id]}) => {
+  calls.push("group " + id);
+  (await chrome.tabs.get(id)).groupId = 9;
+  return 9;
+};
+chrome.tabs.query = async opts => {
+  if (opts.active && ["active", "pending", "split-resume-pending"].includes(when)) await move();
+  return state.tabs.slice();
+};
+chrome.debugger.detach = async ({tabId}) => calls.push("detach " + tabId);
+chrome.debugger.sendCommand = async ({tabId}, method, params) => {
+  const expr = params?.expression || "";
+  if (expr === "init" && ["inject", "split-resume-inject"].includes(when)) await move();
+  if (expr.startsWith("window.__fmu.executeBatch(")) {
+    calls.push("write " + tabId);
+    return {result:{value:{ok:true,evalOutputs:["17"]}}};
+  }
+  return {result:{value:true}};
+};
+const base = {owner, sessionId:"next", sessionName:"Codex · proj", windowId:90, skipPreview:true};
+const params = {...base, url:"https://fixture.invalid/next", deferRecycleBinding:true};
+if (fused) Object.assign(params, {runtimeJs:"init", batchReq:{steps:[{op:"eval",js:"17"}]}});
+const reply = await handleRpc({id:1, method:"createBrowserTab", params});
+const before = Object.fromEntries(sessionTabs);
+const finish = accepted => handleRpc({id:2, method:"finishTabRecycle",
+  params:{tabId:2, token:reply.result?.recycleToken, accepted}});
+if (when === "newer") await bindSessionTab("next", 3, owner);
+if (when === "rebound") await bindSessionTab("next", 2, owner);
+if (!fused && ["reject","attached","late"].includes(when)) await move();
+const ack = await finish(!["reject","attached","rebound"].includes(when));
+if (when.startsWith("option-")) {
+  const method = when === "option-keep" ? "setTabKeep" : "setTabMuted";
+  const pending = handleRpc({id:3, method, params:{
+    tabId:2, recycleGuard:reply.result.recycleGuard, muted:false, keep:true
+  }});
+  // Keep awaits the claim load. Unmute already submitted the browser update
+  // but must not reset the user's preferences when its reply arrives.
+  await move();
+  const result = await pending;
+  const claim = agentTabClaims.get(2);
+  return {calls, error:result.error || "", keep:claim.keep, allowAudio:claim.allowAudio,
+    saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched};
+}
+if (when.startsWith("split-")) {
+  const resolved = when.startsWith("split-resume")
+    ? await handleRpc({id:3, method:"createBrowserTab", params:{...base, reattach:true}})
+    : reply;
+  if (when === "split-finish" || when === "split-resume") await move();
+  const batch = await handleRpc({id:4, method:"executeBatch", params:{
+    tabId:2, runtimeJs:"init", recycleGuard:resolved.result.recycleGuard, steps:[{op:"eval",js:"17"}]
+  }});
+  complete(state.groups[1]);
+  await new Promise(setImmediate);
+  return {calls, error:batch.error || "", group:tab.groupId, final:Object.fromEntries(sessionTabs),
+    saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched};
+}
+// A successful finish may never reach the client. Only the extension knows
+// this alias, so the next implicit request cannot prove the handoff.
+if (when === "lost-newer") await bindSessionTab("next", 3, owner);
+if (when === "lost-rebound") await bindSessionTab("next", 2, owner);
+if (when.startsWith("lost")) await move();
+await finish(false);
+if (when !== "lost-pending") complete(state.groups[1]);
+await new Promise(setImmediate);
+const bindings = Object.fromEntries(sessionTabs);
+let follow;
+if (!fused) {
+  tab.url = "https://fixture.invalid/manual";
+  follow = (await handleRpc({id:3, method:"createBrowserTab", params:{...base, reattach:true}})).result.tabId;
+}
+complete(state.groups[1]);
+await new Promise(setImmediate);
+return {before, bindings, calls, follow, bound:ack.result?.bound, error:reply.error || "",
+  group:tab.groupId, saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched,
+  final:Object.fromEntries(sessionTabs)};
+""")
+
+    def test_recycled_options_recheck_before_updating_the_claim(self) -> None:
+        for when in ("option-keep", "option-unmute"):
+            with self.subTest(when=when):
+                row = self._recycle_handoff(when)
+                self.assertIn("interrupted", row["error"])
+                self.assertEqual(row["calls"].count("mute 2"), int(when == "option-unmute"))
+                self.assertFalse(row["keep"])
+                self.assertFalse(row["allowAudio"])
+                self.assertTrue(row["saved"])
+
+    def test_recycled_split_batch_checks_original_target_at_dispatch(self) -> None:
+        for when in ("split-finish", "split-resume", "split-resume-pending", "split-resume-inject", "split-control"):
+            with self.subTest(when=when):
+                row = self._recycle_handoff(when)
+                self.assertEqual(row["calls"].count("navigate 2"), 1)
+                self.assertEqual(row["final"]["prior"], 2)
+                if when == "split-control":
+                    self.assertFalse(row["error"])
+                    self.assertEqual(row["calls"].count("write 2"), 1)
+                else:
+                    self.assertIn("interrupted", row["error"])
+                    self.assertNotIn("write 2", row["calls"])
+                    self.assertEqual(row["group"], 8)
+                    self.assertTrue(row["saved"])
+
+    def test_recycled_alias_lost_confirmation_cannot_reclaim_a_personal_tab(self) -> None:
+        for when in ("lost", "lost-pending", "lost-newer", "lost-rebound"):
+            with self.subTest(when=when):
+                row = self._recycle_handoff(when)
+                self.assertTrue(row["bound"])
+                self.assertEqual(row["calls"].count("navigate 2"), 1)
+                expected = 2 if when == "lost-rebound" else 3
+                self.assertEqual(row["follow"], expected)
+                self.assertEqual(row["final"], {"prior": 2, "next": expected})
+                if expected == 3:
+                    self.assertEqual(row["group"], 8)
+                    self.assertEqual(row["calls"].count("group 2"), 1)
+                    self.assertTrue(row["saved"])
+
+    def test_recycled_alias_requires_current_ledger_acceptance(self) -> None:
+        for when in ("reject", "attached", "late", "newer", "rebound", "success"):
+            with self.subTest(when=when):
+                row = self._recycle_handoff(when)
+                self.assertEqual(row["before"], {"prior": 2})
+                self.assertEqual(row["bound"], when == "success")
+                self.assertEqual(row["follow"], 2 if when in ("success", "rebound") else 3)
+                self.assertEqual(row["calls"].count("navigate 2"), 1)
+                if when in ("newer", "rebound", "success"):
+                    self.assertEqual(row["bindings"], {"prior": 2, "next": row["follow"]})
+                    if when == "rebound":
+                        self.assertNotIn("detach 2", row["calls"])
+                else:
+                    self.assertEqual(row["bindings"], {"prior": 2})
+                    self.assertEqual(row["calls"].count("detach 2"), int(when != "attached"))
+                    self.assertEqual(row["group"], 8)
+                    self.assertTrue(row["saved"])
+
+    def test_recycled_fused_batch_checks_ownership_at_dispatch(self) -> None:
+        for when in ("active", "pending", "inject", "success"):
+            with self.subTest(when=when):
+                row = self._recycle_handoff(when, fused=True)
+                self.assertEqual(row["calls"][:2], ["navigate 2", "group 2"])
+                if when == "success":
+                    self.assertEqual(row["calls"][2:], ["write 2"])
+                    self.assertTrue(row["bound"])
+                else:
+                    self.assertIn("interrupted", row["error"])
+                    self.assertEqual(row["calls"][2:], ["detach 2"])
+                    self.assertEqual(row["bindings"], {"prior": 2})
+                    self.assertEqual(row["group"], 8)
+                    self.assertTrue(row["saved"])
+
+    def test_nonforce_close_protects_pending_regroup_and_respects_force(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "fixture";
+let complete;
+const pending = new Promise(r => { complete = r; });
+chrome.tabGroups.get = () => pending;
+for (const id of [2, 3, 4, 5]) {
+  const t = await chrome.tabs.get(id);
+  t.url = "about:blank";
+  await claimTab(id, owner, true);
+  if (id === 5) continue;
+  t.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(id, {groupId:8}, t);
+}
+const single = await handleRpc({id:1,method:"closeTab",params:{tabId:2}});
+const forced = await handleRpc({id:2,method:"closeTab",params:{tabId:3,force:true}});
+const batch = await handleRpc({id:3,method:"closeAgentTabs",params:{owner}});
+complete({title:"Personal"});
+await new Promise(setImmediate);
+return {removed:state.removedIds, single:single.result.closed, forced:forced.result.closed,
+  batch:batch.result.tabIds, touches:[2,4].map(id => agentTabClaims.get(id)?.touchKind)};
+""")
+        self.assertEqual(result, {"removed": [3, 5], "single": False, "forced": True,
+                                  "batch": [5], "touches": ["human", "human"]})
+
+    def test_nonforce_batch_rechecks_siblings_before_close_and_ungroup(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "fixture", get = chrome.tabs.get, remove = chrome.tabs.remove, ungrouped = [];
+state.groups.push({id:8, title:"Personal", windowId:90});
+for (const id of [2,3,4]) {
+  (await get(id)).url = "about:blank";
+  await claimTab(id, owner, id !== 4);
+  await bindSessionTab("t" + id, id, owner);
+}
+async function move(id) {
+  const t = await get(id);
+  t.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(id, {groupId:8}, t);
+  await new Promise(setImmediate);
+}
+chrome.tabs.get = async id => {
+  if (id === 3) await move(2);
+  return {...await get(id)};
+};
+chrome.tabs.remove = async id => {
+  if (id === 3) await move(4);
+  await remove(id);
+};
+chrome.tabs.ungroup = async ids => ungrouped.push(...ids);
+await handleRpc({id:1,method:"closeAgentTabs",params:{owner,groupTitle:"Codex · proj"}});
+return {removed:state.removedIds, ungrouped, bound:[...sessionTabs.values()],
+  touches:[2,4].map(id => agentTabClaims.get(id)?.touchKind)};
+""")
+        self.assertEqual(result, {"removed": [3], "ungrouped": [], "bound": [2, 4], "touches": ["human", "human"]})
+
+    def test_retire_owner_protects_regroup_before_and_during_lookup(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:42:7:test", get = chrome.tabs.get;
+state.groups.push({id:8, title:"Personal", windowId:90});
+chrome.storage.session.set = async data => Object.assign(state.storage, structuredClone(data));
+for (const id of [2, 3, 4]) {
+  (await get(id)).url = "about:blank";
+  await claimTab(id, owner, true);
+  await bindSessionTab("t" + id, id, owner);
+}
+let resolve;
+const lookup = new Promise(done => { resolve = done; });
+chrome.tabGroups.get = () => lookup;
+function move(tab) {
+  tab.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(tab.id, {groupId:8}, {...tab});
+}
+move(await get(2));
+chrome.tabs.get = async id => {
+  const tab = await get(id);
+  if (id === 3 && tab.groupId === 9) move(tab);
+  return {...tab};
+};
+const reply = await handleRpc({id:1, method:"retireOwner", params:{owner}});
+resolve(state.groups[1]);
+await new Promise(setImmediate);
+return {removed:state.removedIds, count:reply.result.closedCount, bound:[...sessionTabs.values()],
+  saved:[2,3].map(id => state.storage[AGENT_TAB_CLAIMS_KEY][id]?.touchKind)};
+""")
+        self.assertEqual(result, {"removed": [4], "count": 1, "bound": [2, 3], "saved": ["human", "human"]})
+
+    def test_regroup_after_agent_grouping_matches_destination(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+let now = 1000;
+Date.now = () => now;
+const owner = "codex:42:7:test", controls = [0,350,499,500,1000];
+state.groups.push({id:8, title:"Personal", windowId:90});
+for (const [i, delay] of controls.entries()) {
+  const tab = {...state.tabs[1], id:10+i, url:"about:blank"};
+  state.tabs.push(tab);
+  await claimTab(tab.id, owner, true);
+  await ensureAgentGroup(tab.id, "Codex · proj", "blue", 90);
+  now += delay;
+  tab.groupId = delay ? 8 : 9;
+  for (const fn of state.listeners.onUpdated) fn(tab.id, {groupId:tab.groupId}, {...tab});
+}
+await new Promise(setImmediate);
+now += 4000000;
+const reply = await handleRpc({id:1, method:"retireOwner", params:{owner}});
+return {removed:state.removedIds, count:reply.result.closedCount,
+  touched:[...agentTabClaims.values()].map(c => c.touchKind)};
+""")
+        self.assertEqual(result, {"removed": [10], "count": 1, "touched": ["human"] * 4})
+
+    def test_regroup_before_new_group_gets_a_title(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+let now = 1000;
+Date.now = () => now;
+const owner = "codex:42:7:test";
+for (const id of [2, 3]) {
+  await claimTab(id, owner, true);
+  (await chrome.tabs.get(id)).url = "about:blank";
+}
+chrome.tabGroups.query = async () => [];
+chrome.tabGroups.get = async () => { throw Error("lookup failed"); };
+chrome.tabs.group = async () => {
+  now += 650;
+  for (const id of [2, 3]) {
+    const tab = await chrome.tabs.get(id);
+    tab.groupId = id === 2 ? 88 : 8;
+    for (const fn of state.listeners.onUpdated) fn(id, {groupId:tab.groupId}, tab);
+  }
+  await new Promise(setImmediate);
+  return 88;
+};
+await ensureAgentGroup(2, "Codex · new", "blue", 90);
+await new Promise(setImmediate);
+await handleRpc({id:1, method:"retireOwner", params:{owner}});
+return {removed:state.removedIds, protected:agentTabClaims.get(3)?.touchKind};
+""")
+        self.assertEqual(result, {"removed": [2], "protected": "human"})
+
+    def test_retire_owner_rechecks_attached_group_after_sibling_close(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:42:7:test", ungrouped = [], remove = chrome.tabs.remove;
+const get = chrome.tabGroups.get;
+let finish;
+const pending = new Promise(done => { finish = done; });
+chrome.tabGroups.get = id => id === 8 ? pending : get(id);
+for (const id of [2,3,4]) await bindSessionTab("t" + id, id, owner);
+await claimTab(5, owner, true);
+(await chrome.tabs.get(5)).url = "about:blank";
+chrome.tabs.ungroup = async ids => ungrouped.push(...ids);
+chrome.tabs.remove = async id => {
+  const tab = await chrome.tabs.get(2);
+  tab.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(2, {groupId:8}, {...tab});
+  // Tab 3 also moved, but only the final live read can see it yet.
+  (await chrome.tabs.get(3)).groupId = 8;
+  return remove(id);
+};
+await handleRpc({id:1, method:"retireOwner", params:{owner}});
+finish({id:8,title:"Personal"});
+await new Promise(setImmediate);
+return {removed:state.removedIds, ungrouped, bound:sessionTabs.get("t2"),
+  human:agentTabClaims.get(2)?.userTouched, other:agentTabClaims.has(3)};
+""")
+        self.assertEqual(result, {"removed": [5], "ungrouped": [4], "bound": 2, "human": True, "other": True})
+
+    def test_pending_regroup_protects_automatic_reap_and_park(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:42:7:test", discarded = [];
+let finish, now = 1000;
+Date.now = () => now;
+const pending = new Promise(done => { finish = done; });
+chrome.tabGroups.get = () => pending;
+chrome.tabs.discard = async id => discarded.push(id);
+for (const id of [2,3,6]) await claimTab(id, owner, true);
+const move = async id => {
+  const tab = await chrome.tabs.get(id);
+  tab.groupId = 8;
+  for (const fn of state.listeners.onUpdated) fn(id, {groupId:8}, tab);
+};
+now += 4000000;
+(await chrome.tabs.get(2)).url = "about:blank";
+await move(2);
+await reapAgentTabs({tabs:[{tabId:2,owner}]});
+chrome.scripting.executeScript = async ({target}) => {
+  if (target.tabId === 3) await move(3);
+  return [{result:{safe:true}}];
+};
+await sweepAgentTabs({mode:"park", nowMs:now});
+finish({id:8,title:"Personal"});
+await new Promise(setImmediate);
+return {removed:state.removedIds, discarded, touches:[2,3].map(id => agentTabClaims.get(id)?.touchKind)};
+""")
+        self.assertEqual(result, {"removed": [], "discarded": [6], "touches": ["human", "human"]})
+
+    def test_regroup_completion_is_scoped_to_move_and_tab(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:42:7:test", resolve = {};
+chrome.tabGroups.get = gid => new Promise(done => { resolve[gid] = done; });
+for (const id of [2,3]) {
+  await claimTab(id, owner, true);
+  (await chrome.tabs.get(id)).url = "about:blank";
+}
+const move = async (id, groupId) => {
+  const tab = await chrome.tabs.get(id);
+  tab.groupId = groupId;
+  for (const fn of state.listeners.onUpdated) fn(id, {groupId}, tab);
+};
+await move(2, 7);
+await move(2, 8);
+await move(3, 11);
+await claimTab(3, owner, true);
+await new Promise(setImmediate);
+resolve[8]({title:"Codex · proj"});
+resolve[7]({title:"Personal"});
+resolve[11]({title:"Personal"});
+await new Promise(setImmediate);
+await handleRpc({id:1, method:"retireOwner", params:{owner}});
+return state.removedIds;
+""")
+        self.assertCountEqual(result, [2, 3])
+
+    def test_retire_owner_rechecks_claim_and_live_blank_before_removal(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:4242:77:proj", other = "other:42:1:new";
+const tab = state.tabs[1], reads = {}, attempts = [];
+const cases = ["eligible", "activate", "pin", "reclaim", "touch", "new", "held", "busy",
+               "pending", "navigate", "move", "audible", "active", "reload", "failed", "expired"];
+for (const [i, name] of cases.entries()) {
+  const id = i + 10;
+  state.tabs.push({...tab, id, url: "about:blank"});
+  await claimTab(id, owner, true, "codex1");
+  agentTabClaims.get(id).lastUsedAt = 1000;
+}
+const get = chrome.tabs.get;
+chrome.tabs.get = async id => {
+  const live = {...await get(id)};
+  const n = reads[id] = (reads[id] || 0) + 1;
+  const name = cases[id - 10];
+  if (n === 1 && name === "activate") {
+    for (const fn of state.listeners.onActivated) fn({tabId:id, windowId:90});
+  }
+  if (n === 2) {
+    if (name === "pin") live.pinned = true;
+    if (name === "active") live.active = true;
+    if (name === "audible") live.audible = true;
+    if (name === "reclaim") await claimTab(id, other, true, "other1");
+    if (name === "touch") touchAgentTab(id, 1001);
+    if (name === "new") for (const fn of state.listeners.onCreated) fn(live);
+    if (name === "busy") inFlightRpcCounts.set(id, 1);
+    if (name === "held" || name === "expired") Object.assign(agentTabClaims.get(id),
+        {keep:true, keepExpiresAt:name === "held" ? 0 : Date.now() - 1});
+    if (name === "pending") live.pendingUrl = "https://example.org/";
+    if (name === "navigate") live.url = "https://example.org/";
+    if (name === "move") live.windowId++;
+    if (name === "reload") for (const fn of state.listeners.onUpdated) fn(id, {status:"loading"}, live);
+  }
+  return live;
+};
+chrome.tabs.remove = async id => {
+  attempts.push(cases[id - 10]);
+  if (cases[id - 10] === "failed") throw new Error("remove failed");
+  removeTab(id);
+};
+const {result} = await handleRpc({id:1, method:"retireOwner", params:{owner, before:2000}});
+return {result, attempts, removed:state.removedIds, claims:Object.fromEntries(agentTabClaims)};
+""")
+        self.assertCountEqual(result["attempts"], ["eligible", "expired", "failed"])
+        self.assertCountEqual(result["removed"], [10, 25])
+        self.assertEqual(result["result"]["closedCount"], 2)
+        claims = result["claims"]
+        self.assertEqual(set(claims), {str(i) for i in range(11, 25) if i != 15})
+        self.assertTrue(claims["11"]["userTouched"])
+        self.assertEqual(claims["13"]["owner"], "other:42:1:new")
+        self.assertEqual(claims["14"]["lastUsedAt"], 1001)
+
+    def test_retire_owner_does_not_release_reassigned_claims_after_await(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:4242:77:proj", other = "other:42:1:new";
+await claimTab(2, owner, true);
+await claimTab(3, owner, false);
+await claimTab(4, owner, true);
+state.tabs[3].url = "about:blank";
+const ungrouped = [];
+chrome.tabs.ungroup = async ids => ungrouped.push(...ids);
+const remove = chrome.tabs.remove;
+chrome.tabs.remove = async id => {
+  await claimTab(2, other, true);
+  await claimTab(3, other, false);
+  return remove(id);
+};
+await handleRpc({id:1, method:"retireOwner", params:{owner}});
+return {ungrouped, removed:state.removedIds, owners:[2,3].map(id => agentTabClaims.get(id)?.owner)};
+""")
+        self.assertEqual(result["removed"], [4])
+        self.assertEqual(result["ungrouped"], [])
+        self.assertEqual(result["owners"], ["other:42:1:new"] * 2)
 
 
 if __name__ == "__main__":

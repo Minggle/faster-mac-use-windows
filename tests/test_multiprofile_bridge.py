@@ -664,6 +664,117 @@ class TestMultiProfileBridge(unittest.TestCase):
             self.assertEqual(batches.count(["click"]), 1)
         self.assertFalse(second.calls)
 
+    def test_recycled_split_request_stops_before_write_on_lost_claim(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        writes = []
+
+        def respond(method, params):
+            if method == "createBrowserTab":
+                return {**dispatch(method, params), "recycleGuard": "claim"}
+            if method == "executeBatch":
+                if params.get("recycleGuard") == "claim":
+                    raise RuntimeError("Tab reuse interrupted: target ownership changed")
+                writes.append(params["tabId"])
+            return dispatch(method, params)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(first, "_dispatch", side_effect=respond):
+            with self.assertRaisesRegex(RuntimeError, "Tab reuse interrupted"):
+                engine.execute_batch({"mode": "extension", "url": "https://fixture.invalid/next",
+                                      "steps": [{"wait": 100}, {"eval": "++n"}], "ocr": False})
+        self.assertFalse(writes)
+        self.assertFalse(engine._tabs)
+        self.assertEqual([m for m, _ in first.calls].count("createBrowserTab"), 1)
+        self.assertNotIn("createBrowserTab", [m for m, _ in second.calls])
+
+    def test_recycled_handle_options_check_claim_even_without_a_following_batch(self) -> None:
+        first, second = self._make_two_profiles()
+        rt = FasterMacUseRuntime()
+        self.addCleanup(rt.shutdown)
+        rt.browser._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        applied = []
+        taken = True
+
+        def respond(method, params):
+            if method == "createBrowserTab":
+                return {**dispatch(method, params), "recycled": True, "recycleToken": "proof",
+                        "recycleGuard": "proof", "batchResult": {"lines": [], "warnings": []}}
+            if method == "finishTabRecycle":
+                return {"bound": True}
+            if method in ("setTabKeep", "setTabMuted", "startNetworkCapture", "stopNetworkCapture"):
+                if taken and params.get("recycleGuard") == "proof":
+                    raise RuntimeError("Tab reuse interrupted: target ownership changed")
+                applied.append((method, params.get("recycleGuard")))
+                return {"ok": True}
+            return dispatch(method, params)
+
+        create = 't = cua.createBrowserTab("extension", "https://fixture.invalid/next")\n'
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(first, "_dispatch", side_effect=respond):
+            for op in ("mute", "unmute", "keep", "unkeep", "startCapture", "stopCapture"):
+                with self.subTest(op=op), self.assertRaisesRegex(RuntimeError, "Tab reuse interrupted"):
+                    rt.execute({"code": create + f"t.{op}()\n42"})
+            self.assertFalse(applied)
+            self.assertFalse(rt.browser._tabs)
+            taken = False
+            self.assertEqual(rt.execute({"code": create + "t.mute().keep()\n42"}), "42")
+            taken = True
+            self.assertEqual(rt.execute({"code": "t.unmute()\n42"}), "42")
+        self.assertEqual(applied, [("setTabMuted", "proof"), ("setTabKeep", "proof"), ("setTabMuted", None)])
+        self.assertFalse(second.calls)
+
+    def test_create_disconnect_after_dispatch_does_not_replay_on_other_profile(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        effects = []
+
+        def disconnect(method, params):
+            reply = dispatch(method, params)
+            if method == "createBrowserTab":
+                effects.append(params["batchReq"]["steps"])
+                first.sock.shutdown(socket.SHUT_RDWR)
+            return reply
+
+        with mock.patch.object(first, "_dispatch", side_effect=disconnect):
+            with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
+                engine.execute_batch({"mode": "extension", "url": "https://fixture.invalid/next",
+                                      "steps": [{"op": "eval", "code": "++n"}]})
+        self.assertEqual(len(effects), 1)
+        self.assertEqual(effects[0][0]["code"], "++n")
+        self.assertNotIn("createBrowserTab", [m for m, _ in second.calls])
+        self.assertFalse(engine._tabs)
+
+    def test_create_disconnect_before_send_still_recovers(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        call = self.bridge._call_rpc_on_client
+        attempts = []
+
+        def reconnect(client, method, *args, **kwargs):
+            if method == "createBrowserTab":
+                attempts.append(method)
+                if len(attempts) == 1:
+                    client = mock.Mock(closed=True)
+            return call(client, method, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(self.bridge, "_call_rpc_on_client", side_effect=reconnect):
+            engine.execute_batch({"mode": "extension", "profile": first.profile_id,
+                                  "url": "https://fixture.invalid/next", "steps": []})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual([m for m, _ in first.calls].count("createBrowserTab"), 1)
+        self.assertNotIn("createBrowserTab", [m for m, _ in second.calls])
+
     def test_create_tab_window_routing_and_get_tab_search(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 

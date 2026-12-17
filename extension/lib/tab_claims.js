@@ -4,6 +4,7 @@ import {
   sessionGroups,
   ensureAgentGroupChains,
   sessionTabs,
+  recycledAliases,
   attachedDebuggers,
   debuggerLastUsedAt,
   verifiedRendererTabs,
@@ -31,6 +32,8 @@ import {
   persistentStorage,
   pushBridgeEvent,
   markFmuGroupingTabs,
+  fmuGroupingUntil,
+  pendingGroupChecks,
   isTabInFlight,
   isDebuggableTabUrl,
   withTimeout,
@@ -164,8 +167,9 @@ export function markUserTouch(claim, reason, now = Date.now()) {
   return true;
 }
 
-export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
+export async function claimTab(tabId, owner, opened, agent = "", meta = null, requireCurrent = null) {
   await loadAgentTabClaims();
+  requireCurrent?.();
   const now = Date.now();
   const prev = opened ? undefined : agentTabClaims.get(tabId);
   const m = meta && typeof meta === "object" ? meta : {};
@@ -183,9 +187,13 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
   const nextAutoMuted = m.autoMuted !== undefined ? Boolean(m.autoMuted) : Boolean(prev && prev.autoMuted);
   const nextUserTouched = Boolean((prev && prev.userTouched)
     || (m.userTouched !== undefined ? m.userTouched : recentlyActivatedTabIds.get(Number(tabId))?.activated));
-  if (opened) recentlyActivatedTabIds.delete(Number(tabId));
+  if (opened) {
+    recentlyActivatedTabIds.delete(Number(tabId));
+    fmuGroupingUntil.delete(tabId);
+    pendingGroupChecks.delete(tabId);
+  }
   const nextParentTabId = Number(m.parentTabId) > 0 ? Number(m.parentTabId) : Number((prev && prev.parentTabId) || 0);
-  agentTabClaims.set(tabId, {
+  const claim = {
     owner: owner || (prev ? prev.owner : ""),
     opened: Boolean(opened || (prev && prev.opened)),
     explicitOpen: Boolean(opened || prev?.explicitOpen),
@@ -203,9 +211,11 @@ export async function claimTab(tabId, owner, opened, agent = "", meta = null) {
     autoMuted: nextAutoMuted,
     parkedAt: 0,
     parentTabId: nextParentTabId
-  });
+  };
+  agentTabClaims.set(tabId, claim);
   lastClaimTouchSavedAt.set(Number(tabId), now);
   await saveAgentTabClaims();
+  return claim;
 }
 
 export function touchAgentTab(tabId, now = Date.now()) {
@@ -225,6 +235,8 @@ export function touchAgentTab(tabId, now = Date.now()) {
 export async function bindSessionTab(sessionId, tabId, owner, prevGroupId = undefined, agent = "", meta = null) {
   // Binding never grants `opened`: only an existing FMU claim (or a ledger restore) proves FMU opened the tab,
   // so a human tab dragged into an agent group stays a human tab.
+  recycledAliases.get(sessionTabs.get(sessionId))?.delete(sessionId);
+  recycledAliases.get(tabId)?.delete(sessionId);
   sessionTabs.set(sessionId, tabId);
   await claimTab(tabId, owner, false, agent, meta);
 }
@@ -235,10 +247,11 @@ export async function foreignTabIds(owner) {
   return new Set([...agentTabClaims].filter(([, c]) => c.owner && c.owner !== owner).map(([tabId]) => tabId));
 }
 
-export async function releaseTabClaims(tabIds) {
+export async function releaseTabClaims(tabIds, expected = null) {
   await loadAgentTabClaims();
   let changed = false;
   for (const tabId of tabIds) {
+    if (expected && (agentTabClaims.get(tabId) !== expected.get(tabId) || pendingGroupChecks.has(tabId))) continue;
     agentTabUrls.delete(Number(tabId));
     lastClaimTouchSavedAt.delete(Number(tabId));
     changed = agentTabClaims.delete(tabId) || changed;
@@ -351,7 +364,7 @@ export function classifyAgentTab(tab, claim, groupTitle, now, ownerActivityMap =
       ownerIdleSec
     };
   }
-  if (isTabInFlight(tab.id)) return { bucket: "C", reason: "in-flight", idleSec, ownerIdleSec };
+  if (pendingGroupChecks.has(tab.id) || isTabInFlight(tab.id)) return { bucket: "C", reason: "in-flight", idleSec, ownerIdleSec };
   if (hasActiveDownloadForTab(tab.id)) return { bucket: "C", reason: "active-download", idleSec, ownerIdleSec };
   if (BLANK_OR_ERROR_URL_RE.test(url)) return { bucket: "A", reason: "blank-or-error", idleSec, ownerIdleSec };
   const protectedReason = isProtectedPageUrlOrTitle(url, title);
@@ -475,6 +488,7 @@ export async function checkTabHasPlayingMedia(tabId, tabObj) {
 }
 
 export async function getProtectedCloseReason(tabId, tabObj, claim) {
+  if (pendingGroupChecks.has(tabId)) return "group-change-pending";
   if (tabObj) {
     if (tabObj.active) return "active-tab";
     if (tabObj.pinned) return "pinned";
@@ -604,6 +618,9 @@ export async function sweepAgentTabsImpl(opts = {}) {
     }
 
     const plannedReapIds = new Set(reapCandidates.map(c => c.item.tab.id));
+    const stillIdle = item => agentTabClaims.get(item.tab.id) === item.claim && item.claim.opened
+      && item.claim.lastUsedAt === item.lastUsedAt && !item.claim.userTouched
+      && !pendingGroupChecks.has(item.tab.id) && !isKeepHeld(item.claim, now);
 
     // Reap stage (Bucket A + eligible Bucket B after final live & DOM safety verification)
     for (const cand of reapCandidates) {
@@ -617,9 +634,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
           continue;
         }
       }
-      const stillIdle = () => agentTabClaims.get(tid) === item.claim && item.claim.opened
-        && item.claim.lastUsedAt === item.lastUsedAt && !item.claim.userTouched && !isKeepHeld(item.claim, now);
-      if (!stillIdle() || isTabInFlight(tid) || liveTab.windowId !== item.tab.windowId
+      if (!stillIdle(item) || isTabInFlight(tid) || liveTab.windowId !== item.tab.windowId
           || claimUrlOrigin(liveTab.url || liveTab.pendingUrl) !== claimUrlOrigin(item.tab.url || item.tab.pendingUrl)) {
         item.bucket = "C";
         item.reason = "recheck-protected";
@@ -645,7 +660,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
       }
       item.action = dryRun ? "would-reap" : "reaped";
       if (!dryRun) {
-        const closed = await closeChromeTabIgnoringBeforeUnload(tid, liveTab, stillIdle);
+        const closed = await closeChromeTabIgnoringBeforeUnload(tid, liveTab, () => stillIdle(item));
         if (closed) {
           reapedIdSet.add(tid);
           attachedDebuggers.delete(tid);
@@ -698,14 +713,16 @@ export async function sweepAgentTabsImpl(opts = {}) {
         counts.bucketC += 1;
         continue;
       }
-      item.action = dryRun ? "would-park" : "parked";
+      if (!stillIdle(item) || isTabInFlight(tid)) continue;
       if (!dryRun) {
         if (attachedDebuggers.has(tid) && chrome.debugger && typeof chrome.debugger.detach === "function") {
           attachedDebuggers.delete(tid);
           debuggerLastUsedAt.delete(tid);
           verifiedRendererTabs.delete(tid);
           try { await chrome.debugger.detach({ tabId: tid }); } catch (err) { console.warn("[fmu] sweep debugger detach skipped:", err && err.message ? err.message : err); }
+          if (!stillIdle(item) || isTabInFlight(tid)) continue;
         }
+        item.action = "parked";
         if (chrome.tabs && typeof chrome.tabs.discard === "function") {
           try {
             await chrome.tabs.discard(tid);
@@ -721,6 +738,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
           }
         }
       } else {
+        item.action = "would-park";
         parkedTabIds.push(tid);
         counts.parked += 1;
       }
@@ -923,14 +941,14 @@ export async function reapAgentTabs(opts = {}) {
         keepReleased.push(tid);
       }
     }
-    if (isTabInFlight(tid)) { skip("in-flight"); continue; }
+    if (pendingGroupChecks.has(tid) || isTabInFlight(tid)) { skip("in-flight"); continue; }
     if (hasActiveDownloadForTab(tid)) { skip("active-download"); continue; }
     const protectedReason = BLANK_OR_ERROR_URL_RE.test(url) ? "" : isProtectedPageUrlOrTitle(url, tab.title);
     if (protectedReason) { skip(protectedReason); continue; }
     const domCheck = await checkTabDomSafeToClose(tid, tab);
     if (!domCheck.safe) { skip(domCheck.reason); continue; }
     const stillEligible = () => agentTabClaims.get(tid) === claim && claim.opened && claim.lastUsedAt === lastUsedAt
-      && !touchProtected() && (dryRun || !isKeepHeld(claim, now));
+      && !pendingGroupChecks.has(tid) && !touchProtected() && (dryRun || !isKeepHeld(claim, now));
     if (!stillEligible() || isTabInFlight(tid)) {
       skip("claim-changed");
       continue;
@@ -979,6 +997,11 @@ export async function sweepAgentTabs(opts = {}) {
   }
 }
 
+export function recyclableBlank(tab) {
+  return tab && tab.id !== undefined && !tab.active && !tab.pinned && !tab.audible && !isDiscardedTab(tab)
+    && BLANK_OR_ERROR_URL_RE.test(tab.url || "") && BLANK_OR_ERROR_URL_RE.test(tab.pendingUrl || "");
+}
+
 export async function findRecyclableBlankTab(owner, sessionName, targetWindowId = undefined) {
   await loadAgentTabClaims();
   if (!chrome.tabs || typeof chrome.tabs.query !== "function") return null;
@@ -990,8 +1013,7 @@ export async function findRecyclableBlankTab(owner, sessionName, targetWindowId 
   }
   const candidates = [];
   for (const t of allTabs) {
-    if (!t || t.id === undefined) continue;
-    if (t.active || t.pinned || t.audible || isDiscardedTab(t) || isTabInFlight(t.id)) continue;
+    if (!recyclableBlank(t) || pendingGroupChecks.has(t.id) || isTabInFlight(t.id)) continue;
     const claim = agentTabClaims.get(t.id);
     if (!claim || !claim.opened || claim.userTouched || claim.keep) continue;
     if (owner) {
@@ -1000,13 +1022,11 @@ export async function findRecyclableBlankTab(owner, sessionName, targetWindowId 
     } else if (targetGroupId !== undefined && t.groupId !== targetGroupId) {
       continue;
     }
-    const u = String(t.url || t.pendingUrl || "");
-    if (!BLANK_OR_ERROR_URL_RE.test(u)) continue;
     if (targetWindowId !== undefined && t.windowId !== targetWindowId) continue;
-    candidates.push({ tab: t, sameGroup: targetGroupId !== undefined && t.groupId === targetGroupId });
+    candidates.push({ tab: t, claim, sameGroup: targetGroupId !== undefined && t.groupId === targetGroupId });
   }
   candidates.sort((a, b) => Number(b.sameGroup) - Number(a.sameGroup));
-  return candidates.length > 0 ? candidates[0].tab : null;
+  return candidates[0] || null;
 }
 
 export async function findGroupWindowId(sessionName = "Agent", targetWindowId = undefined) {
@@ -1044,14 +1064,14 @@ export async function findGroupWindowId(sessionName = "Agent", targetWindowId = 
   return { groupId: undefined, windowId: undefined };
 }
 
-export async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
-  markFmuGroupingTabs([tabId]);
+export async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined, requireCurrent = null) {
   await rememberAgentGroupTitle(sessionName);
   const { groupId: existingGid } = await findGroupWindowId(sessionName, targetWindowId);
   let groupId = existingGid;
   if (groupId !== undefined) {
+    requireCurrent?.();
     try {
-      markFmuGroupingTabs([tabId]);
+      markFmuGroupingTabs([tabId], groupId);
       await chrome.tabs.group({ tabIds: [tabId], groupId });
       return groupId;
     } catch (_) {
@@ -1064,13 +1084,20 @@ export async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color =
   if (targetWindowId !== undefined) {
     groupOpts.createProperties = { windowId: targetWindowId };
   }
+  const createGroup = opts => {
+    const pending = Promise.resolve().then(() => {
+      requireCurrent?.();
+      return chrome.tabs.group(opts);
+    });
+    markFmuGroupingTabs([tabId], pending);
+    return pending;
+  };
   try {
-    markFmuGroupingTabs([tabId]);
-    groupId = await chrome.tabs.group(groupOpts);
+    groupId = await createGroup(groupOpts);
   } catch (_) {
-    markFmuGroupingTabs([tabId]);
-    groupId = await chrome.tabs.group({ tabIds: [tabId] });
+    groupId = await createGroup({ tabIds: [tabId] });
   }
+  requireCurrent?.();
   await chrome.tabGroups.update(groupId, {
     title: sessionName,
     color,
@@ -1083,10 +1110,10 @@ export async function ensureAgentGroupImpl(tabId, sessionName = "Agent", color =
   return groupId;
 }
 
-export async function ensureAgentGroup(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined) {
+export async function ensureAgentGroup(tabId, sessionName = "Agent", color = "blue", targetWindowId = undefined, requireCurrent = null) {
   const lockKey = String(sessionName || "Agent");
   const prev = ensureAgentGroupChains.get(lockKey) || Promise.resolve();
-  const run = prev.catch(() => {}).then(() => ensureAgentGroupImpl(tabId, sessionName, color, targetWindowId));
+  const run = prev.catch(() => {}).then(() => ensureAgentGroupImpl(tabId, sessionName, color, targetWindowId, requireCurrent));
   const settled = run.then(() => {}, () => {});
   ensureAgentGroupChains.set(lockKey, settled);
   try {
@@ -1121,6 +1148,7 @@ export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null, c
     if (canUseCdp) {
       try {
         await withTimeout(ensureDebuggerAndFocusEmulation(tabId), 1500, "debugger attach timed out");
+        if (canClose && !canClose()) return false;
         try {
           await withTimeout(
             chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }),

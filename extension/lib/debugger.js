@@ -12,6 +12,7 @@ import {
   capturingNetworkTabs,
   cdpEventTabs,
   tabNavGenerations,
+  recycleChecks,
   removedTabIds,
   fetchEnabledTabs,
   extState,
@@ -53,6 +54,20 @@ export async function rememberStrictCspHost(host) {
   if (store) await store.set({ [STRICT_CSP_HOSTS_KEY]: Array.from(strictCspHosts) });
 }
 
+export async function detachDebugger(tabId) {
+  if (!attachedDebuggers.delete(tabId)) return false;
+  fetchEnabledTabs.delete(tabId);
+  debuggerLastUsedAt.delete(tabId);
+  verifiedRendererTabs.delete(tabId);
+  try {
+    await chrome.debugger.detach({ tabId });
+    return true;
+  } catch (err) {
+    console.warn("[fmu] debugger detach skipped:", err && err.message ? err.message : err);
+    return false;
+  }
+}
+
 export async function detachIdleDebuggers(now = Date.now(), maxIdleMs = IDLE_DEBUGGER_DETACH_MS) {
   if (!chrome.debugger || typeof chrome.debugger.detach !== "function") return 0;
   let detached = 0;
@@ -60,15 +75,7 @@ export async function detachIdleDebuggers(now = Date.now(), maxIdleMs = IDLE_DEB
     if (tabId === extState.activeScreencastTabId || capturingNetworkTabs.has(tabId) || cdpEventTabs.has(tabId)) continue;
     const lastUsed = debuggerLastUsedAt.get(tabId) || 0;
     if (now - lastUsed < maxIdleMs) continue;
-    attachedDebuggers.delete(tabId);
-    debuggerLastUsedAt.delete(tabId);
-    verifiedRendererTabs.delete(tabId);
-    try {
-      await chrome.debugger.detach({ tabId });
-      detached += 1;
-    } catch (err) {
-      console.warn("[fmu] idle debugger detach skipped:", err && err.message ? err.message : err);
-    }
+    if (await detachDebugger(tabId)) detached++;
   }
   return detached;
 }
@@ -175,7 +182,7 @@ export async function waitForTabRemoved(tabId, timeoutMs = 400) {
   return removedTabIds.has(tabId);
 }
 
-export async function ensureDebuggerAndFocusEmulation(tabId) {
+export async function ensureDebuggerAndFocusEmulation(tabId, recycle = null) {
   debuggerLastUsedAt.set(tabId, Date.now());
   if (attachedDebuggers.has(tabId)) return;
   const inflight = attachingDebuggers.get(tabId);
@@ -183,6 +190,7 @@ export async function ensureDebuggerAndFocusEmulation(tabId) {
   const p = (async () => {
     try {
       await chrome.debugger.attach({ tabId }, "1.3");
+      if (recycle) recycle.attached = true;
     } catch (err) {
       const msg = String((err && err.message) || err || "").toLowerCase();
       if (!msg.includes("already attached")) {
@@ -190,6 +198,10 @@ export async function ensureDebuggerAndFocusEmulation(tabId) {
       }
     }
     attachedDebuggers.add(tabId);
+    if (recycle && (recycle.abandoned || !recycle.owned())) {
+      if (recycle.attached) await detachDebugger(tabId);
+      return;
+    }
     fetchEnabledTabs.delete(tabId);
     debuggerLastUsedAt.set(tabId, Date.now());
     const sendSafe = (method, params) =>
@@ -227,6 +239,7 @@ export async function sendDebuggerCommand(tabId, method, commandParams = {}, exp
     throw e;
   }
   await ensureDebuggerAndFocusEmulation(tabId);
+  recycleChecks.get(tabId)?.();
   if (expectedNavGen !== null && tabNavGenerations.get(tabId) !== expectedNavGen) {
     const e = new Error("target document changed before debugger command");
     e.code = "TARGET_CHANGED";
@@ -244,6 +257,7 @@ export async function sendDebuggerCommand(tabId, method, commandParams = {}, exp
         throw new Error(`Evaluation outcome is indeterminate after the debugger disconnected. ${err.message || err}`);
       }
       await ensureDebuggerAndFocusEmulation(tabId);
+      recycleChecks.get(tabId)?.();
       return await chrome.debugger.sendCommand({ tabId }, method, commandParams);
     }
     throw err;
@@ -334,6 +348,8 @@ export async function ensureResponsiveTabDebugger(tabId, curTabUrl = "", timeout
     verifiedRendererTabs.set(tabId, Date.now());
   } catch (err) {
     if (isNavigationError(err)) return;
+    // An interrupted recycle still owns the attachment it acquired.
+    recycleChecks.get(tabId)?.();
     attachedDebuggers.delete(tabId);
     debuggerLastUsedAt.delete(tabId);
     verifiedRendererTabs.delete(tabId);

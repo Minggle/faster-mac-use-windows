@@ -14,6 +14,7 @@ import struct
 import tempfile
 import threading
 import time
+from time import monotonic
 from typing import Callable, Iterable
 import zlib
 
@@ -188,6 +189,8 @@ class AgentClient:
     label: str
     color: str
     last_active: float = field(default_factory=time.time)
+    in_flight: int = 0
+    last_finished: float = 0.0
 
     @property
     def owner(self) -> str:
@@ -207,7 +210,9 @@ class SessionRegistry:
         self._last_prune = 0.0
         self._last_idle_prune = 0.0
 
-    def client_for(self, ident: CallerIdentity, reserved: Callable[[], Iterable[str]] | None = None) -> AgentClient:
+    def client_for(
+        self, ident: CallerIdentity, reserved: Callable[[], Iterable[str]] | None = None, *, begin_request: bool = False
+    ) -> AgentClient:
         """`reserved` yields tab group titles other owners still hold (tab ledger); only read for new clients."""
         with self._lock:
             client = self._by_owner.get(ident.owner)
@@ -230,7 +235,14 @@ class SessionRegistry:
                 self._by_owner[ident.owner] = client
                 self._by_short[client.short_id] = client
             client.last_active = time.time()
+            if begin_request:
+                client.in_flight += 1
             return client
+
+    def finish_request(self, client: AgentClient) -> None:
+        with self._lock:
+            client.in_flight -= 1
+            client.last_finished = monotonic()
 
     def lookup(self, agent_id: str | None) -> tuple[AgentClient | None, str]:
         """Resolve a scoped agent id (`devin1` / `devin1.audit`) or tab id (`devin1.audit:t3`) to (client, sub-agent)."""
@@ -270,6 +282,7 @@ class SessionRegistry:
         *,
         min_interval_s: float = 10.0,
         now: float | None = None,
+        scan_started: float | None = None,
     ) -> list[AgentClient]:
         if idle_sec <= 0:
             return []
@@ -283,6 +296,7 @@ class SessionRegistry:
                 c
                 for c in self._by_owner.values()
                 if c.short_id not in busy and (cur_now - c.last_active) >= idle_sec
+                and not c.in_flight and (scan_started is None or c.last_finished < scan_started)
             ]
             for c in idle:
                 self._by_owner.pop(c.owner, None)

@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
-from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _url_matches_target
+from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
 from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
 from .mac_engine import (
@@ -1510,31 +1510,32 @@ class TabHandle:
 
     def keep(self, reason: str = "handoff") -> TabHandle:
         self._ensure_initialized()
+        reason = str(reason or "handoff")
+        self.runtime.browser.set_tab_keep(self.tab_id, keep=True, reason=reason, ephemeral=False)
         self.keep_flag = True
-        self.keep_reason = str(reason or "handoff")
+        self.keep_reason = reason
         self.ephemeral = False
-        self.runtime.browser.set_tab_keep(self.tab_id, keep=True, reason=self.keep_reason, ephemeral=False)
         return self
 
     def unkeep(self, *, ephemeral: bool | None = None) -> TabHandle:
         self._ensure_initialized()
+        self.runtime.browser.set_tab_keep(self.tab_id, keep=False, reason="", ephemeral=ephemeral)
         self.keep_flag = False
         self.keep_reason = ""
         if ephemeral is not None:
             self.ephemeral = bool(ephemeral)
-        self.runtime.browser.set_tab_keep(self.tab_id, keep=False, reason="", ephemeral=ephemeral)
         return self
 
     def mute(self) -> TabHandle:
         self._ensure_initialized()
-        self.allow_audio = False
         self.runtime.browser.set_tab_muted(self.tab_id, muted=True)
+        self.allow_audio = False
         return self
 
     def unmute(self) -> TabHandle:
         self._ensure_initialized()
-        self.allow_audio = True
         self.runtime.browser.set_tab_muted(self.tab_id, muted=False)
+        self.allow_audio = True
         return self
 
     def close(self, options: dict[str, Any] | bool | None = None, *, force: bool = False) -> str:
@@ -4601,7 +4602,7 @@ class FasterMacUseRuntime:
         from fmu.telemetry import _telemetry_ctx, reset_telemetry_context, set_telemetry_context
 
         sess = self._get_agent_session(agent_id)
-        with sess.lock:
+        with sess.lock, _tab_request(self.browser):
             outer_ep = getattr(_telemetry_ctx, "entrypoint", None)
             outer_bid = getattr(_telemetry_ctx, "batch_id", None)
             bid = outer_bid or f"repl-{int(time.time() * 1000) % 1_000_000_000:x}"
@@ -4993,28 +4994,32 @@ class FasterMacUseRuntime:
             return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
         if ident is None:
             return self.execute(req)
-        client = self.browser.clients.client_for(ident, reserved=lambda: TabLedger().reserved_labels(ident.owner))
-        host_key = (ident.host_pid, ident.host_start)
-        if host_key not in self._seen_hosts:
-            self._seen_hosts.add(host_key)
-            TabLedger().clear_host(*host_key)
-        from fmu.telemetry import reset_telemetry_context, set_telemetry_context
-
-        if ident.project and ident.project_path:
-            url_hint = str(req.get("url") or "")
-            if not url_hint and isinstance(req.get("code"), str):
-                m_u = re.search(r"https?://[^\s'\"`)]+", req["code"])
-                if m_u:
-                    url_hint = m_u.group(0)
-            if url_hint:
-                from fmu.headlessify import record_project_host
-
-                record_project_host(ident.project, ident.project_path, url_hint)
-        prev_ctx = set_telemetry_context(project=ident.project)
+        clients = self.browser.clients
+        client = clients.client_for(ident, reserved=lambda: TabLedger().reserved_labels(ident.owner), begin_request=True)
         try:
-            return self.execute(self._scope_request(req, client.short_id))
+            host_key = (ident.host_pid, ident.host_start)
+            if host_key not in self._seen_hosts:
+                self._seen_hosts.add(host_key)
+                TabLedger().clear_host(*host_key)
+            from fmu.telemetry import reset_telemetry_context, set_telemetry_context
+
+            if ident.project and ident.project_path:
+                url_hint = str(req.get("url") or "")
+                if not url_hint and isinstance(req.get("code"), str):
+                    m_u = re.search(r"https?://[^\s'\"`)]+", req["code"])
+                    if m_u:
+                        url_hint = m_u.group(0)
+                if url_hint:
+                    from fmu.headlessify import record_project_host
+
+                    record_project_host(ident.project, ident.project_path, url_hint)
+            prev_ctx = set_telemetry_context(project=ident.project)
+            try:
+                return self.execute(self._scope_request(req, client.short_id))
+            finally:
+                reset_telemetry_context(prev_ctx)
         finally:
-            reset_telemetry_context(prev_ctx)
+            clients.finish_request(client)
 
     def _prune_closed_tab_handles(self) -> None:
         with self._global_lock:
@@ -5039,11 +5044,14 @@ class FasterMacUseRuntime:
         if eff_idle <= 0:
             return []
         # Liveness probes can wait on the browser worker and re-enter the registry.
-        # take_idle rechecks the interval and activity under lock after the scan.
+        # A request that finishes during the scan may have created a tab after
+        # the snapshot. Keep its namespace until a fresh scan can see that tab.
+        scan_started = time.monotonic()
         busy = self.browser.active_session_short_ids()
         idle_clients = clients.take_idle(
             eff_idle,
             busy_short_ids=busy,
+            scan_started=scan_started,
             min_interval_s=min_interval_s,
             now=now,
         )

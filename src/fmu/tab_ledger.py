@@ -209,6 +209,7 @@ class TabLedger:
         keep_open: bool | None = None,
         keep_expires_at: float | None = None,
         group_title: str | None = None,
+        recycled: bool = False,
         opened_at: float | None = None,
         last_used_at: float | None = None,
         now: float | None = None,
@@ -216,8 +217,13 @@ class TabLedger:
         """Record a fresh FMU open. Only sync handles reattachment to an existing tab."""
         cur = time.time() if now is None else float(now)
         with self._edit() as data:
+            key = tab_key(profile_id, tab_id)
+            # A takeover event may reach the ledger before the create reply.
+            # Only a genuinely new tab can supersede a human claim.
+            if recycled and data["tabs"].get(key, {}).get("user_touched"):
+                raise RuntimeError("Tab reuse interrupted by human activity")
             entry: dict[str, Any] = {"explicit_open": True}
-            data["tabs"][tab_key(profile_id, tab_id)] = entry
+            data["tabs"][key] = entry
             if opened_at is not None:
                 entry["opened_at"] = float(opened_at)
             return dict(

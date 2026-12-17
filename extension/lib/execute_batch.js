@@ -3,6 +3,7 @@
 import {
   attachedDebuggers,
   initializedRuntimeTabs,
+  recycleChecks,
   strictCspHosts,
   lastActiveTabByWindow,
   agentActionRestoreTab,
@@ -75,6 +76,7 @@ export async function handleExecuteBatch(id, params) {
       }
     }
   }
+  recycleChecks.get(tabId)?.();
   await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
 
   const injectAndRunBatch = async (payloadObj, forceReinit = false) => {

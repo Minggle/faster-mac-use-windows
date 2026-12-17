@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 import base64
+from contextlib import contextmanager
 from contextvars import copy_context
 from functools import partial
 import json
@@ -14,7 +15,7 @@ import re
 import threading
 import time
 from urllib.parse import urlparse
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from fmu.prefs import get_tab_cleanup_policy
 from fmu.request import listener_deadline, step_wait_ms
@@ -86,6 +87,7 @@ from fmu.browser_cdp import (
     probe_playwright_iframe,
 )
 from fmu.ext_bridge import (
+    CREATE_OUTCOME_UNKNOWN,
     MAX_CHUNKED_UPLOAD_BYTES as MAX_CHUNKED_UPLOAD_BYTES,
     MAX_INLINE_UPLOAD_BYTES as MAX_INLINE_UPLOAD_BYTES,
     UPLOAD_CHUNK_BYTES as UPLOAD_CHUNK_BYTES,
@@ -93,6 +95,7 @@ from fmu.ext_bridge import (
     ExtensionWebSocketBridge,
     _ExtensionCdpAdapter,
     _ExtensionPageAdapter,
+    _recycle_targets,
     _prepare_extension_batch,
     _WS_GUID as _WS_GUID,
     _build_inline_files_payload as _build_inline_files_payload,
@@ -172,6 +175,36 @@ def _confirmed_wait(sess: BrowserTabSession, res: dict[str, Any]) -> dict[str, A
     if res.get("didNavigate") or result.get("confirmed") is not True:
         raise RuntimeError("[WAIT_FAILED] required wait interrupted before confirmation")
     return result
+
+
+@contextmanager
+def _tab_request(engine: BrowserEngine) -> Iterator[dict]:
+    """Keep the originating claim across split steps and eager handle flushes."""
+    targets = _recycle_targets.get()
+    if targets is not None:
+        yield targets
+        return
+    targets = {}
+    token = _recycle_targets.set(targets)
+    try:
+        yield targets
+    finally:
+        _recycle_targets.reset(token)
+        for page, (tid, _, _) in targets.items():
+            if not page.reuse_error:
+                continue
+            with engine._state_lock:
+                sess = engine._tabs.get(tid)
+                if sess is not None and sess._raw_page is page:
+                    engine._tabs.pop(tid)
+                    engine._tab_last_urls.pop(tid, None)
+                    engine._tab_last_titles.pop(tid, None)
+                    engine._last_tab_steps.pop(tid, None)
+    # Some optional probes consume browser exceptions. A lost claim must
+    # still interrupt the request even if there is no further page RPC.
+    for page in targets:
+        if page.reuse_error:
+            raise RuntimeError(page.reuse_error)
 
 
 class BrowserEngine:
@@ -1233,6 +1266,9 @@ class BrowserEngine:
                     rpc_params["reuseExisting"] = True
                 if reattach:
                     rpc_params["reattach"] = True
+                record_open = chrome_tab_id is None and not reuse_existing and not reattach
+                if record_open and recycle:
+                    rpc_params["deferRecycleBinding"] = True
                 create_timeout = 15.0
                 if isinstance(initial_batch_req, dict):
                     b_req, step_wait_s = _prepare_extension_batch(initial_batch_req)
@@ -1272,7 +1308,7 @@ class BrowserEngine:
                     on_preview=_handle_ext_preview,
                     profile_id=str(ext_res.get("profileId") or ""),
                 )
-                ext_cdp = _ExtensionCdpAdapter(self._ext_bridge, ext_chrome_tid)
+                ext_cdp = _ExtensionCdpAdapter(ext_page)
                 sess = BrowserTabSession(
                     engine=self,
                     tab_id=tid,
@@ -1291,6 +1327,37 @@ class BrowserEngine:
                 sess.keep_reason = str(keep_reason or ("handoff" if keep else ""))
                 sess.allow_audio = bool(allow_audio) if allow_audio is not None else False
                 sess_holder.append(sess)
+                if record_open and not ext_res.get("reused"):
+                    accepted = False
+                    try:
+                        self.record_ledger_tab(
+                            ext_chrome_tid,
+                            profile_id=ext_page.profile_id,
+                            owner=rpc_params["owner"],
+                            window_id=chrome_win_id,
+                            session_id=rpc_params["agent"],
+                            url=actual_url,
+                            keep=bool(keep),
+                            group_title=session_name,
+                            recycled=bool(ext_res.get("recycled")),
+                        )
+                        accepted = True
+                    finally:
+                        if token := ext_res.get("recycleToken"):
+                            try:
+                                receipt = self._ext_bridge.call_rpc(
+                                    "finishTabRecycle",
+                                    {"tabId": ext_chrome_tid, "token": token, "accepted": accepted},
+                                    client_id=ext_res["recycleClient"],
+                                    timeout=4.0,
+                                )
+                            except (KeyError, OSError, RuntimeError) as exc:
+                                raise RuntimeError("Tab reuse interrupted during binding confirmation") from exc
+                            if accepted and not receipt.get("bound"):
+                                raise RuntimeError("Tab reuse interrupted before binding")
+                targets = _recycle_targets.get()
+                if targets is not None and ext_res.get("recycleGuard"):
+                    targets[ext_page] = (tid, ext_res["recycleClient"], ext_res["recycleGuard"])
                 with self._state_lock:
                     if tab_id:
                         self._next_tab_num += 1
@@ -1315,21 +1382,13 @@ class BrowserEngine:
                     sess._prefetched_batch = (ext_res["batchResult"], create_rpc_ms)
                 elif isinstance(ext_res.get("batchError"), str) and ext_res["batchError"]:
                     sess._prefetched_batch_error = ext_res["batchError"]
-                if chrome_tab_id is None and not reuse_existing and not reattach and not ext_res.get("reused"):
-                    self.record_ledger_tab(
-                        ext_chrome_tid,
-                        profile_id=ext_page.profile_id,
-                        owner=rpc_params["owner"],
-                        window_id=chrome_win_id,
-                        session_id=rpc_params["agent"],
-                        url=actual_url,
-                        keep=bool(keep),
-                        group_title=session_name,
-                    )
                 sess.ensure_runtime()
                 return sess
             except Exception as exc:
-                if USER_STOPPED_ERROR in str(exc) or is_user_stopped() or must_use_ext:
+                if (
+                    str(exc).startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN))
+                    or USER_STOPPED_ERROR in str(exc) or is_user_stopped() or must_use_ext
+                ):
                     raise
 
         def _create_pw_session() -> BrowserTabSession:
@@ -1531,7 +1590,7 @@ class BrowserEngine:
             on_preview=_handle_ext_preview,
             profile_id=str(ext_res.get("profileId") or ""),
         )
-        ext_cdp = _ExtensionCdpAdapter(self._ext_bridge, matched_chrome_tid)
+        ext_cdp = _ExtensionCdpAdapter(ext_page)
         sess = BrowserTabSession(
             engine=self,
             tab_id=tid,
@@ -2178,6 +2237,10 @@ class BrowserEngine:
             except _BROWSER_OPS_ERRORS:
                 pass
         for tid, sess in mine.items():
+            # Retirement can queue behind a new page or wait on the extension.
+            # Live headless pages belong to the separate TTL/cap reaper.
+            if self._tabs.get(tid) is not sess or (idle and not sess.is_extension and self._is_session_alive(sess)):
+                continue
             if not sess.is_extension:
                 try:
                     sess._raw_page.close()
@@ -2374,26 +2437,21 @@ class BrowserEngine:
         sess = self._tabs.get(tab_id)
         if sess is None:
             raise RuntimeError(f"Tab '{tab_id}' not found")
+        keep_reason = str(reason or "handoff") if keep else ""
+        if sess.is_extension:
+            params: dict[str, Any] = {"keep": bool(keep), "reason": keep_reason}
+            if ephemeral is not None:
+                params["ephemeral"] = bool(ephemeral)
+            if keep_ttl_sec is not None and keep:
+                params["keepTtlSec"] = int(keep_ttl_sec)
+            sess._raw_page._rpc("setTabKeep", params, timeout=4.0, check_stopped=False, connected_only=True)
         sess.keep = bool(keep)
-        sess.keep_reason = str(reason or ("handoff" if keep else "")) if keep else ""
+        sess.keep_reason = keep_reason
         if ephemeral is not None:
             sess.ephemeral = bool(ephemeral)
         elif keep:
             sess.ephemeral = False
         sess.touch()
-        if sess.is_extension and self._ext_bridge_inst is not None and self._ext_bridge.is_connected():
-            ctid = getattr(sess._raw_page, "chrome_tab_id", None)
-            if ctid is not None:
-                params: dict[str, Any] = {
-                    "tabId": int(ctid),
-                    "keep": sess.keep,
-                    "reason": sess.keep_reason,
-                }
-                if ephemeral is not None:
-                    params["ephemeral"] = sess.ephemeral
-                if keep_ttl_sec is not None and sess.keep:
-                    params["keepTtlSec"] = int(keep_ttl_sec)
-                self._ext_bridge.call_rpc("setTabKeep", params, timeout=4.0, check_stopped=False)
         return {
             "ok": True,
             "tabId": tab_id,
@@ -2419,20 +2477,15 @@ class BrowserEngine:
         sess = self._tabs.get(tab_id)
         if sess is None:
             raise RuntimeError(f"Tab '{tab_id}' not found")
+        effective_muted = bool(muted)
+        if sess.is_extension:
+            res = sess._raw_page._rpc(
+                "setTabMuted", {"muted": effective_muted}, timeout=4.0, check_stopped=False, connected_only=True,
+            )
+            if isinstance(res, dict) and "muted" in res:
+                effective_muted = bool(res["muted"])
         sess.allow_audio = not bool(muted)
         sess.touch()
-        effective_muted = bool(muted)
-        if sess.is_extension and self._ext_bridge_inst is not None and self._ext_bridge.is_connected():
-            ctid = getattr(sess._raw_page, "chrome_tab_id", None)
-            if ctid is not None:
-                res = self._ext_bridge.call_rpc(
-                    "setTabMuted",
-                    {"tabId": int(ctid), "muted": bool(muted)},
-                    timeout=4.0,
-                    check_stopped=False,
-                )
-                if isinstance(res, dict) and "muted" in res:
-                    effective_muted = bool(res["muted"])
         return {
             "ok": True,
             "tabId": tab_id,
@@ -2720,6 +2773,7 @@ class BrowserEngine:
         url: str,
         keep: bool,
         group_title: str | None = None,
+        recycled: bool = False,
     ) -> None:
         try:
             TabLedger().record(
@@ -2731,6 +2785,7 @@ class BrowserEngine:
                 url=url,
                 keep_open=bool(keep),
                 group_title=group_title,
+                recycled=recycled,
             )
         except OSError:
             pass
@@ -3167,7 +3222,7 @@ class BrowserEngine:
         if sess.is_extension:
             tid = int(getattr(sess._raw_page, "chrome_tab_id", 0) or 0)
             if tid > 0:
-                self._ext_bridge.call_rpc("humanizedClick", {"tabId": tid, "x": x, "y": y, "warmth": warmth}, timeout=15.0)
+                sess._raw_page._rpc("humanizedClick", {"x": x, "y": y, "warmth": warmth}, timeout=15.0)
                 return
             dispatch_cdp_humanized_click(sess, x, y)
             return
@@ -4375,10 +4430,9 @@ class BrowserEngine:
             chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None)
             if not chrome_tid:
                 raise RuntimeError(f"Tab '{tab_id}' has no Chrome tab ID")
-            res = self._ext_bridge.call_rpc(
+            res = sess._raw_page._rpc(
                 "startNetworkCapture",
                 {
-                    "tabId": int(chrome_tid),
                     "maxEvents": int(spec.get("maxEvents") or 150),
                     "maxBodyChars": int(spec.get("maxBodyChars") or 524288),
                     "includeBodies": bool(spec.get("includeBodies", True)),
@@ -4395,13 +4449,14 @@ class BrowserEngine:
         ext_records: list[dict[str, Any]] = []
         if sess.is_extension:
             chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None)
-            if chrome_tid and self._ext_bridge.is_connected():
+            if chrome_tid:
                 try:
-                    res = self._ext_bridge.call_rpc("stopNetworkCapture", {"tabId": int(chrome_tid)}, timeout=10.0)
+                    res = sess._raw_page._rpc("stopNetworkCapture", {}, timeout=10.0, connected_only=True)
                     if isinstance(res, dict) and isinstance(res.get("records"), list):
                         ext_records = res["records"]
                 except (ConnectionError, TimeoutError, RuntimeError):
-                    pass
+                    if sess._raw_page.reuse_error:
+                        raise
         with sess._net_capture_lock:
             sess._net_capture_active = False
             local_records = list(sess._net_capture_records)
@@ -4550,13 +4605,16 @@ class BrowserEngine:
         if guarded_tools:
             req = {**req, "_guarded": True, "_guarded_tools": guarded_tools}
         try:
-            return self._execute_batch_inner(req)
+            with _tab_request(self) as recycled:
+                return self._execute_batch_inner(req)
         except Exception as exc:
             msg = str(exc)
             if USER_STOPPED_ERROR in msg or is_user_stopped():
                 return USER_STOPPED_ERROR
-            # Retrying an entire guarded batch could replay a mutation before the wait.
-            if req.get("_guarded") or any(_required_wait(normalize_step_dict(s)) for s in req.get("steps") or [] if isinstance(s, dict)):
+            # A recycled navigation or a prefix before a required wait may already have run.
+            if msg.startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN)) or req.get("_guarded") or any(
+                _required_wait(normalize_step_dict(s)) for s in req.get("steps") or [] if isinstance(s, dict)
+            ):
                 raise
             if "MV3 extension not connected on ws://" in msg:
                 record_perf_event(
@@ -4589,11 +4647,14 @@ class BrowserEngine:
                     "No MV3 extension connected",
                 )
             ) or pw_dead:
+                if recycled:
+                    raise RuntimeError(f"Tab reuse interrupted: {msg}") from exc
                 tab_id = req.get("session") or req.get("tab") or "t1"
                 self._tabs.pop(tab_id, None)
                 if pw_dead:
                     self._evict_dead_browser()
-                return self._execute_batch_inner(req)
+                with _tab_request(self):
+                    return self._execute_batch_inner(req)
             record_perf_event(
                 {
                     "surface": "web",
