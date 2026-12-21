@@ -195,6 +195,17 @@ def peer_pid(conn: socket.socket) -> int:
     return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
 
 
+FORM_ORIGIN_KEYS = ("targetOrigin", "target_origin", "expectedOrigin", "expected_origin")
+
+
+def requires_form_target(req: dict[str, Any]) -> bool:
+    if req.get("steps"):
+        for source in (req, *(normalize_step_dict(s) for s in req["steps"] if isinstance(s, dict))):
+            if "chromeTabId" in source or any(k in source for k in FORM_ORIGIN_KEYS):
+                return True
+    return any(requires_form_target(sub) for sub in req.get("parallel") or [] if isinstance(sub, dict))
+
+
 def requires_condition_wait(req: dict[str, Any]) -> bool:
     # Handle methods fail at attribute lookup on an older interpreter.
     # Structured steps instead need a capable peer before dispatch.

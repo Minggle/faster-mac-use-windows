@@ -208,7 +208,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       const queried = (await chrome.tabs.query({})) || [];
       directTab = queried.find(t => t.id === targetCid && !foreign.has(t.id)) || null;
     }
-    if (!directTab || directTab.id === undefined) {
+    if (!directTab || directTab.id !== targetCid || (explicitWindowId !== undefined && directTab.windowId !== explicitWindowId)) {
       throw new Error(`No Chrome tab found with tabId=${targetCid}`);
     }
     const prevGroupId = directTab.groupId;
@@ -803,10 +803,14 @@ export async function handleGetTab(id, params) {
     : []).filter(t => !foreign.has(t.id));
   const explicitId = chromeTabId !== undefined ? Number(chromeTabId) : (tabId !== undefined ? Number(tabId) : undefined);
   let match = null;
-  if (explicitId !== undefined && !Number.isNaN(explicitId)) {
+  if (explicitId !== undefined) {
     match = allTabs.find(t => t.id === explicitId) || null;
     if (!match && chrome.tabs && typeof chrome.tabs.get === "function") {
       try { match = await chrome.tabs.get(explicitId); } catch (_) { match = null; }
+    }
+    if (!match || match.id !== explicitId || (explicitWindowId !== undefined && match.windowId !== explicitWindowId)) {
+      if (allowMissing) return { id, result: { found: false } };
+      throw new Error(`No Chrome tab found with tabId=${explicitId}`);
     }
   }
   const pat = String(urlPattern || queryFilter || windowFilter || "").trim().toLowerCase();

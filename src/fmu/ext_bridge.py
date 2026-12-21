@@ -1292,6 +1292,11 @@ class ExtensionWebSocketBridge:
             send_params["ledgerClaims"] = [
                 row for row in send_params["ledgerClaims"] if (row.get("profileId") or "") == client.profile_id
             ]
+        if method == "executeBatch" and send_params.get("formTarget"):
+            if not client.hello_info.get("formTargets"):
+                raise RuntimeError("Extension lacks form target binding. Refresh and reload when idle.")
+            if send_params.pop("targetProfileId", client.profile_id) != client.profile_id:
+                raise RuntimeError("Form target Chrome profile mismatch")
         rt_ver = str(send_params.get("runtimeVersion") or "")
         wants_rt = (
             bool(rt_ver)
@@ -1828,6 +1833,8 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     if method == "getTabInfo":
                         return {"found": False}
+                    if method == "executeBatch":
+                        raise RuntimeError(f"No Chrome tab found with tabId={tid_i}")
                     target = default_client
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
@@ -2561,7 +2568,9 @@ class _ExtensionPageAdapter:
             }
             # A stale extension must receive no executable steps. Only a peer
             # that disables replay can unwrap and acknowledge this batch.
-            guarded = rpc_payload.pop("guarded", False)
+            if rpc_payload.get("formTarget") and self.profile_id:
+                rpc_payload["targetProfileId"] = self.profile_id
+            guarded = rpc_payload.pop("guarded", False) or bool(rpc_payload.get("formTarget"))
             if guarded:
                 rpc_payload["guardedSteps"] = rpc_payload.pop("steps", [])
             if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
@@ -2576,6 +2585,8 @@ class _ExtensionPageAdapter:
                 else:
                     raise
             if guarded and (not isinstance(res, dict) or res.get("guarded") is not True):
+                if batch_arg.get("formTarget"):
+                    raise RuntimeError("Extension lacks form target binding. Refresh and reload when idle.")
                 raise RuntimeError("Extension lacks condition waits. Refresh and reload when idle.")
             if isinstance(res, dict):
                 if not batch_arg.get("skipSnapshot"):

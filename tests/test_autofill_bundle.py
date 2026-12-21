@@ -318,7 +318,7 @@ def test_routine_login_vs_signup_gate_and_split_otp_digits() -> None:
     assert otp_plan["otp_handoff"]["split_digits"] is True
     steps = autofill_bridge.build_autofill_steps(otp_plan, {}, otp_code="591024")
     assert steps == [
-        {"op": "fill", "uid": f"@u{i}", "value": ch}
+        {"op": "fill", "uid": f"@u{i}", "value": ch, "targetOrigin": "https://auth.example.com"}
         for i, ch in enumerate("591024", start=1)
     ]
 
@@ -465,6 +465,109 @@ def checkout_origin(tmp_path: Path) -> Iterator[str]:
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_form_steps_use_the_explicit_tab_and_stop_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = FasterMacUseRuntime()
+    bridge = rt.browser.ensure_bridge()
+    origins = {11: "http://127.0.0.1:8011", 22: "http://127.0.0.1:8022"}
+    batches = []
+    response = {}
+
+    def rpc(method, params, **kwargs):
+        if method == "createBrowserTab":
+            assert "batchReq" not in params
+            tid = params["chromeTabId"]
+            if tid == 33:
+                return {"tabId": 11, "url": origins[11]}
+            return {"tabId": tid, "url": origins[tid]}
+        if method == "executeBatch":
+            batches.append(params)
+            return {"ok": True, "guarded": True, "url": origins[params["tabId"]], **response}
+        return {}
+
+    monkeypatch.setattr(bridge, "is_connected", lambda: True)
+    monkeypatch.setattr(bridge, "call_rpc", rpc)
+    try:
+        rt.execute({"session": "t1", "chromeTabId": 11})
+        for tid in (22, 11, 22):
+            rt.execute({"chromeTabId": tid, "steps": [{"fill": {"selector": "#fn", "value": str(tid)}}]})
+            batch = batches[-1]
+            assert batch["tabId"] == tid
+            assert batch["formTarget"] == {"tabId": tid, "origin": origins[tid]}
+            assert batch["guardedSteps"][0]["value"] == str(tid)
+        before = len(batches)
+        fill = {"op": "fill", "selector": "#fn", "value": "dummy"}
+        for conflict in ({"session": "t1"}, {"chromeTabId": 33}, {"tab": 11}, {"mode": "headless"}):
+            with pytest.raises((ValueError, RuntimeError), match="chromeTabId"):
+                rt.execute({"chromeTabId": 22, "steps": [fill], **conflict})
+        with pytest.raises(ValueError, match="chromeTabId"):
+            rt.browser.create_tab(tab_id="t1", chrome_tab_id=22)
+        assert len(batches) == before
+        rt.execute({"steps": [{**fill, "chromeTabId": 22, "targetOrigin": origins[22]}]})
+        assert batches[-1]["formTarget"] == {"tabId": 22, "origin": origins[22]}
+        tab = rt.cua.getTab(11)
+        before = len(batches)
+        tab.fill("#fn", "dummy").click("#pay-btn")
+        rt.browser._tabs["t1"] = rt.browser._tabs["chrome-22"]
+        with pytest.raises(ValueError, match="chromeTabId"):
+            tab.evalValue("document.title")
+        assert len(batches) == before
+        response["errors"] = ["step 1 (fill): target not found"]
+        with pytest.raises(RuntimeError, match="target not found"):
+            rt.execute({"chromeTabId": 22, "steps": [fill, {"wait": 100}, {"click": "#pay-btn"}]})
+        assert len(batches) == before + 1
+        assert batches[-1]["guardedSteps"] == [fill]
+        response.clear()
+        for status in ("failed", "error"):
+            response["stepResults"] = [{"status": status}]
+            with pytest.raises(RuntimeError, match="Form step failed"):
+                rt.execute({"chromeTabId": 22, "steps": [fill]})
+    finally:
+        rt.shutdown()
+
+
+def test_form_steps_check_origin_and_stop_before_submit(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", f"{checkout_origin}/checkout.html")
+        req = {"session": tab.tab_id, "mode": "headless", "targetOrigin": checkout_origin}
+        fill = {"op": "fill", "selector": "#fn", "value": "dummy"}
+        submit = {"op": "click", "selector": "#pay-btn"}
+        with pytest.raises(RuntimeError, match="origin mismatch"):
+            rt.execute({**req, "targetOrigin": "http://127.0.0.1:1", "steps": [fill, submit]})
+        assert tab.evalValue("document.querySelector('#fn').value") == ""
+        with pytest.raises(RuntimeError, match="not found"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [{**fill, "selector": "#missing"}, submit]})
+        for step in ({"set": {"selector": "#missing", "value": "dummy"}},
+                     {"op": "select", "selector": "#st", "value": "missing"}):
+            with pytest.raises(RuntimeError, match="not found"):
+                rt.execute({**req, "steps": [fill, step, submit]})
+        assert tab.evalValue("document.querySelector('#fn').value") == "dummy"
+        assert tab.evalValue("!!window.__submitted") is False
+    finally:
+        rt.shutdown()
+
+
+def test_queued_fill_and_autofill_keep_original_origin(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", f"{checkout_origin}/checkout.html")
+        plan = tab.prepareAutofill(targetOrigin=checkout_origin)
+        rows = [{"uid": plan["fields"][0]["uid"], "field_id": "fn", "status": "matched"}]
+        tab.fill("#fn", "dummy").click("#pay-btn")
+        other = checkout_origin.replace("127.0.0.1", "localhost")
+        rt.execute({"session": tab.tab_id, "mode": "headless", "url": f"{other}/checkout.html"})
+        with pytest.raises(RuntimeError, match="origin mismatch"):
+            tab.evalValue("document.querySelector('form').requestSubmit()")
+        with pytest.raises(RuntimeError, match="origin mismatch"):
+            tab.applyAutofill(rows, {"fn": "dummy"}).click("#pay-btn").diff()
+        with pytest.raises(ValueError, match="conflicting"):
+            tab.applyAutofill(rows, {"fn": {"value": "dummy", "provenance": {"target_origin": other}}})
+        assert tab.evalValue("document.querySelector('#fn').value") == ""
+        assert tab.evalValue("!!window.__submitted") is False
+    finally:
+        rt.shutdown()
 
 
 def test_runtime_repl_and_headless_live_dom_roundtrip(checkout_origin: str) -> None:
@@ -620,10 +723,8 @@ def test_cross_repo_contract_with_agent_autofill_broker_when_available() -> None
         submit_uids=plan["confirmation_gate"]["must_confirm_before_click"],
     )
     assert steps == [
-        {"op": "fill", "uid": "@u1", "value": "ada@example.test"},
-        {"op": "fill", "uid": "@u2", "value": "100 Analytical Way"},
-        {"op": "fill", "uid": "@u3", "value": "94041"},
-        {"op": "fill", "uid": "@u4", "value": "774109"},
+        {"op": "fill", "uid": f"@u{i}", "value": value, "targetOrigin": plan["target_origin"]}
+        for i, value in enumerate(("ada@example.test", "100 Analytical Way", "94041", "774109"), 1)
     ]
 
 

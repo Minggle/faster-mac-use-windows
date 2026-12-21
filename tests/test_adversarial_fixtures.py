@@ -1087,6 +1087,21 @@ class TestAdversarialOopifAndDiscardedTabs(unittest.TestCase):
     def _run_mv3_node_harness(self, harness_body: str) -> dict[str, Any]:
         return run_bg_json(harness_body, "return await runScenario();", timeout=15)
 
+    def test_missing_explicit_chrome_tab_never_selects_active_tab(self) -> None:
+        result = self._run_mv3_node_harness(r"""
+const active = {id: 1, windowId: 10, active: true, url: "http://127.0.0.1:8080"};
+globalThis.chrome = {
+  alarms: {create(){}, onAlarm: {addListener(){}}},
+  tabs: {query: async () => [active], get: async () => { throw Error("closed"); },
+         onRemoved: {addListener(){}}},
+};
+async function runScenario() {
+  const params = {chromeTabId: 2, allowMissing: true, urlPattern: "127.0.0.1"};
+  return (await handleRpc({id: 1, method: "getTab", params})).result;
+}
+""")
+        self.assertEqual(result, {"found": False})
+
     def test_required_wait_mv3_eval_syntax_and_runtime_errors(self) -> None:
         result = self._run_mv3_node_harness(r"""
 import vm from "node:vm";

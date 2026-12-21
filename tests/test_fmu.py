@@ -4667,8 +4667,8 @@ globalThis.chrome = {
       }
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
-          const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
+        if (expr.startsWith('if (location.origin !== "https://shop.example")')) {
+          const payload = JSON.parse(expr.split("window.__fmu.executeBatch(")[1].slice(0, -1));
           const steps = payload.steps || [];
           if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {
             return {
@@ -4766,14 +4766,12 @@ globalThis.chrome = {
             self.assertIn("Input.insertText", ok_mv3)
             self.assertIn("Input.dispatchKeyEvent:keyDown", ok_mv3)
 
-            err_mv3 = self.rt.execute(
-                {
+            with self.assertRaises(RuntimeError) as failure:
+                self.rt.execute({
                     "chromeTabId": 901,
-                    "steps": [
-                        {"op": "fill", "uid": "@u41", "value": "9988"},
-                    ],
-                }
-            )
+                    "steps": [{"op": "fill", "uid": "@u41", "value": "9988"}],
+                })
+            err_mv3 = str(failure.exception)
             self.assertIn("cross-origin iframe verification failed for @u39", err_mv3)
             self.assertIn("expected_len=4, actual_len=1", err_mv3)
             self.assertNotIn("9988", err_mv3)
@@ -4878,8 +4876,8 @@ globalThis.chrome = {
           // Simulate scrolling drawer from (3489, 168) into visible viewport (320, 168)
           return { result: { value: { inViewport: true, x: 320, y: 168, frameIndex: 2, frameSrc: "https://js.verygoodvault.com/v2/vgs.html", frameName: "", uid: "@u184" } } };
         }
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
-          const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
+        if (expr.startsWith('if (location.origin !== "https://app-signup.us.bill.com")')) {
+          const payload = JSON.parse(expr.split("window.__fmu.executeBatch(")[1].slice(0, -1));
           const steps = payload.steps || [];
           if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {
             return {

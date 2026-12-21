@@ -170,7 +170,7 @@ _FMU_RUNTIME_VERSION = "1.0.2"
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
   const FMU_RUNTIME_VERSION = "1.0.2";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.conditionWaits) return true;
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -1656,6 +1656,11 @@ IN_PAGE_RUNTIME_JS = r"""
       if (inner) target = inner;
     }
 
+    if (target.disabled || target.readOnly || target.matches?.(":disabled")) throw new Error("Field is disabled or read-only");
+    if (tagOf(target) === "button" || (tagOf(target) === "input" &&
+        ["submit", "button", "reset", "image", "radio", "checkbox"].includes(target.type))) {
+      throw new Error("Target is not an editable field");
+    }
     const strVal = String(value ?? "");
     if (isContentEditableEl(target)) {
       target.focus({ preventScroll: true });
@@ -1765,7 +1770,7 @@ IN_PAGE_RUNTIME_JS = r"""
     const tag = tagOf(target);
     const win = (target && target.ownerDocument && target.ownerDocument.defaultView) || window;
     if (tag === "select") {
-      let matchedOptVal = strVal;
+      let matchedOptVal;
       if (target.options) {
         for (const opt of target.options) {
           if (opt.value === strVal || cleanStr(opt.text).toLowerCase() === strVal.toLowerCase()) {
@@ -1774,6 +1779,7 @@ IN_PAGE_RUNTIME_JS = r"""
           }
         }
       }
+      if (matchedOptVal === undefined) throw new Error("Select option not found");
       const selProto = win.HTMLSelectElement && win.HTMLSelectElement.prototype;
       const selDesc = selProto ? Object.getOwnPropertyDescriptor(selProto, "value") : null;
       try {
@@ -1803,6 +1809,7 @@ IN_PAGE_RUNTIME_JS = r"""
       } catch (_) {
         target.value = finalVal;
       }
+      if (finalVal && target.value === "") throw new Error("Field rejected the value");
       target.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: finalVal }));
       target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       let curRoot = target.getRootNode ? target.getRootNode() : null;
@@ -3415,6 +3422,9 @@ ${expr}
   }
 
   async function executeBatch(req) {
+    if (req.formTarget && location.origin !== req.formTarget.origin) {
+      throw new Error("Form target origin mismatch");
+    }
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
     }
@@ -3432,6 +3442,7 @@ ${expr}
     const agentId = String(req.agent || "default");
     const st = getAgentState(agentId);
     const steps = req.steps || [];
+    const formBatch = req.formTarget || steps.some(s => /^(fill|set|type|select)$/i.test(s.op || s.action));
     const query = String(req.query || "");
     const foldTables = req.fullTable !== true;
     const fullPage = req.fullPage === true;
@@ -3628,6 +3639,7 @@ ${expr}
     }
 
     for (let i = 0; i < steps.length; i++) {
+      if (formBatch && errors.length) break;
       const s = normalizeStepInPage(steps[i] || {});
       let op = String(s.op || s.action || "").trim().toLowerCase();
       let targetRef = s.uid || s.ref || s.target || s.selector || s.css || s.locator || s.label || s.id || s.name;
@@ -3846,7 +3858,7 @@ ${expr}
           continue;
         }
 
-        if (op === "type" && !targetRef && stepValue !== undefined && req.cdpClick && document.activeElement && isCrossOriginIframeEl(document.activeElement)) {
+        if (op === "type" && !targetRef && !req.formTarget && stepValue !== undefined && req.cdpClick && document.activeElement && isCrossOriginIframeEl(document.activeElement)) {
           store.mutationSeq++;
           return makeCdpInputReturn(i + 1, {
             kind: "type",
@@ -4057,21 +4069,9 @@ ${expr}
           el.focus({ preventScroll: true });
           setNativeValue(el, stepValue ?? "", Boolean(s.append));
         } else if (op === "select") {
+          if (!el.options) throw new Error("Target is not a select field");
           el.focus({ preventScroll: true });
-          const desired = String(stepValue ?? "");
-          let matched = false;
-          if (el.options) {
-            for (const opt of el.options) {
-              if (opt.value === desired || cleanStr(opt.text).toLowerCase() === desired.toLowerCase()) {
-                el.value = opt.value;
-                matched = true;
-                break;
-              }
-            }
-          }
-          if (!matched) el.value = desired;
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
+          setNativeValue(el, stepValue ?? "");
         }
       } catch (err) {
         if (req.guarded && (op === "eval" || op === "evaluate")) throw err;
@@ -4378,6 +4378,7 @@ ${expr}
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
+    formTargets: true,
     executeBatch,
     inspectCaptchaChallenge,
     extractCaptchaSolveInfo,

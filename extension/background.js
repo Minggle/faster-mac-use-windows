@@ -1162,7 +1162,7 @@ function connectRelay() {
           }
         }
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess, wantsBridgeConfig: true };
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, formTargets: true, allowFileSchemeAccess, wantsBridgeConfig: true };
           if (profileId) helloMsg.profileId = profileId;
           if (windowIds.length > 0) helloMsg.windowIds = windowIds;
           extState.ws.send(JSON.stringify(helloMsg));

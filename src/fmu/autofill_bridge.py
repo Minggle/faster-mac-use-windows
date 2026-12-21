@@ -476,6 +476,7 @@ def build_autofill_steps(
     otp_code: str | dict[str, Any] | None = None,
     otp_uid: str | None = None,
     submit_uids: set[str] | list[str] | None = None,
+    target_origin: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build batched fill/select steps from matched rows + values while refusing submit/consent clicks."""
     raw_vals = dict(values or {})
@@ -486,6 +487,22 @@ def build_autofill_steps(
         val_map: dict[str, Any] = dict(raw_vals["fields"])
     else:
         val_map = raw_vals
+    plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
+    origins = {normalize_target_origin(o) for o in (
+        target_origin, plan.get("target_origin"), raw_vals.get("target_origin"),
+    ) if o is not None}
+    # The broker returns credential provenance on the result and profile
+    # provenance on individual fields. Neither may override the plan.
+    for value in (raw_vals, *val_map.values(), otp_code):
+        if isinstance(value, dict) and isinstance(value.get("provenance"), dict):
+            scoped = value["provenance"].get("target_origin")
+            if scoped and scoped != "local://agent-autofill":
+                origins.add(normalize_target_origin(scoped))
+    if None in origins or len(origins) > 1:
+        raise ValueError("Invalid or conflicting autofill target origins")
+    target = {"targetOrigin": origins.pop()} if origins else {}
+    if plan.get("chromeTabId") is not None:
+        target["chromeTabId"] = plan["chromeTabId"]
     blocked_submit_uids: set[str] = {str(u).lower() for u in (submit_uids or ())}
 
     if isinstance(rows_or_plan, dict):
@@ -568,12 +585,12 @@ def build_autofill_steps(
             norm_choice = chosen_val.strip().lower()
             if norm_choice in {"", "false", "0", "no", "off", "unchecked"}:
                 continue
-            steps.append({"op": "click", "uid": uid})
+            steps.append({**target, "op": "click", "uid": uid})
             seen_uids.add(uid)
             continue
 
         op = "select" if (type_low == "select" or role_low in {"select", "combobox"}) else "fill"
-        steps.append({"op": op, "uid": uid, "value": chosen_val})
+        steps.append({**target, "op": op, "uid": uid, "value": chosen_val})
         seen_uids.add(uid)
 
     if otp_code is not None:
@@ -585,7 +602,7 @@ def build_autofill_steps(
                 if norm_otp_uid in blocked_submit_uids:
                     raise ValueError(f"Refusing to target submit control {otp_uid!r} as otp_uid")
                 if norm_otp_uid and norm_otp_uid not in seen_uids:
-                    steps.append({"op": "fill", "uid": norm_otp_uid, "value": clean_otp})
+                    steps.append({**target, "op": "fill", "uid": norm_otp_uid, "value": clean_otp})
                     seen_uids.add(norm_otp_uid)
                 return steps
             otp_fields = list((otp_info or {}).get("fields") or [])
@@ -608,12 +625,12 @@ def build_autofill_steps(
                 for ch, box in zip(clean_otp, otp_fields):
                     b_uid = str(box.get("uid") or "").lower()
                     if b_uid and b_uid not in seen_uids:
-                        steps.append({"op": "fill", "uid": b_uid, "value": ch})
+                        steps.append({**target, "op": "fill", "uid": b_uid, "value": ch})
                         seen_uids.add(b_uid)
             elif otp_fields:
                 first_uid = str(otp_fields[0].get("uid") or "").lower()
                 if first_uid and first_uid not in seen_uids:
-                    steps.append({"op": "fill", "uid": first_uid, "value": clean_otp})
+                    steps.append({**target, "op": "fill", "uid": first_uid, "value": clean_otp})
                     seen_uids.add(first_uid)
 
     return steps

@@ -15,6 +15,7 @@ import textwrap
 import time
 from typing import Any
 
+from .autofill_extract import normalize_target_origin
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
@@ -542,6 +543,7 @@ class TabHandle:
         self.window = window
         self.window_id = window_id
         self.chrome_tab_id = chrome_tab_id
+        self._autofill_origin: str | None = None
         self.reuse_existing = reuse_existing
         self.require_extension = require_extension
         self.ephemeral = ephemeral
@@ -626,7 +628,8 @@ class TabHandle:
         if sess is not None and sess.is_extension:
             ctid = getattr(sess._raw_page, "chrome_tab_id", None)
             if ctid is not None:
-                return int(ctid)
+                self.chrome_tab_id = int(ctid)
+                return self.chrome_tab_id
         return None
 
     def _flush_pending_for_read(self) -> None:
@@ -741,20 +744,38 @@ class TabHandle:
     move = moveCursor
     hover = moveCursor
 
-    def fill(self, target: str, value: str, append: bool = False) -> TabHandle:
+    def _queue_form_steps(self, steps: list[dict[str, Any]]) -> TabHandle:
+        # Pin what the caller observed, before a later flush or value read can
+        # see another document or a replacement for this logical session.
+        requested = self._init_req.get("url") if self._uninitialized else None
+        self._ensure_initialized()
+        sess = self.runtime.browser._tabs.get(self.tab_id)
+        if sess is None:
+            raise RuntimeError(f"Form tab {self.tab_id} is closed")
+        if sess.is_extension:
+            self.chrome_tab_id = self.chromeTabId
+        expected = normalize_target_origin(requested) or normalize_target_origin(sess.last_url)
+        for step in steps:
+            if "chromeTabId" in step and step["chromeTabId"] != self.chrome_tab_id:
+                raise ValueError("Autofill plan belongs to a different Chrome tab")
+            if expected:
+                step.setdefault("targetOrigin", expected)
+            if self.chrome_tab_id is not None:
+                step.setdefault("chromeTabId", self.chrome_tab_id)
         self._fresh = False
+        self._pending_steps.extend(steps)
+        return self
+
+    def fill(self, target: str, value: str, append: bool = False) -> TabHandle:
         step: dict[str, Any] = {"op": "fill", "uid": str(target), "value": str(value)}
         if append:
             step["append"] = True
-        self._pending_steps.append(step)
-        return self
+        return self._queue_form_steps([step])
 
     set = fill
 
     def select(self, target: str, value: str) -> TabHandle:
-        self._fresh = False
-        self._pending_steps.append({"op": "select", "uid": str(target), "value": str(value)})
-        return self
+        return self._queue_form_steps([{"op": "select", "uid": str(target), "value": str(value)}])
 
     def press(self, key: str = "Enter") -> TabHandle:
         self._fresh = False
@@ -1033,6 +1054,8 @@ class TabHandle:
             if not isinstance(st, dict):
                 return False
             op = str(st.get("op") or st.get("action") or "").strip().lower()
+            if "targetOrigin" in st or "chromeTabId" in st:
+                return False
             if self._guarded_next and op == "eval":
                 # Flush deferred evals before sending a dependent operation.
                 return False
@@ -1431,12 +1454,17 @@ class TabHandle:
                 if (options.get("targetOrigin") or options.get("target_origin"))
                 else None
             )
-        return prepare_autofill_plan(
+        plan = prepare_autofill_plan(
             self,
             target_origin=eff_origin,
             purpose=eff_purpose,
             selector=eff_sel,
         )
+        self._autofill_origin = plan["target_origin"]
+        self.chrome_tab_id = self.chromeTabId
+        if self.chrome_tab_id is not None:
+            plan["chromeTabId"] = self.chrome_tab_id
+        return plan
 
     prepare_autofill = prepareAutofill
     autofillPlan = prepareAutofill
@@ -1474,13 +1502,17 @@ class TabHandle:
         otp_code: str | None = None,
         otpUid: str | None = None,
         otp_uid: str | None = None,
+        targetOrigin: str | None = None,
+        target_origin: str | None = None,
     ) -> TabHandle:
         from .autofill_bridge import build_autofill_steps
 
         eff_otp = otpCode if otpCode is not None else otp_code
         eff_otp_uid = otpUid if otpUid is not None else otp_uid
         eff_submit_uids: list[str] | None = None
+        origin = targetOrigin or target_origin
         if isinstance(options, dict):
+            origin = origin or options.get("targetOrigin") or options.get("target_origin")
             if eff_otp is None and (options.get("otpCode") is not None or options.get("otp_code") is not None):
                 eff_otp = options.get("otpCode") if options.get("otpCode") is not None else options.get("otp_code")
             if eff_otp_uid is None and (options.get("otpUid") is not None or options.get("otp_uid") is not None):
@@ -1493,11 +1525,9 @@ class TabHandle:
             otp_code=eff_otp,
             otp_uid=eff_otp_uid,
             submit_uids=eff_submit_uids,
+            target_origin=origin or self._autofill_origin,
         )
-        if steps:
-            self._fresh = False
-            self._pending_steps.extend(steps)
-        return self
+        return self._queue_form_steps(steps) if steps else self
 
     apply_autofill = applyAutofill
     fillMatchedFields = applyAutofill
@@ -5401,9 +5431,10 @@ class FasterMacUseRuntime:
             with af_sess.lock:
                 if raw_spec is True:
                     af_plan = af_sess.cua.prepareAutofill(
+                        source=req.get("chromeTabId"),
                         purpose=str(req["purpose"]) if req.get("purpose") else None,
                         selector=str(req.get("selector") or ""),
-                        targetOrigin=str(req["targetOrigin"]) if req.get("targetOrigin") else None,
+                        targetOrigin=req.get("targetOrigin") or req.get("target_origin"),
                     )
                 elif isinstance(raw_spec, dict):
                     merged_spec = dict(raw_spec)
@@ -5546,7 +5577,7 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
             if req.get("runtimeHandshake"):
                 from fmu import __version__
 
-                conn.sendall((json.dumps({"runtimeVersion": __version__, "conditionWaits": True}) + "\n").encode())
+                conn.sendall((json.dumps({"runtimeVersion": __version__, "conditionWaits": True, "formTargets": True}) + "\n").encode())
                 return
             if req.get("shutdown_daemon"):
                 conn.sendall(b"# fmu daemon stopped\n")

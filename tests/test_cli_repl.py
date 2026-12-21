@@ -235,3 +235,26 @@ def test_invalid_script(tmp_path, monkeypatch, daemon, capsys, contents):
     expected = "code cannot be empty" if contents == b"" else str(script)
     assert expected in capsys.readouterr().err
     daemon.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [
+    "Error: No Chrome tab found with tabId=43",
+    "# web tab=t1\n! errors: step 1 (fill): target not found\n= unchanged",
+    "=== [agent-1] ===\n! error: RuntimeError: Form step failed",
+])
+def test_form_failures_reach_mcp(monkeypatch, daemon, capsys, reply):
+    daemon.return_value = reply
+    request = {"chromeTabId": 43, "steps": [{"fill": {"selector": "#test", "value": "dummy"}}]}
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cua", "arguments": request}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(msg) + "\n"))
+    cli._serve_mcp_loop(None)
+    assert json.loads(capsys.readouterr().out)["result"]["isError"]
+
+
+def test_explicit_chrome_steps_require_capable_daemon():
+    request = {"chromeTabId": 43, "steps": [{"op": "fill", "selector": "#test", "value": "dummy"}]}
+    with patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, None)) as handshake, \
+            patch.object(cli.socket, "socket") as sock:
+        assert "lacks form target binding" in cli.execute_via_daemon(request, "fmu")
+        assert handshake.call_args.args[1] == "formTargets"
+        sock.assert_not_called()

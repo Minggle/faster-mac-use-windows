@@ -500,6 +500,18 @@ class TestMultiProfileBridge(unittest.TestCase):
         removed = [(e["profileId"], e["tabId"]) for e in events if e["type"] == "tabRemoved"]
         self.assertEqual(removed, [(first.profile_id, 102)])
 
+    def test_guarded_fills_never_reach_stale_or_fallback_clients(self) -> None:
+        clients = self._make_two_profiles()
+        self.bridge.call_rpc("listTabs", {})
+        for tid, error in ((201, "lacks form target binding"), (999, "No Chrome tab")):
+            with self.assertRaisesRegex(RuntimeError, error):
+                self.bridge.call_rpc("executeBatch", {
+                    "tabId": tid, "formTarget": {"tabId": tid, "origin": "http://127.0.0.1:8011"},
+                    "guardedSteps": [{"op": "fill", "selector": "#fn", "value": "dummy"}],
+                })
+        for client in clients:
+            self.assertNotIn("executeBatch", [m for m, _ in client.calls])
+
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 
