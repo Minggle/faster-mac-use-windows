@@ -2,6 +2,7 @@
 // Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
@@ -100,6 +101,9 @@ struct WindowClip: Codable {
 }
 
 struct StepSpec: Codable {
+    let button: String?
+    let clicks: Int?
+    let modifiers: [String]?
     let clip: WindowClip?
     let allowForegroundFallback: Bool?
     let op: String?
@@ -135,6 +139,7 @@ struct StepSpec: Codable {
     let optional: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case button, clicks, modifiers
         case clip, allowForegroundFallback
         case op, action, uid, ref, target, selector, index, role, name, label, text, key, value, path, menu, files, ms, durationMs, duration_ms, x, y, rx, ry, dx, dy, toX, toY, toRx, toRy, direction, distance, count, optional
         case click, tap, longPress, long_press, hold, fill, set, type, move, hover, press, wait, sleep, settle, ocr, screenshot, scroll, drag, swipe
@@ -224,6 +229,9 @@ struct StepSpec: Codable {
         }
 
         self.op = parsedOp
+        self.button = try c.decodeIfPresent(String.self, forKey: .button)
+        self.clicks = try c.decodeIfPresent(Int.self, forKey: .clicks)
+        self.modifiers = try c.decodeIfPresent([String].self, forKey: .modifiers)
         self.action = parsedAction
         self.uid = decodeStr(.uid)
         self.ref = decodeStr(.ref)
@@ -276,6 +284,9 @@ struct StepSpec: Codable {
         try c.encodeIfPresent(clip, forKey: .clip)
         try c.encodeIfPresent(allowForegroundFallback, forKey: .allowForegroundFallback)
         try c.encodeIfPresent(op, forKey: .op)
+        try c.encodeIfPresent(button, forKey: .button)
+        try c.encodeIfPresent(clicks, forKey: .clicks)
+        try c.encodeIfPresent(modifiers, forKey: .modifiers)
         try c.encodeIfPresent(action, forKey: .action)
         try c.encodeIfPresent(uid, forKey: .uid)
         try c.encodeIfPresent(ref, forKey: .ref)
@@ -1718,36 +1729,265 @@ func computeUidDiff(oldNodes: [NodeRecord], newNodes: [NodeRecord]) -> [String] 
     return delta
 }
 
-let keyMap: [String: CGKeyCode] = [
-    "return": 36, "enter": 76, "tab": 48, "space": 49, "delete": 51, "backspace": 51,
-    "escape": 53, "esc": 53, "clear": 71, "up": 126, "down": 125, "left": 123, "right": 124,
-    "0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25,
-    "a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3, "g": 5, "h": 4, "i": 34, "j": 38,
-    "k": 40, "l": 37, "m": 46, "n": 45, "o": 31, "p": 35, "q": 12, "r": 15, "s": 1, "t": 17,
-    "u": 32, "v": 9, "w": 13, "x": 7, "y": 16, "z": 6,
-    "+": 24, "=": 24, "-": 27, "*": 67, "/": 44, ".": 47
-]
+let FMU_EVENT_TAG: Int64 = 0x464D555F43554101
 
-func postKeyChordToPid(_ pid: pid_t, chord: String) {
-    let parts = chord.lowercased().split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+// postToPid bypasses WindowServer's conversion from screen to window coordinates.
+@_silgen_name("CGEventSetWindowLocation")
+private func CGEventSetWindowLocation(_ event: CGEvent, _ location: CGPoint)
+
+enum FMUEventPoster {
+    static let source: CGEventSource? = {
+        let source = CGEventSource(stateID: .privateState)
+        source?.userData = FMU_EVENT_TAG
+        source?.localEventsSuppressionInterval = 0.0
+        return source
+    }()
+
+    static func mouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton = .left,
+                      window: SnapshotToken? = nil, clicks: Int = 1, flags: CGEventFlags = []) -> CGEvent? {
+        guard let source, let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                             mouseCursorPosition: point, mouseButton: button) else { return nil }
+        event.flags = flags
+        event.setIntegerValueField(.eventSourceUserData, value: FMU_EVENT_TAG)
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        if let window {
+            let windowID = window.windowId
+            guard windowID != kCGNullWindowID else { return nil }
+            CGEventSetWindowLocation(event, CGPoint(x: point.x - window.frame.minX, y: point.y - window.frame.minY))
+            // AppKit reads NSEvent.windowNumber separately from the two hit-test fields.
+            event.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(windowID))
+            // Both the window under the pointer and the window handling the event.
+            event.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(windowID))
+            event.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(windowID))
+        }
+        return event
+    }
+
+    static func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags = [], modifier: Bool = false) -> CGEvent? {
+        guard let source, let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return nil }
+        if modifier { event.type = .flagsChanged }
+        event.flags = flags
+        event.setIntegerValueField(.eventSourceUserData, value: FMU_EVENT_TAG)
+        return event
+    }
+
+    static func scroll(at point: CGPoint, dx: Int32, dy: Int32) -> CGEvent? {
+        guard let source, let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
+                                               wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return nil }
+        event.location = point
+        event.setIntegerValueField(.eventSourceUserData, value: FMU_EVENT_TAG)
+        return event
+    }
+
+    static func post(_ event: CGEvent, to pid: pid_t?) {
+        if let pid { event.postToPid(pid) }
+        else { event.post(tap: .cghidEventTap) }
+    }
+}
+
+// Native requests run serially under EngineState.lock. Stop and termination can arrive
+// concurrently, so posting a down event and saving its matching up must be atomic.
+final class HeldInputGuard {
+    static let shared = HeldInputGuard()
+    private let lock = NSLock()
+    private var held: [(name: String, up: CGEvent, pid: pid_t?)] = []
+    private var released: [String] = []
+    private var terminating = false
+    private var signals: [DispatchSourceSignal] = []
+
+    func installExitHandlers() {
+        atexit { HeldInputGuard.shared.releaseAll(terminating: true) }
+        // Dispatch off the signal stack. Neither NSLock nor CoreGraphics is async-signal-safe.
+        for number in [SIGINT, SIGTERM, SIGHUP] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInteractive))
+            source.setEventHandler {
+                HeldInputGuard.shared.releaseAll(terminating: true)
+                _exit(128 + number)
+            }
+            signals.append(source)
+            source.resume()
+        }
+    }
+
+    func beginRequest() {
+        lock.lock()
+        released.removeAll()
+        lock.unlock()
+    }
+
+    func press(_ name: String, down: CGEvent, up: CGEvent, to pid: pid_t? = nil) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !terminating, !MenuBarController.shared.checkStopped() else { return false }
+        held.append((name, up, pid))
+        FMUEventPoster.post(down, to: pid)
+        return true
+    }
+
+    func drag(_ event: CGEvent) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let button = held.last, !MenuBarController.shared.checkStopped() else { return false }
+        button.up.location = event.location
+        CGWarpMouseCursorPosition(event.location)
+        FMUEventPoster.post(event, to: button.pid)
+        return true
+    }
+
+    func lift() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = held.popLast() { FMUEventPoster.post(entry.up, to: entry.pid) }
+    }
+
+    func releaseAll(terminating: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        if terminating { self.terminating = true }
+        while let entry = held.popLast() {
+            FMUEventPoster.post(entry.up, to: entry.pid)
+            released.append(entry.name)
+        }
+    }
+
+    var receipt: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return " released=" + String(decoding: try! JSONEncoder().encode(released), as: UTF8.self)
+    }
+}
+
+func modifierFlags(_ modifiers: [String]) -> CGEventFlags? {
     var flags: CGEventFlags = []
-    var mainKey: CGKeyCode?
-    for p in parts {
-        switch p {
+    for modifier in modifiers {
+        switch modifier.lowercased().trimmingCharacters(in: .whitespaces) {
         case "cmd", "command", "super", "meta": flags.insert(.maskCommand)
         case "shift": flags.insert(.maskShift)
         case "alt", "opt", "option": flags.insert(.maskAlternate)
         case "ctrl", "control": flags.insert(.maskControl)
-        default: mainKey = keyMap[p]
+        default: return nil
         }
     }
-    guard let code = mainKey,
-          let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { return }
-    down.flags = flags
-    up.flags = flags
-    down.postToPid(pid)
-    up.postToPid(pid)
+    return flags
+}
+
+struct MouseClick {
+    let button: CGMouseButton
+    let down: CGEventType
+    let up: CGEventType
+    let count: Int
+    let flags: CGEventFlags
+    var isPlain: Bool { button == .left && count == 1 && flags.isEmpty }
+
+    init?(button: String, clicks: Int, modifiers: [String]) {
+        guard (1...3).contains(clicks), let flags = modifierFlags(modifiers) else { return nil }
+        switch button.lowercased() {
+        case "left": (self.button, down, up) = (.left, .leftMouseDown, .leftMouseUp)
+        case "right": (self.button, down, up) = (.right, .rightMouseDown, .rightMouseUp)
+        case "middle": (self.button, down, up) = (.center, .otherMouseDown, .otherMouseUp)
+        default: return nil
+        }
+        count = clicks
+        self.flags = flags
+    }
+}
+
+let specialKeyMap: [String: CGKeyCode] = [
+    "return": 36, "enter": 76, "tab": 48, "space": 49, "delete": 51, "backspace": 51,
+    "escape": 53, "esc": 53, "clear": 71, "up": 126, "down": 125, "left": 123, "right": 124,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+    "home": 115, "end": 119, "pageup": 116, "pagedown": 121, "forwarddelete": 117, "help": 114,
+    "keypad0": 82, "keypad1": 83, "keypad2": 84, "keypad3": 85, "keypad4": 86,
+    "keypad5": 87, "keypad6": 88, "keypad7": 89, "keypad8": 91, "keypad9": 92,
+    "keypaddecimal": 65, "keypadmultiply": 67, "keypadplus": 69, "keypadclear": 71,
+    "keypaddivide": 75, "keypadenter": 76, "keypadminus": 78, "keypadequals": 81
+]
+
+final class FMUKeyboardLayout {
+    typealias Key = (code: CGKeyCode, flags: CGEventFlags)
+    typealias Table = [Character: Key]
+    static let shared = FMUKeyboardLayout()
+    private var cached: Table?
+    private var observer: NSObjectProtocol?
+
+    // TIS and notification delivery both run on the main queue.
+    private func current() -> Table {
+        if let cached { return cached }
+        if observer == nil {
+            let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+            observer = DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] _ in self?.cached = nil
+            }
+        }
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return [:] }
+        let table = Self.translate(source)
+        cached = table
+        return table
+    }
+
+    static func translate(_ source: TISInputSource) -> Table {
+        guard let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return [:] }
+        let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
+        return withExtendedLifetime(data) {
+            guard let bytes = CFDataGetBytePtr(data) else { return [:] }
+            let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+            let keyboard = UInt32(LMGetKbdType())
+            var table: Table = [:]
+            // Prefer the fewest modifiers. Never substitute a keypad or function key for a symbol.
+            let layers: [(UInt32, CGEventFlags)] = [
+                (0, []), (UInt32(shiftKey), .maskShift), (UInt32(optionKey), .maskAlternate),
+                (UInt32(shiftKey | optionKey), [.maskShift, .maskAlternate])
+            ]
+            for (modifiers, flags) in layers {
+                for code in Array(CGKeyCode(0)...50) + [93, 94, 95] {
+                    var dead: UInt32 = 0
+                    var units = [UniChar](repeating: 0, count: 8)
+                    var length = 0
+                    let status = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), modifiers >> 8, keyboard,
+                                                UInt32(kUCKeyTranslateNoDeadKeysMask), &dead, units.count, &length, &units)
+                    guard status == noErr, length > 0 else { continue }
+                    let text = String(decoding: units.prefix(length), as: UTF16.self)
+                    if text.count == 1, let character = text.first, table[character] == nil {
+                        table[character] = (code, flags)
+                    }
+                }
+            }
+            return table
+        }
+    }
+
+    func character(_ ch: Character) -> Key? {
+        if ch == "\n" || ch == "\r" { return (36, []) }
+        if ch == "\t" { return (48, []) }
+        let table = Thread.isMainThread ? current() : DispatchQueue.main.sync { self.current() }
+        return table[ch]
+    }
+
+    func chord(_ chord: String, layout: Table? = nil) -> Key? {
+        var parts = chord.lowercased().components(separatedBy: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        var name = parts.removeLast()
+        if name.isEmpty && parts.last == "" {
+            parts.removeLast()
+            name = "+"
+        }
+        guard let flags = modifierFlags(parts) else { return nil }
+        if let code = specialKeyMap[name] { return (code, flags) }
+        guard name.count == 1, let ch = name.first,
+              let key = layout.map({ $0[ch] }) ?? character(ch) else { return nil }
+        return (key.code, key.flags.union(flags))
+    }
+}
+
+@discardableResult
+func postKeyChordToPid(_ pid: pid_t, chord: String) -> Bool {
+    guard let key = FMUKeyboardLayout.shared.chord(chord),
+          let down = FMUEventPoster.key(key.code, down: true, flags: key.flags),
+          let up = FMUEventPoster.key(key.code, down: false, flags: key.flags),
+          HeldInputGuard.shared.press("key:\(key.code)", down: down, up: up, to: pid) else { return false }
+    HeldInputGuard.shared.lift()
+    return true
 }
 
 func postBatchedUnicodeTextToPid(_ pid: pid_t, text: String) {
@@ -1772,17 +2012,22 @@ enum BackgroundClickResult {
     case success, noop, failed, stopped
 }
 
-func postBackgroundClickToPid(_ pid: pid_t, x: Int, y: Int, changed: () -> Bool) -> BackgroundClickResult {
-    let pt = CGPoint(x: Double(x), y: Double(y))
-    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-          let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
-        return .failed
+func postBackgroundClickToPid(_ pid: pid_t, window: SnapshotToken, x: Int, y: Int,
+                              click: MouseClick, changed: () -> Bool) -> BackgroundClickResult {
+    let pt = CGPoint(x: x, y: y)
+    for count in 1...click.count {
+        guard let down = FMUEventPoster.mouse(click.down, at: pt, button: click.button, window: window,
+                                              clicks: count, flags: click.flags),
+              let up = FMUEventPoster.mouse(click.up, at: pt, button: click.button, window: window,
+                                            clicks: count, flags: click.flags) else { return .failed }
+        guard HeldInputGuard.shared.press("mouse:\(click.button.rawValue)", down: down, up: up, to: pid) else {
+            return .stopped
+        }
+        HeldInputGuard.shared.lift()
     }
-    if MenuBarController.shared.checkStopped() { return .stopped }
-    down.postToPid(pid)
-    up.postToPid(pid)
-    for _ in 0..<2 {
-        guard interruptibleSleep(ms: 40) else { return .stopped }
+    // Check responsive controls early, retaining the 80 ms window for delayed changes.
+    for delay in [10, 30, 40] {
+        guard interruptibleSleep(ms: delay) else { return .stopped }
         if changed() { return .success }
     }
     return .noop
@@ -2109,14 +2354,12 @@ final class ContinuityHIDSession {
     private var activated = false
     private var prevFrontmostPid: pid_t?
     private var savedCursorTopLeft: CGPoint?
-    private let src = CGEventSource(stateID: .privateState)
 
     init(app: TargetApp, rootWin: AXUIElement, reportedOrigin: (x: Int, y: Int)) {
         self.app = app
         self.rootWin = rootWin
         self.reportedOrigin = reportedOrigin
         self.settledOrigin = reportedOrigin
-        self.src?.localEventsSuppressionInterval = 0.0
     }
 
     var currentSettledOrigin: (x: Int, y: Int) {
@@ -2185,7 +2428,7 @@ final class ContinuityHIDSession {
         var didChromeFocusClick = false
         let maxTicks = startedOffscreen ? 28 : 18
         for tick in 0..<maxTicks {
-            usleep(35_000)
+            guard interruptibleSleep(ms: 35) else { return }
             let qInfo = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
             let isFront = continuityWindowIsFrontmost(pid: app.pid)
             let cur = readBatchedAttrs(rootWin)
@@ -2215,12 +2458,7 @@ final class ContinuityHIDSession {
                     CGWarpMouseCursorPosition(focusPt)
                     CGAssociateMouseAndMouseCursorPosition(1)
                     usleep(20_000)
-                    if let d = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: focusPt, mouseButton: .left),
-                       let u = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: focusPt, mouseButton: .left) {
-                        d.post(tap: .cghidEventTap)
-                        usleep(30_000)
-                        u.post(tap: .cghidEventTap)
-                    }
+                    hold(at: focusPt, ms: 30)
                 }
                 continue
             }
@@ -2247,65 +2485,56 @@ final class ContinuityHIDSession {
         }
     }
 
+    private func move(to point: CGPoint, settleMs: Int) -> Bool {
+        guard !MenuBarController.shared.checkStopped() else { return false }
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        guard interruptibleSleep(ms: settleMs), let move = FMUEventPoster.mouse(.mouseMoved, at: point) else { return false }
+        FMUEventPoster.post(move, to: nil)
+        return interruptibleSleep(ms: 25)
+    }
+
+    private func hold(at point: CGPoint, ms: Int) {
+        guard let down = FMUEventPoster.mouse(.leftMouseDown, at: point),
+              let up = FMUEventPoster.mouse(.leftMouseUp, at: point),
+              HeldInputGuard.shared.press("mouse:0", down: down, up: up) else { return }
+        guard interruptibleSleep(ms: ms) else {
+            HeldInputGuard.shared.releaseAll()
+            return
+        }
+        HeldInputGuard.shared.lift()
+    }
+
     func click(x: Int, y: Int) {
         ensureReady()
-        let pt = translate(x, y)
-        CGWarpMouseCursorPosition(pt)
-        CGAssociateMouseAndMouseCursorPosition(1)
-        usleep(35_000)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(25_000)
-        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-           let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            down.post(tap: .cghidEventTap)
-            usleep(70_000)
-            up.post(tap: .cghidEventTap)
-            usleep(120_000)
-        }
+        let point = translate(x, y)
+        guard move(to: point, settleMs: 35) else { return }
+        hold(at: point, ms: 70)
+        _ = interruptibleSleep(ms: 120)
     }
 
     func longPress(x: Int, y: Int, durationMs: Int = 650) {
         ensureReady()
-        let holdMs = min(max(durationMs, 150), 5000)
-        let pt = translate(x, y)
-        CGWarpMouseCursorPosition(pt)
-        CGAssociateMouseAndMouseCursorPosition(1)
-        usleep(35_000)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(25_000)
-        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-           let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            down.post(tap: .cghidEventTap)
-            usleep(UInt32(holdMs) * 1000)
-            up.post(tap: .cghidEventTap)
-            usleep(140_000)
-        }
+        let point = translate(x, y)
+        guard move(to: point, settleMs: 35) else { return }
+        hold(at: point, ms: min(max(durationMs, 150), 5000))
+        _ = interruptibleSleep(ms: 140)
     }
 
     func scroll(x: Int, y: Int, dx: Int, dy: Int) {
         ensureReady()
         let pt = translate(x, y)
-        CGWarpMouseCursorPosition(pt)
-        CGAssociateMouseAndMouseCursorPosition(1)
-        usleep(30_000)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(20_000)
+        guard move(to: pt, settleMs: 30) else { return }
         let mag = max(abs(dx), abs(dy))
         let steps = max(5, min(16, mag / 65))
         let stepDy = dy == 0 ? Int32(0) : Int32(dy / steps != 0 ? dy / steps : (dy > 0 ? 1 : -1))
         let stepDx = dx == 0 ? Int32(0) : Int32(dx / steps != 0 ? dx / steps : (dx > 0 ? 1 : -1))
         for _ in 0..<steps {
-            if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepDy, wheel2: stepDx, wheel3: 0) {
-                ev.location = pt
-                ev.post(tap: .cghidEventTap)
-            }
-            usleep(18_000)
+            guard let ev = FMUEventPoster.scroll(at: pt, dx: stepDx, dy: stepDy) else { return }
+            FMUEventPoster.post(ev, to: nil)
+            guard interruptibleSleep(ms: 18) else { return }
         }
-        usleep(120_000)
+        _ = interruptibleSleep(ms: 120)
     }
 
     func drag(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Int = 220) {
@@ -2313,97 +2542,70 @@ final class ContinuityHIDSession {
         let clampedMs = min(max(durationMs, 80), 2500)
         let start = translate(fromX, fromY)
         let end = translate(toX, toY)
-        CGWarpMouseCursorPosition(start)
-        CGAssociateMouseAndMouseCursorPosition(1)
-        usleep(30_000)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(25_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(50_000)
+        guard move(to: start, settleMs: 30),
+              let down = FMUEventPoster.mouse(.leftMouseDown, at: start),
+              let up = FMUEventPoster.mouse(.leftMouseUp, at: start),
+              HeldInputGuard.shared.press("mouse:0", down: down, up: up) else { return }
+        defer { HeldInputGuard.shared.releaseAll() }
+        guard interruptibleSleep(ms: 50) else { return }
         let segments = max(8, min(24, clampedMs / 20))
-        let segSleepUs = UInt32(max(10, clampedMs / segments) * 1000)
         for s in 1...segments {
             let t = Double(s) / Double(segments)
             let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-            CGWarpMouseCursorPosition(p)
-            CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-            usleep(segSleepUs)
+            guard let event = FMUEventPoster.mouse(.leftMouseDragged, at: p),
+                  HeldInputGuard.shared.drag(event),
+                  interruptibleSleep(ms: max(10, clampedMs / segments)) else { return }
         }
-        CGWarpMouseCursorPosition(end)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(120_000)
+        HeldInputGuard.shared.lift()
+        _ = interruptibleSleep(ms: 120)
     }
 
     private func postKeyPlan(_ plan: [ContinuityKeyEventSpec], isChord: Bool = false) {
-        for spec in plan {
-            guard let ev = CGEvent(
-                keyboardEventSource: src,
-                virtualKey: spec.virtualKey,
-                keyDown: spec.isKeyDown
-            ) else { continue }
-            if spec.isFlagsChanged {
-                ev.type = .flagsChanged
-            }
-            ev.flags = CGEventFlags(rawValue: spec.flagsRaw)
-            ev.post(tap: .cghidEventTap)
-            if spec.isFlagsChanged {
-                // Continuity HID bridges modifier state asynchronously; chords (e.g. Cmd+A)
-                // need a wider settle margin so Command latches before the key event arrives.
-                usleep(spec.isKeyDown ? (isChord ? 55_000 : 20_000) : (isChord ? 30_000 : 20_000))
+        defer { HeldInputGuard.shared.releaseAll() }
+        // The plan is nested. Its matching releases carry the prior modifier flags.
+        for (spec, release) in zip(plan, plan.reversed()) {
+            if spec.isKeyDown {
+                guard let down = FMUEventPoster.key(spec.virtualKey, down: true, flags: CGEventFlags(rawValue: spec.flagsRaw),
+                                                    modifier: spec.isFlagsChanged),
+                      let up = FMUEventPoster.key(release.virtualKey, down: false, flags: CGEventFlags(rawValue: release.flagsRaw),
+                                                  modifier: release.isFlagsChanged),
+                      HeldInputGuard.shared.press("key:\(spec.virtualKey)", down: down, up: up) else { return }
             } else {
-                usleep(spec.isKeyDown ? (isChord ? 35_000 : 14_000) : (isChord ? 40_000 : 16_000))
+                HeldInputGuard.shared.lift()
             }
+            // Continuity latches modifier state asynchronously.
+            let delay: Int
+            if spec.isFlagsChanged {
+                delay = spec.isKeyDown ? (isChord ? 55 : 20) : (isChord ? 30 : 20)
+            } else {
+                delay = spec.isKeyDown ? (isChord ? 35 : 14) : (isChord ? 40 : 16)
+            }
+            guard interruptibleSleep(ms: delay) else { return }
         }
     }
 
     func keyChord(_ chord: String) {
+        guard let key = FMUKeyboardLayout.shared.chord(chord) else { return }
         ensureReady()
-        let parts = chord.lowercased().split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
-        var flags: CGEventFlags = []
-        var mainKey: CGKeyCode?
-        for p in parts {
-            switch p {
-            case "cmd", "command", "super", "meta": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "alt", "opt", "option": flags.insert(.maskAlternate)
-            case "ctrl", "control": flags.insert(.maskControl)
-            default: mainKey = keyMap[p]
-            }
-        }
-        guard let code = mainKey else { return }
-        postKeyPlan(buildContinuityKeyEventPlan(code: code, flags: flags), isChord: true)
+        postKeyPlan(buildContinuityKeyEventPlan(code: key.code, flags: key.flags), isChord: true)
     }
 
     func typeText(_ text: String) {
         ensureReady()
-        let shiftChars: [Character: CGKeyCode] = [
-            "?": 44, "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26, "*": 28, "(": 25, ")": 29,
-            "_": 27, "+": 24, ":": 41, "\"": 39, "<": 43, ">": 47, "~": 50, "{": 33, "}": 30, "|": 42
-        ]
-        let plainPunct: [Character: CGKeyCode] = [
-            " ": 49, "-": 27, "=": 24, ";": 41, "'": 39, ",": 43, ".": 47, "/": 44,
-            "`": 50, "[": 33, "]": 30, "\\": 42, "\n": 36, "\t": 48
-        ]
         for ch in text {
-            let lower = String(ch).lowercased()
-            if let sc = shiftChars[ch] {
-                postKeyPlan(buildContinuityKeyEventPlan(code: sc, flags: .maskShift), isChord: false)
-            } else if let pc = plainPunct[ch] {
-                postKeyPlan(buildContinuityKeyEventPlan(code: pc, flags: []), isChord: false)
-            } else if let kc = keyMap[lower] {
-                let keyFlags: CGEventFlags = ch.isUppercase ? .maskShift : []
-                postKeyPlan(buildContinuityKeyEventPlan(code: kc, flags: keyFlags), isChord: false)
+            guard !MenuBarController.shared.checkStopped() else { return }
+            if let key = FMUKeyboardLayout.shared.character(ch) {
+                postKeyPlan(buildContinuityKeyEventPlan(code: key.code, flags: key.flags))
             } else {
                 var u16 = Array(String(ch).utf16)
-                if let d = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                   let u = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                    d.flags = []
-                    u.flags = []
-                    d.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
-                    u.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
-                    d.post(tap: .cghidEventTap); usleep(15_000)
-                    u.post(tap: .cghidEventTap); usleep(20_000)
-                }
+                guard let down = FMUEventPoster.key(0, down: true),
+                      let up = FMUEventPoster.key(0, down: false) else { return }
+                down.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
+                up.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
+                guard HeldInputGuard.shared.press("key:0", down: down, up: up) else { return }
+                guard interruptibleSleep(ms: 15) else { return }
+                HeldInputGuard.shared.lift()
+                guard interruptibleSleep(ms: 20) else { return }
             }
         }
     }
@@ -3248,7 +3450,10 @@ func invokeMenuBar(_ pid: pid_t, path: [String]) -> Bool {
     return false
 }
 
-let userStoppedErrorMessage = "Error: [USER_STOPPED] User clicked Stop in the macOS menu bar. Do NOT retry or call fmu again; stop immediately and report to the user. (Click Resume on the fmu menu bar item or run 'fmu --resume' to re-enable.)"
+var userStoppedErrorMessage: String {
+    HeldInputGuard.shared.releaseAll()
+    return "Error: [USER_STOPPED] User clicked Stop in the macOS menu bar. Do NOT retry or call fmu again; stop immediately and report to the user. (Click Resume on the fmu menu bar item or run 'fmu --resume' to re-enable.)" + HeldInputGuard.shared.receipt
+}
 
 let fmuPrefsPath: String = ProcessInfo.processInfo.environment["FMU_PREFS"]
     ?? (NSHomeDirectory() as NSString).appendingPathComponent(".fmu/prefs.json")
@@ -4870,6 +5075,7 @@ final class MenuBarController: NSObject {
     func triggerStop(reason: String = "User clicked Stop in macOS menu bar") {
         let payload = "{\"stopped\":true,\"ts\":\(Date().timeIntervalSince1970),\"reason\":\"\(reason)\"}\n"
         try? payload.write(toFile: stopFilePath, atomically: true, encoding: .utf8)
+        HeldInputGuard.shared.releaseAll()
         statusLock.lock()
         _isStopped = true
         _activeCount = 0
@@ -5969,7 +6175,7 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
 
     if req.stop == true {
         MenuBarController.shared.triggerStop(reason: "User stopped fmu")
-        return MenuBarController.shared.statusLine()
+        return MenuBarController.shared.statusLine() + HeldInputGuard.shared.receipt
     }
 
     if req.resume == true {
@@ -6031,6 +6237,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     let state = EngineState.shared
     state.lock.lock()
     defer { state.lock.unlock() }
+    HeldInputGuard.shared.beginRequest()
 
     if req.getCursors == true {
         let sorted = state.agentCursors.values.sorted { $0.agent < $1.agent }
@@ -6399,6 +6606,7 @@ func executeRequest(_ req: BatchRequest) -> String {
             MenuBarController.shared.updateWorkOp(op)
             var stepDispatchedMutation = false
             defer {
+                if session != nil { HeldInputGuard.shared.releaseAll() }
                 if stepDispatchedMutation {
                     didMutate = true
                     cachedCapture = nil
@@ -6479,9 +6687,9 @@ func executeRequest(_ req: BatchRequest) -> String {
                         scrollProbe = (resolvedPt, moved)
                         if moved != nil {
                             stepDispatchedMutation = true
-                        } else if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
-                            ev.location = CGPoint(x: resolvedPt.x, y: resolvedPt.y)
-                            ev.postToPid(app.pid)
+                        } else if let ev = FMUEventPoster.scroll(at: CGPoint(x: resolvedPt.x, y: resolvedPt.y),
+                                                                 dx: Int32(dx), dy: Int32(dy)) {
+                            FMUEventPoster.post(ev, to: app.pid)
                             stepDispatchedMutation = true
                         }
                     }
@@ -6617,8 +6825,10 @@ func executeRequest(_ req: BatchRequest) -> String {
                             stepDispatchedMutation = true
                         }
                     } else if rootIsMain {
-                        postKeyChordToPid(app.pid, chord: chord)
-                        stepDispatchedMutation = true
+                        stepDispatchedMutation = postKeyChordToPid(app.pid, chord: chord)
+                        if !stepDispatchedMutation && !(step.optional ?? false) {
+                            stepErrors.append("step \(i+1): could not send key '\(chord)' with current keyboard layout")
+                        }
                         if !interruptibleSleep(ms: 12) {
                             return userStoppedErrorMessage
                         }
@@ -6674,6 +6884,11 @@ func executeRequest(_ req: BatchRequest) -> String {
                     stepErrors.append("step \(i+1): menu not found")
                 }
             case "click", "longPress", "set", "move":
+                guard let click = MouseClick(button: step.button ?? "left", clicks: step.clicks ?? 1,
+                                             modifiers: step.modifiers ?? []) else {
+                    stepErrors.append("step \(i+1): expected button left/right/middle, clicks 1-3 and cmd/shift/opt/ctrl modifiers")
+                    continue
+                }
                 let stepHasExplicitUid = step.explicitUidTarget != nil
                 // Re-resolve names after mutations, but keep explicit refs on their original snapshot.
                 if !stepHasExplicitUid && step.index == nil && (didMutate || step.effectiveName != nil)
@@ -6692,7 +6907,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                     let before = clickAXDigest(element ?? root)
                     let patch = element == nil ? captureWindow(exact: true).flatMap { clickPixels($0, x: x, y: y) } : nil
                     guard validateTarget(token, point: CGPoint(x: x, y: y)) else { return false }
-                    let result = postBackgroundClickToPid(app.pid, x: x, y: y) {
+                    let result = postBackgroundClickToPid(app.pid, window: token, x: x, y: y, click: click) {
                         if let before, let after = clickAXDigest(element ?? root), before != after { return true }
                         if generation != token.generation && ax.token == token && walk().nodes != ax.nodes { return true }
                         guard let patch, let fresh = captureAppWindowCGImage(app: app, generation: generation, requireExactWindow: true),
@@ -6747,7 +6962,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                         continue
                     }
                     var clickedViaAX = false
-                    if !continuityMode {
+                    if !continuityMode && click.isPlain {
                         if let hIdx = hitIdx, hIdx < ax.elements.count {
                             let hitEl = ax.elements[hIdx]
                             if AXUIElementPerformAction(hitEl, kAXPressAction as CFString) == .success
@@ -6772,7 +6987,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                         }
                     }
                     if !clickedViaAX {
-                        if continuityMode {
+                        if continuityMode && click.isPlain {
                             hidSession.click(x: cx, y: cy)
                             stepDispatchedMutation = true
                         } else {
@@ -6988,7 +7203,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                         } else {
                             recordAgentCursor(uid: rec.uid, label: rec.label, x: vx, y: vy, lastOp: op)
                             if op == "click" {
-                                if continuityMode {
+                                if continuityMode && click.isPlain {
                                     hidSession.click(x: vx, y: vy)
                                     stepDispatchedMutation = true
                                 } else if let token = ocr?.token {
@@ -7112,6 +7327,14 @@ func executeRequest(_ req: BatchRequest) -> String {
                             }
                             continue
                         }
+                    }
+                    if !click.isPlain {
+                        guard let rec = targetNode, rec.w > 0, rec.h > 0 else {
+                            if !(step.optional ?? false) { stepErrors.append("step \(i+1) (click): target has no screen bounds") }
+                            continue
+                        }
+                        stepDispatchedMutation = backgroundClick(rec.x + rec.w / 2, rec.y + rec.h / 2, token: ax.token, element: el)
+                        continue
                     }
                     if targetNode?.role == "textfield" || targetNode?.role == "textarea" {
                         _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -7399,13 +7622,14 @@ func executeRequest(_ req: BatchRequest) -> String {
     }
     header += " els=\(ax.nodes.count) crc=\(newCrc) obs=\(state.currentPidSeq(app.pid)) ms=\(String(format: "%.1f", elapsedMs))"
     if foregroundHID { header += " foreground_hid=true" }
+    if !stepErrors.isEmpty { header += HeldInputGuard.shared.receipt }
     header += ax.traversalHeader
     if let uid = req.rootUid { header += " rootUid=\(uid)" }
     if req.bounds == true || continuityMode || req.clip != nil || stepsList.contains(where: { $0.clip != nil }) {
         header += " frame=\(Int(headerFrame.minX)),\(Int(headerFrame.minY)),\(Int(headerFrame.width)),\(Int(headerFrame.height))"
     }
     if isFirstDoc || (req.showDocs == true) {
-        header += "\n# api: click(uid|name|x,y|rx=,ry=), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,x=,y= or rx=,ry=,count?), snapshot(rootUid?) for full AX, diff() for changes, swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(clip?), screenshot(path?,clip?)"
+        header += "\n# api: click(uid|name|x,y|rx=,ry=,button?,clicks?,modifiers?), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,x=,y= or rx=,ry=,count?), snapshot(rootUid?) for full AX, diff() for changes, swipe(dir|x1,y1,x2,y2,count?), menu([path]), ocr(clip?), screenshot(path?,clip?)"
     }
     out.append(header)
     if skipWebArea && ax.prunedWebArea {
@@ -7622,6 +7846,7 @@ func runDaemon(socketPath: String) -> Never {
     exit(0)
 }
 
+HeldInputGuard.shared.installExitHandlers()
 let args = CommandLine.arguments
 if args.count >= 2 && args[1] == "--daemon" {
     let sock = args.count >= 3 ? args[2] : defaultSocketPath

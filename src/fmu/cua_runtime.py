@@ -177,22 +177,40 @@ class AppHandle:
         *,
         rx: float | None = None,
         ry: float | None = None,
+        button: str = "left",
+        clicks: int = 1,
+        modifiers: list[str] | None = None,
     ) -> AppHandle:
-        self._fresh = False
+        """Click once by default. Right, middle, repeated and modified clicks use window events."""
+        if button not in ("left", "right", "middle"):
+            raise ValueError("button must be left, right or middle")
+        if type(clicks) is not int or not 1 <= clicks <= 3:
+            raise ValueError("clicks must be 1, 2 or 3")
+        if isinstance(modifiers, str):
+            raise TypeError("modifiers must be a list of key names")
+        step: dict[str, Any] = {"op": "click"}
+        if button != "left":
+            step["button"] = button
+        if clicks != 1:
+            step["clicks"] = clicks
+        if modifiers is not None:
+            step["modifiers"] = list(modifiers)
         if rx is not None and ry is not None:
-            self._pending_steps.append({"op": "click", "rx": float(rx), "ry": float(ry)})
+            step.update(rx=float(rx), ry=float(ry))
         elif isinstance(target, dict) and "rx" in target and "ry" in target:
-            self._pending_steps.append({"op": "click", "rx": float(target["rx"]), "ry": float(target["ry"])})
+            step.update(rx=float(target["rx"]), ry=float(target["ry"]))
         elif y is not None and isinstance(target, (int, float)):
-            self._pending_steps.append({"op": "click", "x": int(target), "y": int(y)})
+            step.update(x=int(target), y=int(y))
         elif isinstance(target, dict) and "x" in target and "y" in target:
-            self._pending_steps.append({"op": "click", "x": int(target["x"]), "y": int(target["y"])})
+            step.update(x=int(target["x"]), y=int(target["y"]))
         elif isinstance(target, int):
-            self._pending_steps.append({"op": "click", "index": target})
+            step["index"] = target
         elif str(target).startswith(("@a", "@u", "@e", "@o")):
-            self._pending_steps.append({"op": "click", "uid": str(target)})
+            step["uid"] = str(target)
         else:
-            self._pending_steps.append({"op": "click", "name": str(target)})
+            step["name"] = str(target)
+        self._fresh = False
+        self._pending_steps.append(step)
         return self
 
     tap = click

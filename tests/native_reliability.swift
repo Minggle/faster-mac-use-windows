@@ -55,7 +55,12 @@ func AXUIElementCopyActionNames(_ el: AXUIElement, _ result: inout CFArray?) -> 
     result = actions[CFHash(el)] as CFArray?
     return .success
 }
-func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError { .actionUnsupported }
+var pressCount = 0
+func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError {
+    guard actions[CFHash(el)]?.contains(action as String) == true else { return .actionUnsupported }
+    pressCount += 1
+    return .success
+}
 func AXUIElementCopyElementAtPosition(_ el: AXUIElement, _ x: Float, _ y: Float, _ result: inout AXUIElement?) -> AXError {
     .noValue
 }
@@ -71,9 +76,14 @@ struct MenuBarController {
     func updateWorkOp(_ op: String) {}
     func updateAppCursorOnly(cursor: VirtualCursorState?, op: String) {}
 }
-struct FixtureMouseEvent {
-    init?(mouseEventSource: CGEventSource?, mouseType: CGEventType, mouseCursorPosition: CGPoint, mouseButton: CGMouseButton) {}
-    func postToPid(_ pid: pid_t) { posted += 1 }
+var captured: [CGEvent] = []
+func fixturePost(_ event: CGEvent, to destination: pid_t) {
+    precondition(destination == pid)
+    precondition(event.getIntegerValueField(.eventSourceUserData) == FMU_EVENT_TAG)
+    precondition(event.getIntegerValueField(CGEventField(rawValue: 91)!) == Int64(windowID))
+    precondition(event.getIntegerValueField(CGEventField(rawValue: 92)!) == Int64(windowID))
+    captured.append(event)
+    posted += 1
 }
 struct ContinuityHIDSession {
     init(app: TargetApp, rootWin: AXUIElement, reportedOrigin: (x: Int, y: Int)) { hid.append("init") }
@@ -202,7 +212,7 @@ case "click":
     let target = node("button", "Toggle")
     let click = ["steps": [["op": "click", "name": "Toggle"]]]
     let noop = run(click)
-    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [40, 40], noop)
+    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [10, 30, 40], noop)
     onWait = { attrs[CFHash(target)]?.value = "Changed" }
     let changed = run(click)
     precondition(!changed.contains("! errors") && changed.contains("Changed") && posted == 4, changed)
@@ -211,6 +221,18 @@ case "click":
     precondition(run(point).contains("bg_click_noop"))
     onWait = { color = 1 }
     precondition(!run(point).contains("! errors") && posted == 8)
+    actions[CFHash(target)] = [kAXPressAction]
+    precondition(!run(click).contains("! errors") && pressCount == 1 && posted == 8)
+    captured.removeAll()
+    onWait = { attrs[CFHash(target)]?.value = "Again" }
+    let modified = run(["steps": [["click": "Toggle", "button": "right", "clicks": 2, "modifiers": ["cmd", "shift"]]]])
+    precondition(!modified.contains("! errors") && pressCount == 1, modified)
+    precondition(captured.map { $0.type } == [.rightMouseDown, .rightMouseUp, .rightMouseDown, .rightMouseUp])
+    precondition(captured.map { $0.getIntegerValueField(.mouseEventClickState) } == [1, 1, 2, 2])
+    precondition(captured.allSatisfy { $0.flags.contains([.maskCommand, .maskShift]) })
+    let invalid = run(["steps": [["click": "Toggle", "clicks": 4]]])
+    precondition(invalid.contains("! errors") && invalid.contains("released=[]") && captured.count == 4, invalid)
+    precondition(pressCount == 1)
 case "cache":
     let shot = ["steps": [["op": "screenshot", "value": "cache.png"]]]
     _ = run(shot)

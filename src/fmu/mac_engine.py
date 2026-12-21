@@ -660,8 +660,12 @@ class MacNativeEngine:
                 else:
                     extra_s += 0.35
             deadline = time.perf_counter() + min(90.0, max(15.0, 15.0 + extra_s))
+            stop_deadline = None
             while True:
-                if not is_control and is_user_stopped():
+                if not is_control and stop_deadline is None and is_user_stopped():
+                    # Give the native interruptible step time to return its release receipt.
+                    stop_deadline = time.perf_counter() + 0.15
+                if stop_deadline is not None and time.perf_counter() >= stop_deadline:
                     return USER_STOPPED_ERROR
                 try:
                     buf = s.recv(16384)
@@ -673,6 +677,8 @@ class MacNativeEngine:
                     break
                 chunks.append(buf)
             out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if stop_deadline is not None and "[USER_STOPPED]" not in out:
+                return USER_STOPPED_ERROR
         finally:
             s.close()
 

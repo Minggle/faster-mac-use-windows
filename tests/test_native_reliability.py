@@ -76,7 +76,8 @@ def native_fixture(tmp_path_factory):
         ("func handleControlRequest(", "func executeRequest("),
     ]:
         swift = swift[:swift.index(start)] + swift[swift.index(end, swift.index(start)):]
-    swift = swift.replace("CGEvent(mouseEventSource:", "FixtureMouseEvent(mouseEventSource:")
+    swift = swift.replace("event.postToPid(pid)", "fixturePost(event, to: pid)")
+    swift = swift.replace("event.post(tap: .cghidEventTap)", 'fatalError("unexpected foreground event")')
     probe = directory / "probe.swift"
     binary = directory / "probe"
     probe.write_text(swift + Path(__file__).with_name("native_reliability.swift").read_text())
