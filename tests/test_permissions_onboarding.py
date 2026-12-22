@@ -287,7 +287,7 @@ def test_fmu_t4_swift_screen_recording_copy_unified_and_exposes_preflight():
     assert "verify the app macOS identifies and allow it only if trusted" in fb_body
     assert "fmu --reset" in fb_body
 
-    lv_idx = swift_src.index('if surface == "app" && !CGPreflightScreenCaptureAccess()')
+    lv_idx = swift_src.index('if surface == "app" && !screenCaptureGranted')
     lv_body = swift_src[lv_idx : lv_idx + 400]
     assert "verify the app macOS identifies and allow it only if trusted" in lv_body
     assert "fmu --reset" in lv_body

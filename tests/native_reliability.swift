@@ -494,5 +494,25 @@ case "diff":
     precondition(run(["full": true, "diff": true]).contains("Button 1"))
     precondition(run(["steps": [["op": "snapshot"]], "diff": true]).contains("Button 1"))
     precondition(run(["agent": "other"]).contains("Button 1"))
+case "settleValueBearer":
+    let btn = node("button", "Equals", kAXPressAction)
+    let display = node("statictext", "Result")
+    attrs[CFHash(display)]?.value = "0"
+    _ = run()
+    // 1. Async value update after click settles automatically when settle is omitted.
+    onWait = {
+        attrs[CFHash(display)]?.value = "42"
+        EngineState.shared.observerLock.lock()
+        EngineState.shared.pidMutationSeq[pid, default: 0] &+= 1
+        EngineState.shared.dirtyElementHashes[pid, default: []].insert(CFHash(btn))
+        EngineState.shared.observerLock.unlock()
+    }
+    let clickPayload: [String: Any] = ["app": "Fixture", "ocr": false, "steps": [["op": "click", "name": "Equals"]]]
+    let afterClick = executeRequest(try! JSONDecoder().decode(BatchRequest.self, from: JSONSerialization.data(withJSONObject: clickPayload)))
+    precondition(afterClick.contains("42") && !afterClick.contains("= unchanged"), afterClick)
+    // 2. Subsequent diff must report unchanged (value-bearer already refreshed).
+    onWait = {}
+    let unchanged = run(["diff": true])
+    precondition(unchanged.contains("= unchanged"), unchanged)
 default: fatalError(scenario)
 }

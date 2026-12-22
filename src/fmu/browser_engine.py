@@ -5315,7 +5315,7 @@ class BrowserEngine:
                     # watcher can inspect the document for the next operation.
                     if guarded or options.get("batchId"):
                         is_eval = str(step.get("op") or step.get("action")).strip().lower() in ("eval", "evaluate")
-                        if after_eval and (options.get("batchId") or not is_eval):
+                        if after_eval and ((options.get("batchId") and not guarded) or not is_eval):
                             outputs.append(_run_steps(batch[start:i], document))
                             start = i
                         after_eval = is_eval

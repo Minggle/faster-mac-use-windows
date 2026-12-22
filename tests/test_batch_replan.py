@@ -98,9 +98,113 @@ def test_modal_across_wait_and_step_expect(web):
     assert "reason=\"unexpected_modal\"" in out and hits(web) == 0, out
 
 
-@pytest.mark.parametrize("case", ["modal", "modalInside", "modalOff", "modalDialog", "modalAttached", "restart", "verifyOnce", "verifyPixels"])
+@pytest.mark.parametrize("case", ["modal", "modalInside", "modalOff", "modalDialog", "modalAttached", "restart", "verifyOnce", "verifyPixels", "settleValueBearer"])
 def test_native_sheet_and_verification(native_fixture, case):
     subprocess.run([native_fixture, case], check=True, timeout=10)
+
+
+def test_concurrent_hud_and_status_stress(tmp_path):
+    import concurrent.futures
+    import os
+    import struct
+    import sys
+    import tempfile
+    import time
+    import zlib
+    from pathlib import Path
+
+    if sys.platform != "darwin":
+        pytest.skip("macOS fmu-ax HUD test")
+    from benchmarks.guard import BackgroundIntrusionGuard
+
+    ax_bin = Path(__file__).parents[1] / "bin" / "fmu-ax"
+    if not ax_bin.is_file():
+        pytest.skip("bin/fmu-ax not built")
+
+    raw = b"".join(b"\x00" + b"\x40\x80\xc0\xff" * 160 for _ in range(100))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 160, 100, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    with tempfile.TemporaryDirectory(prefix="fmu-hud-", dir="/tmp") as sock_dir:
+        png_path = Path(sock_dir) / "preview.png"
+        png_path.write_bytes(png)
+        snap_dir = Path(sock_dir) / "snaps"
+        sock_path = Path(sock_dir) / "ax.sock"
+        env = {
+            **os.environ,
+            "FMU_AX_SOCK": str(sock_path),
+            "FMU_STOP_FILE": str(Path(sock_dir) / "stop.json"),
+            "FMU_PREFS": str(Path(sock_dir) / "prefs.json"),
+            "FMU_HUD": "1",
+            "FMU_MENUBAR": "1",
+            "FMU_PREVIEW": "1",
+        }
+        proc = subprocess.Popen([str(ax_bin), "--daemon", str(sock_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            for _ in range(100):
+                if sock_path.exists():
+                    break
+                time.sleep(0.05)
+            assert sock_path.exists(), "fmu-ax daemon socket did not appear"
+
+            def rpc(obj):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5.0)
+                    s.connect(str(sock_path))
+                    s.sendall(json.dumps(obj).encode() + b"\n")
+                    try:
+                        s.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    out = b""
+                    while True:
+                        d = s.recv(4096)
+                        if not d:
+                            break
+                        out += d
+                    return out.decode("utf-8", "replace")
+
+            assert "# fmu-menubar" in rpc({"liveView": True})
+            errors = []
+            with BackgroundIntrusionGuard(hz=50, cursor_tolerance_px=0.0) as guard:
+                def worker(wid):
+                    for i in range(12):
+                        if proc.poll() is not None:
+                            errors.append(f"daemon exited rc={proc.returncode}")
+                            return
+                        try:
+                            mod = (wid + i) % 6
+                            if mod == 0:
+                                res = rpc({"statusUpdate": {"state": "working", "surface": "web", "target": f"Page{i}", "op": "click", "previewPath": str(png_path), "winW": 800, "winH": 600, "cursorX": 100 + i, "cursorY": 120, "cursorLabel": "Save", "isHeadless": True}})
+                            elif mod == 1:
+                                res = rpc({"statusUpdate": {"state": "frame", "surface": "web", "target": f"Page{i}", "op": "type", "previewPath": str(png_path), "winW": 800, "winH": 600, "cursorX": 140, "cursorY": 160, "cursorLabel": "Input", "isHeadless": True}})
+                            elif mod == 2:
+                                res = rpc({"statusUpdate": {"state": "done", "surface": "web", "target": f"Page{i}", "op": "click", "previewPath": str(png_path), "winW": 800, "winH": 600, "isHeadless": True}})
+                            elif mod == 3:
+                                res = rpc({"statusBar": True})
+                            elif mod == 4:
+                                res = rpc({"highlightWindow": True})
+                            else:
+                                res = rpc({"dumpUiSnapshots": str(snap_dir)})
+                            if not res.startswith("# fmu-"):
+                                errors.append(f"unexpected response: {res[:120]}")
+                        except Exception as exc:
+                            errors.append(repr(exc))
+                            return
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                    for fut in [ex.submit(worker, w) for w in range(8)]:
+                        fut.result()
+            report = guard.stop()
+            assert proc.poll() is None, f"fmu-ax aborted rc={proc.returncode}"
+            assert not errors, errors[:5]
+            if report.focus_monitored:
+                assert report.focus_changes == 0, report
+                assert report.cursor_moved_px == 0.0, report
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.communicate(timeout=5)
 
 
 def test_mv3_preserves_watcher_when_a_trusted_click_returns_to_host():

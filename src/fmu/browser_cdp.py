@@ -64,7 +64,7 @@ def evaluate_page(page: Any, expression: str, *args: Any) -> Any:
         raise TimeoutError("Playwright evaluation deadline expired")
 
     async def evaluate() -> Any:
-        task = asyncio.create_task(page._impl_obj.evaluate(expression, *args))
+        task = asyncio.create_task(page._impl_obj.evaluate(expression, args[0] if args else None))
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if done:
             return task.result()

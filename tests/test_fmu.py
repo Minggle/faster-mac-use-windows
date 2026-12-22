@@ -3053,7 +3053,9 @@ let windows = [360, 600].map { width in
     return window
 }
 app.finishLaunching()
-FileHandle.standardOutput.write(Data("ready\\n".utf8))
+DispatchQueue.main.async {
+    FileHandle.standardOutput.write(Data("ready\\n".utf8))
+}
 app.run()
 """)
             subprocess.run(["swiftc", str(source), "-o", str(app)], check=True)

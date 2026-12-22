@@ -1476,7 +1476,7 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
             return nil
         }
         var lastFound: TargetApp?
-        for _ in 0..<45 {
+        for _ in 0..<120 {
             Thread.sleep(forTimeInterval: 0.035)
             if let found = findApp(nameOrBundle: nameOrBundle, launchIfNeeded: false) {
                 lastFound = found
@@ -1706,9 +1706,16 @@ func resolveTargetWindow(
 
     let appEl = AXUIElementCreateApplication(app.pid)
     wakeLazyAXIfNeeded(app.pid, appElement: appEl)
-    let wins = collectAppWindows(app.pid, includeOffSpace: allowCrossSpace)
+    var wins = collectAppWindows(app.pid, includeOffSpace: allowCrossSpace)
 
     if let idx = windowIndex {
+        if idx < 1 || idx > wins.count {
+            for _ in 0..<3 {
+                Thread.sleep(forTimeInterval: 0.05)
+                wins = collectAppWindows(app.pid, includeOffSpace: allowCrossSpace)
+                if idx >= 1 && idx <= wins.count { break }
+            }
+        }
         guard idx >= 1 && idx <= wins.count else {
             let avail = describeAvailableWindows(app.pid, wins)
             return .notFound("Error: window index \(idx) out of range for \(app.name) (available windows: \(avail))")
@@ -1730,9 +1737,24 @@ func resolveTargetWindow(
             })
         }
 
-        var matched = findMatch(in: wins, allowHostFallback: false)
-        if matched == nil && (extractUrlHost(wfLower) != nil || extractUrlHost(ufLower) != nil) {
-            matched = findMatch(in: wins, allowHostFallback: true)
+        func search(_ list: [AXUIElement]) -> AXUIElement? {
+            if let direct = findMatch(in: list, allowHostFallback: false) {
+                return direct
+            }
+            if extractUrlHost(wfLower) != nil || extractUrlHost(ufLower) != nil {
+                return findMatch(in: list, allowHostFallback: true)
+            }
+            return nil
+        }
+
+        var matched = search(wins)
+        if matched == nil {
+            for _ in 0..<3 {
+                Thread.sleep(forTimeInterval: 0.05)
+                wins = collectAppWindows(app.pid, includeOffSpace: allowCrossSpace)
+                matched = search(wins)
+                if matched != nil { break }
+            }
         }
         guard let win = matched else {
             let avail = describeAvailableWindows(app.pid, wins)
@@ -3243,7 +3265,7 @@ func captureAppWindowCGImage(
         } else {
             cachedWindow = nil
         }
-        let maxAttempts = (requireExactWindow ? 1 : 3) + (cached == nil ? 0 : 1)
+        let maxAttempts = (requireExactWindow ? 2 : 3) + (cached == nil ? 0 : 1)
         for attempt in 0..<maxAttempts {
             if MenuBarController.shared.checkStopped() {
                 return nil
@@ -4348,6 +4370,33 @@ final class FMUHudPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private enum HudFonts {
+    static let bold115 = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+    static let semibold115 = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+    static let medium115 = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+    static let bold11 = NSFont.systemFont(ofSize: 11.0, weight: .bold)
+    static let medium11 = NSFont.systemFont(ofSize: 11.0, weight: .medium)
+    static let bold105 = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+    static let semibold105 = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    static let monoDigits10 = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .medium)
+    static let bold95 = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+    static let semibold95 = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+    static let medium95 = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+    static let liveBadgeFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+    static let liveInFlightColor = NSColor(calibratedRed: 0.35, green: 1.0, blue: 0.55, alpha: 1.0)
+    static let liveHoldColor = NSColor(calibratedWhite: 0.88, alpha: 0.92)
+    static let liveInFlightStr = NSAttributedString(
+        string: "LIVE",
+        attributes: [.font: liveBadgeFont, .foregroundColor: liveInFlightColor]
+    )
+    static let liveHoldStr = NSAttributedString(
+        string: "LIVE HOLD",
+        attributes: [.font: liveBadgeFont, .foregroundColor: liveHoldColor]
+    )
+    static let liveInFlightSize: NSSize = liveInFlightStr.size()
+    static let liveHoldSize: NSSize = liveHoldStr.size()
+}
+
 func cleanDisplayText(_ raw: String) -> String {
     let invisible: Set<Unicode.Scalar> = [
         "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}",
@@ -4425,7 +4474,7 @@ final class FMUHighlightView: NSView {
         pStyle.lineBreakMode = .byTruncatingTail
         pStyle.alignment = .center
         let badgeAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
+            .font: HudFonts.bold115,
             .foregroundColor: NSColor.white,
             .paragraphStyle: pStyle
         ]
@@ -4470,7 +4519,7 @@ final class FMUHighlightView: NSView {
                 let tagP = NSMutableParagraphStyle()
                 tagP.lineBreakMode = .byTruncatingTail
                 let tagAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+                    .font: HudFonts.bold105,
                     .foregroundColor: NSColor.white,
                     .paragraphStyle: tagP
                 ]
@@ -4518,6 +4567,7 @@ final class FMUHudView: NSView {
     var isZoomedPreview: Bool = false
     var highlightActive: Bool = false
     var isHeadlessWeb: Bool = false
+    var screenCaptureGranted: Bool = true
     var previewImage: CGImage?
     var coordRect: CGRect = CGRect(x: 0, y: 0, width: 1280, height: 800)
     var cursorPt: CGPoint?
@@ -4786,9 +4836,8 @@ final class FMUHudView: NSView {
                     : NSColor(calibratedRed: 0.92, green: 0.20, blue: 0.18, alpha: 1.0)
             }
 
-            let btnFont = NSFont.systemFont(ofSize: 11.0, weight: .bold)
             let btnAttrs: [NSAttributedString.Key: Any] = [
-                .font: btnFont,
+                .font: HudFonts.bold11,
                 .foregroundColor: NSColor.white
             ]
             let btnAttrStr = NSAttributedString(string: btnText, attributes: btnAttrs)
@@ -4867,7 +4916,7 @@ final class FMUHudView: NSView {
             // 3. Highlight button
             let hlText = highlightActive ? "Active" : "Highlight"
             let hlAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+                .font: HudFonts.semibold105,
                 .foregroundColor: NSColor.white
             ]
             let hlStr = NSAttributedString(string: hlText, attributes: hlAttrs)
@@ -4917,12 +4966,12 @@ final class FMUHudView: NSView {
         pStyle.lineBreakMode = .byTruncatingTail
 
         let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
+            .font: HudFonts.bold115,
             .foregroundColor: NSColor.white,
             .paragraphStyle: pStyle
         ]
         let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .medium),
+            .font: HudFonts.monoDigits10,
             .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 0.95),
             .paragraphStyle: pStyle
         ]
@@ -4990,17 +5039,10 @@ final class FMUHudView: NSView {
                 NSColor(calibratedWhite: 0.58, alpha: 0.45).setStroke()
                 winFramePath.stroke()
 
-                // Subtle top-left LIVE stream badge
-                let liveBadgeText = isLiveInFlight ? "LIVE" : "LIVE HOLD"
-                let liveColor = isLiveInFlight
-                    ? NSColor(calibratedRed: 0.35, green: 1.0, blue: 0.55, alpha: 1.0)
-                    : NSColor(calibratedWhite: 0.88, alpha: 0.92)
-                let liveAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .bold),
-                    .foregroundColor: liveColor
-                ]
-                let liveStr = NSAttributedString(string: liveBadgeText, attributes: liveAttrs)
-                let liveSz = liveStr.size()
+                // Subtle top-left LIVE stream badge (precomputed static font/size to avoid per-frame CoreText font churn)
+                let liveColor = isLiveInFlight ? HudFonts.liveInFlightColor : HudFonts.liveHoldColor
+                let liveStr = isLiveInFlight ? HudFonts.liveInFlightStr : HudFonts.liveHoldStr
+                let liveSz = isLiveInFlight ? HudFonts.liveInFlightSize : HudFonts.liveHoldSize
                 let liveRect = NSRect(
                     x: winDrawRect.minX + 6,
                     y: winDrawRect.maxY - liveSz.height - 8,
@@ -5045,7 +5087,7 @@ final class FMUHudView: NSView {
                         if !tagText.isEmpty {
                             let shortTag = tagText.count > 26 ? String(tagText.prefix(25)) + "…" : tagText
                             let tagAttrs: [NSAttributedString.Key: Any] = [
-                                .font: NSFont.systemFont(ofSize: 9.5, weight: .bold),
+                                .font: HudFonts.bold95,
                                 .foregroundColor: NSColor.white
                             ]
                             let tagStr = NSAttributedString(string: shortTag, attributes: tagAttrs)
@@ -5087,7 +5129,7 @@ final class FMUHudView: NSView {
                 emptyPath.stroke()
 
                 let msg: String
-                if surface == "app" && !CGPreflightScreenCaptureAccess() {
+                if surface == "app" && !screenCaptureGranted {
                     msg = "Screen Recording denied. Check System Settings > Privacy & Security > Screen & System Audio Recording, verify the app macOS identifies and allow it only if trusted, then restart the host or run fmu --reset"
                 } else {
                     let tgt = cleanDisplayText(target.isEmpty ? "screen" : target)
@@ -5097,7 +5139,7 @@ final class FMUHudView: NSView {
                 mStyle.alignment = .center
                 mStyle.lineBreakMode = .byWordWrapping
                 let mAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 11.0, weight: .medium),
+                    .font: HudFonts.medium11,
                     .foregroundColor: NSColor(calibratedWhite: 0.72, alpha: 0.92),
                     .paragraphStyle: mStyle
                 ]
@@ -5120,11 +5162,11 @@ final class FMUHudView: NSView {
 
             // Bottom caption strip inside PiP stage
             let capLeftAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+                .font: HudFonts.semibold95,
                 .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 0.95)
             ]
             let capRightAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 9.5, weight: (highlightActive || isPreviewHovered) ? .semibold : .medium),
+                .font: (highlightActive || isPreviewHovered) ? HudFonts.semibold95 : HudFonts.medium95,
                 .foregroundColor: (highlightActive || isPreviewHovered)
                     ? NSColor(calibratedRed: 0.32, green: 0.98, blue: 0.54, alpha: 1.0)
                     : NSColor(calibratedWhite: 0.62, alpha: 0.90)
@@ -5195,6 +5237,26 @@ final class MenuBarController: NSObject {
     private var _previewCaptureInFlight: Bool = false
     private var _previewForcePending: Bool = false
     private var _lastCaptureTime: Double = 0
+    private var _menuBarVisible: Bool = false
+    private var _refreshScheduled: Bool = false
+    private var _cachedScreenCapture: Bool? = nil
+    private var _cachedScreenCaptureTime: Double = 0
+
+    func cachedScreenCaptureAccess(forceRefresh: Bool = false) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        statusLock.lock()
+        if !forceRefresh, let cached = _cachedScreenCapture, (now - _cachedScreenCaptureTime) < 1.0 {
+            statusLock.unlock()
+            return cached
+        }
+        statusLock.unlock()
+        let granted = CGPreflightScreenCaptureAccess()
+        statusLock.lock()
+        _cachedScreenCapture = granted
+        _cachedScreenCaptureTime = CFAbsoluteTimeGetCurrent()
+        statusLock.unlock()
+        return granted
+    }
 
     var activeHoldSeconds: Double {
         if let raw = ProcessInfo.processInfo.environment["FMU_ACTIVE_HOLD_SEC"], let val = Double(raw), val >= 0.5 {
@@ -5225,53 +5287,62 @@ final class MenuBarController: NSObject {
         }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
+        statusLock.lock()
+        _menuBarVisible = true
+        statusLock.unlock()
         if let btn = item.button {
             btn.target = self
             btn.action = #selector(handleStatusBarClick(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        // Create non-activating floating top-right HUD pill + Live PiP Mini Window Preview
-        let panelRect = NSRect(x: 0, y: 0, width: 368, height: 44)
-        let panel = FMUHudPanel(
-            contentRect: panelRect,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = false
+        if ProcessInfo.processInfo.environment["FMU_HUD"] != "0" {
+            // Create non-activating floating top-right HUD pill + Live PiP Mini Window Preview
+            let panelRect = NSRect(x: 0, y: 0, width: 368, height: 44)
+            let panel = FMUHudPanel(
+                contentRect: panelRect,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.level = .statusBar
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.isFloatingPanel = true
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.hidesOnDeactivate = false
+            panel.isMovableByWindowBackground = false
 
-        let view = FMUHudView(frame: panelRect)
-        panel.contentView = view
-        self.hudPanel = panel
-        self.hudView = view
+            let view = FMUHudView(frame: panelRect)
+            panel.contentView = view
+            self.hudPanel = panel
+            self.hudView = view
 
-        // Create non-activating click-through neon highlight frame for Target Window Highlight on screen
-        let hlRect = NSRect(x: 140, y: 140, width: 640, height: 480)
-        let hlPanel = FMUHudPanel(
-            contentRect: hlRect,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        hlPanel.level = .statusBar
-        hlPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        hlPanel.isOpaque = false
-        hlPanel.backgroundColor = .clear
-        hlPanel.hasShadow = false
-        hlPanel.hidesOnDeactivate = false
-        hlPanel.ignoresMouseEvents = true
+            // Create non-activating click-through neon highlight frame for Target Window Highlight on screen
+            let hlRect = NSRect(x: 140, y: 140, width: 640, height: 480)
+            let hlPanel = FMUHudPanel(
+                contentRect: hlRect,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            hlPanel.level = .statusBar
+            hlPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            hlPanel.isFloatingPanel = true
+            hlPanel.becomesKeyOnlyIfNeeded = true
+            hlPanel.isOpaque = false
+            hlPanel.backgroundColor = .clear
+            hlPanel.hasShadow = false
+            hlPanel.hidesOnDeactivate = false
+            hlPanel.ignoresMouseEvents = true
 
-        let hlView = FMUHighlightView(frame: hlRect)
-        hlPanel.contentView = hlView
-        self.highlightPanel = hlPanel
-        self.highlightView = hlView
+            let hlView = FMUHighlightView(frame: hlRect)
+            hlPanel.contentView = hlView
+            self.highlightPanel = hlPanel
+            self.highlightView = hlView
+        }
 
         _ = checkStopped()
         applyTitleOnMain(force: true)
@@ -5625,18 +5696,18 @@ final class MenuBarController: NSObject {
         if let path = previewPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
             previewQueue.async { [weak self] in
                 guard let self = self else { return }
-                let url = URL(fileURLWithPath: path) as CFURL
-                if let src = CGImageSourceCreateWithURL(url, nil),
-                   let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                    self.statusLock.lock()
-                    self._previewImage = img
-                    if self._previewCoordRect.width <= 100 {
-                        self._previewCoordRect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
-                    }
-                    self._previewGeneration &+= 1
-                    self.statusLock.unlock()
-                    self.refreshUIAsync()
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      !data.isEmpty,
+                      let src = CGImageSourceCreateWithData(data as CFData, nil),
+                      let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+                self.statusLock.lock()
+                self._previewImage = img
+                if self._previewCoordRect.width <= 100 {
+                    self._previewCoordRect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
                 }
+                self._previewGeneration &+= 1
+                self.statusLock.unlock()
+                self.refreshUIAsync()
             }
         }
     }
@@ -5982,7 +6053,7 @@ final class MenuBarController: NSObject {
         let now = CFAbsoluteTimeGetCurrent()
         statusLock.lock()
         let info = computeDisplayLocked(now: now)
-        let visible = (statusItem != nil)
+        let visible = _menuBarVisible
         let hudVis = (info.state == "working" && !info.hudDismissed) || (info.state == "stopped" && !info.hudDismissed) || (info.state == "idle" && info.justResumed)
         let prevVis = hudVis && info.showPreview
         let hlVis = info.highlightActive
@@ -5998,10 +6069,21 @@ final class MenuBarController: NSObject {
     private func refreshUIAsync(immediateIfMain: Bool = false) {
         if immediateIfMain && Thread.isMainThread {
             applyTitleOnMain(force: false)
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.applyTitleOnMain(force: false)
-            }
+            return
+        }
+        statusLock.lock()
+        if _refreshScheduled {
+            statusLock.unlock()
+            return
+        }
+        _refreshScheduled = true
+        statusLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.statusLock.lock()
+            self._refreshScheduled = false
+            self.statusLock.unlock()
+            self.applyTitleOnMain(force: false)
         }
     }
 
@@ -6080,7 +6162,7 @@ final class MenuBarController: NSObject {
             capsuleBorder = NSColor(calibratedWhite: 0.45, alpha: 0.65)
         }
 
-        let statusFont = NSFont.systemFont(ofSize: 11.5, weight: state == "idle" ? .medium : .semibold)
+        let statusFont = state == "idle" ? HudFonts.medium115 : HudFonts.semibold115
         let statusAttrs: [NSAttributedString.Key: Any] = [
             .font: statusFont,
             .foregroundColor: state == "idle" ? primaryTextColor.withAlphaComponent(0.85) : primaryTextColor
@@ -6089,9 +6171,8 @@ final class MenuBarController: NSObject {
         let statusSz = statusAttrStr.size()
 
         let hasCta = !ctaLabel.isEmpty
-        let ctaFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
         let ctaAttrs: [NSAttributedString.Key: Any] = [
-            .font: ctaFont,
+            .font: HudFonts.bold105,
             .foregroundColor: NSColor.white
         ]
         let ctaAttrStr = NSAttributedString(string: ctaLabel, attributes: ctaAttrs)
@@ -6261,6 +6342,7 @@ final class MenuBarController: NSObject {
         view.isZoomedPreview = zoomed
         view.highlightActive = info.highlightActive
         view.isHeadlessWeb = (info.surface == "web" && headlessWeb)
+        view.screenCaptureGranted = cachedScreenCaptureAccess()
         view.previewImage = prevImg
         view.coordRect = coordR
         view.cursorPt = curPt
@@ -6641,6 +6723,9 @@ final class MenuBarController: NSObject {
             NSStatusBar.system.removeStatusItem(item)
             self.statusItem = nil
         }
+        statusLock.lock()
+        _menuBarVisible = false
+        statusLock.unlock()
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: "{\"shutdown_daemon\":true}")
             unlink(axSock)
@@ -6980,6 +7065,7 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
             return CGRequestScreenCaptureAccess()
         }
         let grantedNow = Thread.isMainThread ? request() : DispatchQueue.main.sync(execute: request)
+        _ = MenuBarController.shared.cachedScreenCaptureAccess(forceRefresh: true)
         return "# fmu-ax screenCapture granted=\(grantedNow ? "true" : "false") requested=true"
     }
 
@@ -8455,14 +8541,14 @@ func executeRequest(_ req: BatchRequest) -> String {
         let token = SnapshotToken(windowId: app.windowID, frame: liveWindowFrame(), generation: snapshots.generation &+ dirty.seq)
         guard token.boundsHash == ax.token.boundsHash,
               let nodes = refreshDirtyLeavesInPlace(nodes: ax.nodes, elements: ax.elements,
-                                                     dirtyHashes: dirty.hashes, refreshValueBearers: false)
+                                                     dirtyHashes: dirty.hashes, refreshValueBearers: true)
         else { return walk() }
         return AXSnapshot(token: token, nodes: nodes, elements: ax.elements, prunedWebArea: ax.prunedWebArea,
                           visited: ax.visited, truncated: ax.truncated)
     }
     var newCrc: String
     if didMutate {
-        guard let settled = settleAndWalkAXTree(prevCrc: prevCrc, shouldSettle: req.settle == true && !verifiedAX,
+        guard let settled = settleAndWalkAXTree(prevCrc: prevCrc, shouldSettle: (req.settle ?? true) && !verifiedAX,
                                               walk: refreshAfterInput),
               !MenuBarController.shared.checkStopped() else { return userStoppedErrorMessage }
         ax = settled.snapshot
@@ -8487,7 +8573,8 @@ func executeRequest(_ req: BatchRequest) -> String {
         && req.ocr != false
         && !blindSpotAttempted
         && !blindSpotFailed
-    let rootAttrs = readBatchedAttrs(root)
+    let needsRootAttrs = didMutate || hasSteps || req.ocr == true || shouldAutoEmptyOCR || ax.token.frame.width <= 40 || ax.token.frame.height <= 40
+    let rootAttrs = needsRootAttrs ? readBatchedAttrs(root) : FastAXAttrs(x: Int(ax.token.frame.minX), y: Int(ax.token.frame.minY), w: Int(ax.token.frame.width), h: Int(ax.token.frame.height))
     if req.ocr == true || shouldAutoEmptyOCR {
         if didMutate && continuityMode {
             if !interruptibleSleep(ms: 220) {
@@ -8753,6 +8840,15 @@ func runDaemon(socketPath: String) -> Never {
         exit(1)
     }
 
+    let menuBarEnabled = ProcessInfo.processInfo.environment["FMU_MENUBAR"] != "0"
+    var app: NSApplication?
+    if menuBarEnabled {
+        let shared = NSApplication.shared
+        shared.setActivationPolicy(.accessory)
+        MenuBarController.shared.setup(socketPath: socketPath)
+        app = shared
+    }
+
     let acceptQueue = DispatchQueue(label: "fmu.daemon.accept", qos: .userInteractive)
     acceptQueue.async {
         while true {
@@ -8790,10 +8886,7 @@ func runDaemon(socketPath: String) -> Never {
         }
     }
 
-    if ProcessInfo.processInfo.environment["FMU_MENUBAR"] != "0" {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        MenuBarController.shared.setup(socketPath: socketPath)
+    if let app {
         app.run()
     } else {
         dispatchMain()
