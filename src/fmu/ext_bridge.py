@@ -28,6 +28,7 @@ from fmu.browser_cdp import (
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
 from fmu.cli import DEFAULT_RUNTIME_SOCK
 from fmu.prefs import get_profile_prefs
+from fmu.request import has_form_steps
 from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
@@ -1292,11 +1293,11 @@ class ExtensionWebSocketBridge:
             send_params["ledgerClaims"] = [
                 row for row in send_params["ledgerClaims"] if (row.get("profileId") or "") == client.profile_id
             ]
-        if method == "executeBatch" and send_params.get("formTarget"):
-            if not client.hello_info.get("formTargets"):
+        if method in ("executeBatch", "createBrowserTab"):
+            batch = send_params if method == "executeBatch" else send_params.get("batchReq") or {}
+            steps = batch.get("guardedSteps") or batch.get("steps") or []
+            if (batch.get("formTarget") or has_form_steps(steps)) and not client.hello_info.get("formTargets"):
                 raise RuntimeError("Extension lacks form target binding. Refresh and reload when idle.")
-            if send_params.pop("targetProfileId", client.profile_id) != client.profile_id:
-                raise RuntimeError("Form target Chrome profile mismatch")
         rt_ver = str(send_params.get("runtimeVersion") or "")
         wants_rt = (
             bool(rt_ver)
@@ -1559,7 +1560,6 @@ class ExtensionWebSocketBridge:
         *,
         timeout: float,
         check_stopped: bool,
-        profile_sel: str = "",
     ) -> _BridgeClient:
         explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
         if explicit_tid is not None:
@@ -1574,12 +1574,6 @@ class ExtensionWebSocketBridge:
             if found is not None:
                 return found
             raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
-
-        if profile_sel:
-            found = self._resolve_client_for_profile(profile_sel)
-            if found is not None:
-                return found
-            raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
 
         ordered, default_client, _ = self._order_clients_default_first(clients)
         assert default_client is not None
@@ -1676,6 +1670,19 @@ class ExtensionWebSocketBridge:
                         merged.setdefault(key, []).extend(values)
             return merged
 
+        # Tab IDs can collide across profiles. A page adapter keeps its exact
+        # profile even when another client's listTabs refresh changes the cache.
+        pinned_profile = p.pop("targetProfileId", None)
+        if pinned_profile:
+            owner = next((c for c in self._snapshot_clients() if c.profile_id == pinned_profile), None)
+            if owner is None or (client_id is not None and client_id != owner.client_id):
+                raise RuntimeError("Target Chrome profile disconnected or changed")
+            client_id = owner.client_id
+        elif profile_sel and method in ("createBrowserTab", "getTab"):
+            owner = self._resolve_client_for_profile(profile_sel)
+            if owner is None:
+                raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+            client_id = owner.client_id
         if client_id is not None:
             target = self._get_client(client_id)
             if target is None:
@@ -1926,7 +1933,7 @@ class ExtensionWebSocketBridge:
 
         if method == "createBrowserTab":
             target = self._pick_client_for_create_tab(
-                ordered_clients, p, timeout=timeout, check_stopped=check_stopped, profile_sel=profile_sel
+                ordered_clients, p, timeout=timeout, check_stopped=check_stopped
             )
             res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
             self._record_result_routes(target.client_id, method, res)
@@ -2336,6 +2343,8 @@ class _ExtensionPageAdapter:
 
     def _rpc(self, method: str, params: dict[str, Any], *, connected_only: bool = False, **options: Any) -> Any:
         params = {**params, "tabId": self.chrome_tab_id}
+        if self.profile_id:
+            params["targetProfileId"] = self.profile_id
         targets = _recycle_targets.get()
         if not targets or self not in targets:
             # Disconnected handles retain local preferences. A recycled page
@@ -2568,8 +2577,6 @@ class _ExtensionPageAdapter:
             }
             # A stale extension must receive no executable steps. Only a peer
             # that disables replay can unwrap and acknowledge this batch.
-            if rpc_payload.get("formTarget") and self.profile_id:
-                rpc_payload["targetProfileId"] = self.profile_id
             guarded = rpc_payload.pop("guarded", False) or bool(rpc_payload.get("formTarget"))
             if guarded:
                 rpc_payload["guardedSteps"] = rpc_payload.pop("steps", [])
@@ -2625,6 +2632,7 @@ class _ExtensionPageAdapter:
                                     errs_list = list(res.get("errors") or [])
                                     errs_list.append(str(up_exc))
                                     res["errors"] = errs_list
+                                    break
                         if did_host_upload:
                             try:
                                 refresh_opts = {

@@ -1346,7 +1346,7 @@ globalThis.chrome = {
       if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
         state.evalExpressions.push(expr);
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
+        if (expr.startsWith("window.__fmu.executeBatch(") || expr.startsWith('if (location.origin !== "https://x.com")')) {
           const isUpload = expr.includes("blocked.jpg");
           const isCspEval = expr.includes("await Promise.resolve");
           return {
@@ -1409,10 +1409,7 @@ globalThis.chrome = {
                         'let xtab = await cua.createBrowserTab({mode: "chrome", url: "https://x.com/compose/post", reuseExisting: true});\n'
                         'let cur = await cua.getTab();\n'
                         'let evalOut = await cur.eval("const r = await Promise.resolve(\'MV3_CSP_OK\'); return r;").diff();\n'
-                        'let upOut1 = await cur.upload("@u1", "/tmp/blocked.jpg").diff();\n'
-                        'await cur.eval("const x = await Promise.resolve(\'__enableFileAccess\'); return x;").diff();\n'
-                        'let upOut2 = await cur.upload("@u1", "/tmp/blocked.jpg").diff();\n'
-                        'return { url: cur.url, title: cur.title, evalOut: evalOut, upOut1: upOut1, upOut2: upOut2 };'
+                        'return { url: cur.url, title: cur.title, evalOut: evalOut };'
                     )
                 }
             )
@@ -1421,8 +1418,13 @@ globalThis.chrome = {
             self.assertIn("> MV3_CSP_OK", mv3_out)
             self.assertIn('+ @u9 status "MV3_CSP_OK"', mv3_out)
             expected_err = 'upload failed: enable "Allow access to file URLs" for the fmu extension in chrome://extensions'
-            self.assertEqual(mv3_out.count(expected_err), 2)
-            self.assertIn("or fix the inline fallback: file not found: /tmp/blocked.jpg", mv3_out)
+            for enable in (False, True):
+                if enable:
+                    self.rt.execute({"code": 'cur.eval("const x = await Promise.resolve(\'__enableFileAccess\'); return x;").diff()'})
+                with self.assertRaises(RuntimeError) as failed:
+                    self.rt.execute({"code": 'cur.upload("@u1", "/tmp/blocked.jpg").diff()'})
+                self.assertIn(expected_err, str(failed.exception))
+                self.assertIn("or fix the inline fallback: file not found: /tmp/blocked.jpg", str(failed.exception))
         finally:
             node_proc.terminate()
             try:

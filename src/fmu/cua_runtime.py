@@ -544,6 +544,7 @@ class TabHandle:
         self.window_id = window_id
         self.chrome_tab_id = chrome_tab_id
         self._autofill_origin: str | None = None
+        self._autofill_document: str | None = None
         self.reuse_existing = reuse_existing
         self.require_extension = require_extension
         self.ephemeral = ephemeral
@@ -1461,6 +1462,7 @@ class TabHandle:
             selector=eff_sel,
         )
         self._autofill_origin = plan["target_origin"]
+        self._autofill_document = plan["formDocument"]
         self.chrome_tab_id = self.chromeTabId
         if self.chrome_tab_id is not None:
             plan["chromeTabId"] = self.chrome_tab_id
@@ -1527,6 +1529,9 @@ class TabHandle:
             submit_uids=eff_submit_uids,
             target_origin=origin or self._autofill_origin,
         )
+        if self._autofill_document:
+            for step in steps:
+                step.setdefault("formDocument", self._autofill_document)
         return self._queue_form_steps(steps) if steps else self
 
     apply_autofill = applyAutofill
@@ -2208,12 +2213,20 @@ class CuaNamespace:
                 else criteria.get("chrome_tab_id")
             )
             if raw_ctid is not None:
+                win_id = criteria.get("windowId", criteria.get("window_id"))
                 sess = self.runtime.browser.attach_existing_tab(
                     chrome_tab_id=int(raw_ctid),
+                    profile=criteria.get("profile"),
+                    window_id=int(win_id) if win_id is not None else None,
                     group_color=self.runtime.browser._get_agent_color(self.agent_id),
                     scope=self._session_scope,
                 )
                 if sess is not None:
+                    for key in ("session", "sessionId", "tabId", "tab_id", "tab"):
+                        if key in criteria and str(criteria[key]) not in (
+                            str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:"),
+                        ):
+                            raise ValueError(f"Conflicting {key} for chromeTabId={raw_ctid}")
                     return self._bind_existing_session(sess)
                 raise RuntimeError(
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
@@ -5428,19 +5441,22 @@ class FasterMacUseRuntime:
             explicit_agent_af = req.get("agent") or req.get("cursor")
             af_agent_id = str(explicit_agent_af or "default").strip() or "default"
             af_sess = self._get_agent_session(af_agent_id)
+            target_keys = ("chromeTabId", "profile", "window", "windowId", "session", "sessionId", "tab", "tabId")
             with af_sess.lock:
                 if raw_spec is True:
                     af_plan = af_sess.cua.prepareAutofill(
-                        source=req.get("chromeTabId"),
+                        source={k: req[k] for k in target_keys if k in req} if "chromeTabId" in req else None,
                         purpose=str(req["purpose"]) if req.get("purpose") else None,
                         selector=str(req.get("selector") or ""),
                         targetOrigin=req.get("targetOrigin") or req.get("target_origin"),
                     )
                 elif isinstance(raw_spec, dict):
                     merged_spec = dict(raw_spec)
-                    for top_k in ("purpose", "selector", "targetOrigin", "target_origin", "mode", "url", "window", "windowId", "chromeTabId", "sessionLabel"):
-                        if top_k in req and top_k not in merged_spec:
-                            merged_spec[top_k] = req[top_k]
+                    for key in (*target_keys, "purpose", "selector", "targetOrigin", "target_origin", "mode", "url", "sessionLabel"):
+                        if key in req:
+                            if key in target_keys and key in merged_spec and req[key] != merged_spec[key]:
+                                raise ValueError(f"Conflicting autofill {key}")
+                            merged_spec.setdefault(key, req[key])
                     if merged_spec.get("tab") is not None and "tabId" not in merged_spec and "chromeTabId" not in merged_spec:
                         tab_ref = merged_spec["tab"]
                         if isinstance(tab_ref, int) or (isinstance(tab_ref, str) and tab_ref.strip().isdigit()):

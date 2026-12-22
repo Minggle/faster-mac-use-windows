@@ -509,8 +509,29 @@ class TestMultiProfileBridge(unittest.TestCase):
                     "tabId": tid, "formTarget": {"tabId": tid, "origin": "http://127.0.0.1:8011"},
                     "guardedSteps": [{"op": "fill", "selector": "#fn", "value": "dummy"}],
                 })
+        batch = {"steps": [{"op": "fill", "selector": "#fn", "value": "dummy"}]}
+        with self.assertRaisesRegex(RuntimeError, "lacks form target binding"):
+            self.bridge.call_rpc("executeBatch", {"tabId": 201, **batch})
+        with self.assertRaisesRegex(RuntimeError, "lacks form target binding"):
+            self.bridge.call_rpc("createBrowserTab", {"url": "http://127.0.0.1:8011", "batchReq": batch})
         for client in clients:
             self.assertNotIn("executeBatch", [m for m, _ in client.calls])
+            self.assertNotIn("createBrowserTab", [m for m, _ in client.calls])
+
+    def test_profile_precedes_tab_cache_and_stays_bound_on_reuse(self) -> None:
+        from fmu.ext_bridge import _ExtensionPageAdapter
+
+        first, second = self._make_two_profiles()
+        first.tabs.append(dict(first.tabs[0], tabId=201))
+        self.bridge.call_rpc("listTabs", {"profile": first.profile_id})
+        self.bridge.call_rpc("listTabs", {"profile": second.profile_id})
+        selected = {"chromeTabId": 201, "profile": first.profile_id}
+        self.assertEqual(self.bridge.call_rpc("getTab", selected)["profileId"], first.profile_id)
+        self.bridge.call_rpc("listTabs", {"profile": second.profile_id})
+        self.assertEqual(self.bridge.call_rpc("createBrowserTab", selected)["profileId"], first.profile_id)
+        page = _ExtensionPageAdapter(self.bridge, 201, profile_id=first.profile_id)
+        self.bridge.call_rpc("listTabs", {"profile": second.profile_id})
+        self.assertEqual(page._rpc("executeBatch", {"steps": []})["profile"], first.name)
 
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()

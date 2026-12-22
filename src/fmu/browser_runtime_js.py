@@ -165,11 +165,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "1.0.2"
+_FMU_RUNTIME_VERSION = "1.0.3"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "1.0.2";
+  const FMU_RUNTIME_VERSION = "1.0.3";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -1763,6 +1763,9 @@ IN_PAGE_RUNTIME_JS = r"""
         }
       }
       target.dispatchEvent(new Event("change", { bubbles: true }));
+      if (target.isConnected === false || (normWs(strVal) && !normWs(target.innerText || target.textContent || ""))) {
+        throw new Error("Field rejected the value");
+      }
       store.mutationSeq++;
       return;
     }
@@ -1770,16 +1773,18 @@ IN_PAGE_RUNTIME_JS = r"""
     const tag = tagOf(target);
     const win = (target && target.ownerDocument && target.ownerDocument.defaultView) || window;
     if (tag === "select") {
-      let matchedOptVal;
+      let matchedOption;
       if (target.options) {
         for (const opt of target.options) {
           if (opt.value === strVal || cleanStr(opt.text).toLowerCase() === strVal.toLowerCase()) {
-            matchedOptVal = opt.value;
+            matchedOption = opt;
             break;
           }
         }
       }
-      if (matchedOptVal === undefined) throw new Error("Select option not found");
+      if (!matchedOption) throw new Error("Select option not found");
+      if (matchedOption.disabled || matchedOption.matches?.(":disabled")) throw new Error("Select option is disabled");
+      const matchedOptVal = matchedOption.value;
       const selProto = win.HTMLSelectElement && win.HTMLSelectElement.prototype;
       const selDesc = selProto ? Object.getOwnPropertyDescriptor(selProto, "value") : null;
       try {
@@ -1790,6 +1795,10 @@ IN_PAGE_RUNTIME_JS = r"""
       }
       target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
+      if (target.value !== matchedOptVal || target.isConnected === false || target.matches?.(":disabled")
+          || matchedOption.selected === false || matchedOption.matches?.(":disabled")) {
+        throw new Error("Select rejected the option");
+      }
       store.mutationSeq++;
       return;
     }
@@ -1809,7 +1818,6 @@ IN_PAGE_RUNTIME_JS = r"""
       } catch (_) {
         target.value = finalVal;
       }
-      if (finalVal && target.value === "") throw new Error("Field rejected the value");
       target.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: finalVal }));
       target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       let curRoot = target.getRootNode ? target.getRootNode() : null;
@@ -1826,22 +1834,12 @@ IN_PAGE_RUNTIME_JS = r"""
         }
         curRoot = host.getRootNode ? host.getRootNode() : null;
       }
+      if (target.value !== finalVal || target.isConnected === false) throw new Error("Field rejected the value");
       store.mutationSeq++;
       return;
     }
 
-    try {
-      target.focus({ preventScroll: true });
-    } catch (_) {}
-    try {
-      target.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: finalVal }));
-    } catch (_) {}
-    if ("value" in target) {
-      try { target.value = finalVal; } catch (_) {}
-    }
-    target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: finalVal }));
-    target.dispatchEvent(new Event("change", { bubbles: true }));
-    store.mutationSeq++;
+    throw new Error("Target is not an editable field");
   }
 
   async function waitQuietDom(quietMs = 15, maxWaitMs = 110) {
@@ -3080,7 +3078,7 @@ ${expr}
     };
   }
 
-  async function invokeWebMcp(toolName, args) {
+  async function invokeWebMcp(toolName, args, formTarget) {
     const targetName = String(toolName);
     const callArgs = args || {};
     const testCtx = getWebMcpTestingContext();
@@ -3136,6 +3134,7 @@ ${expr}
       const subRes = await executeBatch({
         agent: "macro",
         virtualMacro: true,
+        formTarget,
         steps: interpolatedSteps,
         skipSnapshot: true,
         settle: true
@@ -3425,6 +3424,9 @@ ${expr}
     if (req.formTarget && location.origin !== req.formTarget.origin) {
       throw new Error("Form target origin mismatch");
     }
+    if (req.formTarget?.document && req.formTarget.document !== store.waitDocument) {
+      throw new Error("Autofill document changed. Prepare the form again.");
+    }
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
     }
@@ -3442,7 +3444,7 @@ ${expr}
     const agentId = String(req.agent || "default");
     const st = getAgentState(agentId);
     const steps = req.steps || [];
-    const formBatch = req.formTarget || steps.some(s => /^(fill|set|type|select)$/i.test(s.op || s.action));
+    const formBatch = req.formTarget || steps.some(s => /^(fill|set|type|select|upload)$/i.test(s.op || s.action));
     const query = String(req.query || "");
     const foldTables = req.fullTable !== true;
     const fullPage = req.fullPage === true;
@@ -3627,8 +3629,22 @@ ${expr}
       return rawStep;
     }
 
-    if (req.virtualMacro && steps.some(step => normalizeStepInPage(step).required)) {
-      throw new Error("Required waits must run through the host");
+    if (req.virtualMacro || req.macroDocument) {
+      for (const raw of steps) {
+        const step = normalizeStepInPage(raw);
+        if (req.virtualMacro && step.required) throw new Error("Required waits must run through the host");
+        if (step.chromeTabId !== undefined && step.chromeTabId !== req.formTarget?.tabId) {
+          throw new Error("Macro form target tab mismatch");
+        }
+        if (step.formDocument !== undefined && step.formDocument !== store.waitDocument) {
+          throw new Error("Autofill document changed. Prepare the form again.");
+        }
+        for (const key of ["targetOrigin", "target_origin", "expectedOrigin", "expected_origin"]) {
+          if (key in step && new URL(step[key]).origin !== location.origin) {
+            throw new Error("Macro form target origin mismatch");
+          }
+        }
+      }
     }
 
     if (steps.length > 0) {
@@ -3638,6 +3654,7 @@ ${expr}
       }
     }
 
+    let pendingFile = false;
     for (let i = 0; i < steps.length; i++) {
       if (formBatch && errors.length) break;
       const s = normalizeStepInPage(steps[i] || {});
@@ -3671,6 +3688,12 @@ ${expr}
         continue;
       }
       try {
+        // Implicit file fills can collect several input IDs for the host.
+        // A dependent action must wait for host confirmation of each upload.
+        const nextFile = pendingFile && targetRef && resolveEl(targetRef);
+        if (pendingFile && (!["fill", "set", "type"].includes(op) || nextFile?.type !== "file")) {
+          throw new Error("Use an upload step before dependent actions");
+        }
         const hasWaitCond = (
           s.text !== undefined || s.anyText !== undefined || s.selector !== undefined
           || s.url !== undefined || s.gone !== undefined || s.textGone !== undefined
@@ -3816,7 +3839,7 @@ ${expr}
         }
         if (op === "webmcp" || op === "calltool") {
           const tName = s.tool || s.name || s.target;
-          const res = await invokeWebMcp(tName, s.args || stepValue || {});
+          const res = await invokeWebMcp(tName, s.args || stepValue || {}, req.formTarget);
           store.mutationSeq++;
           if (res !== undefined) {
             evalOutputs.push(`webmcp(${tName}): ${safeStringifyEval(res)}`);
@@ -3874,7 +3897,7 @@ ${expr}
           continue;
         }
 
-        const el = resolveEl(targetRef);
+        const el = nextFile || resolveEl(targetRef);
         if (!el) {
           const ocrItem = resolveOcrTarget(targetRef);
           if (ocrItem) {
@@ -3997,6 +4020,7 @@ ${expr}
               escalations.push({ step: stepNum, reason: "file_input_missing", uid: getUid(el), handled: true });
               continue;
             }
+            if (req.virtualMacro) throw new Error("File uploads must run through the host");
             const fUid = getUid(fileEl);
             fileEl.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
@@ -4061,6 +4085,8 @@ ${expr}
               el.dispatchEvent(new Event("change", { bubbles: true }));
               continue;
             }
+            if (req.virtualMacro) throw new Error("File uploads must run through the host");
+            pendingFile = true;
             const fUid = getUid(el);
             el.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });

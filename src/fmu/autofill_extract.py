@@ -134,16 +134,21 @@ def normalize_target_origin(url: str | None) -> str | None:
     if not isinstance(url, str):
         return None
     raw = url.strip()
-    if not raw or raw.lower().startswith(("about:", "data:", "javascript:", "blob:", "chrome:")):
-        return None
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").rstrip(".").lower()
-    if scheme not in {"http", "https"} or not host:
+    if not raw or raw.lower() == "null" or raw.lower().startswith(("about:", "data:", "javascript:", "blob:", "chrome:")):
         return None
     try:
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        if scheme not in {"http", "https"} or not host:
+            return None
+        # Chrome preserves a trailing dot and uses non-transitional UTS #46.
+        if not host.isascii():
+            import idna
+
+            host = idna.encode(host, uts46=True).decode("ascii")
         port = parsed.port
-    except ValueError:
+    except (ValueError, UnicodeError):
         return None
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -555,6 +560,7 @@ LIVE_DOM_EXTRACT_JS = r"""
 
   return {
     url: String(location.href || ""),
+    formDocument: store?.waitDocument,
     title: clean(document.title || "", 120),
     fields,
     payment_iframes: paymentIframes,

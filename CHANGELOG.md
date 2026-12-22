@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.3 (2026-12-21)
+
+- Chrome form actions check the selected profile, tab and origin. Prepare autofill again after the document changes. A failed field stops the remaining actions and reports an MCP error.
+
 ## 1.0.2 (2026-12-16)
 
 ### First run on macOS

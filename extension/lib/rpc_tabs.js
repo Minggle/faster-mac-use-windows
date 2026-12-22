@@ -171,7 +171,11 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
           tabId: baseRes.tabId,
           runtimeJs: params.runtimeJs,
           runtimeVersion: params.runtimeVersion,
-          batchReq: params.batchReq
+          batchReq: params.batchReq.formTarget
+            ? { ...params.batchReq, formTarget: {
+                ...params.batchReq.formTarget, tabId: params.batchReq.formTarget.tabId ?? baseRes.tabId
+              } }
+            : params.batchReq
         }
       }, baseRes.recycled, requireCurrent);
       requireCurrent?.();

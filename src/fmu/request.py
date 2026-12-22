@@ -198,10 +198,26 @@ def peer_pid(conn: socket.socket) -> int:
 FORM_ORIGIN_KEYS = ("targetOrigin", "target_origin", "expectedOrigin", "expected_origin")
 
 
+def has_form_steps(steps: list[dict[str, Any]]) -> bool:
+    return any(
+        step.get("files") or str(step.get("op") or step.get("action")).strip().lower()
+        in ("fill", "set", "type", "select", "upload")
+        for step in steps
+    )
+
+
 def requires_form_target(req: dict[str, Any]) -> bool:
+    # REPL calls can run a previously bound method or flush a pending form.
+    # The current code string alone cannot identify that operation.
+    if req.get("code") or req.get("prepareAutofill") is not None or req.get("autofillPlan") is not None:
+        return True
     if req.get("steps"):
-        for source in (req, *(normalize_step_dict(s) for s in req["steps"] if isinstance(s, dict))):
-            if "chromeTabId" in source or any(k in source for k in FORM_ORIGIN_KEYS):
+        steps = [normalize_step_dict(s) for s in req["steps"] if isinstance(s, dict)]
+        if has_form_steps(steps):
+            return True
+        for source in (req, *steps):
+            if ("chromeTabId" in source or "formDocument" in source or any(k in source for k in FORM_ORIGIN_KEYS)
+                    or str(source.get("op") or source.get("action")).strip().lower() in ("webmcp", "calltool")):
                 return True
     return any(requires_form_target(sub) for sub in req.get("parallel") or [] if isinstance(sub, dict))
 

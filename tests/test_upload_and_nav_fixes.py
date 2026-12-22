@@ -221,8 +221,8 @@ class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
           window.originalClick = HTMLInputElement.prototype.click;
           document.querySelector('#choose').onclick = () => document.querySelector('#other').click();
         }""")
-        out = tab.upload("#choose", __file__).flush()
-        self.assertIn("Refusing to fall back to an unrelated page input", out)
+        with self.assertRaisesRegex(RuntimeError, "Refusing to fall back to an unrelated page input"):
+            tab.upload("#choose", __file__).flush()
         self.assertEqual(tab.evalValue("document.querySelector('#other').files.length"), 0)
         self.assertTrue(tab.evalValue("originalClick === HTMLInputElement.prototype.click"))
         self.assertFalse(tab.evalValue("Object.hasOwn(HTMLInputElement.prototype, 'click')"))

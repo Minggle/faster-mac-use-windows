@@ -81,6 +81,7 @@ def test_required_wait_mixed_listener_counts_each_wait_once(code):
     assert cli._estimate_request_wait_s({"code": code}) == 60
     with (
         patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(cli.socket, "socket") as sock,
         patch.object(cli.time, "perf_counter", side_effect=[0, 60, 65]),
     ):
@@ -151,7 +152,8 @@ def test_required_wait_declared_total_reaches_listener_and_peer_once(body):
     req = {**body, "timeout": 90}
     assert cli.listener_timeout_s(req) == 90
     with (
-        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, None)),
+        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(cli.socket, "socket") as sock,
         patch.object(cli.time, "perf_counter", side_effect=[0, 50]),
     ):
@@ -165,7 +167,8 @@ def test_required_wait_short_listener_and_old_handle_failure():
         assert cli._estimate_request_wait_s({"code": code}) < 20
     assert cli._estimate_request_wait_s({"code": 't.waitForValue("undefined", dynamic)'}) >= 120
     with (
-        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, None)),
+        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(cli.socket, "socket") as sock,
     ):
         for result in ("2", "T42", "Error: 'TabHandle' object has no attribute 'requireWait'"):
@@ -251,10 +254,17 @@ def test_form_failures_reach_mcp(monkeypatch, daemon, capsys, reply):
     assert json.loads(capsys.readouterr().out)["result"]["isError"]
 
 
-def test_explicit_chrome_steps_require_capable_daemon():
-    request = {"chromeTabId": 43, "steps": [{"op": "fill", "selector": "#test", "value": "dummy"}]}
-    with patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, None)) as handshake, \
+@pytest.mark.parametrize("request_body", [
+    {"chromeTabId": 43, "steps": [{"op": "fill", "selector": "#test", "value": "dummy"}]},
+    {"session": "t1", "steps": [{"fill": {"selector": "#test", "value": "dummy"}}]},
+    {"code": "cua.getTab(43).fill('#test', 'dummy').diff()"},
+    {"chromeTabId": 43, "prepareAutofill": True},
+    {"parallel": [{"autofillPlan": {"chromeTabId": 43}}]},
+])
+@pytest.mark.parametrize("version", ["1.0.2", cli.__version__])
+def test_form_actions_require_capable_daemon(request_body, version):
+    with patch.object(cli, "_daemon_handshake", return_value=(version, None)) as handshake, \
             patch.object(cli.socket, "socket") as sock:
-        assert "lacks form target binding" in cli.execute_via_daemon(request, "fmu")
+        assert "lacks form target binding" in cli.execute_via_daemon(request_body, "fmu")
         assert handshake.call_args.args[1] == "formTargets"
         sock.assert_not_called()

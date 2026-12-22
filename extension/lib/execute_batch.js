@@ -34,8 +34,8 @@ import { maybeAutoMuteTab } from "./tab_claims.js";
 export async function handleExecuteBatch(id, params) {
   clearPendingPreview();
   const { tabId, runtimeJs, runtimeVersion, batchReq, guardedSteps, ...restParams } = params;
-  const guarded = Array.isArray(guardedSteps);
-  const reqPayload = guarded ? { ...restParams, guarded, steps: guardedSteps } : (batchReq || restParams);
+  const guarded = Array.isArray(guardedSteps) || Boolean(batchReq?.formTarget);
+  const reqPayload = batchReq || (guarded ? { ...restParams, guarded, steps: guardedSteps } : restParams);
   const formTarget = reqPayload.formTarget;
   if (formTarget && formTarget.tabId !== tabId) throw new Error("Form target tab mismatch");
   if (runtimeJs) {
@@ -130,7 +130,9 @@ export async function handleExecuteBatch(id, params) {
     const call = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
     const batchExpr = formTarget
       ? `if (location.origin !== ${JSON.stringify(formTarget.origin)}) throw new Error("Form target origin mismatch");
-         if (!window.__fmu?.formTargets) throw new Error("Form runtime unavailable"); ${call}`
+         if (!window.__fmu?.formTargets) throw new Error("Form runtime unavailable");
+         ${formTarget.document ? `if (window.__fmuStore?.waitDocument !== ${JSON.stringify(formTarget.document)}) throw new Error("Autofill document changed. Prepare the form again.");` : ""}
+         ${call}`
       : call;
     try {
       return await withTimeout(
@@ -563,6 +565,7 @@ export async function handleExecuteBatch(id, params) {
             batchRes.errors.push(
               `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
             );
+            break;
           } else {
             const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
             try {
@@ -579,6 +582,7 @@ export async function handleExecuteBatch(id, params) {
                 esc.handled = true;
                 didMutate = true;
                 batchRes.errors.push(upMsg);
+                break;
               }
             }
           }

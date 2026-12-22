@@ -23,6 +23,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from fmu import autofill_bridge, setup_cmd  # noqa: E402
+from fmu.autofill_extract import normalize_target_origin  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
 
 
@@ -498,9 +499,15 @@ def test_form_steps_use_the_explicit_tab_and_stop_on_failure(monkeypatch: pytest
             assert batch["guardedSteps"][0]["value"] == str(tid)
         before = len(batches)
         fill = {"op": "fill", "selector": "#fn", "value": "dummy"}
-        for conflict in ({"session": "t1"}, {"chromeTabId": 33}, {"tab": 11}, {"mode": "headless"}):
+        for conflict in ({"session": "t1"}, {"sessionId": "t1"}, {"chromeTabId": 33}, {"tab": 11}, {"mode": "headless"}):
             with pytest.raises((ValueError, RuntimeError), match="chromeTabId"):
                 rt.execute({"chromeTabId": 22, "steps": [fill], **conflict})
+        for conflict in ({"session": "t1"}, {"windowId": 999}):
+            with pytest.raises(ValueError, match="session|windowId"):
+                rt.cua.getTab({"chromeTabId": 22, **conflict})
+        for plan in (True, {"selector": "form"}):
+            with pytest.raises(ValueError, match="windowId"):
+                rt.execute({"chromeTabId": 22, "windowId": 999, "prepareAutofill": plan})
         with pytest.raises(ValueError, match="chromeTabId"):
             rt.browser.create_tab(tab_id="t1", chrome_tab_id=22)
         assert len(batches) == before
@@ -523,6 +530,134 @@ def test_form_steps_use_the_explicit_tab_and_stop_on_failure(monkeypatch: pytest
             response["stepResults"] = [{"status": status}]
             with pytest.raises(RuntimeError, match="Form step failed"):
                 rt.execute({"chromeTabId": 22, "steps": [fill]})
+    finally:
+        rt.shutdown()
+
+
+def test_bound_form_never_retries_after_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = FasterMacUseRuntime()
+    bridge = rt.browser.ensure_bridge()
+    origin = "http://127.0.0.1:8011"
+    targets = []
+
+    def rpc(method, params, **kwargs):
+        if method == "createBrowserTab":
+            return {"tabId": 11 + len(targets), "url": origin, "profileId": "profile-b"}
+        if method == "executeBatch" and params.get("guardedSteps"):
+            targets.append(params["tabId"])
+            raise RuntimeError("Connection closed")
+        return {"ok": True, "url": origin}
+
+    monkeypatch.setattr(bridge, "is_connected", lambda: True)
+    monkeypatch.setattr(bridge, "call_rpc", rpc)
+    monkeypatch.setattr(bridge, "_resolve_client_for_profile", lambda name: None)
+    try:
+        rt.execute({"session": "t1", "chromeTabId": 11})
+        req = {"session": "t1", "targetOrigin": origin, "mode": "extension",
+               "steps": [{"op": "fill", "selector": "#fn", "value": "dummy"}]}
+        with pytest.raises(ValueError, match="profile"):
+            rt.execute({**req, "chromeTabId": 11, "profile": "profile-a"})
+        with pytest.raises(RuntimeError, match="Connection closed"):
+            rt.execute(req)
+        assert targets == [11]
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.parametrize("reply, message", [
+    ({"batchResult": {"ok": True, "success": True, "stepResults": [{"status": "failed"}]}}, "Form step failed"),
+    ({}, "Missing form batch result"),
+])
+def test_prefetched_failed_step_overrides_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reply, message) -> None:
+    monkeypatch.setenv("FMU_TAB_LEDGER", str(tmp_path / "agent-tabs.json"))
+    rt = FasterMacUseRuntime()
+    bridge = rt.browser.ensure_bridge()
+    origin = "http://127.0.0.1:8011"
+    calls = []
+
+    def rpc(method, params, **kwargs):
+        if method == "createBrowserTab":
+            calls.append(params["batchReq"])
+            return {"tabId": 11, "url": origin, **reply}
+        return {}
+
+    monkeypatch.setattr(bridge, "is_connected", lambda: True)
+    monkeypatch.setattr(bridge, "call_rpc", rpc)
+    try:
+        with pytest.raises(RuntimeError, match=message):
+            rt.execute({"url": origin, "mode": "extension", "steps": [{"fill": {"selector": "#fn", "value": "dummy"}}]})
+        assert len(calls) == 1 and calls[0]["formTarget"]["origin"] == origin
+    finally:
+        rt.shutdown()
+
+
+def test_browser_origin_serialization() -> None:
+    assert normalize_target_origin("http://localhost.:8011/path") == "http://localhost.:8011"
+    assert normalize_target_origin("https://BÜCHER.example:443/") == "https://xn--bcher-kva.example"
+    assert normalize_target_origin("https://faß.example") == "https://xn--fa-hia.example"
+    assert normalize_target_origin("null") is None
+
+
+def test_live_plan_requires_same_document(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", "about:blank")
+        with pytest.raises(ValueError, match="HTTP"):
+            tab.prepareAutofill()
+        url = checkout_origin + "/checkout.html"
+        tab.goto(url).diff()
+        plan = tab.prepareAutofill()
+        values = {plan["fields"][0]["uid"]: "dummy"}
+        steps = rt.cua.buildAutofillSteps(plan, values)
+        tab.goto(url + "?replacement").diff()
+        with pytest.raises(RuntimeError, match="document changed"):
+            tab.applyAutofill(plan, values).click("#pay-btn").diff()
+        with pytest.raises(RuntimeError, match="document changed"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps})
+        assert tab.evalValue("document.querySelector('#fn').value") == ""
+        tab.applyAutofill(tab.prepareAutofill(), values).diff()
+        assert tab.evalValue("document.querySelector('#fn').value") == "dummy"
+    finally:
+        rt.shutdown()
+
+
+def test_rejected_fields_files_and_macros_stop_before_click(checkout_origin: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FMU_MACROS_DIR", str(tmp_path / "macros"))
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          window.clicks = 0;
+          document.querySelector('#pay-btn').onclick = () => clicks++;
+          document.querySelector('#fn').onchange = e => e.target.value = '';
+          document.querySelector('#st option[value=NY]').disabled = true;
+          document.querySelector('form').insertAdjacentHTML('beforeend', '<div id="text">Static</div><input type=file id="file">');
+        }""")
+        req = {"session": tab.tab_id, "mode": "headless"}
+        files = [tmp_path / name for name in ("a.txt", "b.txt")]
+        for file in files:
+            file.write_text("dummy")
+        fill = {"op": "fill", "selector": "#fn", "value": "dummy"}
+        for step, error in (
+            (fill, "rejected"),
+            ({**fill, "selector": "#text"}, "editable"),
+            ({"op": "select", "selector": "#st", "value": "NY"}, "disabled"),
+            ({"op": "fill", "selector": "#file", "files": list(map(str, files))}, "File operation failed"),
+            ({"op": "fill", "selector": "#file", "value": str(files[0])}, "Use an upload step"),
+        ):
+            with pytest.raises(RuntimeError, match=error):
+                rt.execute({**req, "steps": [step, {"click": "#pay-btn"}]})
+        with pytest.raises(RuntimeError, match="editable"):
+            tab.fill("#text", "dummy").click("#pay-btn").evalValue("document.title")
+        for name, child, error in (
+            ("missing", {**fill, "selector": "#absent"}, "not found"),
+            ("wrongOrigin", {**fill, "targetOrigin": "http://127.0.0.1:1"}, "origin mismatch"),
+        ):
+            rt.execute({**req, "saveMacro": {"name": name, "domain": checkout_origin, "steps": [child]}})
+            with pytest.raises(RuntimeError, match=error):
+                rt.execute({**req, "steps": [{"op": "callTool", "name": name}, {"click": "#pay-btn"}]})
+        assert tab.evalValue("window.clicks") == 0
+        assert tab.evalValue("document.querySelector('#st').value") == ""
     finally:
         rt.shutdown()
 

@@ -228,6 +228,10 @@ def _extract_raw_from_source(
             document_url = raw.get("url")
             live_url = tab_url or document_url
             live_origin = normalize_target_origin(live_url)
+            if not live_origin:
+                raise ValueError("Live autofill requires an HTTP(S) document")
+            if not raw.get("formDocument"):
+                raise ValueError("Missing autofill document identity. Prepare the form again.")
             if tab_url and document_url and normalize_target_origin(document_url) != live_origin:
                 raise ValueError("Extracted document origin does not match the live tab origin")
             if live_url and target_origin is not None and normalize_target_origin(target_origin) != live_origin:
@@ -426,6 +430,7 @@ def prepare_autofill_plan(
     return JsonDict(
         {
             "target_origin": resolved_origin,
+            **({"formDocument": raw["formDocument"]} if raw.get("formDocument") else {}),
             "purpose": eff_purpose,
             "fields": fields,
             "match_form_fields_args": match_args,
@@ -501,8 +506,9 @@ def build_autofill_steps(
     if None in origins or len(origins) > 1:
         raise ValueError("Invalid or conflicting autofill target origins")
     target = {"targetOrigin": origins.pop()} if origins else {}
-    if plan.get("chromeTabId") is not None:
-        target["chromeTabId"] = plan["chromeTabId"]
+    for key in ("chromeTabId", "formDocument"):
+        if plan.get(key) is not None:
+            target[key] = plan[key]
     blocked_submit_uids: set[str] = {str(u).lower() for u in (submit_uids or ())}
 
     if isinstance(rows_or_plan, dict):

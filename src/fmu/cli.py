@@ -330,14 +330,13 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    capability = None
-    if req.get("steps") or req.get("saveMacro") or req.get("parallel"):
-        from fmu.request import requires_condition_wait, requires_form_target
+    from fmu.request import requires_condition_wait, requires_form_target
 
-        if requires_form_target(req):
-            capability = "formTargets"
-        elif requires_condition_wait(req):
-            capability = "conditionWaits"
+    capability = None
+    if requires_form_target(req):
+        capability = "formTargets"
+    elif requires_condition_wait(req):
+        capability = "conditionWaits"
     timeout_budget_s = listener_timeout_s(req)
     if req.get("shutdown_daemon"):
         version, pid = __version__, None
@@ -345,6 +344,8 @@ def execute_via_daemon(
             return "# fmu daemon stopped"
     else:
         version, pid = _daemon_handshake(socket_path, capability)
+    if capability == "formTargets" and version is not None and pid is None:
+        return "Error: Runtime lacks form target binding. Update and restart when idle."
     if version != __version__:
         if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):

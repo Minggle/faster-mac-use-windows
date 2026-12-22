@@ -1455,7 +1455,7 @@ return {
         self.assertNotIn("agent-autofill-form-memory", readme_text)
 
     def test_10_autofill_bridge_split_otp_adyen_shadow_submit_and_checkbox(self) -> None:
-        from urllib.parse import quote
+        from test_adversarial_fixtures import _start_route_server
         from fmu import autofill_bridge
         from fmu.cua_runtime import FasterMacUseRuntime
 
@@ -1516,11 +1516,13 @@ return {
         rt = FasterMacUseRuntime()
         rt._is_mcp_stdio = False
         try:
-            data_url = "data:text/html;charset=utf-8," + quote(shadow_html)
+            server, port = _start_route_server({"/": {"body": shadow_html}})
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
             raw = rt.execute(
                 {
                     "code": (
-                        f'const tab = await cua.createBrowserTab("headless", {json.dumps(data_url)});\n'
+                        f'const tab = await cua.createBrowserTab("headless", "http://127.0.0.1:{port}/");\n'
                         'return JSON.stringify(await tab.prepareAutofill("profile"));'
                     )
                 }
