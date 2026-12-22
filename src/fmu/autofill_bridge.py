@@ -151,7 +151,7 @@ def _is_otp_descriptor(field: dict[str, Any]) -> bool:
         if _has_term(text, _OTP_TERMS):
             return True
     max_len = field.get("maxlength")
-    inputmode = field.get("inputmode", "").lower()
+    inputmode = (field.get("inputmode") or "").lower()
     if isinstance(max_len, int) and 4 <= max_len <= 8 and inputmode in {"numeric", "decimal"}:
         combined = f"{label} {placeholder} {name}"
         if any(k in _norm_tokens(combined) for k in ("code", "verify", "digit", "pin", "token", "auth")):
@@ -165,7 +165,7 @@ def _detect_split_otp_boxes(fields: list[dict[str, Any]]) -> list[dict[str, Any]
     for f in fields:
         is_single_box = (
             f.get("maxlength") == 1
-            and f.get("type", "text").lower() in {"text", "tel", "number"}
+            and (f.get("type") or "text").lower() in {"text", "tel", "number"}
             and not f.get("consent")
         )
         if is_single_box:
@@ -385,7 +385,7 @@ def prepare_autofill_plan(
         "recommended_tools": credential_recommended,
     }
     if has_signup_or_change:
-        credential_handoff["tool_router"] = _build_core_router_fallback(credential_recommended)
+        credential_handoff["tool_router"] = _build_core_router_fallback(["generate_and_store_password"])
 
     financial_recommended = (
         ["match_financial_records", "request_financial_fields"] if has_financial else []
@@ -511,6 +511,7 @@ def build_autofill_steps(
 
     steps: list[dict[str, Any]] = []
     seen_uids: set[str] = set()
+    otp_candidates: list[dict[str, Any]] = []
 
     for row in rows:
         if not isinstance(row, dict):
@@ -554,6 +555,8 @@ def build_autofill_steps(
                 )
             continue
 
+        if otp_code is not None and type_low not in {"checkbox", "radio"} and role_low not in {"checkbox", "radio"}:
+            otp_candidates.append({**hints, **row, "uid": uid, "type": type_low})
         chosen_val: str | None = None
         for k in lookup_keys:
             if k in val_map:
@@ -591,16 +594,11 @@ def build_autofill_steps(
             otp_fields = list((otp_info or {}).get("fields") or [])
             split_digits = bool((otp_info or {}).get("split_digits"))
             if not otp_fields:
-                merged_rows: list[dict[str, Any]] = []
-                for r in rows:
-                    if not isinstance(r, dict):
-                        continue
-                    r_hints = r.get("locator_hints") if isinstance(r.get("locator_hints"), dict) else {}
-                    merged_r = {**r_hints, **r}
-                    merged_rows.append(merged_r)
-                    if str(r.get("status") or "").lower() == "transient" or _is_otp_descriptor(merged_r):
-                        otp_fields.append(merged_r)
-                split_boxes = _detect_split_otp_boxes(otp_fields) or _detect_split_otp_boxes(merged_rows)
+                otp_fields = [
+                    field for field in otp_candidates
+                    if str(field.get("status") or "").lower() == "transient" or _is_otp_descriptor(field)
+                ]
+                split_boxes = _detect_split_otp_boxes(otp_fields) or _detect_split_otp_boxes(otp_candidates)
                 if split_boxes:
                     otp_fields = split_boxes
                     split_digits = True

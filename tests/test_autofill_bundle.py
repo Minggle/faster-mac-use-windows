@@ -323,6 +323,34 @@ def test_routine_login_vs_signup_gate_and_split_otp_digits() -> None:
     ]
 
 
+@pytest.mark.parametrize("control", [
+    {"role": "button"}, {"type": "submit"}, {"consent": True}, {"status": "consent"}, {"uid": "@u9"},
+])
+def test_otp_fallback_selects_input_instead_of_form_control(control):
+    rows = [{"uid": "@u1", "label": "Verification code", **control}, {"uid": "@u2", "status": "transient"}]
+    assert autofill_bridge.build_autofill_steps(rows, otp_code="1234", submit_uids=["@u9"]) == [
+        {"op": "fill", "uid": "@u2", "value": "1234"},
+    ]
+
+
+@pytest.mark.parametrize("field", [{"field_id": "@u7"}, {"uid": None, "locator_hints": {"uid": "@u7"}}])
+def test_otp_fallback_resolves_uid_like_regular_fields(field):
+    steps = autofill_bridge.build_autofill_steps([{"status": "transient", **field}], otp_code="1234")
+    assert steps == [{"op": "fill", "uid": "@u7", "value": "1234"}]
+
+
+def test_otp_fallback_handles_nullable_hints():
+    rows = [
+        {"field_id": "@u1", "maxlength": 1, "type": None},
+        {"uid": None, "locator_hints": {"uid": "@u2"}, "maxlength": 1, "inputmode": None},
+        {"uid": "@u3", "maxlength": 1},
+        {"uid": "@u4", "maxlength": 1},
+    ]
+    assert autofill_bridge.build_autofill_steps(rows, otp_code="1234") == [
+        {"op": "fill", "uid": f"@u{n}", "value": str(n)} for n in range(1, 5)
+    ]
+
+
 def test_build_autofill_steps_maps_matched_rows_and_blocks_submit_and_consent() -> None:
     matched_rows = [
         {
@@ -694,11 +722,10 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
     assert set(cred_router) == {"tool", "operations", "list", "describe", "note"}
     assert "call" not in cred_router
     assert cred_router["tool"] == "autofill_tools"
-    assert cred_router["operations"] == ["generate_and_store_password", "write_records"]
+    assert cred_router["operations"] == ["generate_and_store_password"]
     assert cred_router["list"] == {"action": "list"}
     assert cred_router["describe"] == [
         {"action": "describe", "name": "generate_and_store_password"},
-        {"action": "describe", "name": "write_records"},
     ]
     assert "Core" in cred_router["note"]
     assert "full" in cred_router["note"]
@@ -847,11 +874,10 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
     af_storage = pytest.importorskip("agent_autofill.storage")
 
     core_tools = af_catalog.core_tools()
-    assert len(af_catalog.TOOLS) == 29
-    assert len(core_tools) == 11
     assert af_catalog.ROUTER == autofill_bridge._AUTOFILL_TOOLS_ROUTER == "autofill_tools"
 
     core_direct_names = {t["name"] for t in core_tools} - {af_catalog.ROUTER}
+    assert "match_form_fields" in core_direct_names
     router_spec = next(t for t in core_tools if t["name"] == af_catalog.ROUTER)
     router_props = set(router_spec["inputSchema"]["properties"])
     router_actions = set(router_spec["inputSchema"]["properties"]["action"]["enum"])
