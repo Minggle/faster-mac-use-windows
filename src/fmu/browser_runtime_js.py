@@ -1742,7 +1742,7 @@ IN_PAGE_RUNTIME_JS = r"""
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (tagOf(cur) === "fieldset" && !legend) {
         const leg = cur.querySelector("legend");
-        if (leg) legend = visibleTextOf(leg, false, true);
+        if (leg) legend = visibleTextOf(leg, false, true) || visibleTextOf(leg, false, false);
       }
       const blob = [
         legend,

@@ -1202,14 +1202,15 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
                 with pytest.raises(RuntimeError, match="field changed"):
                     tab.applyAutofill(p, vals).diff()
                 assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, lpWrites]") == ["Ada", "", 1]
-        for before_legend, after_legend in (
-            ("Patient", "Parent / Guardian"),
-            ("Passenger 1 of 2", "Passenger 2 of 2"),
+        for legend_before_html, after_legend in (
+            ('<legend id="person">Patient</legend>', "Parent / Guardian"),
+            ('<legend><span id="person" aria-live="polite">Patient</span></legend>', "Parent / Guardian"),
+            ('<legend id="person">Passenger 1 of 2</legend>', "Passenger 2 of 2"),
         ):
             for on_focus in (False, True):
                 tab.evalValue(f"""() => {{
                   document.querySelector('#checkout-form').innerHTML = `
-                    <fieldset id="contact"><legend id="person">{before_legend}</legend>
+                    <fieldset id="contact">{legend_before_html}
                     <label for="entry">Email</label><input id="entry" type="email" name="email" autocomplete="email"></fieldset>`;
                   window.personWrites = 0;
                   document.querySelector('#entry').oninput = () => window.personWrites++;
