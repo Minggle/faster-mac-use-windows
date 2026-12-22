@@ -112,6 +112,8 @@ struct NativeExpectation: Codable {
 }
 
 struct StepSpec: Codable {
+    let caption: String?
+    let w, h: Int?
     let expect: NativeExpectation?
     let timeoutMs, quietMs, minChangedPx: Int?
     let ocrMode: OCRMode?
@@ -153,6 +155,7 @@ struct StepSpec: Codable {
     let optional: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case caption, w, h
         case timeoutMs, quietMs, minChangedPx, ocrMode, expect
         case button, clicks, modifiers
         case clip, allowForegroundFallback
@@ -243,6 +246,9 @@ struct StepSpec: Codable {
             }
         }
 
+        self.caption = decodeStr(.caption)
+        self.w = decodeInt(.w)
+        self.h = decodeInt(.h)
         self.expect = try c.decodeIfPresent(NativeExpectation.self, forKey: .expect)
         self.timeoutMs = try c.decodeIfPresent(Int.self, forKey: .timeoutMs)
         self.quietMs = try c.decodeIfPresent(Int.self, forKey: .quietMs)
@@ -301,6 +307,9 @@ struct StepSpec: Codable {
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(caption, forKey: .caption)
+        try c.encodeIfPresent(w, forKey: .w)
+        try c.encodeIfPresent(h, forKey: .h)
         try c.encodeIfPresent(expect, forKey: .expect)
         try c.encodeIfPresent(timeoutMs, forKey: .timeoutMs)
         try c.encodeIfPresent(quietMs, forKey: .quietMs)
@@ -495,7 +504,50 @@ struct StatusUpdateSpec: Codable {
     let isHeadless: Bool?
 }
 
+struct AnnotationSpec: Codable {
+    enum Kind: String, Codable { case box, circle, arrow, step, label, card }
+    let target: StepSpec
+    var kind: Kind? = nil
+    var step: Int? = nil
+    var text: String? = nil
+    var id: String? = nil
+    var color: String? = nil
+    var ttlMs: Int? = nil
+    var includeInCapture: Bool? = nil
+
+    var rgb: UInt32? {
+        switch color ?? "accent" {
+        case "accent": return 0x095c49
+        case "ocean": return 0x0b6bcb
+        case "signal": return 0xb53f15
+        case let hex where hex.count == 7 && hex.hasPrefix("#"): return UInt32(hex.dropFirst(), radix: 16)
+        default: return nil
+        }
+    }
+}
+
+enum AnnotationClear: Codable {
+    case all, ids([String])
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if (try? value.decode(Bool.self)) == true { self = .all }
+        else { self = .ids(try value.decode([String].self)) }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .all: try c.encode(true)
+        case .ids(let ids): try c.encode(ids)
+        }
+    }
+}
+
 struct BatchRequest: Codable {
+    let annotate: [AnnotationSpec]?
+    let clearAnnotations: AnnotationClear?
+    let previewSteps: [StepSpec]?
+    let dryRun, includeInCapture: Bool?
+    let ttlMs: Int?
     let observe: String?
     let abortOnModal: Bool?
     let expect: NativeExpectation?
@@ -1430,7 +1482,7 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
                 // resolveTargetWindow checks the selected window and its live title.
                 return cached
             }
-            if hasReadyAXWindow(cached.pid) {
+            if !launchIfNeeded || hasReadyAXWindow(cached.pid) {
                 return cached
             }
         }
@@ -1443,7 +1495,7 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
     }
     if let match = matches.first, matches.count == 1 || match.bundleIdentifier?.lowercased() == lower {
         let pid = match.processIdentifier
-        if isProcessAndAXAlive(pid) && (hasReadyAXWindow(pid) || !launchIfNeeded) {
+        if isProcessAndAXAlive(pid) && (!launchIfNeeded || hasReadyAXWindow(pid)) {
             let found = TargetApp(pid: pid, name: match.localizedName ?? nameOrBundle)
             if launchIfNeeded { state.appCache[lower] = found }
             return found
@@ -1458,7 +1510,7 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
                 let layer = (entry[kCGWindowLayer as String] as? Int) ?? 0
                 if layer == 0 && wid != 0 && isProcessAndAXAlive(pid) {
                     let found = TargetApp(pid: pid, name: ownerName)
-                    if hasReadyAXWindow(pid) || !launchIfNeeded {
+                    if !launchIfNeeded || hasReadyAXWindow(pid) {
                         state.appCache[lower] = found
                         return found
                     }
@@ -1551,7 +1603,6 @@ func extractWindowWebMetadata(_ win: AXUIElement, maxNodes: Int = 120) -> String
 
 func collectAppWindows(_ pid: pid_t, includeOffSpace: Bool) -> [AXUIElement] {
     let appEl = AXUIElementCreateApplication(pid)
-    wakeLazyAXIfNeeded(pid, appElement: appEl)
     var seen: Set<UInt> = []
     var wins: [AXUIElement] = []
     var sharingControls: [AXUIElement] = []
@@ -1648,7 +1699,8 @@ func resolveTargetWindow(
     windowFilter: String? = nil,
     windowIndex: Int? = nil,
     urlFilter: String? = nil,
-    allowCrossSpace: Bool = false
+    allowCrossSpace: Bool = false,
+    wakeAX: Bool = true
 ) -> WindowResolution {
     let state = EngineState.shared
     let wf = windowFilter?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1692,6 +1744,8 @@ func resolveTargetWindow(
         return true
     }
 
+    let appEl = AXUIElementCreateApplication(app.pid)
+    if wakeAX { wakeLazyAXIfNeeded(app.pid, appElement: appEl) }
     if let cached = state.cachedAppWindows[cacheKey] {
         if axString(cached, kAXRoleAttribute) == "AXWindow" {
             let liveTitle = axString(cached, kAXTitleAttribute)
@@ -1704,8 +1758,6 @@ func resolveTargetWindow(
         state.cachedAppWindows.removeValue(forKey: cacheKey)
     }
 
-    let appEl = AXUIElementCreateApplication(app.pid)
-    wakeLazyAXIfNeeded(app.pid, appElement: appEl)
     var wins = collectAppWindows(app.pid, includeOffSpace: allowCrossSpace)
 
     if let idx = windowIndex {
@@ -3342,7 +3394,7 @@ func saveAppWindowScreenshot(
         }
         return (nil, 0, 0, "could not capture window image for app \"\(app.name)\" (pid=\(app.pid))")
     }
-    let img = cap.image
+    let img = onAnnotationMain { FMUAnnotationController.shared.screenshot(cap, pid: app.pid) }
     let rawPath = (requestedPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let destPath: String
     if !rawPath.isEmpty {
@@ -3972,6 +4024,30 @@ func resolvedWindowID(
     return wid
 }
 
+extension StepSpec {
+    func matchIndex(in nodes: [NodeRecord], frame: CGRect, title: String) -> Int? {
+        guard let rawName = effectiveName?.lowercased() else { return nil }
+        let roleFilter = role?.lowercased()
+        let candidates = rawName.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }
+        let preferredRoles: Set<String>?
+        if roleFilter != nil {
+            preferredRoles = nil
+        } else if effectiveOp == "set" {
+            preferredRoles = ["textfield", "textarea", "searchfield", "combobox"]
+        } else if effectiveOp == "click" {
+            preferredRoles = [
+                "button", "link", "menuitem", "tab", "checkbox", "radiobutton",
+                "popupbutton", "switch", "disclosuretriangle", "row", "cell",
+                "textfield", "textarea", "searchfield", "combobox"
+            ]
+        } else {
+            preferredRoles = nil
+        }
+        return matchAXNodeIndex(nodes: nodes, candidates: candidates, roleFilter: roleFilter,
+                                preferredRoles: preferredRoles, winFrame: frame, winTitle: title)
+    }
+}
+
 func matchAXNodeIndex(
     nodes: [NodeRecord],
     candidates: [String],
@@ -4378,6 +4454,7 @@ private enum HudFonts {
     static let medium11 = NSFont.systemFont(ofSize: 11.0, weight: .medium)
     static let bold105 = NSFont.systemFont(ofSize: 10.5, weight: .bold)
     static let semibold105 = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    static let annotationDigits = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
     static let monoDigits10 = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .medium)
     static let bold95 = NSFont.systemFont(ofSize: 9.5, weight: .bold)
     static let semibold95 = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
@@ -4407,6 +4484,234 @@ func cleanDisplayText(_ raw: String) -> String {
         scalars.append(sc)
     }
     return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private struct AnnotationMark {
+    let id: String
+    let owner: String
+    let app: String
+    let pid: pid_t
+    let windowID: CGWindowID
+    let spec: AnnotationSpec
+    let preview: Bool
+    let includeInCapture: Bool
+    let expires: Double
+    var frame: CGRect
+    var box: CGRect
+
+    mutating func follow(_ next: CGRect) {
+        if let rx = spec.target.rx, let ry = spec.target.ry {
+            let point = resolveRelativePoint(frame: next, rx: rx, ry: ry)
+            box.origin = CGPoint(x: point.x - 10, y: point.y - 10)
+        } else {
+            box = box.offsetBy(dx: next.minX - frame.minX, dy: next.minY - frame.minY)
+        }
+        frame = next
+    }
+
+    func draw(in viewport: CGRect) {
+        let rect = box.offsetBy(dx: -viewport.minX, dy: -viewport.minY)
+        let rgb = spec.rgb!
+        let color = NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
+                            blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        color.setStroke()
+        let line: NSBezierPath
+        switch spec.kind {
+        case .circle:
+            line = NSBezierPath(ovalIn: rect)
+        case .arrow:
+            line = NSBezierPath()
+            let dx: CGFloat = rect.minX < 34 ? 1 : -1
+            let dy: CGFloat = rect.minY < 34 ? 1 : -1
+            let tip = CGPoint(x: dx > 0 ? rect.maxX + 2 : rect.minX - 2,
+                              y: dy > 0 ? rect.maxY + 2 : rect.minY - 2)
+            line.move(to: CGPoint(x: tip.x + dx * 30, y: tip.y + dy * 30))
+            line.line(to: tip)
+            line.line(to: CGPoint(x: tip.x + dx * 12, y: tip.y))
+            line.move(to: tip)
+            line.line(to: CGPoint(x: tip.x, y: tip.y + dy * 12))
+        case .label:
+            line = NSBezierPath()
+        default:
+            line = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        }
+        line.lineWidth = spec.kind == .arrow ? 2 : 1
+        line.stroke()
+        let text = cleanDisplayText(String((spec.text ?? "").prefix(120)))
+        guard !text.isEmpty || spec.step != nil else { return }
+        let caption = NSAttributedString(string: text, attributes: [
+            .font: HudFonts.semibold115, .foregroundColor: NSColor(srgbRed: 12/255, green: 23/255, blue: 32/255, alpha: 1)
+        ])
+        let badge: CGFloat = spec.step == nil ? 0 : 24
+        let extra: CGFloat = spec.kind == .card ? 20 : 0
+        let width = min(viewport.width, badge + (text.isEmpty ? 0 : min(320, ceil(caption.size().width) + 16 + extra)))
+        let height: CGFloat = spec.kind == .card ? 32 : 24
+        let leading = rect.width > width + 80 ? rect.maxX - width : rect.minX
+        let x = max(0, min(leading, viewport.width - width))
+        let y = rect.minY >= height + 4 ? rect.minY - height - 4 : min(viewport.height - height, rect.maxY + 4)
+        let tag = CGRect(x: x, y: y, width: width, height: height)
+        let bg = NSBezierPath(roundedRect: tag, xRadius: 6, yRadius: 6)
+        NSColor(srgbRed: 247/255, green: 250/255, blue: 252/255, alpha: 1).setFill()
+        bg.fill()
+        bg.lineWidth = 1
+        bg.stroke()
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        bg.addClip()
+        if let step = spec.step {
+            color.setFill()
+            CGRect(x: x, y: y, width: badge, height: height).fill()
+            let number = NSAttributedString(string: String(step), attributes: [
+                .font: HudFonts.annotationDigits, .foregroundColor: NSColor.white
+            ])
+            number.draw(at: CGPoint(x: x + (badge - number.size().width)/2, y: tag.midY - number.size().height/2))
+        }
+        if spec.kind == .card {
+            FMUIcon.target.draw(in: CGRect(x: x + badge + 8, y: tag.midY - 7, width: 14, height: 14), color: color)
+        }
+        caption.draw(at: CGPoint(x: x + badge + 8 + extra, y: tag.midY - caption.size().height/2))
+    }
+}
+
+private final class AnnotationView: NSView {
+    var viewport = CGRect.zero
+    var marks: [AnnotationMark] = []
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.current?.cgContext.clear(dirtyRect)
+        for mark in marks { mark.draw(in: viewport) }
+    }
+}
+
+// AppKit, text measurement and mark lifetime all run on the main thread.
+// Never acquire EngineState.lock here (a caller can hold it during rendering).
+private final class FMUAnnotationController {
+    static let shared = FMUAnnotationController()
+    private(set) var marks: [AnnotationMark] = []
+    private(set) var panels: [FMUHudPanel] = []
+    private(set) var timer: Timer?
+    private var escapeMonitor: Any?
+    private var displayObserver: NSObjectProtocol?
+
+    func clear(owner: String? = nil, app: String? = nil, ids: [String]? = nil) -> Int {
+        let before = marks.count
+        marks.removeAll { m in
+            (owner == nil || m.owner == owner) && (app == nil || m.app == app?.lowercased())
+                && (ids == nil || ids!.contains(m.id))
+        }
+        if before != marks.count { paint() }
+        return before - marks.count
+    }
+
+    func show(_ batch: [AnnotationMark], owner: String, window: CGWindowID, preview: Bool) {
+        let ids = Set(batch.map(\.id))
+        marks.removeAll { $0.owner == owner && $0.windowID == window &&
+            (ids.contains($0.id) || (preview && $0.preview)) }
+        marks.append(contentsOf: batch)
+        if !marks.isEmpty && timer == nil {
+            escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+                if event.keyCode == 53 { _ = Self.shared.clear() }
+            }
+            displayObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { _ in Self.shared.paint() }
+            let tracker = Timer(timeInterval: 0.125, repeats: true) { _ in Self.shared.tick() }
+            timer = tracker
+            RunLoop.main.add(tracker, forMode: .common)
+        }
+        paint()
+    }
+
+    func tick() {
+        if MenuBarController.shared.checkStopped() {
+            _ = clear()
+            return
+        }
+        let now = visualClock()
+        var frames: [CGWindowID: CGRect] = [:]
+        var changed = false
+        for i in marks.indices {
+            let mark = marks[i]
+            if frames[mark.windowID] == nil {
+                let info = quartzWindowInfo(pid: mark.pid, windowID: mark.windowID)
+                frames[mark.windowID] = info.onscreen ? info.bounds ?? .null : .null
+            }
+            let frame = frames[mark.windowID]!
+            if !frame.isNull && frame != mark.frame {
+                marks[i].follow(frame)
+                changed = true
+            }
+        }
+        let count = marks.count
+        marks.removeAll { $0.expires <= now || frames[$0.windowID]?.isNull == true }
+        if changed || count != marks.count { paint() }
+    }
+
+    private func paint() {
+        if marks.isEmpty {
+            timer?.invalidate()
+            timer = nil
+            if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+            if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
+            escapeMonitor = nil
+            displayObserver = nil
+            for panel in panels { panel.orderOut(nil); (panel.contentView as? AnnotationView)?.marks = [] }
+            return
+        }
+        let screens = NSScreen.screens
+        let top = screens.first?.frame.maxY ?? 0
+        while panels.count > screens.count { panels.removeLast().orderOut(nil) }
+        for (index, screen) in screens.enumerated() {
+            if index == panels.count {
+                let panel = FMUHudPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+                                        backing: .buffered, defer: false)
+                panel.level = .statusBar
+                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                panel.isFloatingPanel = true
+                panel.becomesKeyOnlyIfNeeded = true
+                panel.isOpaque = false
+                panel.backgroundColor = .clear
+                panel.hasShadow = false
+                panel.hidesOnDeactivate = false
+                panel.ignoresMouseEvents = true
+                panel.sharingType = .none
+                panel.contentView = AnnotationView(frame: CGRect(origin: .zero, size: screen.frame.size))
+                panels.append(panel)
+            }
+            let panel = panels[index]
+            if panel.frame != screen.frame { panel.setFrame(screen.frame, display: false) }
+            let view = panel.contentView as! AnnotationView
+            view.viewport = CGRect(x: screen.frame.minX, y: top - screen.frame.maxY,
+                                   width: screen.frame.width, height: screen.frame.height)
+            view.marks = marks.filter { view.viewport.intersects($0.box) }
+            if view.marks.isEmpty { panel.orderOut(nil); continue }
+            if !panel.isVisible { panel.orderFrontRegardless() }
+            view.needsDisplay = true
+            view.displayIfNeeded()
+        }
+    }
+
+    // SCK captures a single application window. Composite only opted-in
+    // marks on its exported screenshot, never into the OCR pixel cache.
+    func screenshot(_ cap: WindowCapture, pid: pid_t) -> CGImage {
+        let visible = marks.filter { $0.includeInCapture && $0.pid == pid && $0.windowID == cap.token.windowId }
+        let image = cap.image
+        guard !visible.isEmpty, let ctx = CGContext(data: nil, width: image.width, height: image.height,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        ctx.translateBy(x: 0, y: CGFloat(image.height))
+        ctx.scaleBy(x: CGFloat(image.width) / cap.imageFrame.width, y: -CGFloat(image.height) / cap.imageFrame.height)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        for mark in visible { mark.draw(in: cap.imageFrame) }
+        return ctx.makeImage() ?? image
+    }
+}
+
+private func onAnnotationMain<T>(_ fn: () -> T) -> T {
+    Thread.isMainThread ? fn() : DispatchQueue.main.sync(execute: fn)
 }
 
 final class FMUHighlightView: NSView {
@@ -6942,6 +7247,96 @@ struct ModalWatch {
     }
 }
 
+private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: WindowSnapshots,
+                               title: String, live: () -> LiveWindow, walk: () -> AXSnapshot) -> String {
+    let window = live()
+    let frame = window.token.frame
+    let preview = req.dryRun == true
+    let steps = req.previewSteps ?? req.steps ?? []
+    guard !preview || steps.count <= 99 else { return "Error: preview supports up to 99 steps" }
+    guard window.token.rejection(at: window, expectedTitle: title) == nil,
+          quartzWindowInfo(pid: app.pid, windowID: window.token.windowId).onscreen else {
+        return "Error: annotation window unavailable"
+    }
+    var tree: AXSnapshot?
+    func resolve(_ t: StepSpec) -> (CGRect, String)? {
+        if let uid = t.effectiveUid, uid.hasPrefix("@o") {
+            guard case .matched(let n) = resolveOCRTarget(snapshot: { snapshots.ocr }, uid: uid, name: nil,
+                expectedTitle: title, isStopped: { MenuBarController.shared.checkStopped() },
+                readLive: { window }) else { return nil }
+            return (ocrBox(n), "\(uid) text \(n.label)")
+        }
+        let source: AXSnapshot
+        let index: Int
+        if let ref = t.explicitUidTarget {
+            guard let uid = parseNormalizedAxUid(ref), let snapshot = snapshots.tree(containing: uid),
+                  snapshot.token == window.token, let i = snapshot.indices[uid] else { return nil }
+            source = snapshot
+            index = i
+        } else if let rx = t.rx, let ry = t.ry, (0...1).contains(rx), (0...1).contains(ry) {
+            let pt = resolveRelativePoint(frame: frame, rx: rx, ry: ry)
+            return (CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20), "point")
+        } else if let x = t.x, let y = t.y {
+            guard (t.w ?? 20) > 0, (t.h ?? 20) > 0 else { return nil }
+            let rect = CGRect(x: CGFloat(x) - (t.w == nil ? 10 : 0), y: CGFloat(y) - (t.h == nil ? 10 : 0),
+                              width: CGFloat(t.w ?? 20), height: CGFloat(t.h ?? 20))
+            return (rect, "point")
+        } else {
+            guard t.index != nil || t.effectiveName != nil else { return nil }
+            if tree == nil { tree = walk() }
+            source = tree!
+            if let i = t.index, i > 0, i <= source.nodes.count {
+                index = i - 1
+            } else if let name = t.effectiveName, !name.hasPrefix("@"),
+                      let i = t.matchIndex(in: source.nodes, frame: frame, title: title) {
+                index = i
+            } else { return nil }
+        }
+        let element = source.elements[index]
+        var id = kCGNullWindowID
+        guard _AXUIElementGetWindow(element, &id) == .success, id == window.token.windowId else { return nil }
+        let a = readBatchedAttrs(element)
+        let node = source.nodes[index]
+        guard !a.role.isEmpty, a.w > 0, a.h > 0, !preview || a.enabled else { return nil }
+        return (CGRect(x: a.x, y: a.y, width: a.w, height: a.h), "\(node.uid) \(node.role) \(node.label)")
+    }
+    let items = preview ? steps.enumerated().map { i, s in
+        AnnotationSpec(target: s, kind: .step, step: i + 1,
+                       text: s.caption ?? (s.effectiveOp.isEmpty ? s.text : s.effectiveOp), ttlMs: req.ttlMs)
+    } : req.annotate ?? []
+    var marks: [AnnotationMark] = []
+    var lines: [String] = []
+    let ids = items.compactMap(\.id)
+    guard Set(ids).count == ids.count else { return "Error: duplicate annotation ID" }
+    let now = visualClock()
+    for (i, var item) in items.enumerated() {
+        if item.kind == .step && item.step == nil { item.step = i + 1 }
+        let ttl = item.ttlMs ?? 8000
+        guard item.rgb != nil, (1...99).contains(item.step ?? 1), ttl >= 0 else { return "Error: invalid annotation" }
+        let id = item.id ?? "@" + UUID().uuidString.prefix(8)
+        guard let (box, description) = resolve(item.target), !box.isEmpty,
+              frame.contains(CGPoint(x: box.midX, y: box.midY)) else {
+            lines.append("\(i+1) \(id) error=target missing, stale or hidden")
+            continue
+        }
+        marks.append(AnnotationMark(id: id, owner: req.effectiveAgent, app: req.app!.lowercased(), pid: app.pid,
+                     windowID: window.token.windowId, spec: item, preview: preview,
+                     includeInCapture: item.includeInCapture ?? req.includeInCapture ?? false,
+                     expires: ttl == 0 ? .infinity : now + Double(ttl)/1000, frame: frame, box: box))
+        let coords = [box.minX, box.minY, box.width, box.height].map { String(format: "%.0f", Double($0)) }.joined(separator: ",")
+        lines.append("\(i+1) \(id) box=[\(coords)] \(description)")
+    }
+    if let reason = window.token.rejection(at: live(), expectedTitle: title) {
+        return "Error: stale annotation window (\(reason))"
+    }
+    if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
+    onAnnotationMain {
+        FMUAnnotationController.shared.show(marks, owner: req.effectiveAgent, window: window.token.windowId, preview: preview)
+    }
+    let header = "# \(preview ? "dry_run" : "annotations") resolved=\(marks.count)/\(items.count)"
+    return ([header] + lines).joined(separator: "\n")
+}
+
 func handleControlRequest(_ req: BatchRequest) -> String? {
     if let upd = req.statusUpdate {
         let st = (upd.state ?? "").lowercased()
@@ -7091,7 +7486,20 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
 
 func executeRequest(_ req: BatchRequest) -> String {
     let t0 = DispatchTime.now().uptimeNanoseconds
-    if let ctrl = handleControlRequest(req) {
+    let visual = req.dryRun == true || req.annotate != nil
+    if !visual, let clear = req.clearAnnotations {
+        let ids: [String]?
+        switch clear {
+        case .all: ids = nil
+        case .ids(let selected): ids = selected
+        }
+        let count = onAnnotationMain {
+            FMUAnnotationController.shared.clear(owner: req.effectiveAgent, app: req.app, ids: ids)
+        }
+        return "# annotations cleared=\(count)"
+    }
+    if visual && MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
+    if !visual, let ctrl = handleControlRequest(req) {
         return ctrl
     }
 
@@ -7109,7 +7517,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         return lines.joined(separator: "\n")
     }
 
-    if req.reset == true {
+    if !visual && req.reset == true {
         let explicitAgent = req.agent ?? req.cursor
         state.reset(agent: explicitAgent)
         if let ag = explicitAgent, !ag.isEmpty {
@@ -7129,28 +7537,18 @@ func executeRequest(_ req: BatchRequest) -> String {
     let firstOp = req.steps?.first?.effectiveOp ?? (req.diff == true ? "diff" : "snap")
     let startsWithWait = firstOp == "waitForVisualChange" || firstOp == "waitForVisualQuiet"
     var discovery: Task<SCShareableContent?, Never>?
-    if #available(macOS 14.0, *), state.appCache[appName.lowercased()] == nil,
+    if #available(macOS 14.0, *), !visual, state.appCache[appName.lowercased()] == nil,
        startsWithWait || firstOp == "ocr" || (req.steps?.isEmpty != false && req.ocr == true),
        CGPreflightScreenCaptureAccess() {
         discovery = discoverWindows()
     }
-    guard var app = findApp(nameOrBundle: appName) else {
+    guard var app = findApp(nameOrBundle: appName, launchIfNeeded: !visual) else {
         return "Error: app not found (\(appName))"
     }
 
     let agentId = req.effectiveAgent
     var lastExecutedOp = firstOp
     let totalSteps = req.steps?.count ?? 0
-    MenuBarController.shared.beginWork(
-        surface: "app",
-        target: app.name,
-        op: firstOp,
-        stepCount: max(1, totalSteps),
-        agent: req.agentLabel ?? agentId
-    )
-    defer {
-        MenuBarController.shared.endWork(surface: "app", target: app.name, op: lastExecutedOp, stepCount: max(1, totalSteps))
-    }
     let hasQuery = req.rootUid != nil || !(req.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let root: AXUIElement
     let windowTitle: String
@@ -7159,7 +7557,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         windowFilter: req.effectiveWindowFilter,
         windowIndex: req.effectiveWindowIndex,
         urlFilter: req.effectiveUrlFilter,
-        allowCrossSpace: req.allowCrossSpace == true
+        allowCrossSpace: req.allowCrossSpace == true, wakeAX: !visual
     ) {
     case .notFound(let errMsg):
         return errMsg
@@ -7243,6 +7641,22 @@ func executeRequest(_ req: BatchRequest) -> String {
         walkRoot = source.elements[index]
     } else {
         walkRoot = root
+    }
+    if visual {
+        return renderAnnotations(req, app: app, snapshots: snapshots, title: windowTitle, live: liveWindowIdentity) {
+            walkAXTree(walkRoot, winKey: winKey, token: liveWindowIdentity().token,
+                       rootUid: req.rootUid, skipWebArea: skipWebArea)
+        }
+    }
+    MenuBarController.shared.beginWork(
+        surface: "app",
+        target: app.name,
+        op: firstOp,
+        stepCount: max(1, totalSteps),
+        agent: req.agentLabel ?? agentId
+    )
+    defer {
+        MenuBarController.shared.endWork(surface: "app", target: app.name, op: lastExecutedOp, stepCount: max(1, totalSteps))
     }
     func walk() -> AXSnapshot {
         if canPersistWindowState && !hasQuery { _ = state.consumeDirtyState(app.pid) }
@@ -8009,35 +8423,12 @@ func executeRequest(_ req: BatchRequest) -> String {
                         targetEl = ax.elements[idx - 1]
                         targetNode = ax.nodes[idx - 1]
                     }
-                } else if !stepHasExplicitUid, let rawName = step.effectiveName?.lowercased() {
-                    let roleFilter = step.role?.lowercased()
-                    let candidates = rawName.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }
-                    let preferredRoles: Set<String>?
-                    if roleFilter != nil {
-                        preferredRoles = nil
-                    } else if op == "set" {
-                        preferredRoles = ["textfield", "textarea", "searchfield", "combobox"]
-                    } else if op == "click" {
-                        preferredRoles = [
-                            "button", "link", "menuitem", "tab", "checkbox", "radiobutton",
-                            "popupbutton", "switch", "disclosuretriangle", "row", "cell",
-                            "textfield", "textarea", "searchfield", "combobox"
-                        ]
-                    } else {
-                        preferredRoles = nil
-                    }
+                } else if !stepHasExplicitUid, step.effectiveName != nil {
                     let matchWinFrame = (initRootAttrs.w > 40 && initRootAttrs.h > 40)
                         ? CGRect(x: initRootAttrs.x, y: initRootAttrs.y, width: initRootAttrs.w, height: initRootAttrs.h)
                         : liveWindowFrame()
                     func matchInCurrentNodes() -> (AXUIElement, NodeRecord)? {
-                        if let pos = matchAXNodeIndex(
-                            nodes: ax.nodes,
-                            candidates: candidates,
-                            roleFilter: roleFilter,
-                            preferredRoles: preferredRoles,
-                            winFrame: matchWinFrame,
-                            winTitle: winTitle
-                        ), pos < ax.elements.count {
+                        if let pos = step.matchIndex(in: ax.nodes, frame: matchWinFrame, title: winTitle), pos < ax.elements.count {
                             return (ax.elements[pos], ax.nodes[pos])
                         }
                         return nil
@@ -8841,13 +9232,9 @@ func runDaemon(socketPath: String) -> Never {
     }
 
     let menuBarEnabled = ProcessInfo.processInfo.environment["FMU_MENUBAR"] != "0"
-    var app: NSApplication?
-    if menuBarEnabled {
-        let shared = NSApplication.shared
-        shared.setActivationPolicy(.accessory)
-        MenuBarController.shared.setup(socketPath: socketPath)
-        app = shared
-    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    if menuBarEnabled { MenuBarController.shared.setup(socketPath: socketPath) }
 
     let acceptQueue = DispatchQueue(label: "fmu.daemon.accept", qos: .userInteractive)
     acceptQueue.async {
@@ -8886,11 +9273,7 @@ func runDaemon(socketPath: String) -> Never {
         }
     }
 
-    if let app {
-        app.run()
-    } else {
-        dispatchMain()
-    }
+    app.run()
     exit(0)
 }
 

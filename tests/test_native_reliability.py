@@ -72,7 +72,8 @@ def native_fixture(tmp_path_factory):
         ("func hasReadyAXWindow(", "func extractWindowWebMetadata("),
         ("func quartzWindowInfo(", "func configureVisionTextRequest("),
         ("func recognizeText(", "func recognizeTextWithFallback("),
-        ("let fmuPrefsPath:", "func scrollAXPane("),
+        ("let fmuPrefsPath:", "enum FMUIcon"),
+        ("final class FMUHighlightView:", "func scrollAXPane("),
         ("func handleControlRequest(", "func executeRequest("),
     ]:
         swift = swift[:swift.index(start)] + swift[swift.index(end, swift.index(start)):]

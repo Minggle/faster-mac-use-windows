@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any
 
-from fmu.request import expect_wait_s, validate_execution
+from fmu.request import expect_wait_s, validate_execution, visual_request
 from fmu.telemetry import native_visual_metrics, record_perf_event, sanitize_error
 
 PKG_DIR = Path(__file__).resolve().parent
@@ -581,6 +581,7 @@ class MacNativeEngine:
         _allow_ax_prompt: bool = False,
         _allow_capture_prompt: bool = False,
     ) -> str:
+        req = visual_request(req) or req
         if not _allow_ax_prompt and "requestAccessibility" in req:
             req = {k: v for k, v in req.items() if k != "requestAccessibility"}
         if not _allow_capture_prompt and "requestScreenCapture" in req:

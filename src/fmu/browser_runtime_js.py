@@ -170,7 +170,7 @@ _FMU_RUNTIME_VERSION = "1.0.2"
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
   const FMU_RUNTIME_VERSION = "1.0.2";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.verify) return true;
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.verify && window.__fmu.visualBatch) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -212,7 +212,7 @@ IN_PAGE_RUNTIME_JS = r"""
 
   function getShadowRoot(el) {
     const sr = el && (el.shadowRoot || el._sr || el._shadowRoot || el.__shadowRoot);
-    return (sr && typeof sr.querySelectorAll === "function" && (sr.nodeType === 11 || sr.nodeType === 1)) ? sr : null;
+    return (sr && !isOverlay(el) && typeof sr.querySelectorAll === "function" && (sr.nodeType === 11 || sr.nodeType === 1)) ? sr : null;
   }
 
   function queryAllDeep(sel, root = document) {
@@ -371,7 +371,9 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   if (!store.observerAttached) {
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver(records => {
+      if (!pageChanged(records)) return;
+      if (marks.size) positionMarks();
       store.mutationSeq++;
       notifyWaiters();
     });
@@ -388,7 +390,7 @@ IN_PAGE_RUNTIME_JS = r"""
     store.observerAttached = true;
     store.waiterObserverAttached = true;
   } else if (!store.waiterObserverAttached) {
-    const wObs = new MutationObserver(() => { notifyWaiters(); });
+    const wObs = new MutationObserver(records => { if (pageChanged(records)) notifyWaiters(); });
     if (document.documentElement) {
       wObs.observe(document.documentElement, {
         subtree: true,
@@ -706,7 +708,7 @@ IN_PAGE_RUNTIME_JS = r"""
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
-    if (el.hasAttribute && el.hasAttribute("data-fmu-cursor")) return false;
+    if (isOverlay(el) || (el.hasAttribute && el.hasAttribute("data-fmu-cursor"))) return false;
     if (isInClosedDetails(el)) return false;
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
@@ -1240,7 +1242,7 @@ IN_PAGE_RUNTIME_JS = r"""
     const navPreCount = new Map();
     const maxVisibleNavItems = 8;
     const sel = "button, a[href], input, select, textarea, canvas, iframe, summary, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='option'], [role='textbox'], [role='searchbox'], [role='combobox'], [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], h1, h2, h3, [data-status], [role='status'], [role='alert'], output, .result, #result, #status";
-    const semNodes = Array.from(queryAllDeep(sel));
+    const semNodes = Array.from(queryAllDeep(sel)).filter(el => !isOverlay(el));
     const semanticSet = new Set(semNodes);
     const pointerExtras = collectInteractivePointerElements(semanticSet, 60);
     const pointerSet = new Set(pointerExtras);
@@ -3460,7 +3462,245 @@ ${expr}
       `+ ${getUid(el)} ${el === modal ? "dialog" : getRole(el)} ${JSON.stringify(getLabel(el))}`);
   }
 
+  const SHORTHAND_VERBS = [
+    ["click", "target"], ["tap", "target"], ["fill", "value"], ["set", "value"],
+    ["type", "text"], ["select", "value"], ["upload", "files"], ["move", "target"],
+    ["hover", "target"], ["press", "key"], ["key", "key"], ["waitFor", "target"],
+    ["wait_for", "target"], ["waitUntil", "target"], ["waitForCaptchaClear", "timeoutMs"], ["wait", "ms"], ["sleep", "ms"],
+    ["captchaStatus", ""], ["detectCaptcha", ""], ["delay", "ms"], ["settle", "ms"], ["eval", "code"], ["evaluate", "code"],
+    ["screenshot", "path"], ["ocr", ""], ["errors", ""], ["clearErrors", ""]
+  ];
+  function normalizeStepInPage(rawStep) {
+    if (!rawStep || typeof rawStep !== "object" || rawStep.op || rawStep.action) return rawStep || {};
+    for (let v = 0; v < SHORTHAND_VERBS.length; v++) {
+      const [verb, paramKey] = SHORTHAND_VERBS[v];
+      const mk = Object.prototype.hasOwnProperty.call(rawStep, verb)
+        ? verb
+        : (Object.prototype.hasOwnProperty.call(rawStep, verb.toLowerCase()) ? verb.toLowerCase() : null);
+      if (!mk) continue;
+      const val = rawStep[mk];
+      const out = { ...rawStep, op: verb };
+      delete out[mk];
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        for (const [rk, rv] of Object.entries(val)) {
+          if (out[rk] === undefined) out[rk] = rv;
+        }
+      } else if (paramKey && typeof val !== "boolean" && val !== undefined && val !== null && out[paramKey] === undefined) {
+        out[paramKey] = val;
+      }
+      return out;
+    }
+    return rawStep;
+  }
+  // The only light-DOM change is mounting/unmounting this empty host. Neither
+  // its lifetime nor the contents of its shadow tree count as page activity.
+  const marks = new Map();
+  let overlay, resizeObserver, markId = 0;
+  const palette = {accent: "#095c49", ocean: "#0b6bcb", signal: "#b53f15"};
+
+  function isOverlay(node) {
+    return node?.nodeType === 1 && Element.prototype.getAttribute.call(node, "data-fmu-overlay") === "1";
+  }
+
+  function pageChanged(records) {
+    return records.some(r => {
+      if (isOverlay(r.target)) return false;
+      if (r.type !== "childList" || r.target !== document.documentElement) return true;
+      return [...r.addedNodes, ...r.removedNodes].some(n => !isOverlay(n));
+    });
+  }
+
+  function anchorFor(target) {
+    const t = typeof target === "string" ? {uid: target} : target;
+    if (!t) return null;
+    const ref = t.uid || t.ref || t.target || t.selector || t.css || t.locator || t.label || t.id || t.name;
+    if (ref) {
+      const ocr = String(ref).startsWith("@ocr") && resolveOcrTarget(ref);
+      const uid = ocr ? ocr.canvasUid : ref;
+      // Never rebind a detached UID by fuzzy label during a preview.
+      const el = String(uid).startsWith("@") ? uidToRef.get(uid)?.deref() : resolveEl(uid);
+      if (!el || !isVisible(el) || el.checkVisibility?.({checkOpacity: true}) === false) return null;
+      const r = getEffectiveRect(el);
+      if (ocr && !(ocr.x >= r.left && ocr.x < r.right && ocr.y >= r.top && ocr.y < r.bottom)) return null;
+      return {
+        el, description: ocr ? ocr.uid + " " + ocr.label : [getUid(el), getRole(el), getLabel(el)].join(" ").trim(),
+        measure() {
+          const b = getEffectiveRect(el);
+          return ocr ? [b.x - r.x + ocr.x - ocr.w / 2, b.y - r.y + ocr.y - ocr.h / 2, ocr.w, ocr.h]
+                     : [b.left, b.top, b.width, b.height];
+        }
+      };
+    }
+    const relative = Number.isFinite(t.rx) && Number.isFinite(t.ry);
+    if (relative && (t.rx < 0 || t.rx > 1 || t.ry < 0 || t.ry > 1)) return null;
+    if (!relative && !(Number.isFinite(t.x) && Number.isFinite(t.y))) return null;
+    return {description: "point", measure() {
+      const x = relative ? t.rx * innerWidth : t.x, y = relative ? t.ry * innerHeight : t.y;
+      return [x - (t.w == null ? 10 : 0), y - (t.h == null ? 10 : 0), t.w ?? 20, t.h ?? 20];
+    }};
+  }
+
+  function markNode(kind, step, caption, color) {
+    const node = document.createElement("div");
+    let arrow;
+    Object.assign(node.style, {position: "absolute", pointerEvents: "none", boxSizing: "border-box",
+      color, font: "600 13px -apple-system, BlinkMacSystemFont, sans-serif", fontVariantNumeric: "tabular-nums"});
+    if (kind === "arrow") {
+      arrow = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      const path = document.createElementNS(arrow.namespaceURI, "path");
+      path.setAttribute("d", "M2 2 L31 31 M19 31 H31 V19");
+      path.setAttribute("stroke-width", "2");
+      path.setAttribute("stroke", color);
+      path.setAttribute("fill", "none");
+      Object.assign(arrow.style, {position: "absolute", width: "32px", height: "32px"});
+      arrow.append(path);
+      node.append(arrow);
+    } else if (kind !== "label") {
+      node.style.border = "1px solid currentColor";
+      node.style.borderRadius = kind === "circle" ? "50%" : "6px";
+    }
+    const tag = document.createElement("div");
+    Object.assign(tag.style, {position: "absolute", display: "flex", alignItems: "center", width: "max-content",
+      borderRadius: "6px", overflow: "hidden", maxWidth: "min(320px, 95vw)", background: color, color: "#fff"});
+    if (step) {
+      const badge = document.createElement("span");
+      badge.textContent = String(step);
+      Object.assign(badge.style, {minWidth: "24px", textAlign: "center", lineHeight: "24px"});
+      tag.append(badge);
+    }
+    if (caption) {
+      const text = document.createElement("span");
+      text.textContent = caption;
+      Object.assign(text.style, {padding: kind === "card" ? "10px 12px" : "5px 8px", background: "#f7fafc",
+        color: "#0c1720", border: "1px solid #c4d1dc", borderRadius: step ? "0 6px 6px 0" : "6px",
+        whiteSpace: kind === "card" ? "normal" : "nowrap", overflowWrap: "anywhere", textOverflow: "ellipsis", overflow: "hidden"});
+      tag.append(text);
+    }
+    if (tag.childElementCount) node.append(tag);
+    return {node, tag, arrow};
+  }
+
+  function positionMarks() {
+    if (overlay && !overlay.isConnected) { clearAnnotations(); return; }
+    const gone = [];
+    for (const [id, mark] of marks) {
+      const {node, tag, anchor} = mark;
+      if (anchor.el && !anchor.el.isConnected) { gone.push(id); continue; }
+      const [x, y, w, h] = anchor.measure();
+      node.hidden = (anchor.el && !isVisible(anchor.el)) || !w || !h || x >= innerWidth || y >= innerHeight || x + w <= 0 || y + h <= 0;
+      Object.assign(node.style, {left: x+"px", top: y+"px", width: w+"px", height: h+"px"});
+      if (mark.arrow) Object.assign(mark.arrow.style, {
+        left: x < 34 ? "100%" : "-32px", top: y < 34 ? "100%" : "-32px",
+        transform: "scale(" + (x < 34 ? -1 : 1) + "," + (y < 34 ? -1 : 1) + ")"
+      });
+      // Leave room for a form's own label above the left edge of wide fields.
+      const tw = tag.offsetWidth, th = tag.offsetHeight;
+      const left = w > tw + 80 ? w - tw - 2 : 0;
+      tag.style.left = Math.max(2-x, Math.min(left, innerWidth-x-tw-3)) + "px";
+      tag.style.top = (y >= th+5 ? -th-4 : Math.min(h+3, innerHeight-y-th-3)) + "px";
+    }
+    if (gone.length) clearAnnotations(gone);
+  }
+
+  function escapeMarks(e) { if (e.key === "Escape") clearAnnotations(); }
+
+  function mountOverlay() {
+    overlay = document.createElement("div");
+    overlay.dataset.fmuOverlay = "1";
+    overlay.setAttribute("aria-hidden", "true");
+    const style = overlay.style;
+    for (const [key, val] of Object.entries({position: "fixed", inset: "0", margin: "0", padding: "0", border: "0", background: "transparent", "pointer-events": "none",
+        "z-index": "2147483647", overflow: "hidden", display: "block"})) style.setProperty(key, val, "important");
+    overlay.attachShadow({mode: "open"});
+    document.documentElement.append(overlay);
+    resizeObserver = new ResizeObserver(positionMarks);
+    window.addEventListener("scroll", positionMarks, true);
+    window.addEventListener("resize", positionMarks);
+    window.addEventListener("keydown", escapeMarks, true);
+  }
+
+  function clearAnnotations(ids, reuse = false) {
+    const before = marks.size;
+    for (const id of ids ?? marks.keys()) {
+      const mark = marks.get(id);
+      if (!mark) continue;
+      clearTimeout(mark.timer);
+      mark.node.remove();
+      marks.delete(id);
+      const el = mark.anchor.el;
+      if (el && !Array.from(marks.values()).some(m => m.anchor.el === el)) resizeObserver.unobserve(el);
+    }
+    if (!marks.size && overlay && !reuse) {
+      resizeObserver.disconnect();
+      window.removeEventListener("scroll", positionMarks, true);
+      window.removeEventListener("resize", positionMarks);
+      window.removeEventListener("keydown", escapeMarks, true);
+      overlay.remove();
+      overlay = null;
+    }
+    return before - marks.size;
+  }
+
+  function annotate(items, preview = false) {
+    if (preview && items.length > 99) throw new Error("preview supports up to 99 steps");
+    const plan = items.map((item, i) => {
+      const kind = preview ? "step" : item.kind ?? "box";
+      const step = preview ? i + 1 : item.step ?? (kind === "step" ? i+1 : null);
+      const ttl = item.ttlMs ?? 8000;
+      const color = item.color ?? "accent";
+      if (!["box","circle","arrow","step","label","card"].includes(kind)
+          || (step != null && (!Number.isInteger(step) || step < 1 || step > 99))
+          || !Number.isInteger(ttl) || ttl < 0
+          || !(Object.hasOwn(palette, color) || /^#[0-9a-f]{6}$/i.test(color))) throw new Error("Invalid annotation");
+      const anchor = anchorFor(item.target ?? item);
+      const box = anchor?.measure();
+      const [x, y, w, h] = box || [];
+      const id = String(item.id ?? "@mark" + (++markId));
+      if ((preview && anchor?.el && !resolveTrustedClickPoint(anchor.el))
+          || !box || !box.every(Number.isFinite) || w <= 0 || h <= 0 || x+w <= 0 || y+h <= 0 || x >= innerWidth || y >= innerHeight)
+        return {id, error: "target missing, stale or hidden"};
+      return {id, box, description: anchor.description, mark: {anchor, preview, ttl,
+        ...markNode(kind, step, cleanStr(item.text, 120), palette[color] || color)}};
+    });
+    const replace = new Set(plan.map(p => p.id));
+    if (replace.size !== plan.length) throw new Error("Duplicate annotation ID");
+    if (preview) for (const [id, m] of marks) if (m.preview) replace.add(id);
+    clearAnnotations(replace, plan.some(p => p.mark));
+    for (const {id, mark} of plan) {
+      if (!mark) continue;
+      if (!overlay) mountOverlay();
+      mark.node.dataset.id = id;
+      overlay.shadowRoot.append(mark.node);
+      marks.set(id, mark);
+      if (mark.anchor.el) resizeObserver.observe(mark.anchor.el);
+      if (mark.ttl) mark.timer = setTimeout(() => clearAnnotations([id]), mark.ttl);
+    }
+    positionMarks();
+    return plan.map(({mark, ...result}) => result);
+  }
+
+  function visualBatch(req) {
+    if (req.url && new URL(req.url, location.href).href !== location.href)
+      return "Error: preview URL differs from the open tab";
+    if (req.clearAnnotations) {
+      return "# annotations cleared=" + clearAnnotations(req.clearAnnotations === true ? null : req.clearAnnotations);
+    }
+    const dry = !!req.dryRun;
+    const items = dry ? (req.previewSteps || req.steps || []).map(raw => {
+      const s = normalizeStepInPage(raw);
+      return {target: s, text: s.caption ?? (s.op || s.action || s.text), ttlMs: req.ttlMs};
+    }) : req.annotate;
+    const plan = annotate(items, dry);
+    const count = plan.filter(p => !p.error).length;
+    return ["# " + (dry ? "dry_run" : "annotations") + " resolved=" + count + "/" + items.length,
+      ...plan.map((p, i) => (i+1) + " " + p.id + " " + (p.error ? "error=" + p.error :
+        "box=" + JSON.stringify(p.box) + " " + p.description))].join("\n");
+  }
+
   async function executeBatch(req) {
+    if (req.dryRun || req.annotate || req.clearAnnotations) {
+      return {lines: visualBatch(req).split("\n"), errors: [], seq: store.mutationSeq};
+    }
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
     }
@@ -3638,38 +3878,6 @@ ${expr}
     });
 
     if (store.navigating) return makeNavigatedEarlyReturn(0);
-
-    const SHORTHAND_VERBS = [
-      ["click", "target"], ["tap", "target"], ["fill", "value"], ["set", "value"],
-      ["type", "text"], ["select", "value"], ["upload", "files"], ["move", "target"],
-      ["hover", "target"], ["press", "key"], ["key", "key"], ["waitFor", "target"],
-      ["wait_for", "target"], ["waitUntil", "target"], ["waitForCaptchaClear", "timeoutMs"], ["wait", "ms"], ["sleep", "ms"],
-      ["captchaStatus", ""], ["detectCaptcha", ""], ["delay", "ms"], ["settle", "ms"], ["eval", "code"], ["evaluate", "code"],
-      ["screenshot", "path"], ["ocr", ""], ["errors", ""], ["clearErrors", ""]
-    ];
-
-    function normalizeStepInPage(rawStep) {
-      if (!rawStep || typeof rawStep !== "object" || rawStep.op || rawStep.action) return rawStep || {};
-      for (let v = 0; v < SHORTHAND_VERBS.length; v++) {
-        const [verb, paramKey] = SHORTHAND_VERBS[v];
-        const mk = Object.prototype.hasOwnProperty.call(rawStep, verb)
-          ? verb
-          : (Object.prototype.hasOwnProperty.call(rawStep, verb.toLowerCase()) ? verb.toLowerCase() : null);
-        if (!mk) continue;
-        const val = rawStep[mk];
-        const out = { ...rawStep, op: verb };
-        delete out[mk];
-        if (val && typeof val === "object" && !Array.isArray(val)) {
-          for (const [rk, rv] of Object.entries(val)) {
-            if (out[rk] === undefined) out[rk] = rv;
-          }
-        } else if (paramKey && typeof val !== "boolean" && val !== undefined && val !== null && out[paramKey] === undefined) {
-          out[paramKey] = val;
-        }
-        return out;
-      }
-      return rawStep;
-    }
 
     if (req.virtualMacro && steps.some(step => normalizeStepInPage(step).required)) {
       throw new Error("Required waits must run through the host");
@@ -4494,6 +4702,7 @@ ${expr}
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
+    annotate, clearAnnotations, visualBatch,
     verify,
     executeBatch,
     inspectCaptchaChallenge,

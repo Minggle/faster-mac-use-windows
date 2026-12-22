@@ -126,7 +126,22 @@ class ContextWindowTracker:
         }
 
 
-class AppHandle:
+class _AnnotationActions:
+    _pending_steps: list[dict[str, Any]]
+
+    def annotate(self, items: list[dict[str, Any]], *, includeInCapture: bool = False) -> str:
+        return self._visual(annotate=items, includeInCapture=includeInCapture)
+
+    def clearAnnotations(self, ids: list[str] | None = None) -> str:
+        return self._visual(clearAnnotations=True if ids is None else ids)
+
+    def dryRun(self, steps: list[dict[str, Any]] | None = None, *, ttlMs: int = 8000) -> str:
+        """Consume queued actions so REPL end-of-turn flush cannot execute them."""
+        queued, self._pending_steps = self._pending_steps, []
+        return self._visual(dryRun=True, steps=queued + (steps or []), ttlMs=ttlMs)
+
+
+class AppHandle(_AnnotationActions):
     def __init__(
         self,
         runtime: FasterMacUseRuntime,
@@ -152,6 +167,10 @@ class AppHandle:
         self._initial_state = ""
         if not defer_init:
             self._ensure_initialized()
+
+    def _visual(self, **options: Any) -> str:
+        self._uninitialized = self._fresh = False
+        return self.runtime.mac.execute({**self._target, **options})
 
     def _ensure_initialized(self) -> None:
         if self._uninitialized:
@@ -574,7 +593,7 @@ class _TabListStr(str):
         return iter(self.splitlines())
 
 
-class TabHandle:
+class TabHandle(_AnnotationActions):
     def __init__(
         self,
         runtime: FasterMacUseRuntime,
@@ -692,6 +711,16 @@ class TabHandle:
             if ctid is not None:
                 return int(ctid)
         return None
+
+    def _visual(self, **options: Any) -> str:
+        if options.get("dryRun"):
+            self._pending_macros.clear()
+            self._guarded_next = self._force_ocr = False
+        self._ensure_initialized()
+        self._fresh = False
+        return self.runtime.browser.execute_batch({
+            "session": self.tab_id, "agent": self.agent_id, "mode": self.mode, **options,
+        })
 
     def _flush_pending_for_read(self) -> None:
         if self.has_pending():
@@ -2535,6 +2564,10 @@ class CuaNamespace:
 
         removed = clear_perf_logs()
         return f'# fmu-perf cleared={removed} logs="{get_log_dir()}"'
+
+    def guide(self, target: TabHandle | AppHandle, steps: list[dict[str, Any]], *, ttlMs: int = 8000) -> str:
+        """Show numbered targets with optional captions and leave the user in control."""
+        return target.dryRun(steps, ttlMs=ttlMs)
 
     def getApp(
         self,
@@ -4767,7 +4800,7 @@ class FasterMacUseRuntime:
                 if isinstance(h, (AppHandle, TabHandle))
             }
             _consumes_pending_re = re.compile(
-                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata)\s*\("
+                r"\.(?:dryRun|guide|evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata)\s*\("
             )
 
             def _emit_expr_val(val: Any) -> None:
@@ -5258,6 +5291,14 @@ class FasterMacUseRuntime:
     def execute(self, req: dict[str, Any]) -> str:
         if getattr(self, "_is_mcp_stdio", False):
             return execute_via_daemon(req, Path(__file__).resolve().parent / "cli.py")
+
+        from fmu.request import visual_request
+
+        visual = visual_request(req)
+        if visual:
+            if visual.get("surface", "app" if "app" in visual else "web") == "app":
+                return self.mac.execute(visual)
+            return self.browser.execute_batch(visual)
 
         if req.get("clickStatusBar"):
             return self.mac.execute({"clickStatusBar": True})

@@ -265,6 +265,9 @@ def execute_via_daemon(
         reap_process_in_background,
     )
 
+    from fmu.request import visual_request
+
+    req = visual_request(req) or req
     has_action_payload = bool(
         req.get("steps")
         or req.get("parallel")
@@ -628,6 +631,7 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
 
 
 USAGE_TEXT = """Usage:
+  fmu annotate --clear [--app NAME | --session ID]   Clear marks on the native HUD or an open tab
   fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
   fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
   fmu click TARGET        Click an @uid or label
@@ -1447,7 +1451,7 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
     return 2
 
 
-_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close", "repl")
+_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close", "repl", "annotate")
 
 
 def _run_shell(command: str, args: list[str], entry: Path) -> int:
@@ -1455,7 +1459,18 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
 
     parser = argparse.ArgumentParser(prog=f"fmu {command}", allow_abbrev=False)
     req: dict[str, Any] = {"session": "shell", "mode": "current"}
-    if command == "open":
+    if command == "annotate":
+        parser.add_argument("--clear", action="store_true", required=True)
+        target = parser.add_mutually_exclusive_group()
+        target.add_argument("--app")
+        target.add_argument("--session", help="Open browser session, e.g. shell")
+        opts = parser.parse_args(args)
+        req = {"clearAnnotations": True, "surface": "app"}
+        if opts.app:
+            req["app"] = opts.app
+        elif opts.session:
+            req = {"clearAnnotations": True, "session": opts.session}
+    elif command == "open":
         parser.add_argument("url")
         target = parser.add_mutually_exclusive_group()
         target.add_argument("--chrome", action="store_true", help="Use logged-in Chrome via the extension")

@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 from typing import Any, Callable, Iterator
 
 from fmu.prefs import get_tab_cleanup_policy
-from fmu.request import listener_deadline, step_wait_ms, validate_execution
+from fmu.request import listener_deadline, step_wait_ms, validate_execution, visual_request
 from fmu.sessions import SessionRegistry
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.mac_engine import (
@@ -4625,7 +4625,46 @@ class BrowserEngine:
                 raise RuntimeError("Autofill not confirmed. Check the form before requesting a new handle.")
             return f"# autofill filled={len(values)} [redacted]"
 
+    def _visual_batch(self, req: dict[str, Any]) -> str:
+        # Use an existing page. Normal batch setup can navigate, close or recycle a tab,
+        # expand a macro, attach files, or dispatch trusted clicks outside the renderer.
+        agent, tab_id = _batch_target(req)
+        client, _ = self.clients.lookup(agent)
+        scope = client.short_id if client else None
+        sess = self._tabs.get(tab_id)
+        chrome_id = req.get("chromeTabId")
+        if chrome_id is not None:
+            matches = [s for s in list(self._tabs.values()) if s.is_extension and self.in_scope(s.tab_id, scope)
+                       and s._raw_page.chrome_tab_id == int(chrome_id)
+                       and (not req.get("profile") or s._raw_page.profile_id == req["profile"])]
+            if len(matches) > 1:
+                return "Error: ambiguous Chrome tab ID. Specify a profile."
+            sess = matches[0] if matches else None
+        if sess is None or not self.in_scope(sess.tab_id, scope):
+            return "Error: preview needs an open tab. Use cua.getTab or fmu open first."
+
+        def render() -> str:
+            with sess._exec_lock:
+                if sess.is_extension:
+                    # Normal MV3 evaluate starts download interception and may mute
+                    # an audible tab. Only evaluate the renderer through the bridge.
+                    expression = f"window.__fmu?.visualBatch?.({json.dumps(req)})"
+                    for js in (expression, IN_PAGE_RUNTIME_JS + "\n" + expression):
+                        reply = sess._raw_cdp.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+                        if "exceptionDetails" in reply:
+                            raise RuntimeError(reply["result"].get("description", "Annotation failed"))
+                        if "value" in reply["result"]:
+                            return reply["result"]["value"]
+                    return "Error: annotation runtime unavailable"
+                sess.ensure_runtime()
+                return evaluate_page(sess._raw_page, "req => window.__fmu.visualBatch(req)", req)
+
+        return render() if sess.is_extension else self._run_sync(render)
+
     def execute_batch(self, req: dict[str, Any]) -> str:
+        visual = visual_request(req)
+        if visual:
+            return USER_STOPPED_ERROR if is_user_stopped() else self._visual_batch(visual)
         validate_execution(req, native=False)
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}

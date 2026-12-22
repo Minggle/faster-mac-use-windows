@@ -158,6 +158,70 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
     return step
 
 
+def visual_request(req: dict[str, Any]) -> dict[str, Any] | None:
+    """Remove executable fields before crossing either daemon or browser transport."""
+    steps = req.get("steps", [])
+    ops = ("annotate", "clearAnnotations", "guide", "dryRun")
+    visual = None
+    if isinstance(steps, list):
+        visual = next((s for s in steps if isinstance(s, dict) and s.get("op") in ops), None)
+    if not visual and not any(k in req for k in ops[:3]):
+        if not req.get("dryRun") or (not steps and ("cleanupTabs" in req or "sweepTabs" in req)):
+            return None
+    result = {k: req[k] for k in (
+        "agent", "cursor", "session", "tab", "app", "surface", "window", "windowIndex", "windowId",
+        "url", "windowUrl", "mode", "chromeTabId", "profile", "fullPage", "includeWebArea", "rootUid",
+        "allowCrossSpace", "includeInCapture", "ttlMs"
+    ) if k in req}
+    if visual and not req.get("dryRun"):
+        if len(steps) != 1:
+            raise ValueError("send annotation operations separately from action steps")
+        op = visual["op"]
+        for key in ("ttlMs", "includeInCapture"):
+            if key in visual:
+                result[key] = visual[key]
+        if op == "annotate":
+            req = {"annotate": visual.get("items")}
+        elif op == "clearAnnotations":
+            req = {"clearAnnotations": visual.get("ids", True)}
+        else:
+            req = {"guide": visual.get("steps")}
+    if req.get("dryRun") or "guide" in req:
+        plan = req.get("guide", req.get("previewSteps", steps))
+        if not isinstance(plan, list) or not all(isinstance(s, dict) for s in plan):
+            raise ValueError("dryRun requires an array of step objects")
+        # A renderer only needs geometry, action names and coaching captions.
+        # In particular, never send fill values, eval source or local upload paths.
+        targets = []
+        for raw in plan:
+            step = normalize_step_dict(raw)
+            if isinstance(step.get("target"), dict):
+                step = {**step, **step["target"]}
+                step.pop("target", None)
+            target = {k: step[k] for k in (
+                "op", "action", "uid", "ref", "target", "selector", "name", "label", "role", "index",
+                "x", "y", "w", "h", "rx", "ry", "caption", "css", "locator", "id"
+            ) if k in step}
+            if not (step.get("op") or step.get("action")) and "text" in step:
+                target.setdefault("caption", step["text"])
+            targets.append(target)
+        result.update(dryRun=True, previewSteps=targets)
+    elif "annotate" in req:
+        items = req["annotate"]
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise ValueError("annotate requires an array of items")
+        result["annotate"] = [
+            {**item, "target": {"target": item["target"]}} if isinstance(item.get("target"), str) else item
+            for item in items
+        ]
+    else:
+        ids = req["clearAnnotations"]
+        if ids is not True and not (isinstance(ids, list) and all(isinstance(i, str) for i in ids)):
+            raise ValueError("clearAnnotations requires true or an array of IDs")
+        result["clearAnnotations"] = ids
+    return result
+
+
 def validate_execution(req: dict[str, Any], *, native: bool) -> None:
     if req.get("observe", "diff") not in ("header", "verify", "diff"):
         raise ValueError("observe must be header, verify or diff")
