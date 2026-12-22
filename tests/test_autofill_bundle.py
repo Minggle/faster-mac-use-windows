@@ -993,13 +993,30 @@ def test_prepared_wrapped_input_matches_live_target(checkout_origin: str) -> Non
         ):
             apply_fn()
             assert tab.evalValue("document.querySelector('#wrapped-email input').value") == expected
-        tab.evalValue("window.writes = 0; document.querySelector('#entry').outerHTML = '<input id=city name=city>'")
+        tab.evalValue("""() => {
+          window.writes = 0;
+          const wrap = document.querySelector('#wrapped-email');
+          wrap.querySelector('input').value = '';
+          wrap.id = 'wrapped-city';
+          wrap.setAttribute('aria-label', 'City');
+          wrap.setAttribute('autocomplete', 'address-level2');
+        }""")
         for source, vals in ((plan, {field["uid"]: "bad"}), (rows, {"h_email": "bad"})):
             with pytest.raises(RuntimeError, match="field changed"):
                 tab.applyAutofill(source, vals).diff()
         with pytest.raises(RuntimeError, match="field changed"):
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps})
-        assert tab.evalValue("[document.querySelector('#wrapped-email input').value, writes]") == ["", 0]
+        assert tab.evalValue("[document.querySelector('#wrapped-city input').value, writes]") == ["", 0]
+        fresh = tab.prepareAutofill()
+        tab.applyAutofill(fresh, {"wrapped-city": "Boston"}).diff()
+        assert tab.evalValue("document.querySelector('#wrapped-city input').value") == "Boston"
+        tab.evalValue("window.writes = 0; document.querySelector('#entry').outerHTML = '<input id=city name=city>'")
+        for source, vals in ((fresh, {"wrapped-city": "bad"}), (plan, {field["uid"]: "bad"}), (rows, {"h_email": "bad"})):
+            with pytest.raises(RuntimeError, match="field changed"):
+                tab.applyAutofill(source, vals).diff()
+        with pytest.raises(RuntimeError, match="field changed"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps})
+        assert tab.evalValue("[document.querySelector('#wrapped-city input').value, writes]") == ["", 0]
     finally:
         rt.shutdown()
 
@@ -1044,6 +1061,15 @@ def test_declarative_webmcp_enforces_form_owner(checkout_origin: str) -> None:
         }""")
         tab.callTool("checkout", {"first_name": "Ada"}).click("#after").diff()
         assert tab.evalValue("[!!window.__submitted, nextClicks, submittedFirst]") == [True, 1, "Ada"]
+        for clobber in ('<input name="elements">', '<input id="elements">', '<input name="elements" type="hidden">'):
+            tab.evalValue(f"""() => {{
+              window.__submitted = false;
+              window.submittedFirst = null;
+              document.querySelectorAll('#checkout-form [name="elements"], #checkout-form #elements').forEach(n => n.remove());
+              document.querySelector('#checkout-form').insertAdjacentHTML('beforeend', {clobber!r});
+            }}""")
+            tab.callTool("checkout", {"first_name": "Grace"}).diff()
+            assert tab.evalValue("[!!window.__submitted, submittedFirst]") == [True, "Grace"]
     finally:
         rt.shutdown()
 

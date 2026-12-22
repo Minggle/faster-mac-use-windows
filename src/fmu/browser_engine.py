@@ -995,8 +995,9 @@ class BrowserEngine:
             raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}, windowId={window_id}")
         if reuse_url and reuse_url != "about:blank":
             origin = normalize_target_origin(_normalize_nav_url(reuse_url))
-            if origin and not _url_matches_target(sess.last_url, reuse_url):
-                if origin != normalize_target_origin(sess.last_url):
+            live_url = self.get_live_tab_url(sess.tab_id) if sess.tab_id in self._tabs else sess.last_url
+            if origin and not _url_matches_target(live_url, reuse_url):
+                if origin != normalize_target_origin(live_url):
                     raise ValueError("Requested Chrome tab has a different origin")
                 raise ValueError("Requested Chrome tab has a different URL path")
 
@@ -5147,6 +5148,8 @@ class BrowserEngine:
             # On an existing tab, URL is an expectation, never a recovery navigation.
             if not form_target["origin"] and existing:
                 form_target["origin"] = normalize_target_origin(existing.last_url)
+            if reuse_url and reuse_url != "about:blank":
+                form_target["url"] = _normalize_nav_url(reuse_url)
             url = None
 
         if len(steps) == 1 and (steps[0].get("op") or steps[0].get("action")) == "close":

@@ -666,6 +666,26 @@ class TestMultiProfileBridge(unittest.TestCase):
             [p["tabId"] for method, p in first.calls if method == "executeBatch" and p.get("guardedSteps")],
             [101],
         )
+        # Live in-place URL change (e.g. history.replaceState) overrides stale cached last_url.
+        first.tabs[0]["url"] = url + "/checkout"
+        rt.execute({"session": "t_live", "chromeTabId": 101, "ocr": False})
+        first.tabs[0]["url"] = url + "/address"
+        for extra in (
+            {"chromeTabId": 101, "url": url + "/checkout", "reuseExisting": True},
+            {"chromeTabId": 101, "url": url + "/checkout"},
+        ):
+            first.calls.clear()
+            with self.assertRaisesRegex(ValueError, "path"):
+                rt.execute({"mode": "extension", "steps": [fill], "ocr": False, **extra})
+            self.assertEqual(
+                [p["tabId"] for method, p in first.calls if method == "executeBatch" and (p.get("steps") or p.get("guardedSteps"))],
+                [],
+            )
+        first.calls.clear()
+        rt.execute({"mode": "extension", "chromeTabId": 101, "url": url + "/address", "steps": [fill], "ocr": False})
+        sent = [p for method, p in first.calls if method == "executeBatch" and p.get("guardedSteps")]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["formTarget"].get("url"), url + "/address")
 
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()

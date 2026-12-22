@@ -1658,25 +1658,50 @@ IN_PAGE_RUNTIME_JS = r"""
     return target;
   }
 
+  function elementSignature(node) {
+    const root = node.getRootNode?.();
+    const labelledBy = (node.getAttribute?.("aria-labelledby") || "")
+      .trim().split(/\s+/).filter(Boolean)
+      .map(id => {
+        const ref = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null)
+          || document.getElementById(id);
+        return ref ? String(ref.innerText || ref.textContent || "").trim() : "";
+      }).join(" ");
+    return [
+      tagOf(node),
+      node.type || "",
+      node.name || "",
+      node.id || "",
+      node.getAttribute?.("autocomplete") || "",
+      node.getAttribute?.("role") || "",
+      node.getAttribute?.("aria-label") || "",
+      labelledBy
+    ];
+  }
+
   // A snapshot UID can follow a replacement node. A prepared field cannot.
   // Keep only an opaque per-document revision in plans and broker field IDs.
   const fieldIdentities = store.fieldIdentities ||= new WeakMap();
   function fieldIdentity(el) {
     const target = editableTarget(el);
-    const signature = JSON.stringify([tagOf(target), target.type, target.name, target.id,
-      target.getAttribute("autocomplete"), target.getAttribute("role")]);
-    const old = fieldIdentities.get(target);
-    if (old && old.form === target.form && old.signature === signature) return old.token;
+    const signature = JSON.stringify(
+      target === el
+        ? elementSignature(target)
+        : [elementSignature(el), elementSignature(target)]
+    );
+    const old = fieldIdentities.get(el);
+    if (old && old.target === target && old.form === target.form && old.signature === signature) return old.token;
     const token = String(store.nextFieldIdentity = (store.nextFieldIdentity || 0) + 1);
-    fieldIdentities.set(target, { form: target.form, signature, token });
+    fieldIdentities.set(el, { target, form: target.form, signature, token });
     return token;
   }
 
   async function setNativeValue(el, value, append, writes, expectedField) {
     const target = editableTarget(el);
 
-    const identity = fieldIdentity(target);
+    const identity = fieldIdentity(el);
     if (expectedField && identity !== expectedField) throw new Error("Autofill field changed");
+    const targetIdentity = target === el ? identity : fieldIdentity(target);
     const choice = tagOf(target) === "input" && ["checkbox", "radio"].includes(target.type);
     const disabled = () => target.disabled || target.readOnly || target.matches?.(':disabled,[aria-disabled="true"]');
     if (disabled() || !target.isConnected) {
@@ -1687,7 +1712,7 @@ IN_PAGE_RUNTIME_JS = r"""
       // the next step, even when that step is in the same in-page batch.
       await new Promise(resolve => setTimeout(resolve, 0));
       const check = () => {
-        if (fieldIdentity(target) !== identity) {
+        if (fieldIdentity(el) !== identity || fieldIdentity(target) !== targetIdentity) {
           throw new Error("Form field changed");
         }
         if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
@@ -2972,6 +2997,16 @@ ${expr}
     return null;
   }
 
+  const formElementsGetter = typeof HTMLFormElement !== "undefined"
+    ? Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements")?.get
+    : null;
+  function formControls(form) {
+    const list = formElementsGetter
+      ? formElementsGetter.call(form)
+      : form.querySelectorAll("input[name], select[name], textarea[name]");
+    return Array.from(list || []);
+  }
+
   function collectDeclarativeWebMcpForms() {
     if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
       return [];
@@ -2985,7 +3020,7 @@ ${expr}
       const autoSubmit = form.hasAttribute("toolautosubmit");
       const properties = {};
       const required = [];
-      const controls = Array.from(form.elements || form.querySelectorAll("input[name], select[name], textarea[name]"));
+      const controls = formControls(form);
       for (const ctrl of controls) {
         if (!["input", "select", "textarea"].includes(tagOf(ctrl)) || ctrl.form !== form) continue;
         const fieldName = String(ctrl.getAttribute("name") || "").trim();
@@ -3098,7 +3133,7 @@ ${expr}
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
     const missing = new Set(Object.keys(payload).filter(key => key !== "__submit"));
-    const controls = Array.from(form.elements || form.querySelectorAll("input[name], select[name], textarea[name]"));
+    const controls = formControls(form);
     for (const ctrl of controls) {
       if (!["input", "select", "textarea"].includes(tagOf(ctrl)) || ctrl.form !== form) continue;
       const fieldName = String(ctrl.getAttribute("name") || "").trim();
@@ -3487,6 +3522,13 @@ ${expr}
   async function executeBatch(req, inheritedWrites) {
     if (req.formTarget && location.origin !== req.formTarget.origin) {
       throw new Error("Form target origin mismatch");
+    }
+    if (req.formTarget?.url) {
+      const targetUrl = new URL(req.formTarget.url);
+      if (!((targetUrl.pathname === "" || targetUrl.pathname === "/") && !targetUrl.search && !targetUrl.hash)
+          && location.href.replace(/\/+$/, "") !== targetUrl.href.replace(/\/+$/, "")) {
+        throw new Error("Form target URL path mismatch");
+      }
     }
     if (req.formTarget?.document && req.formTarget.document !== store.waitDocument) {
       throw new Error("Autofill document changed. Prepare the form again.");
