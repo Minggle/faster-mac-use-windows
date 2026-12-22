@@ -130,6 +130,57 @@ class WindowsDesktopSafety(unittest.TestCase):
                 'os.replace=replace\ncli.main()\n',encoding='utf8')
             self.assertIn('# fmu-web bridge',execute_via_daemon({'bridgeStatus':True},entry))
 
+    def test_stale_discovery_file_never_causes_unauthorized_token_on_cold_start(self):
+        import json
+        import socket
+        import tempfile
+        import threading
+        import time
+        from fmu.platform.windows.ipc import LoopbackTcpIPC
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = int(probe.getsockname()[1])
+            ipc = LoopbackTcpIPC(f"127.0.0.1:{port}")
+            ipc.discovery_file = Path(tmp) / f"runtime-{port}.port.json"
+            ipc.discovery_file.write_text(
+                json.dumps({"host": "127.0.0.1", "port": port, "pid": 99999, "token": "stale-token"}) + "\n",
+                encoding="utf-8",
+            )
+            stop_ev = threading.Event()
+            ready_entered = threading.Event()
+            serve_err: list[BaseException] = []
+
+            def _on_ready():
+                ready_entered.set()
+                time.sleep(0.4)
+
+            def _serve():
+                try:
+                    ipc.serve(lambda _req, _pid: {"text": "ok"}, stop_ev, on_ready=_on_ready)
+                except BaseException as exc:
+                    serve_err.append(exc)
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            try:
+                self.assertTrue(ready_entered.wait(timeout=5.0))
+                deadline = time.monotonic() + 5.0
+                while not ipc.is_daemon_running() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ipc.is_daemon_running())
+                resp = ipc.request({"ping": True}, timeout=5.0)
+                self.assertEqual(resp["text"], "ok")
+            finally:
+                stop_ev.set()
+                try:
+                    ipc.request({"shutdown_daemon": True}, timeout=2.0)
+                except Exception:
+                    pass
+                t.join(timeout=5.0)
+            self.assertEqual(serve_err, [])
+
     def test_detached_popen_uses_create_no_window_not_detached_process(self):
         from fmu.platform import get_platform_backend
 

@@ -307,11 +307,16 @@ class LoopbackTcpIPC:
         inspector = WindowsProcessInspector()
         tmp_disc = self.discovery_file.with_name(f"{self.discovery_file.name}.{os.getpid()}.tmp")
         try:
+            # Drop any stale discovery file left behind by a crashed daemon
+            # before initializing so readiness pollers never send an old token.
+            try:
+                self.discovery_file.unlink(missing_ok=True)
+            except OSError:
+                pass
             excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
             if excl_opt is not None:
                 srv.setsockopt(socket.SOL_SOCKET, excl_opt, 1)
             srv.bind((self.bind_host, self.bind_port))
-            srv.listen(32)
             actual_port = int(srv.getsockname()[1])
             token = secrets.token_hex(24)
 
@@ -342,6 +347,8 @@ class LoopbackTcpIPC:
                     if time.monotonic() >= publish_deadline:
                         raise
                     time.sleep(0.01)
+            # Accept connections only after the matching token is published.
+            srv.listen(32)
 
             def _handle_client(conn: socket.socket) -> None:
                 try:
