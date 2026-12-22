@@ -6545,6 +6545,21 @@ globalThis.chrome = {{
             self.assertEqual([path for path in home.rglob("*") if path.is_file()],
                              [home / ".agents" / "skills" / "browser-routing" / "SKILL.md"])
 
+    def test_antigravity_reuses_shared_browser_routing(self) -> None:
+        from fmu.setup_cmd import SKILL_SOURCE, run_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shared = home / ".agents" / "skills"
+            shared.mkdir(parents=True)
+            (home / ".gemini").mkdir()
+            (home / ".gemini" / "skills").symlink_to(shared, target_is_directory=True)
+            self.assertEqual(run_setup(["--all", "--home", tmp]), 0)
+            plugin = home / ".gemini/config/plugins/faster-mac-use"
+            self.assertTrue((plugin / "mcp_config.json").is_file())
+            self.assertEqual((shared / "browser-routing/SKILL.md").read_bytes(), SKILL_SOURCE.read_bytes())
+            self.assertFalse((plugin / "skills/browser-routing/SKILL.md").exists())
+
     def test_bundled_browser_routing_skill_and_antigravity_setup(self) -> None:
         from fmu.setup_cmd import ANTIGRAVITY_SOURCE, SKILL_SOURCE, run_setup
 
@@ -6556,7 +6571,9 @@ globalThis.chrome = {{
         self.assertNotIn("/Users/", skill_text)
         self.assertNotIn("gpt-delegate", skill_text)
         self.assertIn("name: browser-routing", skill_text)
-        self.assertIn("description:", skill_text)
+        description = next(line for line in skill_text.splitlines() if line.startswith("description:"))
+        self.assertRegex(description, r"\bextensions?\b")
+        self.assertRegex(description, r"\btabs?\b")
         self.assertLessEqual(len(skill_text.splitlines()), 60)
 
         bundled_rule = (ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md").read_text(encoding="utf-8")
