@@ -1642,7 +1642,7 @@ IN_PAGE_RUNTIME_JS = r"""
     return delta;
   }
 
-  function setNativeValue(el, value, append = false) {
+  async function setNativeValue(el, value, append = false) {
     let target = el;
     if (tagOf(target) === "label" && target.control) {
       target = target.control;
@@ -1656,7 +1656,15 @@ IN_PAGE_RUNTIME_JS = r"""
       if (inner) target = inner;
     }
 
-    if (target.disabled || target.readOnly || target.matches?.(":disabled")) throw new Error("Field is disabled or read-only");
+    const disabled = () => target.disabled || target.readOnly || target.matches?.(":disabled");
+    if (disabled()) throw new Error("Field is disabled or read-only");
+    const verify = async (accepted, message = "Field rejected the value") => {
+      // Let input/change listeners and their queued microtasks settle before
+      // the next step, even when that step is in the same in-page batch.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
+      store.mutationSeq++;
+    };
     if (tagOf(target) === "button" || (tagOf(target) === "input" &&
         ["submit", "button", "reset", "image", "radio", "checkbox"].includes(target.type))) {
       throw new Error("Target is not an editable field");
@@ -1675,7 +1683,16 @@ IN_PAGE_RUNTIME_JS = r"""
         }
       };
       const normWs = (s) => String(s || "").replace(/\s+/g, " ").trim();
-      const prevNorm = normWs(target.innerText || target.textContent || "");
+      const editorText = () => target.innerText ?? target.textContent ?? "";
+      const previous = editorText();
+      const prevNorm = normWs(previous);
+      const expected = (append && prevNorm ? previous : "") + strVal;
+      // Rich editors can represent a single paragraph break as two line feeds.
+      const rendered = s => s.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/\n+/g, "\n");
+      const finishEdit = () => {
+        target.dispatchEvent(new Event("change", { bubbles: true }));
+        return verify(() => isContentEditableEl(target) && rendered(editorText()) === rendered(expected));
+      };
       if (prevNorm.length > 0) {
         selectContents(append);
       }
@@ -1725,9 +1742,7 @@ IN_PAGE_RUNTIME_JS = r"""
           } catch (_) {}
           const afterPasteNorm = normWs(target.innerText || target.textContent || "");
           if (pasteHandled || afterPasteNorm.length > baseLen) {
-            target.dispatchEvent(new Event("change", { bubbles: true }));
-            store.mutationSeq++;
-            return;
+            return finishEdit();
           }
         }
         let biHandled = false;
@@ -1762,12 +1777,7 @@ IN_PAGE_RUNTIME_JS = r"""
           target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: strVal }));
         }
       }
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      if (target.isConnected === false || (normWs(strVal) && !normWs(target.innerText || target.textContent || ""))) {
-        throw new Error("Field rejected the value");
-      }
-      store.mutationSeq++;
-      return;
+      return finishEdit();
     }
 
     const tag = tagOf(target);
@@ -1795,12 +1805,8 @@ IN_PAGE_RUNTIME_JS = r"""
       }
       target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
-      if (target.value !== matchedOptVal || target.isConnected === false || target.matches?.(":disabled")
-          || matchedOption.selected === false || matchedOption.matches?.(":disabled")) {
-        throw new Error("Select rejected the option");
-      }
-      store.mutationSeq++;
-      return;
+      return verify(() => target.value === matchedOptVal && matchedOption.selected !== false
+        && !matchedOption.disabled && !matchedOption.matches?.(":disabled"), "Select rejected the option");
     }
 
     const finalVal = append ? (String(target.value || "") + strVal) : strVal;
@@ -1834,9 +1840,7 @@ IN_PAGE_RUNTIME_JS = r"""
         }
         curRoot = host.getRootNode ? host.getRootNode() : null;
       }
-      if (target.value !== finalVal || target.isConnected === false) throw new Error("Field rejected the value");
-      store.mutationSeq++;
-      return;
+      return verify(() => target.value === finalVal);
     }
 
     throw new Error("Target is not an editable field");
@@ -3025,7 +3029,7 @@ ${expr}
     return out;
   }
 
-  function invokeDeclarativeWebMcpForm(decl, args) {
+  async function invokeDeclarativeWebMcpForm(decl, args) {
     const form = decl.form;
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
@@ -3048,13 +3052,8 @@ ${expr}
           ctrl.dispatchEvent(new Event("change", { bubbles: true }));
           fieldsFilled.push(fieldName);
         }
-      } else if (tag === "SELECT") {
-        ctrl.value = String(val);
-        ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-        ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-        fieldsFilled.push(fieldName);
       } else {
-        setNativeValue(ctrl, String(val ?? ""), false);
+        await setNativeValue(ctrl, String(val ?? ""), false);
         fieldsFilled.push(fieldName);
       }
     }
@@ -4049,7 +4048,7 @@ ${expr}
               const innerTarget = innerDoc.querySelector(innerSel);
               if (innerTarget) {
                 try { innerTarget.focus({ preventScroll: true }); } catch (_) {}
-                setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append));
+                await setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append));
                 continue;
               }
             }
@@ -4093,11 +4092,11 @@ ${expr}
             continue;
           }
           el.focus({ preventScroll: true });
-          setNativeValue(el, stepValue ?? "", Boolean(s.append));
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append));
         } else if (op === "select") {
           if (!el.options) throw new Error("Target is not a select field");
           el.focus({ preventScroll: true });
-          setNativeValue(el, stepValue ?? "");
+          await setNativeValue(el, stepValue ?? "");
         }
       } catch (err) {
         if (req.guarded && (op === "eval" || op === "evaluate")) throw err;

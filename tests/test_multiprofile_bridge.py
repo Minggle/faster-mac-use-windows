@@ -533,6 +533,33 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.bridge.call_rpc("listTabs", {"profile": second.profile_id})
         self.assertEqual(page._rpc("executeBatch", {"steps": []})["profile"], first.name)
 
+    def test_tab_reuse_and_lookup_honor_profile_and_window(self) -> None:
+        first, second = self._make_two_profiles()
+        url = "http://127.0.0.1:8011/fixture"
+        first.tabs[0]["url"] = second.tabs[0]["url"] = url
+        rt = FasterMacUseRuntime()
+        rt.browser._ext_bridge_inst = self.bridge
+        self.addCleanup(rt.shutdown)
+        cua = rt.cua
+        tab = cua.getTab({"chromeTabId": 101, "profile": first.profile_id})
+        reuse = {"mode": "extension", "reuseExisting": True}
+        for conflict in ({"profile": second.profile_id}, {"windowId": second.window_id}):
+            with self.assertRaises((ValueError, RuntimeError)):
+                cua.createBrowserTab({**reuse, "chromeTabId": 101, **conflict})
+            for selector in ({"tabId": 101}, {"tabId": "101"}, {"session": tab.tab_id}):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    cua.getTab({**selector, **conflict})
+            with self.assertRaises((ValueError, RuntimeError)):
+                cua.getTab(tab.tab_id, **conflict)
+
+        same = {"profile": first.profile_id, "windowId": first.window_id}
+        self.assertIs(cua.getTab({"tabId": 101, **same}), tab)
+        self.assertIs(cua.createBrowserTab({**reuse, "chromeTabId": 101, **same}), tab)
+        other = cua.getTab({"url": url, "profile": second.profile_id})
+        self.assertEqual(other.chromeTabId, 201)
+        self.assertIs(cua.createBrowserTab({**reuse, "url": url, **same}), tab)
+        self.assertIs(cua.createBrowserTab({**reuse, "url": url, "profile": second.profile_id}), other)
+
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 

@@ -598,6 +598,91 @@ def test_browser_origin_serialization() -> None:
     assert normalize_target_origin("null") is None
 
 
+def test_homebrew_installs_runtime_dependencies() -> None:
+    import tomllib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    formula = (ROOT / "Formula/faster-mac-use.rb").read_text()
+    resources = set(re.findall(r'^  resource "([^"]+)" do$', formula, re.M))
+    for spec in project["dependencies"]:
+        assert re.match(r"[\w.-]+", spec)[0].lower() in resources
+
+
+def test_autofill_plan_keeps_session_and_checks_nested_origins(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        first = rt.cua.createBrowserTab("headless", url)
+        other = rt.cua.createBrowserTab("headless", url)
+        document = first.prepareAutofill()["formDocument"]
+        assert other.prepareAutofill()["formDocument"] != document
+        request = {"session": first.tab_id, "mode": "headless", "targetOrigin": checkout_origin}
+        for spec in (True, {"targetOrigin": url}, {"target_origin": url}):
+            assert json.loads(rt.execute({**request, "prepareAutofill": spec}))["formDocument"] == document
+        for key in ("targetOrigin", "target_origin", "expectedOrigin"):
+            with pytest.raises(ValueError, match="conflicting autofill target origins"):
+                rt.execute({**request, "targetOrigin": "http://127.0.0.1:1", "prepareAutofill": {key: url}})
+        with pytest.raises(ValueError, match="conflicting autofill target origins"):
+            first.prepareAutofill({"targetOrigin": url}, target_origin="http://127.0.0.1:1")
+    finally:
+        rt.shutdown()
+
+
+def test_implicit_upload_cannot_skip_a_split_wait(checkout_origin: str, tmp_path: Path) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          document.querySelector('form').insertAdjacentHTML('beforeend', '<input id="file" type="file">');
+          window.fileCounts = [];
+          document.querySelector('#pay-btn').onclick = e => {
+            e.preventDefault();
+            fileCounts.push(document.querySelector('#file').files.length);
+          };
+        }""")
+        file = tmp_path / "test.txt"
+        file.write_text("fixture")
+        req = {"session": tab.tab_id, "mode": "headless", "targetOrigin": checkout_origin}
+        suffix = [{"wait": 100}, {"click": "#pay-btn"}]
+        with pytest.raises(RuntimeError, match="Use an upload step"):
+            rt.execute({**req, "steps": [{"op": "fill", "selector": "#file", "value": str(file)}, *suffix]})
+        assert tab.evalValue("fileCounts") == []
+        rt.execute({**req, "steps": [{"op": "upload", "selector": "#file", "files": [str(file)]}, *suffix]})
+        assert tab.evalValue("fileCounts") == [1]
+    finally:
+        rt.shutdown()
+
+
+def test_editor_and_input_listeners_must_accept_the_value_before_click(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          window.clicks = 0;
+          document.querySelector('#pay-btn').onclick = e => { e.preventDefault(); clicks++; };
+          document.querySelector('form').insertAdjacentHTML('beforeend', `
+            <div id="paste" contenteditable="true" onpaste="event.preventDefault()"></div>
+            <div id="rewrite" contenteditable="true" oninput="this.innerText='no'"></div>
+            <div id="valid" contenteditable="true"></div>
+            <input id="micro" oninput="queueMicrotask(() => this.value='')">
+            <input id="disable" onchange="this.disabled=true">`);
+        }""")
+        req = {"session": tab.tab_id, "mode": "headless", "targetOrigin": checkout_origin}
+        for selector, value, waits in (
+            ("#paste", "blue\nred", []), ("#rewrite", "blue", []), ("#rewrite", "blue\nred", []),
+            ("#micro", "blue", []), ("#micro", "blue", [{"wait": 100}]), ("#disable", "blue", []),
+        ):
+            fill = {"op": "fill", "selector": selector, "value": value}
+            with pytest.raises(RuntimeError, match="rejected"):
+                rt.execute({**req, "steps": [fill, *waits, {"click": "#pay-btn"}]})
+        assert tab.evalValue("clicks") == 0
+        tab.fill("#valid", "blue\nred").click("#pay-btn").diff()
+        assert tab.evalValue("document.querySelector('#valid').innerText") == "blue\nred"
+        assert tab.evalValue("clicks") == 1
+    finally:
+        rt.shutdown()
+
+
 def test_live_plan_requires_same_document(checkout_origin: str) -> None:
     rt = FasterMacUseRuntime()
     try:

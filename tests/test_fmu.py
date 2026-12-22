@@ -1119,7 +1119,7 @@ globalThis.chrome = {
       }
       if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
+        if (expr.includes("window.__fmu.executeBatch(")) {
           const hasUpload = expr.includes("demo_video.mp4") || expr.includes('"upload"');
           return {
             result: {
@@ -1346,7 +1346,7 @@ globalThis.chrome = {
       if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
         state.evalExpressions.push(expr);
-        if (expr.startsWith("window.__fmu.executeBatch(") || expr.startsWith('if (location.origin !== "https://x.com")')) {
+        if (expr.includes("window.__fmu.executeBatch(")) {
           const isUpload = expr.includes("blocked.jpg");
           const isCspEval = expr.includes("await Promise.resolve");
           return {
@@ -3396,7 +3396,7 @@ app.run()
     <option value="Y">Economy</option>
     <option value="J">Business</option>
   </select>
-  <div id="custom-box" role="textbox" aria-label="Custom Widget" tabindex="0"></div>
+  <div id="custom-box" contenteditable="true" role="textbox" aria-label="Custom Widget" tabindex="0"></div>
   <button id="go-captcha" type="button" onclick="history.replaceState(null, '', '/captcha-v2/index.html')">Trigger Captcha</button>
 </main>
 <script>
@@ -3556,7 +3556,7 @@ globalThis.chrome = {
           state.uploadedFiles.push(expr);
           return { result: { value: { found: true, fileCount: 1 } } };
         }
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
+        if (expr.includes("window.__fmu.executeBatch(")) {
           if (expr.includes("SLOW_PARALLEL_OP")) {
             await new Promise(r => setTimeout(r, 380));
           }
@@ -3652,14 +3652,14 @@ globalThis.chrome = {
                     self.assertNotIn("! errors:", up_chunked_ok)
                     # Exceeding MAX_CHUNKED_UPLOAD_BYTES reports clear cap diagnostic
                     with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_eb_mod, "MAX_CHUNKED_UPLOAD_BYTES", 1500):
-                        up_big = self.rt.execute(
-                            {
-                                "mode": "chrome",
-                                "session": "t_up",
-                                "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
-                            }
-                        )
-                    self.assertIn("chunked cap; upload in smaller batches", up_big)
+                        with self.assertRaisesRegex(RuntimeError, "chunked cap; upload in smaller batches"):
+                            self.rt.execute(
+                                {
+                                    "mode": "chrome",
+                                    "session": "t_up",
+                                    "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
+                                }
+                            )
 
                     # (d) Strict-CSP host cache: 1st eval escalates (eval_csp), 2nd eval pre-routes via CDP (eval_csp_cached)
                     csp1 = self.rt.execute(

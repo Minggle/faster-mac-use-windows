@@ -19,6 +19,7 @@ from .autofill_extract import normalize_target_origin
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
+from .request import FORM_ORIGIN_KEYS
 from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
 from .mac_engine import (
     USER_STOPPED_ERROR,
@@ -39,6 +40,17 @@ try:
     _ENC = _tiktoken.get_encoding("o200k_base")
 except Exception:
     _ENC = None
+
+
+def _autofill_target_origin(*sources: Any) -> str | None:
+    origins = {
+        normalize_target_origin(source[key])
+        for source in sources if isinstance(source, dict)
+        for key in FORM_ORIGIN_KEYS if key in source and source[key] is not None
+    }
+    if None in origins or len(origins) > 1:
+        raise ValueError("Invalid or conflicting autofill target origins")
+    return next(iter(origins), None)
 
 
 def estimate_tokens(text: str) -> int:
@@ -754,7 +766,9 @@ class TabHandle:
         if sess is None:
             raise RuntimeError(f"Form tab {self.tab_id} is closed")
         if sess.is_extension:
+            self.runtime.browser._check_chrome_target(sess, self.chrome_tab_id, self.profile, self.window_id)
             self.chrome_tab_id = self.chromeTabId
+            self.profile = sess._raw_page.profile_id or self.profile
         expected = normalize_target_origin(requested) or normalize_target_origin(sess.last_url)
         for step in steps:
             if "chromeTabId" in step and step["chromeTabId"] != self.chrome_tab_id:
@@ -1443,18 +1457,15 @@ class TabHandle:
 
         eff_purpose = purpose
         eff_sel = selector
-        eff_origin = targetOrigin or target_origin
+        eff_origin = _autofill_target_origin(
+            {"targetOrigin": targetOrigin, "target_origin": target_origin}, options,
+        )
         if isinstance(options, str):
             if not eff_purpose:
                 eff_purpose = options
         elif isinstance(options, dict):
             eff_purpose = eff_purpose or (str(options["purpose"]) if options.get("purpose") else None)
             eff_sel = eff_sel or str(options.get("selector") or "")
-            eff_origin = eff_origin or (
-                str(options.get("targetOrigin") or options.get("target_origin"))
-                if (options.get("targetOrigin") or options.get("target_origin"))
-                else None
-            )
         plan = prepare_autofill_plan(
             self,
             target_origin=eff_origin,
@@ -1512,9 +1523,10 @@ class TabHandle:
         eff_otp = otpCode if otpCode is not None else otp_code
         eff_otp_uid = otpUid if otpUid is not None else otp_uid
         eff_submit_uids: list[str] | None = None
-        origin = targetOrigin or target_origin
+        origin = _autofill_target_origin(
+            {"targetOrigin": targetOrigin, "target_origin": target_origin}, options,
+        )
         if isinstance(options, dict):
-            origin = origin or options.get("targetOrigin") or options.get("target_origin")
             if eff_otp is None and (options.get("otpCode") is not None or options.get("otp_code") is not None):
                 eff_otp = options.get("otpCode") if options.get("otpCode") is not None else options.get("otp_code")
             if eff_otp_uid is None and (options.get("otpUid") is not None or options.get("otp_uid") is not None):
@@ -1651,8 +1663,8 @@ class TabHandle:
                 payload["recycle"] = False
             if self.allow_audio is not None:
                 payload["allowAudio"] = bool(self.allow_audio)
-            if self.profile:
-                payload["profile"] = str(self.profile)
+        if self.profile:
+            payload["profile"] = str(self.profile)
         if self.window:
             payload["window"] = self.window
         if self.window_id is not None:
@@ -1746,6 +1758,7 @@ class CuaNamespace:
             agent_id=self.agent_id,
             window_id=int(win_id) if win_id is not None else None,
             chrome_tab_id=int(chrome_tid) if chrome_tid is not None else None,
+            profile=sess._raw_page.profile_id if sess.is_extension else None,
             reuse_existing=True,
             require_extension=bool(sess.is_extension),
         )
@@ -1840,6 +1853,10 @@ class CuaNamespace:
             if opts.get("reuseExisting") is not None
             else opts.get("reuse_existing")
         )
+        win_filter = str(opts["window"]) if opts.get("window") else None
+        raw_win_id = opts.get("windowId") if opts.get("windowId") is not None else opts.get("window_id")
+        win_id = int(raw_win_id) if raw_win_id is not None else None
+        profile_opt = str(opts["profile"]).strip() if opts.get("profile") else None
         if reuse_existing and not explicit_tid:
             browser = self.runtime.browser
             for b_tid, b_s in reversed(list(browser._tabs.items())):
@@ -1850,6 +1867,10 @@ class CuaNamespace:
                 if not b_s.is_extension and b_id in ("extension", "chrome-extension", "live"):
                     continue
                 if not browser._is_session_alive(b_s):
+                    continue
+                if not browser._matches_chrome_filters(b_s, profile_opt, win_id):
+                    continue
+                if win_filter and win_filter.lower() not in f"{b_s.last_url} {b_s.last_title}".lower():
                     continue
                 live_ctid = getattr(b_s._raw_page, "chrome_tab_id", None) if b_s.is_extension else None
                 if (chrome_tid is not None and live_ctid == chrome_tid) or (
@@ -1870,10 +1891,6 @@ class CuaNamespace:
             mode = "chrome"
         else:
             mode = "headless"
-        win_raw = opts.get("window")
-        win_filter = str(win_raw) if win_raw else None
-        raw_win_id = opts.get("windowId") if opts.get("windowId") is not None else opts.get("window_id")
-        win_id = int(raw_win_id) if raw_win_id is not None else None
         req_ext_opt = (
             opts.get("requireExtension")
             if opts.get("requireExtension") is not None
@@ -1905,7 +1922,6 @@ class CuaNamespace:
             allow_audio_opt = bool(opts.get("audio"))
         elif opts.get("mute") is not None:
             allow_audio_opt = not bool(opts.get("mute"))
-        profile_opt = str(opts["profile"]).strip() if opts.get("profile") else None
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -2133,10 +2149,11 @@ class CuaNamespace:
             elif isinstance(criteria, int) and not isinstance(criteria, bool):
                 merged["chromeTabId"] = int(criteria)
             elif isinstance(criteria, str) and criteria:
-                found_h = self._lookup_handle_by_id(criteria)
-                if found_h is not None and not any(k in kwargs for k in ("url", "window", "windowId", "chromeTabId")):
-                    return found_h
-                if self._looks_like_url_or_domain(criteria):
+                if criteria.strip().isdigit():
+                    merged["chromeTabId"] = int(criteria)
+                elif self._AGENT_TAB_ID_RE.fullmatch(criteria) or self._lookup_handle_by_id(criteria) is not None:
+                    merged["session"] = criteria
+                elif self._looks_like_url_or_domain(criteria):
                     merged["url"] = criteria
                 else:
                     merged["window"] = criteria
@@ -2212,17 +2229,23 @@ class CuaNamespace:
                 if criteria.get("chromeTabId") is not None
                 else criteria.get("chrome_tab_id")
             )
+            id_keys = ("tabId", "tab_id", "session", "sessionId", "tab")
+            tid = next((str(criteria[k]).strip() for k in id_keys if criteria.get(k) is not None), None)
+            if raw_ctid is None and tid and tid.isdigit():
+                raw_ctid = int(tid)
+            profile = criteria.get("profile")
+            raw_win_id = criteria.get("windowId", criteria.get("window_id"))
+            win_id = int(raw_win_id) if raw_win_id is not None else None
             if raw_ctid is not None:
-                win_id = criteria.get("windowId", criteria.get("window_id"))
                 sess = self.runtime.browser.attach_existing_tab(
                     chrome_tab_id=int(raw_ctid),
-                    profile=criteria.get("profile"),
-                    window_id=int(win_id) if win_id is not None else None,
+                    profile=profile,
+                    window_id=win_id,
                     group_color=self.runtime.browser._get_agent_color(self.agent_id),
                     scope=self._session_scope,
                 )
                 if sess is not None:
-                    for key in ("session", "sessionId", "tabId", "tab_id", "tab"):
+                    for key in id_keys:
                         if key in criteria and str(criteria[key]) not in (
                             str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:"),
                         ):
@@ -2232,28 +2255,21 @@ class CuaNamespace:
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
                 )
 
-            tid = criteria.get("tabId") or criteria.get("tab_id") or criteria.get("session")
             if tid is not None:
-                tid_str = str(tid).strip()
-                if tid_str.isdigit():
-                    sess = self.runtime.browser.attach_existing_tab(
-                        chrome_tab_id=int(tid_str),
-                        group_color=self.runtime.browser._get_agent_color(self.agent_id),
-                        scope=self._session_scope,
-                    )
-                    if sess is not None:
-                        return self._bind_existing_session(sess)
-                found_h = self._lookup_handle_by_id(tid_str)
-                if found_h is not None:
-                    return found_h
-                if self._AGENT_TAB_ID_RE.fullmatch(tid_str) or not any(
-                    criteria.get(k) for k in ("url", "window", "windowId", "window_id", "sessionName", "session_name", "sessionLabel", "session_label", "group")
-                ):
+                found_h = self._lookup_handle_by_id(tid)
+                if found_h is None:
                     raise RuntimeError(
-                        f"Tab handle '{tid_str}' not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
+                        f"Tab handle '{tid}' not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
                     )
+                sess = self.runtime.browser._tabs[found_h.tab_id]
+                self.runtime.browser._check_chrome_target(sess, None, profile, win_id)
+                for key in id_keys:
+                    if key in criteria and str(criteria[key]) not in (sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
+                        raise ValueError(f"Conflicting {key} for session={tid}")
+                return found_h
 
             filter_keys = (
+                "profile",
                 "url",
                 "window",
                 "windowId",
@@ -2278,11 +2294,6 @@ class CuaNamespace:
                 )
                 want_url = criteria.get("url")
                 want_win = criteria.get("window")
-                want_win_id = (
-                    criteria.get("windowId")
-                    if criteria.get("windowId") is not None
-                    else criteria.get("window_id")
-                )
                 want_mode_raw = criteria.get("mode") or criteria.get("browser")
                 want_mode: str | None = None
                 if want_mode_raw:
@@ -2307,7 +2318,7 @@ class CuaNamespace:
                         continue
                     if want_mode == "extension" and not b_s.is_extension:
                         continue
-                    if want_win_id is not None and h.window_id != int(want_win_id):
+                    if not self.runtime.browser._matches_chrome_filters(b_s, profile, win_id):
                         continue
                     h_url = h._live_url()
                     h_title = h._live_title()
@@ -2355,8 +2366,7 @@ class CuaNamespace:
                         continue
                     if want_mode == "extension" and not b_s.is_extension:
                         continue
-                    b_win_id = getattr(b_s._raw_page, "window_id", None) if b_s.is_extension else None
-                    if want_win_id is not None and b_win_id != int(want_win_id):
+                    if not self.runtime.browser._matches_chrome_filters(b_s, profile, win_id):
                         continue
                     b_url = str(getattr(b_s, "last_url", "") or getattr(b_s._raw_page, "url", "") or "")
                     b_title = str(getattr(b_s, "last_title", "") or "")
@@ -2376,7 +2386,8 @@ class CuaNamespace:
                     attached = self.runtime.browser.attach_existing_tab(
                         url_pattern=str(want_url) if want_url and str(want_url) != "about:blank" else None,
                         window=str(want_win) if want_win else None,
-                        window_id=int(want_win_id) if want_win_id is not None else None,
+                        window_id=win_id,
+                        profile=profile,
                         session_name=str(want_session) if want_session else None,
                         group_color=self.runtime.browser._get_agent_color(self.agent_id),
                         scope=self._session_scope,
@@ -2796,7 +2807,7 @@ class CuaNamespace:
         if isinstance(source, dict):
             if "fields" in source:
                 return source
-            if any(k in source for k in ("chromeTabId", "chrome_tab_id", "tabId", "tab_id", "session", "window")):
+            if any(k in source for k in ("chromeTabId", "chrome_tab_id", "tabId", "tab_id", "tab", "session", "sessionId", "window")):
                 return self.getTab(source)
             if source.get("url") and "snapshot" not in source and "html" not in source:
                 return self.createBrowserTab(source)
@@ -2804,6 +2815,8 @@ class CuaNamespace:
                 return str(source["html"])
             if source.get("snapshot"):
                 return str(source["snapshot"])
+            if any(k in source for k in ("profile", "windowId", "window_id")):
+                return self.getTab(source)
             return source
         if isinstance(source, str):
             stripped = source.strip()
@@ -2826,26 +2839,18 @@ class CuaNamespace:
 
         eff_purpose = purpose
         eff_sel = selector
-        eff_origin = targetOrigin or target_origin
+        eff_origin = _autofill_target_origin(
+            {"targetOrigin": targetOrigin, "target_origin": target_origin}, options, source,
+        )
         if isinstance(options, str):
             if not eff_purpose:
                 eff_purpose = options
         elif isinstance(options, dict):
             eff_purpose = eff_purpose or (str(options["purpose"]) if options.get("purpose") else None)
             eff_sel = eff_sel or str(options.get("selector") or "")
-            eff_origin = eff_origin or (
-                str(options.get("targetOrigin") or options.get("target_origin"))
-                if (options.get("targetOrigin") or options.get("target_origin"))
-                else None
-            )
         if isinstance(source, dict) and "fields" not in source:
             eff_purpose = eff_purpose or (str(source["purpose"]) if source.get("purpose") else None)
             eff_sel = eff_sel or str(source.get("selector") or "")
-            eff_origin = eff_origin or (
-                str(source.get("targetOrigin") or source.get("target_origin"))
-                if (source.get("targetOrigin") or source.get("target_origin"))
-                else None
-            )
         resolved = self._resolve_autofill_source(source)
         if isinstance(resolved, TabHandle):
             return resolved.prepareAutofill(
@@ -5442,34 +5447,25 @@ class FasterMacUseRuntime:
             af_agent_id = str(explicit_agent_af or "default").strip() or "default"
             af_sess = self._get_agent_session(af_agent_id)
             target_keys = ("chromeTabId", "profile", "window", "windowId", "session", "sessionId", "tab", "tabId")
+            origin = _autofill_target_origin(req, raw_spec)
             with af_sess.lock:
                 if raw_spec is True:
-                    af_plan = af_sess.cua.prepareAutofill(
-                        source={k: req[k] for k in target_keys if k in req} if "chromeTabId" in req else None,
-                        purpose=str(req["purpose"]) if req.get("purpose") else None,
-                        selector=str(req.get("selector") or ""),
-                        targetOrigin=req.get("targetOrigin") or req.get("target_origin"),
-                    )
+                    source = {k: req[k] for k in target_keys if k in req} or None
                 elif isinstance(raw_spec, dict):
-                    merged_spec = dict(raw_spec)
-                    for key in (*target_keys, "purpose", "selector", "targetOrigin", "target_origin", "mode", "url", "sessionLabel"):
+                    source = dict(raw_spec)
+                    for key in (*target_keys, "mode", "url", "sessionLabel"):
                         if key in req:
-                            if key in target_keys and key in merged_spec and req[key] != merged_spec[key]:
+                            if key in target_keys and key in source and req[key] != source[key]:
                                 raise ValueError(f"Conflicting autofill {key}")
-                            merged_spec.setdefault(key, req[key])
-                    if merged_spec.get("tab") is not None and "tabId" not in merged_spec and "chromeTabId" not in merged_spec:
-                        tab_ref = merged_spec["tab"]
-                        if isinstance(tab_ref, int) or (isinstance(tab_ref, str) and tab_ref.strip().isdigit()):
-                            merged_spec["chromeTabId"] = int(tab_ref)
-                        else:
-                            merged_spec["tabId"] = str(tab_ref)
-                    af_plan = af_sess.cua.prepareAutofill(merged_spec)
+                            source.setdefault(key, req[key])
                 else:
-                    af_plan = af_sess.cua.prepareAutofill(
-                        raw_spec,
-                        purpose=str(req["purpose"]) if req.get("purpose") else None,
-                        selector=str(req.get("selector") or ""),
-                    )
+                    source = raw_spec
+                af_plan = af_sess.cua.prepareAutofill(
+                    source,
+                    purpose=str(req["purpose"]) if req.get("purpose") else None,
+                    selector=str(req.get("selector") or ""),
+                    targetOrigin=origin,
+                )
                 return json.dumps(af_plan, ensure_ascii=False, indent=2)
 
         if "parallel" in req and isinstance(req["parallel"], list):

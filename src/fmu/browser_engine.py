@@ -938,15 +938,28 @@ class BrowserEngine:
             )
         return bool(self._raw_browser.is_connected())
 
+    def _matches_chrome_filters(
+        self, sess: BrowserTabSession, profile: str | None, window_id: int | None,
+    ) -> bool:
+        if window_id is not None and (not sess.is_extension or sess._raw_page.window_id != window_id):
+            return False
+        if not profile:
+            return True
+        if not sess.is_extension:
+            return False
+        if profile == sess._raw_page.profile_id:
+            return True
+        owner = self._ext_bridge._resolve_client_for_profile(profile)
+        return owner is not None and owner.profile_id == sess._raw_page.profile_id
+
     def _check_chrome_target(
         self, sess: BrowserTabSession, chrome_tab_id: int | None, profile: str | None = None,
+        window_id: int | None = None,
     ) -> None:
         if chrome_tab_id is not None and (not sess.is_extension or sess._raw_page.chrome_tab_id != chrome_tab_id):
             raise ValueError(f"Session {sess.tab_id} does not match chromeTabId={chrome_tab_id}")
-        if profile and (not sess.is_extension or profile != sess._raw_page.profile_id):
-            owner = self._ext_bridge._resolve_client_for_profile(profile)
-            if not owner or not sess.is_extension or owner.profile_id != sess._raw_page.profile_id:
-                raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}")
+        if not self._matches_chrome_filters(sess, profile, window_id):
+            raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}, windowId={window_id}")
 
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
         if sess.is_extension:
@@ -1240,7 +1253,7 @@ class BrowserEngine:
         )
         if tid in self._tabs:
             sess = self._tabs[tid]
-            self._check_chrome_target(sess, chrome_tab_id, profile)
+            self._check_chrome_target(sess, chrome_tab_id, profile, window_id)
             if (
                 self._is_session_alive(sess)
                 and (not must_use_ext or sess.is_extension)
@@ -1342,6 +1355,8 @@ class BrowserEngine:
                     raise RuntimeError(f"Chrome attachment does not match chromeTabId={chrome_tab_id}")
                 ext_chrome_tid = int(ext_res["tabId"])
                 chrome_win_id = ext_res.get("windowId")
+                if window_id is not None and chrome_win_id != window_id:
+                    raise ValueError("Chrome tab does not match windowId")
                 actual_url = str(ext_res.get("url") or effective_url)
                 actual_title = str(ext_res.get("title") or "")
                 self._next_tab_num += 1
@@ -3767,6 +3782,16 @@ class BrowserEngine:
                 raise RuntimeError(f"{kind} batch interrupted, completion uncertain")
             if form_batch:
                 _check_form_result(out)
+                # Intermediate chunks omit host file handling except for an
+                # explicit upload boundary. Never discard an implicit upload.
+                if p.get("skipSnapshot"):
+                    for esc in out.get("escalations") or []:
+                        if esc.get("reason") != "file_input" or esc.get("handled"):
+                            continue
+                        index = int(esc["step"]) - 1 - int(p.get("stepOffset") or 0)
+                        step = p["steps"][index]
+                        if not step.get("files") and (step.get("op") or step.get("action")) != "upload":
+                            raise RuntimeError("Use an upload step before dependent actions")
             return _sync_out_meta(out)
 
         if sess.is_extension:
@@ -5036,7 +5061,7 @@ class BrowserEngine:
                 ), f"{prefix}chrome-{chrome_tab_id}")
             existing = self._tabs.get(tab_id)
             if existing:
-                self._check_chrome_target(existing, chrome_tab_id, req.get("profile"))
+                self._check_chrome_target(existing, chrome_tab_id, req.get("profile"), window_id)
             for source in (req, *steps):
                 for key in ("chromeTabId", "tabId", "tab", "session", "sessionId"):
                     if key in source and str(source[key]) != str(chrome_tab_id):
@@ -5276,7 +5301,7 @@ class BrowserEngine:
             )
         else:
             sess = self._tabs[tab_id]
-            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"))
+            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"), window_id)
 
             def _prepare_existing_session() -> None:
                 sess.start_playwright_screencast()
