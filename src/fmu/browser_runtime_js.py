@@ -1725,6 +1725,33 @@ IN_PAGE_RUNTIME_JS = r"""
     ]);
   }
 
+  function resolveLegendAndSection(node) {
+    let legend = "";
+    let section = "";
+    let cur = node.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (tagOf(cur) === "fieldset" && !legend) {
+        const leg = cur.querySelector("legend");
+        if (leg) legend = visibleTextOf(leg, false);
+      }
+      const blob = [
+        legend,
+        cur.getAttribute?.("aria-label"),
+        cur.getAttribute?.("data-section"),
+        cur.id,
+        typeof cur.className === "string" ? cur.className : ""
+      ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!section && blob) {
+        const ship = /\b(shipping|delivery|ship[-_\s]?to)\b/.test(blob);
+        const bill = /\b(billing|bill[-_\s]?to)\b/.test(blob);
+        if (ship && !bill) section = "shipping";
+        else if (bill && !ship) section = "billing";
+      }
+      cur = cur.parentElement;
+    }
+    return { legend, section };
+  }
+
   function elementSignature(node) {
     const root = node.getRootNode?.();
     const labelledBy = (node.getAttribute?.("aria-labelledby") || "")
@@ -1743,8 +1770,7 @@ IN_PAGE_RUNTIME_JS = r"""
       || ""
     ).replace(/\s+/g, " ").trim();
     const titleAttr = String(node.getAttribute?.("title") || "").replace(/\s+/g, " ").trim();
-    const fieldset = node.closest?.("fieldset");
-    const legend = fieldset ? visibleTextOf(fieldset.querySelector("legend"), false) : "";
+    const { legend, section } = resolveLegendAndSection(node);
     const nameAttr = String(node.getAttribute?.("name") || "").trim();
     const idAttr = String(node.id || "").trim();
     const effectiveLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr;
@@ -1755,7 +1781,9 @@ IN_PAGE_RUNTIME_JS = r"""
       node.id || "",
       node.getAttribute?.("autocomplete") || "",
       node.getAttribute?.("role") || "",
-      effectiveLabel
+      effectiveLabel,
+      legend,
+      section
     ];
   }
 
@@ -1806,7 +1834,9 @@ IN_PAGE_RUNTIME_JS = r"""
       el.focus({ preventScroll: true });
       checkFormTarget(formTarget);
       if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm
-          || tagOf(target) !== preFocusTag || (target.id || "") !== preFocusId || (target.name || "") !== preFocusName) {
+          || tagOf(target) !== preFocusTag
+          || (preFocusId && (target.id || "") !== preFocusId)
+          || (target.name || "") !== preFocusName) {
         throw new Error("Autofill field changed");
       }
       if (expectedField && fieldIdentity(el) !== expectedField) {

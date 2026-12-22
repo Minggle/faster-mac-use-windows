@@ -1173,6 +1173,7 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             ('<input id="ret" aria-label="Email address">', "e.setAttribute('aria-label', 'City')"),
             ('<input id="ret" placeholder="Email address">', "e.placeholder = 'City'"),
             ('<span id="fl">Email address</span><input id="ret" aria-labelledby="fl">', "document.querySelector('#fl').textContent = 'City'"),
+            ('<fieldset><legend id="fl">Billing email</legend><fieldset><input id="ret" type="email" name="email" autocomplete="email" placeholder="email"></fieldset></fieldset>', "e.removeAttribute('placeholder'); document.querySelector('#fl').textContent = 'Shipping email'"),
         ):
             tab.evalValue(f"""() => {{
               document.querySelector('#checkout-form').innerHTML = {html!r};
@@ -1191,14 +1192,16 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             ('<input id="pf" type="email" name="email">', "e.autocomplete = 'off'", lambda: tab.fill("#pf", "ada@example.test").diff(), "ada@example.test"),
             ('<input id="pf" name="arrival">', "e.type = 'date'", lambda: tab.fill("#pf", "2026-12-24").diff(), "2026-12-24"),
             ('<select id="pf" name="city"><option value=""></option><option value="Boston">Boston</option></select>', "e.autocomplete = 'off'", lambda: tab.select("#pf", "Boston").diff(), "Boston"),
+            ('<input name="email" aria-label="Email address">', "e.id = 'form-control-email'", lambda: tab.fill('[name="email"]', "ada@example.test").diff(), "ada@example.test"),
+            ('<select name="billing" aria-label="Billing city"><option value=""></option><option value="Boston">Boston</option></select>', "e.id = 'form-control-billing'", lambda: tab.select('[name="billing"]', "Boston").diff(), "Boston"),
         ):
             tab.evalValue(f"""() => {{
               document.querySelector('#checkout-form').innerHTML = {html!r};
-              const e = document.querySelector('#pf');
+              const e = document.querySelector('#checkout-form input, #checkout-form select');
               e.onfocus = () => {{ {on_focus}; }};
             }}""")
             op_fn()
-            assert tab.evalValue("document.querySelector('#pf').value") == expected
+            assert tab.evalValue("document.querySelector('#checkout-form input, #checkout-form select').value") == expected
         # Plain fill/select must reject focus-time id/name retargeting before writing.
         for html, on_focus, op_fn in (
             ('<input id="pf" name="email">', "e.id = 'city'; e.name = 'city'", lambda: tab.fill("#pf", "ada@example.test").diff()),
