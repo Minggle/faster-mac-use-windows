@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+
+// AX refs provide identity only. All attributes and actions are in memory.
+let pid: pid_t = 999999
+let root = AXUIElementCreateApplication(pid)
+let frame = CGRect(x: -600, y: 50, width: 400, height: 240)
+var windowID: CGWindowID = 42
+var attrs: [UInt: FastAXAttrs] = [CFHash(root): FastAXAttrs(role: "window", title: "Doc", x: -600, y: 50, w: 400, h: 240)]
+var children: [UInt: [AXUIElement]] = [:]
+var actions: [UInt: [String]] = [:]
+var windows: [AXUIElement]? = [root]
+var probes = 0
+var lazy = false
+var waits: [Int] = []
+var onWait: () -> Void = {}
+var posted = 0
+var hid: [String] = []
+
+func node(_ role: String, _ label: String, _ action: String? = nil, parent: AXUIElement = root) -> AXUIElement {
+    let el = AXUIElementCreateApplication(pid - Int32(attrs.count))
+    attrs[CFHash(el)] = FastAXAttrs(role: role, desc: label, x: -570, y: 80, w: 40, h: 20)
+    children[CFHash(parent), default: []].append(el)
+    actions[CFHash(el)] = action.map { [$0] } ?? []
+    return el
+}
+
+func AXIsProcessTrusted() -> Bool { true }
+func CGPreflightScreenCaptureAccess() -> Bool { true }
+func findApp(nameOrBundle: String) -> TargetApp? { TargetApp(pid: pid, name: nameOrBundle) }
+func isProcessAndAXAlive(_ pid: pid_t) -> Bool { true }
+func isWindowMain(_ pid: pid_t, _ window: AXUIElement) -> Bool { true }
+func ensureAXObserver(_ pid: pid_t, appElement: AXUIElement) {}
+func _AXUIElementGetWindow(_ el: AXUIElement, _ id: inout CGWindowID) -> AXError { id = windowID; return .success }
+func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>? {
+    probes += 1
+    Thread.sleep(forTimeInterval: 0.004)
+    return nil
+}
+func axString(_ el: AXUIElement, _ name: String) -> String {
+    if name == kAXRoleAttribute { return "AX" + readBatchedAttrs(el).role.capitalized }
+    return name == kAXTitleAttribute ? readBatchedAttrs(el).title : ""
+}
+func axChildren(_ el: AXUIElement) -> [AXUIElement] { children[CFHash(el)] ?? [] }
+func readBatchedAttrs(_ el: AXUIElement) -> FastAXAttrs { attrs[CFHash(el)] ?? FastAXAttrs() }
+func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ key: CFString, _ value: inout CFTypeRef?) -> AXError {
+    guard key as String == kAXWindowsAttribute, let windows else { return .attributeUnsupported }
+    value = windows as CFArray
+    return .success
+}
+func AXUIElementSetAttributeValue(_ el: AXUIElement, _ key: CFString, _ value: CFTypeRef) -> AXError {
+    lazy ? .success : .attributeUnsupported
+}
+func AXUIElementCopyActionNames(_ el: AXUIElement, _ result: inout CFArray?) -> AXError {
+    result = actions[CFHash(el)] as CFArray?
+    return .success
+}
+var pressCount = 0
+func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError {
+    guard actions[CFHash(el)]?.contains(action as String) == true else { return .actionUnsupported }
+    pressCount += 1
+    return .success
+}
+func AXUIElementCopyElementAtPosition(_ el: AXUIElement, _ x: Float, _ y: Float, _ result: inout AXUIElement?) -> AXError {
+    .noValue
+}
+func interruptibleSleep(ms: Int) -> Bool { waits.append(ms); onWait(); return true }
+func handleControlRequest(_ request: BatchRequest) -> String? { nil }
+struct MenuBarController {
+    static let shared = MenuBarController()
+    func checkStopped() -> Bool { false }
+    func beginWork(surface: String, target: String, op: String, stepCount: Int, agent: String) {}
+    func endWork(surface: String, target: String, op: String, stepCount: Int = 0, forceIdle: Bool = false) {}
+    func updateAppWindowPreview(pid: pid_t, windowID: CGWindowID, appName: String, winTitle: String, winRect: CGRect,
+                                nodes: [NodeRecord], cursor: VirtualCursorState?, forceCapture: Bool) {}
+    func updateWorkOp(_ op: String) {}
+    func updateAppCursorOnly(cursor: VirtualCursorState?, op: String) {}
+}
+var captured: [CGEvent] = []
+func fixturePost(_ event: CGEvent, to destination: pid_t) {
+    precondition(destination == pid)
+    precondition(event.getIntegerValueField(.eventSourceUserData) == FMU_EVENT_TAG)
+    precondition(event.getIntegerValueField(CGEventField(rawValue: 91)!) == Int64(windowID))
+    precondition(event.getIntegerValueField(CGEventField(rawValue: 92)!) == Int64(windowID))
+    captured.append(event)
+    posted += 1
+}
+struct ContinuityHIDSession {
+    init(app: TargetApp, rootWin: AXUIElement, reportedOrigin: (x: Int, y: Int)) { hid.append("init") }
+    func drag(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Int) { hid.append("drag") }
+    func longPress(x: Int, y: Int, durationMs: Int) { hid.append("hold") }
+    func click(x: Int, y: Int) { fatalError() }
+    func scroll(x: Int, y: Int, dx: Int, dy: Int) { fatalError() }
+    func keyChord(_ chord: String) { fatalError() }
+    func typeText(_ text: String) { fatalError() }
+    func restore() { hid.append("restore") }
+}
+
+var enumerations = 0
+var captures = 0
+var failCapture = false
+var color: CGFloat = 0
+var passes: [Bool] = []
+var hitLevel: Bool? = true
+func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) { (true, frame) }
+struct SCWindow {
+    struct Owner { let processID: pid_t }
+    let owningApplication: Owner? = Owner(processID: pid)
+    let windowID: CGWindowID
+    let frame: CGRect
+    let isOnScreen = true
+}
+struct SCShareableContent {
+    let windows: [SCWindow]
+    static func excludingDesktopWindows(_ exclude: Bool, onScreenWindowsOnly: Bool) async throws -> Self {
+        enumerations += 1
+        return Self(windows: [SCWindow(windowID: windowID, frame: frame)])
+    }
+}
+struct SCContentFilter {
+    let desktopIndependentWindow: SCWindow
+    let pointPixelScale = 2
+}
+enum SCScreenshotManager {
+    static func captureImage(contentFilter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
+        captures += 1
+        if failCapture { failCapture = false; throw CocoaError(.fileReadUnknown) }
+        let ctx = CGContext(data: nil, width: configuration.width, height: configuration.height,
+                            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(gray: color, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: configuration.width, height: configuration.height))
+        return ctx.makeImage()!
+    }
+}
+func recognizeText(_ image: CGImage, accurate: Bool) -> [(text: String, box: CGRect)] {
+    passes.append(accurate)
+    precondition(image.width == 200 && image.height == 80)
+    return accurate == hitLevel ? [("Save", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.5))] : []
+}
+
+func run(_ options: [String: Any] = [:]) -> String {
+    let request = options.merging(["app": "Fixture", "ocr": false, "settle": false]) { current, _ in current }
+    let data = try! JSONSerialization.data(withJSONObject: request)
+    return executeRequest(try! JSONDecoder().decode(BatchRequest.self, from: data))
+}
+
+let scenario = CommandLine.arguments[1]
+switch scenario {
+case "coverage":
+    for i in 0..<100 { _ = node("button", "Button \(i)") }
+    for i in 0..<150 {
+        _ = node("group", "Layout \(i)")
+        _ = node("image", "", "AXPress")
+        _ = node("image", "Decoration", "AXShowMenu")
+        let large = node("group", "Too many", "AXPress")
+        for _ in 0..<4 { _ = node("group", "", parent: large) }
+    }
+    let group = node("group", "Toolbar", "AXPress")
+    for _ in 0..<3 { _ = node("group", "", parent: group) }
+    _ = node("image", "Info", "AXConfirm")
+    let output = run()
+    precondition(output.contains("group \"Toolbar\"") && output.contains("image \"Info\""), output)
+    let count = output.split(separator: "\n").filter { $0.hasPrefix("@a") }.count
+    precondition(count == 102 && count <= 115)
+case "order":
+    _ = node("button", "After sheets")
+    let sheet = node("sheet", "First")
+    _ = node("button", "Nested", parent: sheet)
+    _ = node("dialog", "Second")
+    let order = run().split(separator: "\n").filter { $0.hasPrefix("@a") }
+    precondition(order.count == 4 && order[0].contains("First") && order[1].contains("Nested")
+                 && order[2].contains("Second") && order[3].contains("After sheets"))
+case "limits":
+    for i in 0..<299 { _ = node("button", "Button \(i)") }
+    let group = node("group", "More", "AXPress")
+    _ = node("button", "Hidden", parent: group)
+    let output = run()
+    precondition(output.contains("truncated=true visited=301") && !output.contains("Hidden"), output)
+    let subtree = run(["rootUid": "@a300"])
+    precondition(subtree.contains("Hidden") && !subtree.contains("Button 0"), subtree)
+    precondition(run().contains("= unchanged"))
+    precondition(run(["rootUid": "@a9999"]).hasPrefix("Error:"))
+    windowID += 1
+    precondition(run(["rootUid": "@a300"]).hasPrefix("Error:"))
+    children[CFHash(root)] = []
+    for _ in 0..<2801 { _ = node("group", "") }
+    precondition(run(["full": true]).contains("truncated=true visited=2800"))
+case "lazy":
+    lazy = true
+    onWait = { _ = node("button", "Awake") }
+    precondition(run().contains("Awake"))
+    children[CFHash(root)] = []
+    _ = run(["full": true])
+    precondition(waits == [120])
+case "policy":
+    _ = node("button", "OK")
+    let steps = [["op": "drag"], ["op": "longPress", "name": "OK"]]
+    let denied = run(["steps": steps])
+    precondition(denied.components(separatedBy: "code=E_BG_POLICY_VIOLATION").count == 3, denied)
+    precondition(denied.contains("error=bg_policy_violation") && hid.isEmpty && posted == 0)
+    let mixed = run(["steps": [["op": "swipe", "allowForegroundFallback": true], ["op": "hold", "name": "OK"]]])
+    precondition(mixed.contains("E_BG_POLICY_VIOLATION") && hid == ["init", "drag", "restore"], mixed)
+    hid.removeAll()
+    let allowed = run(["steps": steps, "allowForegroundFallback": true])
+    precondition(allowed.contains("foreground_hid=true") && !allowed.contains("! errors"), allowed)
+    precondition(hid == ["init", "drag", "hold", "restore"])
+    hid.removeAll()
+    let continuity = run(["app": "iPhone Mirroring", "steps": steps])
+    precondition(!continuity.contains("! errors") && hid == ["init", "drag", "hold", "restore"], continuity)
+case "click":
+    let target = node("button", "Toggle")
+    let click = ["steps": [["op": "click", "name": "Toggle"]]]
+    let noop = run(click)
+    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [10, 30, 40], noop)
+    onWait = { attrs[CFHash(target)]?.value = "Changed" }
+    let changed = run(click)
+    precondition(!changed.contains("! errors") && changed.contains("Changed") && posted == 4, changed)
+    let point = ["steps": [["op": "click", "x": -400, "y": 130]]]
+    onWait = {}
+    precondition(run(point).contains("bg_click_noop"))
+    onWait = { color = 1 }
+    precondition(!run(point).contains("! errors") && posted == 8)
+    actions[CFHash(target)] = [kAXPressAction]
+    precondition(!run(click).contains("! errors") && pressCount == 1 && posted == 8)
+    captured.removeAll()
+    onWait = { attrs[CFHash(target)]?.value = "Again" }
+    let modified = run(["steps": [["click": "Toggle", "button": "right", "clicks": 2, "modifiers": ["cmd", "shift"]]]])
+    precondition(!modified.contains("! errors") && pressCount == 1, modified)
+    precondition(captured.map { $0.type } == [.rightMouseDown, .rightMouseUp, .rightMouseDown, .rightMouseUp])
+    precondition(captured.map { $0.getIntegerValueField(.mouseEventClickState) } == [1, 1, 2, 2])
+    precondition(captured.allSatisfy { $0.flags.contains([.maskCommand, .maskShift]) })
+    let invalid = run(["steps": [["click": "Toggle", "clicks": 4]]])
+    precondition(invalid.contains("! errors") && invalid.contains("released=[]") && captured.count == 4, invalid)
+    precondition(pressCount == 1)
+case "cache":
+    let shot = ["steps": [["op": "screenshot", "value": "cache.png"]]]
+    _ = run(shot)
+    _ = run(shot)
+    precondition(enumerations == 1 && captures == 2)
+    failCapture = true
+    precondition(run(shot).contains("# screenshot") && enumerations == 2 && captures == 4)
+    windowID += 1
+    _ = run(shot)
+    precondition(enumerations == 3)
+    if #available(macOS 14.0, *) { cachedWindow?.expires = .now() }
+    _ = run(shot)
+    precondition(enumerations == 4)
+case "vision":
+    _ = node("button", "Inside")
+    let outside = node("button", "Outside")
+    attrs[CFHash(outside)]?.x = -300
+    let clip = ["x": 20, "y": 10, "w": 100, "h": 40]
+    let result = run(["clip": clip, "ocr": true])
+    precondition(result.contains("@ocr text \"Save\" (-560,70) [@o1]") && passes == [false, true], result)
+    let snapshots = EngineState.shared.snapshots.values.first!
+    precondition(snapshots.ocr?.token.frame == frame && snapshots.ocr?.token == snapshots.ax?.token)
+    passes = []
+    hitLevel = false
+    _ = run(["steps": [["op": "ocr", "clip": clip], ["op": "screenshot", "clip": clip, "value": "icon.png"]]])
+    precondition(passes == [false] && captures == 2)
+    let png = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: "icon.png")))!
+    precondition(png.pixelsWide == 200 && png.pixelsHigh == 80)
+    hitLevel = nil
+    let fallback = run(["ocr": true, "clip": clip])
+    precondition(fallback.contains("@ax-text \"Inside\"") && !fallback.contains("@ocr ") && !fallback.contains("@ax-text \"Outside\""), fallback)
+    hitLevel = true
+    _ = run(["ocr": true, "clip": clip])
+    let click = ["steps": [["op": "click", "uid": "@o1"]]]
+    precondition(run(click).contains("E_BG_CLICK_NOOP"))
+    onWait = { color = 1 }
+    let changed = run(click)
+    precondition(!changed.contains("! errors") && posted == 4, changed)
+    let invalid = run(["steps": [["op": "screenshot", "clip": ["x": 999, "y": 0, "w": 1, "h": 1]]]])
+    precondition(invalid.contains("invalid or empty window clip") && !invalid.contains("# screenshot"))
+case "spaces":
+    _ = collectAppWindows(pid, includeOffSpace: true)
+    windows = nil
+    _ = collectAppWindows(pid, includeOffSpace: true)
+    windows = []
+    _ = collectAppWindows(pid, includeOffSpace: false)
+    precondition(probes == 0)
+    _ = collectAppWindows(pid, includeOffSpace: true)
+    precondition(probes > 0 && probes < 30)
+case "diff":
+    for i in 0..<100 { _ = node("button", "Button \(i)") }
+    let first = run()
+    precondition(first.contains("Button 1"))
+    for _ in 0..<9 { precondition(run().contains("= unchanged")) }
+    precondition(run(["full": true, "diff": true]).contains("Button 1"))
+    precondition(run(["steps": [["op": "snapshot"]], "diff": true]).contains("Button 1"))
+    precondition(run(["agent": "other"]).contains("Button 1"))
+default: fatalError(scenario)
+}

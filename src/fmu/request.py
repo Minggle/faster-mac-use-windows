@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Shared request normalization for native and browser commands."""
+
+from __future__ import annotations
+
+from contextvars import ContextVar
+import math
+import re
+import socket
+import struct
+from typing import Any
+
+listener_deadline: ContextVar[float | None] = ContextVar("listener_deadline", default=None)
+
+_HAS_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _normalize_nav_url(raw_url: str | None) -> str:
+    s = str(raw_url or "").strip()
+    if not s or s in ("about:blank", "*"):
+        return s or "about:blank"
+    if _HAS_SCHEME_RE.match(s):
+        return s
+    if s.startswith("//"):
+        return "https:" + s
+    low = s.lower()
+    if low.startswith(("localhost", "127.0.0.1", "[::1]")):
+        return "http://" + s
+    return "https://" + s
+
+
+_SHORTHAND_STEP_VERBS: tuple[tuple[str, str], ...] = (
+    ("click", "target"),
+    ("tap", "target"),
+    ("longPress", "target"),
+    ("long_press", "target"),
+    ("hold", "target"),
+    ("fill", "value"),
+    ("set", "value"),
+    ("type", "text"),
+    ("select", "value"),
+    ("upload", "files"),
+    ("move", "target"),
+    ("hover", "target"),
+    ("press", "key"),
+    ("key", "key"),
+    ("menu", "menu"),
+    ("waitFor", "target"),
+    ("wait_for", "target"),
+    ("waitUntil", "target"),
+    ("wait", "ms"),
+    ("sleep", "ms"),
+    ("delay", "ms"),
+    ("settle", "ms"),
+    ("eval", "code"),
+    ("evaluate", "code"),
+    ("screenshot", "path"),
+    ("ocr", ""),
+    ("scroll", "dy"),
+    ("drag", ""),
+    ("swipe", "direction"),
+    ("errors", ""),
+    ("clearErrors", ""),
+    ("goto", "url"),
+    ("navigate", "url"),
+    ("open", "url"),
+)
+
+
+_WAIT_CONDITIONS = frozenset((
+    "text", "anyText", "selector", "url", "gone", "textGone", "selectorGone",
+    "js", "expr", "changeJs", "changeExpr", "captchaClear", "captcha_clear",
+))
+
+
+def _normalize_waitfor_timeout_fields(step: dict[str, Any]) -> dict[str, Any]:
+    sop = str(step.get("op") or step.get("action") or "").strip().lower()
+    if sop in ("waitforeval", "wait_for_eval", "waitforchange", "wait_for_change"):
+        out = dict(step)
+        out["op"] = "waitFor"
+        out.pop("action", None)
+        expr_key = "changeJs" if "change" in sop else "js"
+        if expr_key not in out:
+            for alias in ("code", "js", "expr", "expression", "script", "value"):
+                if out.get(alias) is not None:
+                    out[expr_key] = str(out.pop(alias))
+                    break
+        step = out
+    elif sop in ("waitfor", "wait_for", "waituntil") or (
+        sop == "wait" and (step.get("required") or ("ms" not in step and not _WAIT_CONDITIONS.isdisjoint(step)))
+    ):
+        if step.get("op") != "waitFor":
+            step = {**step, "op": "waitFor"}
+    else:
+        return step
+    if step.get("timeoutMs") is not None:
+        return step
+    if "timeout_ms" in step and step["timeout_ms"] is not None:
+        out = dict(step)
+        out["timeoutMs"] = max(0, int(round(float(out.pop("timeout_ms")))))
+        return out
+    if step.get("timeout_s") is not None or step.get("timeoutSeconds") is not None:
+        out = dict(step)
+        raw_s = out.pop("timeout_s", None)
+        if raw_s is None:
+            raw_s = out.pop("timeoutSeconds", None)
+        out["timeoutMs"] = max(0, int(round(float(raw_s) * 1000.0)))
+        return out
+    if "timeout" in step and step["timeout"] is not None:
+        try:
+            tv = float(step["timeout"])
+        except (TypeError, ValueError):
+            return step
+        out = dict(step)
+        out.pop("timeout", None)
+        out["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
+        return out
+    return step
+
+
+def _normalize_step_aliases(step: dict[str, Any]) -> dict[str, Any]:
+    out = _normalize_waitfor_timeout_fields(step)
+    sop = str(out.get("op") or out.get("action") or "").strip().lower()
+    if sop in ("eval", "evaluate") and not out.get("code"):
+        for alias in ("js", "script", "expression", "expr"):
+            if out.get(alias) is not None:
+                out = dict(out)
+                out["code"] = str(out.pop(alias))
+                break
+    elif sop in ("click", "longpress", "long_press", "hold", "move", "hover", "cursor", "point", "select", "upload"):
+        if not any(out.get(k) is not None for k in ("uid", "ref", "target", "selector", "css", "locator", "label", "id", "name", "x", "y", "rx", "ry")):
+            if out.get("text") is not None:
+                out = dict(out)
+                out["target"] = str(out.pop("text"))
+    return out
+
+
+def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
+    """Expand single-verb shorthand steps (e.g. {'click': '@u1'}, {'wait': 300}, {'key': 'Enter'})."""
+    if not isinstance(step, dict):
+        return step
+    if step.get("op") or step.get("action"):
+        return _normalize_step_aliases(step)
+    for verb, param_key in _SHORTHAND_STEP_VERBS:
+        matched_key = verb if verb in step else (verb.lower() if verb.lower() in step else None)
+        if matched_key is None:
+            continue
+        raw_val = step[matched_key]
+        out = {k: v for k, v in step.items() if k != matched_key}
+        out["op"] = verb
+        if isinstance(raw_val, dict):
+            for rk, rv in raw_val.items():
+                out.setdefault(rk, rv)
+        elif param_key and not isinstance(raw_val, bool) and raw_val is not None:
+            out.setdefault(param_key, raw_val)
+        return _normalize_step_aliases(out)
+    return step
+
+
+def step_wait_ms(step: dict[str, Any], *, guarded: bool = False) -> float:
+    """Use the normalized step the runtime sees, including zero and the page default."""
+    op = str(step.get("op") or step.get("action") or "").strip().lower()
+    if op == "waitfor":
+        keys = ("timeoutMs", "ms")
+    elif op in ("wait", "sleep", "delay", "settle"):
+        keys = ("ms",)
+    elif guarded:
+        return 0.0
+    else:
+        keys = ("timeoutMs", "timeout", "ms")
+    for key in keys:
+        value = step.get(key)
+        if value is None:
+            continue
+        try:
+            ms = float(value)
+        except (TypeError, ValueError, OverflowError):
+            ms = math.nan
+        if not math.isfinite(ms):
+            if guarded:
+                raise ValueError("[WAIT_FAILED] Cannot determine the guarded wait duration")
+            continue
+        if op == "waitfor":
+            return min(120000.0, max(0.0, ms))
+        if ms > 0:
+            return ms
+    if op == "waitfor":
+        return 5000.0
+    return 0.0
+
+
+def peer_pid(conn: Any) -> int | None:
+    """PID of the process on the other end of a connected IPC socket, if supported."""
+    from fmu.platform import get_platform_backend
+
+    return get_platform_backend().process_inspector.resolve_peer_pid(conn)
+
+
+def requires_condition_wait(req: dict[str, Any]) -> bool:
+    # Handle methods fail at attribute lookup on an older interpreter.
+    # Structured steps instead need a capable peer before dispatch.
+    macro = req.get("saveMacro")
+    if isinstance(macro, dict) and requires_condition_wait(macro):
+        return True
+    return any(
+        normalize_step_dict(step).get("required")
+        for step in req.get("steps") or [] if isinstance(step, dict)
+    ) or any(requires_condition_wait(sub) for sub in req.get("parallel") or [] if isinstance(sub, dict))

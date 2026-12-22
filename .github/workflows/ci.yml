@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -34,6 +35,17 @@ jobs:
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           uv pip install --python .venv/bin/python -e ".[benchmarks]" pytest
 
+      - name: Locate Playwright browser cache
+        id: playwright
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright" >> "$GITHUB_ENV"
+          echo "version=$(playwright --version)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+
       - name: Install Playwright Chromium
         run: playwright install chromium
 
@@ -52,14 +64,10 @@ jobs:
           test -x "${RUNNER_TEMP}/fmu-ax"
 
       - name: Run offline and headless unit tests
+        env:
+          PYTEST_ADDOPTS: "-o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true"
         run: |
-          pytest -v \
-            tests/test_update.py \
-            tests/test_audit_fixes.py \
-            tests/test_adversarial_fixtures.py \
-            tests/test_autofill_bundle.py \
-            tests/test_upload_and_nav_fixes.py \
-            tests/test_headlessify.py
+          pytest -v --ignore=tests/test_fmu.py
           pytest -v tests/test_fmu.py \
             -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
           python3 benchmarks/run_captcha_benchmark.py --repeat 2 --strict
@@ -74,7 +82,6 @@ jobs:
           import fmu.browser_engine
           import fmu.cli
           import fmu.cua_runtime
-          import fmu.guard
           import fmu.headlessify
           import fmu.mac_engine
           import fmu.prefs
@@ -85,12 +92,18 @@ jobs:
           import fmu.update
           print('imported fmu', fmu.__version__)
           "
+          uv venv --python 3.12 "${RUNNER_TEMP}/wheel"
+          uv pip install --python "${RUNNER_TEMP}/wheel/bin/python" "${RUNNER_TEMP}"/dist/*.whl
+          export PATH="${RUNNER_TEMP}/wheel/bin:$PATH"
           fmu --version
           fmu --help >/dev/null
+          faster-mac-use --help >/dev/null
+          faster-mac-use setup --home "${RUNNER_TEMP}/clean-home" --all
+          test -f "${RUNNER_TEMP}/clean-home/.fmu/extension/manifest.json"
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-          | fmu mcp \
+          | faster-mac-use mcp \
           | python3 -c "
           import json, sys
           replies = [json.loads(line) for line in sys.stdin if line.strip()]
@@ -99,3 +112,17 @@ jobs:
           assert replies[1]['result']['tools'][0]['name'] == 'cua'
           print('mcp smoke ok:', replies[0]['result']['serverInfo']['version'])
           "
+
+      - name: Run cookbook against the built wheel
+        run: |
+          export PATH="${RUNNER_TEMP}/wheel/bin:$PATH"
+          test "$(command -v faster-mac-use)" = "${RUNNER_TEMP}/wheel/bin/faster-mac-use"
+          export UV_OFFLINE=1
+          python3 examples/cookbook/orders.py
+          python3 examples/cookbook/client.py
+          node --experimental-strip-types examples/cookbook/client.mts
+          swiftc benchmarks/paired/Sentinel.swift -o "${RUNNER_TEMP}/sentinel"
+          # Exercise the real app's Save action without requesting Accessibility on CI.
+          swiftc -D SELF_TEST examples/cookbook/Orders.swift -o "${RUNNER_TEMP}/orders"
+          "${RUNNER_TEMP}/orders" "${RUNNER_TEMP}/receipt"
+          test "$(cat "${RUNNER_TEMP}/receipt")" = T42

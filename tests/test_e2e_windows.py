@@ -29,10 +29,13 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
 TESTS_DIR = ROOT / "tests"
+BENCHMARKS_DIR = ROOT / "benchmarks"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+if str(BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCHMARKS_DIR))
 
 from e2e_harness import (  # noqa: E402
     E2EEnv,
@@ -58,7 +61,7 @@ def setUpModule() -> None:
 
 
 def _guard_cls() -> type[Any]:
-    from fmu.guard import BackgroundIntrusionGuard
+    from guard import BackgroundIntrusionGuard
 
     return BackgroundIntrusionGuard
 

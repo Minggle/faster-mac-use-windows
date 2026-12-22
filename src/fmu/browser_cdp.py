@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-"""CDP key/input/eval/iframe helpers, URL/step normalizers, and preview utilities for Faster Mac Use."""
+"""CDP key/input/eval/iframe helpers and preview utilities for Faster Mac Use."""
 
 from __future__ import annotations
 
@@ -20,11 +20,18 @@ from urllib.parse import urljoin, urlparse
 from fmu.browser_runtime_js import _IFRAME_PROBE_JS
 from fmu.platform import get_platform_backend
 from fmu.prefs import load_prefs
+from fmu.request import (
+    _HAS_SCHEME_RE,
+    _SHORTHAND_STEP_VERBS as _SHORTHAND_STEP_VERBS,
+    _normalize_nav_url as _normalize_nav_url,
+    _normalize_step_aliases as _normalize_step_aliases,
+    _normalize_waitfor_timeout_fields as _normalize_waitfor_timeout_fields,
+    normalize_step_dict as normalize_step_dict,
+)
 
 if TYPE_CHECKING:
     from fmu.browser_session import BrowserTabSession
 
-_HAS_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _LINE_UID_RE = re.compile(r"^(?:[+~-] )?(@u\d+) ")
 
 try:
@@ -37,20 +44,6 @@ _BROWSER_OPS_ERRORS: tuple[type[BaseException], ...] = (
     if _PlaywrightError is not None
     else (OSError, RuntimeError, TimeoutError, ValueError, KeyError, AttributeError, TypeError)
 )
-
-
-def _normalize_nav_url(raw_url: str | None) -> str:
-    s = str(raw_url or "").strip()
-    if not s or s in ("about:blank", "*"):
-        return s or "about:blank"
-    if _HAS_SCHEME_RE.match(s):
-        return s
-    if s.startswith("//"):
-        return "https:" + s
-    low = s.lower()
-    if low.startswith(("localhost", "127.0.0.1", "[::1]")):
-        return "http://" + s
-    return "https://" + s
 
 
 def _url_matches_target(live_url: str | None, requested_url: str | None) -> bool:
@@ -314,125 +307,6 @@ def _write_web_preview_b64(b64_data: str | None) -> str | None:
 
 DEFAULT_MAX_EVAL_CHARS = 16000
 
-_SHORTHAND_STEP_VERBS: tuple[tuple[str, str], ...] = (
-    ("click", "target"),
-    ("tap", "target"),
-    ("longPress", "target"),
-    ("long_press", "target"),
-    ("hold", "target"),
-    ("fill", "value"),
-    ("set", "value"),
-    ("type", "text"),
-    ("select", "value"),
-    ("upload", "files"),
-    ("move", "target"),
-    ("hover", "target"),
-    ("press", "key"),
-    ("key", "key"),
-    ("menu", "menu"),
-    ("waitFor", "target"),
-    ("wait_for", "target"),
-    ("waitUntil", "target"),
-    ("wait", "ms"),
-    ("sleep", "ms"),
-    ("delay", "ms"),
-    ("settle", "ms"),
-    ("eval", "code"),
-    ("evaluate", "code"),
-    ("screenshot", "path"),
-    ("ocr", ""),
-    ("scroll", "dy"),
-    ("drag", ""),
-    ("swipe", "direction"),
-    ("errors", ""),
-    ("clearErrors", ""),
-    ("goto", "url"),
-    ("navigate", "url"),
-    ("open", "url"),
-)
-
-
-def _normalize_waitfor_timeout_fields(step: dict[str, Any]) -> dict[str, Any]:
-    sop = str(step.get("op") or step.get("action") or "").lower()
-    if sop in ("waitforeval", "wait_for_eval", "waitforchange", "wait_for_change"):
-        out = dict(step)
-        out["op"] = "waitFor"
-        out.pop("action", None)
-        expr_key = "changeJs" if "change" in sop else "js"
-        if expr_key not in out:
-            for alias in ("code", "js", "expr", "expression", "script", "value"):
-                if out.get(alias) is not None:
-                    out[expr_key] = str(out.pop(alias))
-                    break
-        step = out
-        sop = "waitfor"
-    if sop not in ("waitfor", "wait_for", "waituntil"):
-        return step
-    if "timeoutMs" in step:
-        return step
-    if "timeout_ms" in step and step["timeout_ms"] is not None:
-        out = dict(step)
-        out["timeoutMs"] = max(0, int(round(float(out.pop("timeout_ms")))))
-        return out
-    if "timeout_s" in step or "timeoutSeconds" in step:
-        out = dict(step)
-        raw_s = out.pop("timeout_s", None)
-        if raw_s is None:
-            raw_s = out.pop("timeoutSeconds", None)
-        if raw_s is not None:
-            out["timeoutMs"] = max(0, int(round(float(raw_s) * 1000.0)))
-        return out
-    if "timeout" in step and step["timeout"] is not None:
-        try:
-            tv = float(step["timeout"])
-        except (TypeError, ValueError):
-            return step
-        out = dict(step)
-        out.pop("timeout", None)
-        out["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
-        return out
-    return step
-
-
-def _normalize_step_aliases(step: dict[str, Any]) -> dict[str, Any]:
-    out = _normalize_waitfor_timeout_fields(step)
-    sop = str(out.get("op") or out.get("action") or "").strip().lower()
-    if sop in ("eval", "evaluate") and not out.get("code"):
-        for alias in ("js", "script", "expression", "expr"):
-            if out.get(alias) is not None:
-                out = dict(out)
-                out["code"] = str(out.pop(alias))
-                break
-    elif sop in ("click", "longpress", "long_press", "hold", "move", "hover", "cursor", "point", "select", "upload"):
-        if not any(out.get(k) is not None for k in ("uid", "ref", "target", "selector", "css", "locator", "label", "id", "name", "x", "y", "rx", "ry")):
-            if out.get("text") is not None:
-                out = dict(out)
-                out["target"] = str(out.pop("text"))
-    return out
-
-
-def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
-    """Expand single-verb shorthand steps (e.g. {'click': '@u1'}, {'wait': 300}, {'key': 'Enter'})."""
-    if not isinstance(step, dict):
-        return step
-    if step.get("op") or step.get("action"):
-        return _normalize_step_aliases(step)
-    for verb, param_key in _SHORTHAND_STEP_VERBS:
-        matched_key = verb if verb in step else (verb.lower() if verb.lower() in step else None)
-        if matched_key is None:
-            continue
-        raw_val = step[matched_key]
-        out = {k: v for k, v in step.items() if k != matched_key}
-        out["op"] = verb
-        if isinstance(raw_val, dict):
-            for rk, rv in raw_val.items():
-                out.setdefault(rk, rv)
-        elif param_key and not isinstance(raw_val, bool) and raw_val is not None:
-            out.setdefault(param_key, raw_val)
-        return _normalize_step_aliases(out)
-    return step
-
-
 _JS_NON_EXPR_STMT_RE = re.compile(
     r"^(?:const|let|var|if|for|while|do|switch|try|throw|return|break|continue|function|class|debugger)\b"
 )
@@ -615,68 +489,74 @@ _OCR_LINE_RE = re.compile(
 )
 
 
-def eval_step_via_cdp(sess: BrowserTabSession, raw_code: str) -> tuple[bool, Any]:
+def eval_step_via_cdp(sess: BrowserTabSession, raw_code: str, macro_document: str | None = None) -> tuple[bool, Any]:
     candidates = _build_js_eval_candidates(raw_code)
+    if macro_document:
+        check = (f"if (window.__fmuStore?.waitDocument !== {json.dumps(macro_document)}) "
+                 "throw new Error('Guarded macro interrupted by navigation');\n")
+        candidates = [check + body for body in candidates]
 
-    def _send(expr_body: str) -> tuple[bool, Any]:
-        wrapped = (
-            "(async () => {\n"
-            "  const __fmuRun = async () => {\n"
-            f"{expr_body}\n"
-            "  };\n"
-            "  const __rawVal = await __fmuRun();\n"
-            "  const __val = typeof __rawVal === 'function' ? await __rawVal() : __rawVal;\n"
-            "  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, raw: null };\n"
-            "  if (__val === null || typeof __val === 'string' || typeof __val === 'number' || typeof __val === 'boolean') {\n"
-            "    return { __fmuEvalBox: true, hasValue: true, raw: __val };\n"
-            "  }\n"
-            "  if (typeof __val === 'bigint') {\n"
-            "    return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
-            "  }\n"
-            "  try {\n"
-            "    const __seen = new WeakSet();\n"
-            "    const __s = JSON.stringify(__val, (_k, v) => {\n"
-            "      if (typeof v === 'bigint') return String(v);\n"
-            "      if (v && typeof v === 'object') { if (__seen.has(v)) return '[Circular]'; __seen.add(v); }\n"
-            "      return v;\n"
-            "    });\n"
-            "    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, raw: JSON.parse(__s) };\n"
-            "  } catch (_) {}\n"
-            "  return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
-            "})()"
-        )
-        cdp_res = sess._raw_cdp.send(
-            "Runtime.evaluate",
-            {
-                "expression": wrapped,
-                "awaitPromise": True,
-                "returnByValue": True,
-            },
-        )
-        if isinstance(cdp_res, dict) and cdp_res.get("exceptionDetails"):
-            exc_det = cdp_res["exceptionDetails"]
-            res_obj = cdp_res.get("result") or {}
-            desc = res_obj.get("description") or exc_det.get("text") or "Runtime.evaluate error"
-            raise RuntimeError(str(desc))
-        if isinstance(cdp_res, dict) and isinstance(cdp_res.get("result"), dict):
-            val = cdp_res["result"].get("value")
-            if isinstance(val, dict) and val.get("__fmuEvalBox") is True:
-                return bool(val.get("hasValue")), val.get("raw")
-            if "value" in cdp_res["result"]:
-                return True, val
-        return False, None
+    # Parse ambiguous forms without invoking them. Even a SyntaxError can
+    # come from running valid code that has already changed the page.
+    expr_body = candidates[-1]
+    for candidate in candidates[:-1]:
+        probe = sess._raw_cdp.send("Runtime.evaluate", {
+            "expression": f"void (async () => {{\n{candidate}\n}})",
+            "throwOnSideEffect": True,
+        })
+        error = probe.get("exceptionDetails")
+        if not error:
+            expr_body = candidate
+            break
+        exc = error.get("exception") or {}
+        if exc.get("className") != "SyntaxError":
+            raise RuntimeError(exc.get("description") or error.get("text") or "Could not parse eval")
 
-    last_err: Exception | None = None
-    for idx, cand in enumerate(candidates):
-        try:
-            return _send(cand)
-        except Exception as exc:
-            last_err = exc
-            if idx + 1 < len(candidates) and "SyntaxError" in str(exc):
-                continue
-            raise
-    if last_err is not None:
-        raise last_err
+    wrapped = (
+        "(async () => {\n"
+        "  const __fmuRun = async () => {\n"
+        f"{expr_body}\n"
+        "  };\n"
+        "  const __rawVal = await __fmuRun();\n"
+        "  const __val = typeof __rawVal === 'function' ? await __rawVal() : __rawVal;\n"
+        "  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, raw: null };\n"
+        "  if (__val === null || typeof __val === 'string' || typeof __val === 'number' || typeof __val === 'boolean') {\n"
+        "    return { __fmuEvalBox: true, hasValue: true, raw: __val };\n"
+        "  }\n"
+        "  if (typeof __val === 'bigint') {\n"
+        "    return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
+        "  }\n"
+        "  try {\n"
+        "    const __seen = new WeakSet();\n"
+        "    const __s = JSON.stringify(__val, (_k, v) => {\n"
+        "      if (typeof v === 'bigint') return String(v);\n"
+        "      if (v && typeof v === 'object') { if (__seen.has(v)) return '[Circular]'; __seen.add(v); }\n"
+        "      return v;\n"
+        "    });\n"
+        "    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, raw: JSON.parse(__s) };\n"
+        "  } catch (_) {}\n"
+        "  return { __fmuEvalBox: true, hasValue: true, raw: String(__val) };\n"
+        "})()"
+    )
+    cdp_res = sess._raw_cdp.send(
+        "Runtime.evaluate",
+        {
+            "expression": wrapped,
+            "awaitPromise": True,
+            "returnByValue": True,
+        },
+    )
+    if isinstance(cdp_res, dict) and cdp_res.get("exceptionDetails"):
+        exc_det = cdp_res["exceptionDetails"]
+        res_obj = cdp_res.get("result") or {}
+        desc = res_obj.get("description") or exc_det.get("text") or "Runtime.evaluate error"
+        raise RuntimeError(str(desc))
+    if isinstance(cdp_res, dict) and isinstance(cdp_res.get("result"), dict):
+        val = cdp_res["result"].get("value")
+        if isinstance(val, dict) and val.get("__fmuEvalBox") is True:
+            return bool(val.get("hasValue")), val.get("raw")
+        if "value" in cdp_res["result"]:
+            return True, val
     return False, None
 
 
@@ -710,7 +590,6 @@ def humanized_mouse_path(
     total_ms = max(180.0, min(900.0, total_ms))
     steps = max(6, min(48, int(total_ms / rng.uniform(9.0, 13.0))))
     # control points bow the path off the straight line like a real wrist arc
-    mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
     nx, ny = (-dy / dist, dx / dist) if dist else (0.0, 0.0)
     bow = rng.uniform(-0.28, 0.28) * dist
     along1 = rng.uniform(0.2, 0.4)

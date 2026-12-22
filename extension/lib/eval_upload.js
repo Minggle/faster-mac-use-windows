@@ -136,33 +136,38 @@ export function buildEvalCandidates(rawCode) {
   return out;
 }
 
-export async function evalStepCodeOnTab(tabId, rawCode) {
+export async function evalStepCodeOnTab(tabId, rawCode, macroDocument) {
   const candidates = buildEvalCandidates(rawCode);
-  let lastErr = null;
-  for (let i = 0; i < candidates.length; i++) {
-    const body = candidates[i];
-    const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __rawVal = await __fmuRun();\n  const __val = typeof __rawVal === "function" ? await __rawVal() : __rawVal;\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
-    try {
-      const val = await evalInTab(tabId, expr, true);
-      if (val && typeof val === "object" && val.__fmuEvalBox === true) {
-        return val;
-      }
-      if (val === undefined) {
-        return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
-      }
-      const txt = typeof val === "string" ? val : JSON.stringify(val);
-      return { __fmuEvalBox: true, hasValue: true, text: txt, raw: val };
-    } catch (err) {
-      lastErr = err;
-      const msg = String((err && err.message) || err || "");
-      if (i + 1 < candidates.length && msg.includes("SyntaxError")) {
-        continue;
-      }
-      throw err;
+  // Ask the renderer to parse each form without invoking it. A SyntaxError
+  // from the invocation below may follow effects and must never trigger replay.
+  let body = candidates.at(-1);
+  for (const candidate of candidates.slice(0, -1)) {
+    const probe = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
+      expression: `void (async () => {\n${candidate}\n})`,
+      throwOnSideEffect: true
+    });
+    const error = probe.exceptionDetails;
+    if (!error) {
+      body = candidate;
+      break;
+    }
+    if (error.exception?.className !== "SyntaxError") {
+      throw new Error(error.exception?.description || error.text || "Could not parse eval");
     }
   }
-  if (lastErr) throw lastErr;
-  return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
+  if (macroDocument) {
+    body = `if (window.__fmuStore?.waitDocument !== ${JSON.stringify(macroDocument)}) throw new Error("Guarded macro interrupted by navigation");\n${body}`;
+  }
+  const expr = `(async () => {\n  const __fmuRun = async () => {\n${body}\n  };\n  const __rawVal = await __fmuRun();\n  const __val = typeof __rawVal === "function" ? await __rawVal() : __rawVal;\n  if (__val === undefined) return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };\n  if (typeof __val === "string") return { __fmuEvalBox: true, hasValue: true, text: __val, raw: __val };\n  if (__val === null || typeof __val === "number" || typeof __val === "boolean") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: __val };\n  if (typeof __val === "bigint") return { __fmuEvalBox: true, hasValue: true, text: String(__val), raw: String(__val) };\n  try {\n    const __seen = new WeakSet();\n    const __s = JSON.stringify(__val, (_k, v) => {\n      if (typeof v === "bigint") return String(v);\n      if (v && typeof v === "object") { if (__seen.has(v)) return "[Circular]"; __seen.add(v); }\n      return v;\n    });\n    if (__s !== undefined) return { __fmuEvalBox: true, hasValue: true, text: __s, raw: JSON.parse(__s) };\n  } catch (_) {}\n  const __fallback = String(__val);\n  return { __fmuEvalBox: true, hasValue: true, text: __fallback, raw: __fallback };\n})()`;
+  const val = await evalInTab(tabId, expr, true);
+  if (val && typeof val === "object" && val.__fmuEvalBox === true) {
+    return val;
+  }
+  if (val === undefined) {
+    return { __fmuEvalBox: true, hasValue: false, text: "", raw: null };
+  }
+  const txt = typeof val === "string" ? val : JSON.stringify(val);
+  return { __fmuEvalBox: true, hasValue: true, text: txt, raw: val };
 }
 
 export function buildUploadCandidateSelectors(selector) {
@@ -259,7 +264,7 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     if (allowed === false) {
       if (hasInline) {
         const inlineRes = await injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles);
-        if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
+        if (inlineRes && inlineRes.found && inlineRes.fileCount === fileList.length) {
           return { ok: true, files: fileList, via: "inlineDataTransfer" };
         }
         if (inlineRes && !inlineRes.found) {
@@ -315,59 +320,41 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
   }
   const dispatchSels = matchedSel ? [matchedSel, ...candidateSelectors.filter(s => s !== matchedSel)] : candidateSelectors;
-  const uploadStateKey = `u_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const uploadStateKey = JSON.stringify(`__fmuUpload_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  let checkRes;
+  let assigned = false;
   try {
-    await evalInTab(
-      tabId,
-      `((sels, key) => {
-        ${FIND_FILE_INPUT_DEEP_JS}
-        const el = __findFileInputDeep(sels);
-        if (!el) return false;
-        window.__fmuUploadChangeFired = window.__fmuUploadChangeFired || {};
-        window.__fmuUploadChangeFired[key] = false;
-        el.__fmuUploadChangeFired = false;
-        el.addEventListener("change", () => {
-          el.__fmuUploadChangeFired = true;
-          if (window.__fmuUploadChangeFired) window.__fmuUploadChangeFired[key] = true;
-        }, { once: true, capture: true });
-        return true;
-      })(${JSON.stringify(dispatchSels)}, ${JSON.stringify(uploadStateKey)})`,
-      false
-    );
-  } catch (err) {
-    console.warn("[fmu] upload change-listener hook failed:", err && err.message ? err.message : err);
-  }
-  try {
-    await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", {
-      nodeId,
-      files: fileList
-    });
+    // Keep the exact input alive even when a page removes it during the change event.
+    await evalInTab(tabId, `(() => {
+      ${FIND_FILE_INPUT_DEEP_JS}
+      const el = __findFileInputDeep(${JSON.stringify(dispatchSels)});
+      if (!el) return false;
+      const state = { el, changed: false };
+      state.onChange = () => { state.changed = true; };
+      el.addEventListener("change", state.onChange, { once: true, capture: true });
+      window[${uploadStateKey}] = state;
+      return true;
+    })()`, false);
+    await sendDebuggerCommand(tabId, "DOM.setFileInputFiles", { nodeId, files: fileList });
+    assigned = true;
   } finally {
     if (deepObjectId) {
       try { await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId: deepObjectId }); } catch (err) { console.warn("[fmu] releaseObject failed:", err && err.message ? err.message : err); }
     }
-  }
-  const dispatchExpr = `((sels, key) => {
-    ${FIND_FILE_INPUT_DEEP_JS}
-    const stateMap = window.__fmuUploadChangeFired;
-    const windowChangeFired = Boolean(stateMap && stateMap[key]);
-    if (stateMap && Object.prototype.hasOwnProperty.call(stateMap, key)) {
-      try { delete stateMap[key]; } catch (_) {}
-    }
-    const el = __findFileInputDeep(sels);
-    if (el && el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") {
-      const count = el.files ? el.files.length : 0;
-      const changeFiredByCdp = Boolean(el.__fmuUploadChangeFired || windowChangeFired);
-      try { delete el.__fmuUploadChangeFired; } catch (_) {}
-      if (!changeFiredByCdp && (count > 0 || ${fileList.length === 0 ? "true" : "false"})) {
+    checkRes = await evalInTab(tabId, `(() => {
+      const state = window[${uploadStateKey}];
+      if (!state) return { found: false, fileCount: 0 };
+      delete window[${uploadStateKey}];
+      const { el, changed, onChange } = state;
+      el.removeEventListener("change", onChange, true);
+      const count = el.files.length;
+      if (${assigned} && !changed && count === ${fileList.length}) {
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      return { found: true, fileCount: count, changeFiredByCdp };
-    }
-    return { found: false, fileCount: 0, changeFiredByCdp: windowChangeFired };
-  })(${JSON.stringify(dispatchSels)}, ${JSON.stringify(uploadStateKey)})`;
-  const checkRes = await evalInTab(tabId, dispatchExpr, false);
+      return { found: true, fileCount: count, changeFiredByCdp: changed };
+    })()`, false);
+  }
   if (checkRes && typeof checkRes === "object" && checkRes.changeFiredByCdp === true) {
     return {
       ok: true,
@@ -378,15 +365,14 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
   }
   if (
     fileList.length > 0
-    && checkRes !== true
-    && (!checkRes || typeof checkRes !== "object" || Number(checkRes.fileCount || 0) === 0)
+    && checkRes?.fileCount !== fileList.length
   ) {
     if (checkRes && typeof checkRes === "object" && checkRes.found === false) {
       throw new Error(`No <input type="file"> found matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
     }
     if (hasInline) {
       const inlineRes = await injectInlineFilesOnTab(tabId, [matchedSel, ...candidateSelectors], inlineFiles);
-      if (inlineRes && inlineRes.found && Number(inlineRes.fileCount || 0) > 0) {
+      if (inlineRes && inlineRes.found && inlineRes.fileCount === fileList.length) {
         return { ok: true, files: fileList, via: "inlineDataTransfer" };
       }
     }
@@ -495,7 +481,7 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
   if (first.fetchError) {
     return { ok: false, unsupported: true, error: String(first.fetchError) };
   }
-  if (Number(first.fileCount || 0) === 0) {
+  if (first.fileCount !== fileSpecs.length) {
     throw new Error(`Streaming upload failed to bind <input type="file"> matching ${rawSel}`);
   }
   return { ok: true, fileCount: Number(first.fileCount), totalBytes: Number(first.totalBytes || 0), via: "httpStreamBlob" };

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: pypi-org
+domain: pypi.org
+shareable: true
+rate_limit_ms: 300
+auto_learned: false
+actions:
+  package:
+    description: Fetch PyPI package version and summary metadata
+    side_effect: read
+    tier: http
+    args:
+      name:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://pypi.org/pypi/{{name}}/json
+      auth:
+        kind: public
+    extract:
+      fields: [info.name, info.version, info.summary, info.license_expression, info.home_page]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [info]
+    fallback: browser

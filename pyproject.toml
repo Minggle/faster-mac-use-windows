@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faster-mac-use"
-version = "0.9.3"
-description = "Background-first, multi-cursor browser and native macOS computer-use engine for AI agents"
+version = "1.0.2"
+description = "Background Chrome, 171+ zero-tab site CLIs, and native macOS computer-use CLI & MCP server — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "ATTRIBUTION.md", "TRADEMARKS.md", "NOTICE"]
@@ -14,6 +14,7 @@ authors = [{ name = "lifan-builds" }]
 keywords = ["mcp", "computer-use", "macos", "accessibility", "browser-automation", "cua", "ai-agents", "webmcp"]
 dependencies = [
   "playwright>=1.40.0",
+  "pyyaml>=6.0",
   "comtypes>=1.4.0; sys_platform == 'win32'",
   "pillow>=10.0.0; sys_platform == 'win32'",
   "winrt-runtime>=3.2.0; sys_platform == 'win32'",
@@ -31,7 +32,6 @@ benchmarks = [
 ]
 headlessify = [
   "curl-cffi>=0.7.0",
-  "pyyaml>=6.0",
 ]
 
 [project.urls]
@@ -41,6 +41,7 @@ Documentation = "https://github.com/lifan-builds/faster-mac-use/blob/main/docs/a
 
 [project.scripts]
 fmu = "fmu.cli:main"
+faster-mac-use = "fmu.cli:main"
 
 [tool.setuptools]
 packages = [

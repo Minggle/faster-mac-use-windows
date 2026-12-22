@@ -9,7 +9,6 @@ import http.server
 import json
 import os
 from pathlib import Path
-import socket
 import socketserver
 import subprocess
 import sys
@@ -29,7 +28,7 @@ sys.path.insert(0, str(ROOT / "src"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _bg_harness import run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
+from _bg_harness import run_bg_json, run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu import browser_engine as be  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
@@ -81,39 +80,20 @@ def _make_sparse_file(path: Path, size_bytes: int, head: bytes = b"FMU_HEAD", ta
 
 
 class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
-    _log_tmp: tempfile.TemporaryDirectory[str]
-    _port_guard: socket.socket | None = None
     rt: FasterMacUseRuntime
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-up-nav-logs-")
-        os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("127.0.0.1", 19222))
-            s.listen(1)
-            cls._port_guard = s
-        except OSError:
-            s.close()
-            cls._port_guard = None
         cls.rt = FasterMacUseRuntime()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.rt.shutdown()
-        if cls._port_guard is not None:
-            try:
-                cls._port_guard.close()
-            except Exception:
-                pass
-        cls._log_tmp.cleanup()
 
     def setUp(self) -> None:
-        self.rt.execute({"reset": True, "resume": True})
+        self.rt.execute({"reset": True})
 
-    def test_303_detached_js_file_input_fails_loudly_without_touching_unrelated_inputs(self) -> None:
+    def test_303_detached_js_file_input_without_touching_unrelated_inputs(self) -> None:
         html = """<!doctype html>
 <html><head><title>Studio Upload Fixture</title></head><body>
   <main id="app">
@@ -153,10 +133,18 @@ class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
       const f = e.target.files && e.target.files[0];
       document.getElementById('cover-status').textContent = f ? ('COVER:' + f.name) : 'COVER_EMPTY';
     });
+    const originalClick = HTMLInputElement.prototype.click;
+    const hadOwnClick = Object.hasOwn(HTMLInputElement.prototype, 'click');
+    window.changes = [];
     function triggerDetachedChooser() {
       const inp = document.createElement('input');
       inp.type = 'file';
       inp.accept = '.srt,.vtt';
+      inp.onchange = () => changes.push(inp.files[0].name);
+      if (this.id === 'caption-detached-btn') {
+        inp.hidden = true;
+        this.parentElement.append(inp);
+      }
       inp.click();
     }
     document.getElementById('subtitle-detached-btn').addEventListener('click', triggerDetachedChooser);
@@ -174,7 +162,7 @@ class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
                 url = f"http://127.0.0.1:{port}/studio"
                 self.rt.execute({"code": f"t = cua.createBrowserTab('headless', {url!r})"})
 
-                # 1. Dialog modal detached JS file input must fail loudly and leave unrelated inputs untouched
+                # 1. The dialog creates an input without mounting it.
                 sub_out = self.rt.execute(
                     {
                         "code": (
@@ -186,15 +174,17 @@ class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
                         )
                     }
                 )
-                self.assertIn("! errors:", sub_out)
-                self.assertIn("detached JS file input", sub_out)
-                self.assertIn("Refusing to fall back to an unrelated page input[type=\"file\"]", sub_out)
+                self.assertNotIn("! errors:", sub_out)
+                tab = self.rt._repl_env["t"]
+                self.assertEqual(tab.evalValue("changes"), ["episode.srt"])
+                self.assertEqual(tab.evalValue("document.querySelectorAll('input[type=file]').length"), 2)
+                self.assertTrue(tab.evalValue("originalClick === HTMLInputElement.prototype.click && hadOwnClick === Object.hasOwn(HTMLInputElement.prototype, 'click')"))
                 self.assertIn('"video":"VIDEO_EMPTY"', sub_out)
                 self.assertIn('"cover":"COVER_EMPTY"', sub_out)
                 self.assertIn('"videoCount":0', sub_out)
                 self.assertIn('"coverCount":0', sub_out)
 
-                # 2. Fixed-position modal without role="dialog" must also fail loudly
+                # 2. The fixed-position modal mounts its input during the click.
                 cap_out = self.rt.execute(
                     {
                         "code": (
@@ -203,9 +193,10 @@ class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
                         )
                     }
                 )
-                self.assertIn("! errors:", cap_out)
-                self.assertIn("detached JS file input", cap_out)
-                self.assertTrue(cap_out.rstrip().endswith("\n0"), cap_out)
+                self.assertNotIn("! errors:", cap_out)
+                self.assertEqual(tab.evalValue("changes"), ["episode.srt", "episode.srt"])
+                self.assertEqual(tab.evalValue("document.querySelector('.caption-inner input').files[0].name"), "episode.srt")
+                self.assertEqual(tab.evalValue("document.getElementById('main-video-file').files.length"), 0)
 
                 # 3. Legitimate local sibling input still works cleanly without touching #main-video-file
                 cover_out = self.rt.execute(
@@ -221,6 +212,20 @@ class TestDetachedAndLargeUploadsPlaywright(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_upload_rejects_chooser_in_another_dialog_and_restores_click(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("""() => {
+          document.body.innerHTML = `<dialog open><button id="choose">Choose</button></dialog>
+            <dialog open><input id="other" type="file"></dialog>`;
+          window.originalClick = HTMLInputElement.prototype.click;
+          document.querySelector('#choose').onclick = () => document.querySelector('#other').click();
+        }""")
+        out = tab.upload("#choose", __file__).flush()
+        self.assertIn("Refusing to fall back to an unrelated page input", out)
+        self.assertEqual(tab.evalValue("document.querySelector('#other').files.length"), 0)
+        self.assertTrue(tab.evalValue("originalClick === HTMLInputElement.prototype.click"))
+        self.assertFalse(tab.evalValue("Object.hasOwn(HTMLInputElement.prototype, 'click')"))
 
     def test_303_large_over_150mb_upload_playwright_direct_cdp(self) -> None:
         html = """<!doctype html>
@@ -599,27 +604,27 @@ globalThis.chrome = {
 
     def test_mv3_shadow_dom_upload_and_stream_timeout_chunked_fallback(self) -> None:
         """Shadow DOM <input type=file> resolves via deep lookup; stalled HTTP stream falls back to chunked upload."""
-        harness = f"""
-globalThis.chrome = {{
-  extension: {{ isAllowedFileSchemeAccess: async () => false }},
-  scripting: {{
-    executeScript: async () => {{
+        harness = """
+globalThis.chrome = {
+  extension: { isAllowedFileSchemeAccess: async () => false },
+  scripting: {
+    executeScript: async () => {
       // Simulate stalled / blocked loopback fetch returning fetchError -> triggers chunked fallback
-      return [{{ result: {{ found: true, fileCount: 0, fetchError: "AbortError: signal aborted" }} }}];
-    }}
-  }},
-  tabs: {{
-    query: async () => [{{ id: 504, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }}],
-    get: async (id) => ({{ id, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }}),
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{ query: async () => [], update: async () => ({{}}) }},
-  windows: {{ getAll: async () => [{{ id: 50, focused: false, type: "normal" }}] }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (_t, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+      return [{ result: { found: true, fileCount: 0, fetchError: "AbortError: signal aborted" } }];
+    }
+  },
+  tabs: {
+    query: async () => [{ id: 504, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }],
+    get: async (id) => ({ id, windowId: 50, groupId: -1, status: "complete", url: "https://studio.youtube.com/videos/upload" }),
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async () => ({}) },
+  windows: { getAll: async () => [{ id: 50, focused: false, type: "normal" }] },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_t, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
         const prevDoc = globalThis.document;
         const prevWin = globalThis.window;
@@ -629,58 +634,58 @@ globalThis.chrome = {{
         const prevBlob = globalThis.Blob;
         globalThis.__shadowEvents = globalThis.__shadowEvents || [];
         globalThis.__shadowFiles = globalThis.__shadowFiles || [];
-        const shadowInput = {{
+        const shadowInput = {
           tagName: "INPUT",
           type: "file",
           files: [],
           dispatchEvent: (ev) => globalThis.__shadowEvents.push(ev.type),
-        }};
-        const shadowRoot = {{
+        };
+        const shadowRoot = {
           querySelector: (sel) => (sel.includes('@u51') ? shadowInput : null),
           querySelectorAll: () => [],
-        }};
-        const hostEl = {{ tagName: "YTCP-UPLOADS-FILE-PICKER", shadowRoot }};
+        };
+        const hostEl = { tagName: "YTCP-UPLOADS-FILE-PICKER", shadowRoot };
         globalThis.window = globalThis;
-        globalThis.document = {{
+        globalThis.document = {
           querySelector: () => null,
           querySelectorAll: () => [hostEl],
-        }};
-        globalThis.Event = class Event {{ constructor(t) {{ this.type = t; }} }};
-        globalThis.Blob = class Blob {{
-          constructor(parts) {{ this.parts = parts; this.size = parts.reduce((a, p) => a + (p.byteLength || p.size || 0), 0); }}
-        }};
-        globalThis.File = class File {{
-          constructor(parts, name, opts) {{ this.parts = parts; this.name = name; this.type = (opts && opts.type) || ""; }}
-        }};
-        globalThis.DataTransfer = class DataTransfer {{
-          constructor() {{ this.files = []; this.items = {{ add: (f) => this.files.push(f) }}; }}
-        }};
-        try {{
+        };
+        globalThis.Event = class Event { constructor(t) { this.type = t; } };
+        globalThis.Blob = class Blob {
+          constructor(parts) { this.parts = parts; this.size = parts.reduce((a, p) => a + (p.byteLength || p.size || 0), 0); }
+        };
+        globalThis.File = class File {
+          constructor(parts, name, opts) { this.parts = parts; this.name = name; this.type = (opts && opts.type) || ""; }
+        };
+        globalThis.DataTransfer = class DataTransfer {
+          constructor() { this.files = []; this.items = { add: (f) => this.files.push(f) }; }
+        };
+        try {
           const val = eval(expr);
-          if (shadowInput.files && shadowInput.files.length) {{
+          if (shadowInput.files && shadowInput.files.length) {
             globalThis.__shadowFiles = shadowInput.files.map(f => f.name);
-          }}
-          if (expr.includes("__getShadowState")) {{
-            return {{ result: {{ value: {{ files: globalThis.__shadowFiles, events: globalThis.__shadowEvents }} }} }};
-          }}
-          return {{ result: {{ value: val }} }};
-        }} finally {{
+          }
+          if (expr.includes("__getShadowState")) {
+            return { result: { value: { files: globalThis.__shadowFiles, events: globalThis.__shadowEvents } } };
+          }
+          return { result: { value: val } };
+        } finally {
           globalThis.document = prevDoc;
           globalThis.window = prevWin;
           globalThis.DataTransfer = prevDT;
           globalThis.File = prevFile;
           globalThis.Event = prevEvent;
           globalThis.Blob = prevBlob;
-        }}
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+        }
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         proc = self._spawn_mv3_node(harness)
         try:
@@ -710,6 +715,49 @@ globalThis.chrome = {{
 
 
 class TestEvalCompactionWaitForFastFailAndReload(unittest.TestCase):
+    def test_mv3_evaluate_lost_reply_does_not_repeat_side_effect(self) -> None:
+        preamble = r"""
+const page = { saved: 0 };
+let loseReply = "";
+globalThis.chrome = {
+  tabs: { onRemoved: { addListener() {} }, get: async id => ({ id, status: "complete" }) },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+  debugger: {
+    async attach() {},
+    async sendCommand(_target, method, params) {
+      if (method !== "Runtime.evaluate" || !params.expression.includes("page.")) return {};
+      const value = Function("page", `return (${params.expression})`)(page);
+      if (loseReply) {
+        const message = loseReply;
+        loseReply = "";
+        throw new Error(message);
+      }
+      return { result: { value } };
+    }
+  }
+};
+"""
+        body = r"""
+const results = [];
+for (const message of [
+  "Execution context was destroyed, most likely because of a navigation",
+  "Frame was detached",
+  "Detached while handling command."
+]) {
+  page.saved = 0;
+  loseReply = message;
+  const write = await handleRpc({ id: 1, method: "evaluate", params: { tabId: 7, expression: "() => ++page.saved" } });
+  const read = await handleRpc({ id: 2, method: "evaluate", params: { tabId: 7, expression: "page.saved" } });
+  results.push({ message, write, read });
+}
+return results;
+"""
+        for case in run_bg_json(preamble, body):
+            with self.subTest(error=case["message"]):
+                self.assertEqual(case["read"], {"id": 2, "result": 1})
+                self.assertNotIn("result", case["write"])
+                self.assertIn("indeterminate", case["write"]["error"].lower())
+
     def test_large_eval_dedup_append_delta_and_diff_false_override(self) -> None:
         eng = be.BrowserEngine()
         try:
@@ -1021,6 +1069,10 @@ const inputEl = {
   type: "file",
   files: [],
   addEventListener: (ev, fn) => { if (ev === "change") changeListeners.push(fn); },
+  removeEventListener: (ev, fn) => {
+    const index = changeListeners.indexOf(fn);
+    if (index >= 0) changeListeners.splice(index, 1);
+  },
   dispatchEvent: () => true,
 };
 const pageDoc = {
@@ -1074,7 +1126,7 @@ globalThis.chrome = {
         body = r"""
 (async () => {
   const res = await setInputFilesOnTab(801, '[data-fmu-upload-uid="@u51"]', ["/tmp/video.mp4"]);
-  console.log("OUT:" + JSON.stringify({ res, mounted, remainingKeys: Object.keys(pageWindow.__fmuUploadChangeFired || {}) }));
+  console.log("OUT:" + JSON.stringify({ res, mounted, remainingKeys: Object.keys(pageWindow) }));
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
 """

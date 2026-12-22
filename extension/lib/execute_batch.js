@@ -3,6 +3,7 @@
 import {
   attachedDebuggers,
   initializedRuntimeTabs,
+  recycleChecks,
   strictCspHosts,
   lastActiveTabByWindow,
   agentActionRestoreTab,
@@ -31,8 +32,9 @@ import { maybeAutoMuteTab } from "./tab_claims.js";
 
 export async function handleExecuteBatch(id, params) {
   clearPendingPreview();
-  const { tabId, runtimeJs, runtimeVersion, batchReq, ...restParams } = params;
-  const reqPayload = batchReq || restParams || {};
+  const { tabId, runtimeJs, runtimeVersion, batchReq, guardedSteps, ...restParams } = params;
+  const guarded = Array.isArray(guardedSteps);
+  const reqPayload = guarded ? { ...restParams, guarded, steps: guardedSteps } : (batchReq || restParams);
   if (runtimeJs) {
     extState.cachedRuntimeJs = runtimeJs;
   }
@@ -74,6 +76,7 @@ export async function handleExecuteBatch(id, params) {
       }
     }
   }
+  recycleChecks.get(tabId)?.();
   await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
 
   const injectAndRunBatch = async (payloadObj, forceReinit = false) => {
@@ -124,6 +127,10 @@ export async function handleExecuteBatch(id, params) {
         `Tab ${tabId} (${curTabUrl || "about:blank"}) timed out during executeBatch after ${batchEvalTimeoutMs}ms`
       );
     } catch (runErr) {
+      if (guarded) {
+        initializedRuntimeTabs.delete(tabId);
+        throw runErr;
+      }
       const msg = String((runErr && runErr.message) || runErr || "");
       if (
         effectiveRuntimeJs
@@ -182,12 +189,13 @@ export async function handleExecuteBatch(id, params) {
       const stp = origSteps[idx] || {};
       const code = String(stp.code ?? stp.js ?? stp.script ?? stp.expression ?? stp.value ?? stp.text ?? "");
       try {
-        const evalBox = await evalStepCodeOnTab(tabId, code);
+        const evalBox = await evalStepCodeOnTab(tabId, code, reqPayload.macroDocument);
         if (evalBox && evalBox.hasValue) preEvals.push(evalBox.text);
         if (reqPayload && reqPayload.returnRawEval) {
           preRaws.push(evalBox && evalBox.hasValue ? evalBox.raw : null);
         }
       } catch (evalErr) {
+        if (guarded) throw evalErr;
         preErrors.push(`step ${idx + 1} (eval): ${(evalErr && evalErr.message) || evalErr}`);
       }
     }
@@ -251,6 +259,7 @@ export async function handleExecuteBatch(id, params) {
         batchRes = await injectAndRunBatch(sliceReq, forceReinit);
         forceReinit = false;
       } catch (batchErr) {
+        if (guarded) throw batchErr;
         if (!isNavigationError(batchErr)) throw batchErr;
         initializedRuntimeTabs.delete(tabId);
         const tNav0 = Date.now();
@@ -335,6 +344,7 @@ export async function handleExecuteBatch(id, params) {
             await dispatchCdpInput(tabId, cdpInp);
           }
         } catch (clickErr) {
+          if (guarded) throw clickErr;
           if (!isNavigationError(clickErr)) {
             accErrors.push(`step ${stepOffset} (${actionLabel}): ${(clickErr && clickErr.message) || clickErr}`);
           }
@@ -403,6 +413,7 @@ export async function handleExecuteBatch(id, params) {
       }
 
       if (batchRes && batchRes.navigated) {
+        if (guarded) throw new Error("Guarded batch interrupted by navigation");
         const navFrom = String(batchRes.url || curTabUrl || "");
         const nextIdx = typeof batchRes.nextStepIndex === "number" ? batchRes.nextStepIndex : curSteps.length;
         stepOffset += nextIdx;
@@ -463,7 +474,7 @@ export async function handleExecuteBatch(id, params) {
         const escHost = getHostname((batchRes && batchRes.url) || curTabUrl);
         if (escHost) await rememberStrictCspHost(escHost);
         try {
-          const evalBox = await evalStepCodeOnTab(tabId, esc.code);
+          const evalBox = await evalStepCodeOnTab(tabId, esc.code, reqPayload.macroDocument);
           if (evalBox && evalBox.hasValue) {
             batchRes.evalOutputs.push(evalBox.text);
           }
@@ -471,6 +482,7 @@ export async function handleExecuteBatch(id, params) {
             batchRes.rawEvalValues.push(evalBox && evalBox.hasValue ? evalBox.raw : null);
           }
         } catch (evalErr) {
+          if (guarded) throw evalErr;
           batchRes.errors.push(`step ${esc.step || 1} (eval): ${(evalErr && evalErr.message) || evalErr}`);
         }
       } else if (esc.reason === "wait_eval_csp" && !esc.handled) {
@@ -582,6 +594,10 @@ export async function handleExecuteBatch(id, params) {
   }
   if (batchRes && typeof batchRes === "object" && (!reqPayload || reqPayload.skipPreview !== true)) {
     scheduleAsyncPreviewPush(tabId);
+  }
+  if (guarded && batchRes) {
+    batchRes.guarded = true;
+    if (batchRes.rawEvalValues?.some(v => v?.waitError)) initializedRuntimeTabs.delete(tabId);
   }
   return { id, result: batchRes };
   } finally {

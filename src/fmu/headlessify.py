@@ -29,6 +29,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
+import yaml  # type: ignore[import-untyped]
+
 from fmu.sessions import is_non_workspace_path
 from fmu.telemetry import (
     _BEARER_TOKEN_RE,
@@ -38,18 +40,14 @@ from fmu.telemetry import (
     record_perf_event,
 )
 
-try:
-    import yaml as _yaml  # type: ignore[import-untyped]
-    _YAML_LOADER = getattr(_yaml, "CSafeLoader", _yaml.SafeLoader)
-    _YAML_BASE_DUMPER = getattr(_yaml, "CSafeDumper", _yaml.SafeDumper)
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_BASE_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
-    class _NoAliasDumper(_YAML_BASE_DUMPER):  # type: ignore[misc,valid-type]
-        def ignore_aliases(self, data: Any) -> bool:
-            return True
-except ImportError:
-    _yaml = None
-    _YAML_LOADER = None
-    _NoAliasDumper = None
+
+class _NoAliasDumper(_YAML_BASE_DUMPER):  # type: ignore[misc,valid-type]
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
 
 _CURL_CFFI_STATUS: int = 0  # 0=unloaded, 1=available, -1=unavailable
 _CURL_CFFI_MOD: Any = None
@@ -389,19 +387,19 @@ def _write_private_text(path: Path, text: str) -> None:
 
 
 def _dump_adapter_text(adapter: dict[str, Any], fmt: str = "yaml") -> str:
-    if fmt == "yaml" and _yaml is not None:
-        return _yaml.dump(adapter, Dumper=_NoAliasDumper, sort_keys=False, allow_unicode=True)
+    if fmt == "yaml":
+        return yaml.dump(adapter, Dumper=_NoAliasDumper, sort_keys=False, allow_unicode=True)
     return json.dumps(adapter, indent=2, ensure_ascii=False) + "\n"
 
 
-def _parse_adapter_text(raw: str) -> dict[str, Any]:
+def _parse_adapter_text(raw: str, *, suffix: str = "") -> dict[str, Any]:
     txt = raw.strip()
     if not txt:
         raise ValueError("Empty adapter specification")
-    if _yaml is not None:
-        parsed = _yaml.load(txt, Loader=_YAML_LOADER)
-    else:
-        parsed = json.loads(txt)
+    try:
+        parsed = json.loads(txt) if suffix == ".json" else yaml.load(txt, Loader=_YAML_LOADER)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid adapter YAML: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError("Adapter specification must be a mapping/object")
     return parsed
@@ -416,7 +414,7 @@ def _read_adapter_cached(path: Path) -> dict[str, Any]:
             out = copy.deepcopy(hit[1])
             out["_path"] = key
             return out
-    parsed = _parse_adapter_text(path.read_text(encoding="utf-8"))
+    parsed = _parse_adapter_text(path.read_text(encoding="utf-8"), suffix=path.suffix.lower())
     with _ADAPTER_CACHE_LOCK:
         if len(_ADAPTER_CACHE) > 128:
             _ADAPTER_CACHE.clear()
@@ -1330,7 +1328,8 @@ def load_adapter(site_or_domain: str, *, sites_dir: Path | str | None = None) ->
             continue
         try:
             data = _read_adapter_cached(p)
-            if normalize_domain(data.get("domain")) == dom or str(data.get("site") or "") == slug:
+            domain = normalize_domain(data.get("domain"))
+            if domain == dom or data.get("site") == slug or (domain and site_slug(domain) == dom):
                 return data
         except (OSError, ValueError):
             continue
@@ -1368,9 +1367,8 @@ def save_adapter(
             if existing.get("auto_learned") is False:
                 clean["auto_learned"] = False
 
-    ext = ".yaml" if _yaml is not None else ".json"
-    dest = sdir / f"{dom}{ext}"
-    _write_private_text(dest, _dump_adapter_text(clean, fmt="yaml" if ext == ".yaml" else "json"))
+    dest = sdir / f"{dom}.yaml"
+    _write_private_text(dest, _dump_adapter_text(clean))
     with _ADAPTER_CACHE_LOCK:
         _ADAPTER_CACHE.pop(str(dest), None)
     return dest
@@ -2117,8 +2115,8 @@ def scaffold_site_skill(
         f"- **On `DRIFT_DETECTED`:** Fall back to `fmu` browser mode to finish the user's task, then refresh the adapter with `fmu headlessify heal {dom}`.\n"
     )
 
-    adapter_ext = "adapter.yaml" if _yaml is not None else "adapter.json"
-    adapter_text = _dump_adapter_text(clean_adapter, fmt="yaml" if adapter_ext.endswith(".yaml") else "json")
+    adapter_ext = "adapter.yaml"
+    adapter_text = _dump_adapter_text(clean_adapter)
 
     run_py = (
         "#!/usr/bin/env python3\n"

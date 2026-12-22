@@ -36,9 +36,10 @@ AUTOFILL_ANTIGRAVITY_RULE = """# Agent Autofill + Form Memory
 Use the local `agent-autofill` MCP broker alongside `faster-mac-use` whenever a task needs saved personal profile fields, addresses, logins, payment cards, or email/Messages 2FA verification codes:
 
 1. Extract form metadata in 1 turn via `tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) and pass `match_form_fields_args` to `match_form_fields` (`@uid` preserved on every row) — never pass raw form values.
-2. Request only approved fields needed for the current `target_origin` and `purpose` (`request_profile_fields`, `request_credential`, `request_financial_fields`), and fetch 2FA codes via `request_messages_auth_code` or `request_auth_code_for_recipient`.
-3. Batch-fill matched controls with `tab.applyAutofill(matchedRows, values).diff()` without clicking submit.
-4. Always pause for explicit user confirmation before any external form submission, account change, or payment (routine saved sign-in excepted).
+2. Request only approved fields needed for the current `target_origin` and `purpose` (`request_profile_fields`, `request_credential`, or `match_financial_records` -> `request_financial_fields`), and fetch 2FA codes via `request_messages_auth_code` or `request_auth_code_for_recipient`.
+3. Under the default Core MCP profile, route any operation absent from the direct tool list (such as `match_financial_records`, `request_financial_fields`, `write_records`, `record_form_mapping_feedback`, or `generate_and_store_password`) through `autofill_tools`: `{"action":"list"}`, `{"action":"describe","name":"<operation>"}`, then `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments under the same grants and confirmation checks (`--profile full` exposes all 29 directly).
+4. Batch-fill matched controls with `tab.applyAutofill(matchedRows, values).diff()` without clicking submit.
+5. Always pause for explicit user confirmation before any external form submission, account change, or payment (routine saved sign-in excepted).
 """
 
 AUTOFILL_FORM_MEMORY_SKILL = """---
@@ -51,17 +52,19 @@ triggers: [user]
 
 Prepare, fill, and gate external form submissions using Agent Autofill's local metadata and scoped reads alongside `faster-mac-use`.
 
+If an operation below is absent from the direct MCP tool list (the default Core profile advertises 10 direct tools plus `autofill_tools`; `--profile full` exposes all 29 directly), use `autofill_tools`: `{"action":"list"}` to list operations, `{"action":"describe","name":"<operation>"}` to inspect its schema, and — after the same grants and confirmation checks — `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments.
+
 ## 1. Atomic form-field preflight & retrieval
 
-1. **1-turn metadata extraction:** Call `const plan = await tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) to extract value-free field descriptors + `@uid`s (`plan.match_form_fields_args`), `otp_handoff`, and `submit_controls` without multi-turn DOM inspection.
+1. **1-turn metadata extraction:** Call `const plan = await tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) to extract value-free field descriptors + `@uid`s (`plan.match_form_fields_args`), `otp_handoff`, `credential_handoff`, `financial_handoff`, and `submit_controls` without multi-turn DOM inspection.
 2. **Vault match & scoped read:** Pass `plan.match_form_fields_args` to `match_form_fields` (which preserves `uid: "@uN"` on every returned row). Pick the clearest `group_id` from `candidate_rows` without mixing address groups, then call `request_profile_fields(field_ids=..., target_origin=..., purpose=..., group_id=...)`.
-3. **Logins, cards & 2FA OTPs:** Route `credential` rows through `match_credentials` -> `request_credential`, `financial` rows through `match_financial_records` -> `request_financial_fields`, and `otp_handoff` fields through `request_messages_auth_code` (zero-FDA Mac Messages AX) or `request_auth_code_for_recipient`.
+3. **Logins, cards & 2FA OTPs:** Route saved logins through `match_credentials` -> `request_credential`, signup/password-change credentials through `generate_and_store_password` or `write_records` (via `autofill_tools` if not direct), `financial` rows through `match_financial_records` -> `request_financial_fields` (via `autofill_tools` if not direct), and `otp_handoff` fields through `request_messages_auth_code` (zero-FDA Mac Messages AX) or `request_auth_code_for_recipient`.
 4. **Preparation fill:** Call `tab.applyAutofill(matchedRows, values).diff()` to fill matched `@uid` controls in one batch. Never save passwords, payment numbers, or OTPs into ordinary profile records.
 
 ## 2. Missing fields & learned mappings
 
-- Ask once for missing ordinary fields offering **use once**, **save to Agent Autofill** (`write_records(..., confirmed=True)`), or **skip**.
-- When the user chooses to remember a mapping for a site/purpose, call `record_form_mapping_feedback(..., confirmed=True)` (stores IDs and scope only, never values).
+- Ask once for missing ordinary fields offering **use once**, **save to Agent Autofill** (`write_records` with `confirmed: true`, via `autofill_tools` if not direct), or **skip**.
+- When the user chooses to remember a mapping for a site/purpose, call `record_form_mapping_feedback` with `confirmed: true` (via `autofill_tools` if not direct; stores IDs and scope only, never values).
 
 ## 3. External submission gate
 
@@ -266,7 +269,7 @@ def _build_dsh_entry(use_installed_bin: bool) -> str:
     if use_installed_bin:
         cmd_block = '        command: "fmu"\n        args: [ "mcp" ]'
     else:
-        cmd_block = '        command: "uvx"\n        args: [ "--from", "faster-mac-use", "fmu", "mcp" ]'
+        cmd_block = '        command: "uvx"\n        args: [ "faster-mac-use", "mcp" ]'
     return (
         "- insert:\n"
         "    - id: mcp-faster-mac-use\n"
@@ -348,6 +351,7 @@ def run_setup(
         prog="fmu setup",
         description="Install the bundled browser-routing skill, Antigravity plugin, and optional Agent Autofill bundle.",
     )
+    parser.add_argument("--extension", action="store_true", help="Copy the Chrome bridge to ~/.fmu/extension")
     parser.add_argument("--antigravity", action="store_true", help="Install the Antigravity plugin (MCP + browser-routing skill + routing rule)")
     parser.add_argument("--claude", action="store_true", help="Install browser-routing into ~/.claude/skills/")
     parser.add_argument("--codex", action="store_true", help="Install browser-routing into ~/.codex/skills/")
@@ -383,6 +387,10 @@ def run_setup(
     args = parser.parse_args(argv)
 
     if args.captcha_solver:
+        if args.dry_run:
+            print(f"Would validate the {args.captcha_solver} API key and save it to ~/.fmu/captcha_solver.json")
+            return 0
+
         import getpass
 
         from .captcha_solver import CaptchaSolverError, configure_solver
@@ -407,7 +415,7 @@ def run_setup(
     targets_selected = any((args.antigravity, args.claude, args.codex, args.cursor, args.dsh, args.all))
     if args.skill_only and (targets_selected or args.mcp_config is not None):
         parser.error("--skill-only cannot be combined with --all, --mcp-config, or an agent target")
-    explicit = args.skill_only or targets_selected or (args.mcp_config is not None)
+    explicit = args.extension or args.skill_only or targets_selected or (args.mcp_config is not None)
 
     do_antigravity = args.antigravity or (args.all and (home / ".gemini").exists()) or (not explicit and (home / ".gemini").exists())
     do_claude = args.claude or ((args.all or not explicit) and (home / ".claude").exists())
@@ -422,6 +430,12 @@ def run_setup(
 
     written: list[str] = []
     notes: list[str] = []
+
+    if args.extension or args.all or not explicit:
+        from fmu.onboarding import copy_extension
+
+        written.append(str(copy_extension(home, dry_run=args.dry_run)))
+        notes.append("For logged-in Chrome, run fmu extension install.")
 
     if do_shared:
         written.append(install_skill(home / ".agents" / "skills", dry_run=args.dry_run))
@@ -453,7 +467,7 @@ def run_setup(
 
     if do_claude:
         written.append(install_skill(home / ".claude" / "skills", dry_run=args.dry_run))
-        notes.append("Claude Code MCP: claude mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp")
+        notes.append("Claude Code MCP: claude mcp add faster-mac-use -- uvx faster-mac-use mcp")
         if args.with_autofill:
             af_claude = install_autofill_skill_if_missing(home / ".claude" / "skills", dry_run=args.dry_run)
             if af_claude:
@@ -467,7 +481,7 @@ def run_setup(
 
     if do_codex:
         written.append(install_skill(home / ".codex" / "skills", dry_run=args.dry_run))
-        notes.append("Codex MCP: codex mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp")
+        notes.append("Codex MCP: codex mcp add faster-mac-use -- uvx faster-mac-use mcp")
         if args.with_autofill:
             af_codex = install_autofill_skill_if_missing(home / ".codex" / "skills", dry_run=args.dry_run)
             if af_codex:
@@ -572,4 +586,8 @@ def run_setup(
         sys.stdout.write(f"- {action}: {path}\n")
     for note in notes:
         sys.stdout.write(f"Note: {note}\n")
+    if not args.dry_run:
+        from fmu.onboarding import maybe_print_star_hint
+
+        maybe_print_star_hint(home=home, dry_run=False)
     return 0

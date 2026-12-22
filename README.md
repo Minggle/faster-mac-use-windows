@@ -6,91 +6,97 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-`fmu` lets AI agents drive your logged-in Chrome tabs and native macOS apps in the background — now bundled with the **[`browser-routing` skill](.agents/skills/browser-routing/SKILL.md)** and a **one-command Antigravity plugin**. Your mouse stays where you left it (`0.0 px` drift), your active window keeps focus, Chrome 144 shows zero remote-debugging popups, and each step returns a few hundred tokens of `+`/`~`/`-` `@uid` text diffs instead of a screenshot.
+**Drive signed-in Chrome, 171+ zero-tab site CLIs, and native macOS apps in the background while you keep typing — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens.**
 
-> **Highly recommended for Antigravity users:** Antigravity's built-in computer-use / browser subagent runs inside a slow, isolated webview that cannot share your logged-in Chrome sessions. Installing the `faster-mac-use` + `browser-routing` bundle wires the MCP engine, the 5-lane routing skill, and an always-on routing rule as a single native Antigravity plugin — turning real-world browser and macOS interaction into sub-150 ms background calls.
-
-![Faster Mac Use + Browser Routing 5-Lane Agent Harness](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/browser-routing-bundle.png)
-
-## Quickstart (Engine + `browser-routing` Skill Bundle)
-
-### 1. Antigravity (Recommended — 1-command native plugin)
-
-Installs the complete Antigravity plugin to `~/.gemini/config/plugins/faster-mac-use/` (`faster-mac-use` MCP + `browser-routing` skill + always-on routing rule; loads live on the next turn without touching `config.json`):
-
-```bash
-uvx --from faster-mac-use fmu setup --antigravity
-
-# Or install the full 'Agent Hands + Vault' bundle (faster-mac-use + Agent Autofill):
-uvx --from faster-mac-use fmu setup --antigravity --with-autofill
+```sh
+npx skills add lifan-builds/faster-mac-use   # 4 MIT agent skills for Claude Code, Cursor, Codex, OpenClaw
+uvx faster-mac-use mcp                       # start stdio MCP server (or: brew install lifan-builds/tap/fmu)
 ```
 
-### 2. Claude Code, Codex, or Cursor
+> **Copy Prompt for Claude Code / Cursor / Codex / Any Agent:**
+> `Install faster-mac-use (npx skills add lifan-builds/faster-mac-use and uvx faster-mac-use mcp), verify with fmu doctor, and use fmu for background Chrome, zero-tab site CLIs, and native Mac apps.`
 
-Install the bundled `browser-routing` skill (add `--with-autofill` to wire [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) MCP + `agent-autofill` skill) and register the MCP server:
+**[▶ Watch 4-Way Live Race & Explore 186 Site CLIs (Zero Install) → clifan.com/faster-mac-use](https://clifan.com/faster-mac-use/)**
 
-```bash
-# Install skill into ~/.agents/skills + detected harnesses (--claude, --codex, --cursor, --all, --with-autofill)
-uvx --from faster-mac-use fmu setup --all --with-autofill
+[![Real 1×-speed Mac split-screen capture: live coding on the left while fmu drives signed-in Chrome and native macOS apps in the background with 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
 
-# Register MCP server
-claude mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
-codex mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
+> Local-tool AGPL note: running `fmu` locally as a CLI or MCP server [does not apply AGPL to your proprietary code](https://www.gnu.org/licenses/agpl-3.0.html#section2). Top-level [`skills/`](skills/), [`sites/*.yaml`](sites/), and the [`npx` launcher](npm/faster-mac-use/) are **MIT** and exempt from `CLA.md`.
+
+- **Zero intrusion** — Outbound Chrome MV3 `"Agent"` tab groups + warm Swift `AXObserver` daemon. Across [five workloads](#benchmarks), we measured **0.0 px cursor drift and zero focus steals** with **zero Chrome 144 consent popups**.
+- **Zero-tab speed** — Batch actions in one `cua` script or graduate repeated sites to `fmu site` / `fmu opencli` (`171+` adapters). [Median calls](#compare-tools): **84.5 ms** headless, **137.8 ms** native AX, **300.2 ms** zero-tab HTTP, **540 ms** signed-in Chrome.
+- **78%–94% fewer tokens** — **404.3 avg tokens/call** across 23,186 field calls; **5,161 tok** vs. `agent-browser` (`23,288`) and `Playwright MCP` (`231,305`) on the [10-step web benchmark](#benchmarks).
+
+[Live Playground](https://clifan.com/faster-mac-use/) · [3-Line Recipes](#try-the-cli) · [4 MIT Skills](skills/) · [Starter Sites](sites/) · [Connect an Agent](#connect-an-agent) · [Benchmarks](#benchmarks)
+
+[Route matrix](docs/routes.md) · [Background demo notes](docs/background-demo.md) · [FMU vs Cua Driver](benchmarks/paired/README.md)
+
+## Try the CLI
+
+Install with `uv tool install faster-mac-use` or `brew install lifan-builds/tap/fmu`. For a single command, replace `fmu` with `uvx faster-mac-use`.
+
+```sh
+# 1. Run 171+ popular sites (HN, Bilibili, Reddit, XHS, V2EX) in 1 line — 0 extra extensions or daemons
+fmu opencli hackernews top --limit 5
+
+# 2. Turn any repeated URL into a 0-tab, ~300 ms CLI adapter (or import starter sites/*.yaml)
+fmu headlessify probe https://linux.do/latest.json && fmu site linux-do latest --limit 5
+
+# 3. Once Accessibility is enabled, calculate 7 × 6 in the background
+fmu app Calculator click 7 Multiply 6 Equals
 ```
 
-Or drop it into any MCP client config (and copy [`.agents/skills/browser-routing/SKILL.md`](.agents/skills/browser-routing/SKILL.md) into your skills folder):
+For headless browser interaction (`fmu open <url>`, `fmu snapshot -i`, `fmu click @u2`, `fmu diff`, `fmu close`), actions return `+/~/-` deltas immediately so consecutive `diff` calls return `unchanged` in `~2 ms`. Homebrew 7 requires reviewing and trusting the [full formula](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb) once with `brew trust --formula lifan-builds/tap/faster-mac-use`.
+
+### First run and permissions
+
+Run `fmu onboard` in the terminal or `fmu onboard --web` to open the local `/setup` page. Choose `web`, `chrome`, `native` or `capture`. To check just the web environment without permission prompts, run `fmu doctor --task web`.
+
+- **Public web and signed-in Chrome** need neither Accessibility nor Screen Recording. If no browser is available for headless use, run `uvx playwright install chromium`. For signed-in Chrome, run `fmu extension install`, enable **Developer mode** in `chrome://extensions` and **Load unpacked** from `~/.fmu/extension`. Check with `fmu doctor --task chrome`.
+- **Native apps** need Accessibility and Xcode Command Line Tools for the first helper build. Request access on the setup page or run `fmu doctor --task native --fix --only ax --wait`. Check which app macOS names in Privacy & Security → Accessibility or System & App Protection Overrides. It may be your terminal or IDE. Allow it only if you trust it.
+- **Window capture and pixel OCR** need Screen Recording. Request it separately with `fmu doctor --task capture --fix --only capture --wait`. Standard Accessibility actions work without it.
+
+Run `fmu tabs status` to inspect agent-owned Chrome tabs across profiles. Preview cleanup with `fmu tabs cleanup --dry-run`.
+
+## Connect an agent
+
+For a **stdio MCP** client, set the command to `uvx` and pass `faster-mac-use` and `mcp` as separate arguments. The process waits for the client on stdin. For clients with an `mcpServers` config, merge this entry.
 
 ```json
-{
-  "mcpServers": {
-    "faster-mac-use": { "command": "uvx", "args": ["--from", "faster-mac-use", "fmu", "mcp"] }
-  }
-}
+{"mcpServers":{"faster-mac-use":{"command":"uvx","args":["faster-mac-use","mcp"]}}}
 ```
 
-### 3. DeepSeek Harness (dsh) desktop users
+| Client | Setup |
+| --- | --- |
+| Claude Code | `claude mcp add faster-mac-use -- uvx faster-mac-use mcp` |
+| Codex | `codex mcp add faster-mac-use -- uvx faster-mac-use mcp` |
+| Cursor / Windsurf | Add the stdio entry above to the client's MCP settings. |
+| OpenClaw | Use the shell commands above or configure a stdio MCP bridge. |
+| Antigravity | `uvx faster-mac-use setup --antigravity` installs the plugin, MCP config, skill and routing rule under `~/.gemini/config/plugins/faster-mac-use/`. Start a new turn to load it. |
+| DeepSeek Harness | `uvx faster-mac-use setup --dsh` adds the shared skill and registers MCP in the desktop profile. |
 
-Install the bundled `browser-routing` skill (`~/.agents/skills`) and register `faster-mac-use` in `~/.dsh/profiles/desktop/cordis.patch.yml` (hot-reloaded on save, no restart; new sessions get the `mcp__faster-mac-use__cua` tool):
+For the bundled [browser-routing skill](.agents/skills/browser-routing/SKILL.md), run `uvx faster-mac-use setup --all`. Add `--with-autofill` to include [Agent Autofill](https://github.com/lifan-builds/agent-autofill). Preview the files with `--dry-run`.
 
-```bash
-uvx --from faster-mac-use fmu setup --dsh
-```
+## Compare tools
 
-Or configure manually (`fmu setup --skill-only` plus one entry in `~/.dsh/profiles/desktop/cordis.patch.yml`, replacing any standalone `[]` placeholder):
+| Tool | Typical workflow | What changes with FMU |
+| --- | --- | --- |
+| **Faster Mac Use** | Logged-in Chrome DOM and native macOS Accessibility (AX) in one session | The [local replay](docs/background-demo.md) shows **0.0 px** cursor drift, a **2.0 ms** warm diff and an HTTP result of **~8 tokens**. |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) | Inspect a live browser with DevTools | Use the outbound MV3 bridge for **zero Chrome 144 remote-debugging consent popups** on that path. |
+| [agent-browser](https://github.com/vercel-labs/agent-browser) | Act on accessibility references from the shell | `snapshot` and `diff` share stable IDs. The field sample averaged **404.3 estimated tokens/call**. |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | Navigate with accessibility snapshots | Request only changed rows after the first snapshot. See the [10-operation comparison](#benchmarks). |
+| [Browser Use](https://github.com/browser-use/browser-use) | Run an AI browser agent | Keep planning in your existing agent and call FMU for each action. |
+| [OpenCLI](https://github.com/jackwener/OpenCLI) | Run site-specific commands | `fmu opencli` bridges **171+ sites** through the same extension. Learned `fmu site` HTTP reads opened **zero tabs** at **300.2 ms** median. |
+| [Peekaboo](https://github.com/openclaw/Peekaboo) | Inspect native Mac apps and screen content | Switch between AX controls, local OCR and browser DOM in one request. |
+| [Cua](https://github.com/trycua/cua) | Automate desktops or run a VM | Work directly in your Mac's existing apps and browser profile. |
 
-```yaml
-- insert:
-    - id: mcp-faster-mac-use
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: "faster-mac-use"
-        transport: "stdio"
-        command: "uvx"
-        args: [ "--from", "faster-mac-use", "fmu", "mcp" ]
-        startupTimeoutMs: 120000
-```
+The numbers above come from FMU measurements. The other projects' links describe their workflows. In a seven-day sample ending **December 13, 2026**, `fmu --perf 7` recorded **23,186 calls**. Of the recorded snapshot modes, **77.5%** were diffs or unchanged. Median times were **84.5 ms** headless, **137.8 ms** native AX, **540.0 ms** live MV3 and **375.0 ms** for zero-tab MV3 fetch. Performance logs stay on your Mac.
 
-To drive logged-in Chrome background tab groups, also load the bundled unpacked MV3 extension once (see [Load the bundled Chrome MV3 extension](#load-the-bundled-chrome-mv3-extension-for-logged-in-chrome-tabs) below).
+### [What's new in v1.0.2](CHANGELOG.md#102-2026-12-16)
 
-### 4. Try it right now in 5 seconds (zero install, zero focus change)
-
-Run `7 × 6 =` in macOS Calculator in the background with [`uv`](https://docs.astral.sh/uv/):
-
-```bash
-uvx --from faster-mac-use fmu '{
-  "surface": "app",
-  "app": "Calculator",
-  "steps": [
-    {"op": "key", "name": "escape"},
-    {"op": "click", "name": "7"},
-    {"op": "click", "name": "Multiply"},
-    {"op": "click", "name": "6"},
-    {"op": "click", "name": "Equals"}
-  ]
-}'
-```
-
-Installing from `uvx` or PyPI? [Star `lifan-builds/faster-mac-use` on GitHub](https://github.com/lifan-builds/faster-mac-use) to follow releases and help other Mac & Antigravity builders find it.
+- When Accessibility misses a label, a named click can use fresh OCR from that window. An immutable `SnapshotToken` ties the target to its window and snapshot so FMU can reject stale or ambiguous clicks.
+- The v2 tab ledger separates Chrome profiles and survives restarts. Cleanup handles idle tabs and exited owners. A user-touched CAPTCHA handoff stays protected until the owner is confirmed dead, the hold expires and the grace period passes.
+- Use `fmu onboard --task native` for a guided check and `fmu update` for an explicit upgrade. Regular CLI and MCP calls read cached update hints.
+- The repository adds four MIT skills, ten starter adapters, an npm launcher and Agent Autofill Core guidance. Tests run in an isolated home, and release automation aligns ten manifests and pins Homebrew to the verified PyPI source archive.
 
 ## Why Bundle `faster-mac-use` + `browser-routing`?
 
@@ -101,12 +107,12 @@ Pairing **`faster-mac-use`** (the engine) with **[`browser-routing`](.agents/ski
 | Task | Route chosen by `browser-routing` | Typical speed / footprint |
 | --- | --- | --- |
 | **APIs, Git, structured data** | Native CLI / API / MCP connector (`gh`, `curl`, local MCPs) | `0` browser tokens |
-| **Repeated / headlessified sites** | `fmu site` / `cua.fetch()` (auto-learned T1 `curl_cffi` & T2 zero-tab MV3 SW fetch) | **`~370 ms` p50**, `0` tabs |
+| **Repeated / headlessified sites** | `fmu site` / `cua.fetch()` (auto-learned T1 `curl_cffi` & T2 zero-tab MV3 SW fetch) | **`300–375 ms` p50**, `0` tabs |
 | **Popular sites (171+ adapters)** | `fmu opencli` / `cua.opencli()` ([`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI) via FMU MV3 CDP relay) | `0` extra extensions/daemons; `0` tabs (public) |
 | **YouTube & Bilibili videos** | `youtube_transcript_api` + oEmbed / `yt-dlp --skip-download` | `~1.5s`, zero browser tab |
 | **Public web discovery** | Native `search_web` first, open only the chosen target URL | Zero SERP clicking |
-| **Public / localhost dev QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49–198 ms` p50** |
-| **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`90.5 ms` p50** (field) |
+| **Public / localhost dev QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`84.5 ms` p50** |
+| **Logged-in Chrome & extensions** | `fmu` MV3 bridge (`ws://127.0.0.1:19222/ext`) in `"Agent"` tab groups | **`540.0 ms` p50** (field) |
 | **Native macOS apps & `<canvas>`** | `fmu` Swift `AXObserver` daemon + Apple Silicon `Vision.framework` OCR | **`<1 ms`** dirty diff, `0` vision tokens |
 | **Forms, logins, checkout & 2FA** | `fmu` `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill) (`--with-autofill`) | **1-turn** `@uid` match + zero-FDA SMS/email OTP |
 | **CAPTCHA / anti-bot gates** | Autonomous in-page solving in visible Chrome, same-tab human handoff as fallback | Turnstile/Cloudflare checkbox clicks, free local reCAPTCHA image-grid solving, optional solver service |
@@ -116,7 +122,7 @@ Pairing **`faster-mac-use`** (the engine) with **[`browser-routing`](.agents/ski
 Pair `faster-mac-use` (background hands) with **[`agent-autofill`](https://github.com/lifan-builds/agent-autofill)** (OS Keychain-encrypted vault, Chrome profile intake, and zero-Full-Disk-Access Mac Messages / email 2FA) in one command:
 
 ```bash
-uvx --from faster-mac-use fmu setup --antigravity --with-autofill
+uvx faster-mac-use setup --antigravity --with-autofill
 ```
 
 Instead of spending 5–7 turns scraping `<input>` attributes and mapping DOM selectors, `tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) extracts value-free form descriptors (`uid`, `field_id`, `label`, `name`, `autocomplete`, `type`, `placeholder`), OTP/credential/financial handoffs, and submit-button gates in a single call:
@@ -132,6 +138,22 @@ return await tab.prepareAutofill("checkout");
 // Turn 2 (cua): Batch-fill matched @uid controls; refuses to click submit controls before user confirmation
 return await tab.applyAutofill(matchedRows, approvedValues).diff();
 ```
+
+### Wait for a value or require a condition
+
+In CLI or MCP `code`, use a **read-only** page expression with `tab.waitForValue`. FMU polls while it returns JavaScript `undefined` and returns the first JSON value, including `0`, `false`, `""` or `null`. A timeout raises an error. Never put a click, submission or other write inside the expression.
+
+```python
+# After one Review click on the orders fixture, read its status as soon as it appears.
+status = tab.waitForValue("document.querySelector('p')?.textContent || undefined", 5000)
+print(status)
+```
+
+Use `tab.requireWait("Ready", 5000).click("Continue")` to stop on timeout, interrupted navigation or cancellation. For JavaScript, pass one read-only predicate with `tab.requireWait(js="window.ready", timeoutMs=5000)`. The condition resolves before the next action, including host operations. Earlier actions remain in effect. Ordinary `waitFor` and `waitForEval` are best effort.
+
+In structured CLI or MCP web `steps`, use `{"waitFor":{"text":"Ready","required":true}}`. The client checks the daemon before sending these steps. Inside `code`, use the dedicated methods above. Older interpreters can ignore flags embedded in code. Update the daemon and Chrome extension when idle before using guarded macros. Keep their steps literal and in one document, without nested tools or arguments. Check the page before retrying any uncertain action.
+
+For a long wait hidden in a saved macro or bound method, allow time for the entire request. For example, use `fmu repl --timeout 90 't.callTool("checked").diff()'` for a macro with a 60-second wait. In JSON CLI requests or MCP `cua` arguments, put `"timeout": 90` alongside `code` or `steps`. This extends the automatic response window in **seconds** (up to 180), leaving the page's `timeoutMs` unchanged. FMU rejects a guard that cannot fit in the remaining time with five seconds for the reply. A literal guarded macro is checked before its first action. Check for earlier effects before splitting a long request.
 
 ### Autonomous CAPTCHA Solving & Same-Tab Handoff
 
@@ -166,28 +188,21 @@ Solver configuration: `fmu setup --captcha-solver capsolver` prompts for the key
 
 Controls: `captchaSolve: false` per-step disables autonomous solving, `captchaHandoff: false` restores immediate fast-fail, headless sessions fast-fail by default (use explicit `solveCaptcha` for headless solver flows). `captchaStatus()` and `waitForCaptchaClear()` remain for explicit branching. FMU never refreshes or replaces the challenge and never uses a browser other than your real session.
 
-### 7-Day Real-World Production Telemetry (`fmu --perf 7`)
-
-Measured across **16,190 live calls** in daily Antigravity usage (not synthetic toy prompts):
-- **Compact diff / unchanged hit rate:** **`79.2%`** (`9,535` unchanged + `3,052` diffs vs `3,313` snapshots; `884.4` avg tokens/call).
-- **Median latency by surface:** **`90.5 ms`** logged-in Chrome MV3 (`13,832` calls) · **`197.9 ms`** headless Playwright (`961` calls) · **`372–374 ms`** zero-tab `headlessify` HTTP & MV3 fetch (`238` calls) · **`374.9 ms`** native macOS AX (`1,107` calls).
-- **Batched execution:** `15,286` stateful REPL turns + `555` step batches + `82` parallel multi-cursor calls + `3,754` cached strict-CSP escalations.
-
 ## Benchmarks
 
-Cumulative input tokens and engine time across five workloads. Raw JSON, per-turn traces, and the runner live in [`benchmarks/`](https://github.com/lifan-builds/faster-mac-use/tree/main/benchmarks) and the [benchmark report](https://github.com/lifan-builds/faster-mac-use/blob/main/docs/architecture_and_benchmarks.md); rerun them locally with `PYTHONPATH=src python3 benchmarks/run_benchmarks.py` or inspect every turn in the [interactive benchmark explorer](https://clifan.com/faster-mac-use/).
+FMU ran live across five workloads. The Codex, Playwright MCP, stacked MCP and pixel columns use protocol simulations. The [full results](benchmarks/results/latest_benchmark.md) also include live agent-browser and open-computer-use runs. Raw JSON, per-turn traces, and the runner live in [`benchmarks/`](https://github.com/lifan-builds/faster-mac-use/tree/main/benchmarks) and the [benchmark report](https://github.com/lifan-builds/faster-mac-use/blob/main/docs/architecture_and_benchmarks.md); rerun them locally with `PYTHONPATH=src python3 benchmarks/run_benchmarks.py` or inspect every turn in the [interactive benchmark explorer](https://clifan.com/faster-mac-use/).
 
-![Faster Mac Use 3-Cursor Parallel Swarm vs @playwright/mcp Live Token Counter](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/swarm-vs-mcp-demo.svg)
+On the 10-operation web fixture, the live agent-browser run used 23,288 cumulative input tokens in 1,608 ms. FMU used 5,161 in 281 ms with DOM diffs. Both recorded zero cursor movement and zero focus changes in that test.
 
-| Workload | `faster-mac-use` (Cumulative Tokens / Engine Time) | OpenAI Codex `cua_repl` Ref | `@playwright/mcp` / Stacked MCPs | Anthropic Pixel CUA |
-| :--- | :--- | :--- | :--- | :--- |
-| **A. Enterprise SaaS Console (10 ops)** | **1,290 tok / 94 ms** (Native WebMCP)<br>**1,290 tok / 97 ms** (Virtual WebMCP Macro)<br>**2,024 tok / 133 ms** (DOM Diff) | 5,732 tok / 359 ms | 231,125 tok / 1,850 ms | 83,215 tok / 3,400 ms |
-| **B. macOS Native Calculator (11 ops)** | **1,264 tok / 395 ms** (`< 1 ms` `AXObserver` diff) | 1,502 tok / 554 ms | 48,477 tok / 12,718 ms (`ocu`) | n/a |
-| **C. Hybrid Web + macOS (14 ops)** | **2,179 tok / 335 ms** | 2,437 tok / 568 ms | 129,010 tok / 3,200 ms | n/a |
-| **D. 3-Agent Multi-Cursor Swarm (25 ops)** | **1,510 tok / 326 ms** (2 turns) | 15,923 tok / 1,122 ms (6 turns) | 293,950 tok / 4,850 ms | 430,800 tok / 7,600 ms |
-| **E. Long-Horizon 30-Op + Window OCR** | **4,584 tok / 494 ms** (0 vision tok) | 8,355 tok / 942 ms | 400,725 tok / 6,100 ms | 620,535 tok / 9,200 ms |
+| Workload | FMU live · tokens / engine time | Codex CUA reference | Playwright MCP or stacked MCPs | Pixel CUA |
+| --- | --- | --- | --- | --- |
+| A. Web console (10 operations) | **3,382 / 104 ms** WebMCP · **5,161 / 281 ms** DOM diff | 7,390 / 559 ms | 231,305 / 1,850 ms | 83,215 / 3,400 ms |
+| B. Calculator (11 operations) | **3,358 / 359 ms** | 1,502 / 509 ms | — | — |
+| C. Web and native (14 operations) | **5,422 / 424 ms** | 2,736 / 683 ms | 129,010 / 3,200 ms | — |
+| D. Three agents (25 operations) | **3,590 / 626 ms** | 20,192 / 1,842 ms | 293,950 / 4,850 ms | 430,800 / 7,600 ms |
+| E. Triage with OCR (30 operations) | **9,708 / 841 ms** | 8,910 / 1,420 ms | 400,725 / 6,100 ms | 620,535 / 9,200 ms |
 
-During benchmark runs, [`BackgroundIntrusionGuard`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/guard.py) polls CoreGraphics cursor coordinates and `lsappinfo front` at 50 Hz and verifies `0.0 px` of cursor movement and `0` focus changes.
+During benchmark runs, [`BackgroundIntrusionGuard`](https://github.com/lifan-builds/faster-mac-use/blob/main/benchmarks/guard.py) polls CoreGraphics cursor coordinates and `lsappinfo front` at 50 Hz and verifies `0.0 px` of cursor movement and `0` focus changes.
 
 ## Replay what your agent did
 
@@ -230,7 +245,7 @@ fmu headlessify skill linux.do --project /path/to/your-project
 
 ### Run 171+ OpenCLI adapters through FMU's existing MV3 extension (`fmu opencli`)
 
-Instead of reinventing adapters for popular public and signed-SPA websites (`bilibili`, `xiaohongshu`, `twitter`, `reddit`, `v2ex`, `linux-do`, `1point3acres`, `hackernews`, etc.), `fmu opencli` (and `cua.opencli(...)` inside the REPL) runs all **1,291 commands across 171+ [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI) adapters** (Apache-2.0) directly through FMU's existing MV3 Chrome extension via an ephemeral localhost `OPENCLI_CDP_ENDPOINT` relay ([`src/fmu/cdp_relay.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cdp_relay.py)):
+Instead of reinventing adapters for popular public and signed-SPA websites (`bilibili`, `xiaohongshu`, `twitter`, `reddit`, `v2ex`, `linux-do`, `1point3acres`, `hackernews`, etc.), `fmu opencli` (and `cua.opencli(...)` inside the REPL) runs all **1,291 commands across 171+ [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI) adapters** (Apache-2.0) directly through FMU's existing MV3 Chrome extension via a temporary [local CDP relay](src/fmu/cdp_relay.py) using `OPENCLI_CDP_ENDPOINT`.
 
 ```bash
 # List available OpenCLI commands (0 tabs)
@@ -250,7 +265,7 @@ fmu opencli bilibili creator-stats BV1pFkrzkENm
 
 - **Logged-in Chrome without popups ([`browser_engine.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/browser_engine.py), [`extension/background.js`](https://github.com/lifan-builds/faster-mac-use/blob/main/extension/background.js))**: An outbound MV3 extension bridge (`ws://127.0.0.1:19222/ext`) drives unfocused tabs inside per-session `"Agent"` tab groups without triggering Chrome 144 `DevToolsActivePort` modal prompts. For public or local dev pages, `mode: "headless"` runs in a background Playwright worker with focus and lifecycle emulation. Agents can also list and toggle Chrome extensions (`cua.listExtensions()`, `cua.setExtensionEnabled()`), fill cross-origin payment/auth iframes via trusted CDP input, edit rich-text `contenteditable` surfaces without touching the clipboard, and upload files via `DOM.setFileInputFiles` without opening `NSOpenPanel`.
 - **Sub-millisecond macOS Accessibility & 0-vision-token OCR ([`fmu_ax.swift`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/native/fmu_ax.swift), [`mac_engine.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/mac_engine.py))**: A warm universal2 Swift daemon (`/tmp/fmu-ax.sock`) caches `AXUIElement` handles and subscribes to `AXObserver` dirty-subtree notifications on a dedicated `CFRunLoop` thread so follow-up diffs return in under 1 ms. Built-in Apple Silicon `Vision.framework` OCR (`await tab.ocr()`, `await app.ocr()`) turns `<canvas>` and custom window text into clickable `@ocr1..@ocrN` targets at zero image tokens, alongside an optional non-activating floating Live View PiP monitor and menu bar `Stop` / `Resume` (`fmu --live-view on|off`, `fmu --stop`).
-- **Stateful Python/JS REPL, 2026 W3C WebMCP & context compaction ([`cua_runtime.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cua_runtime.py), [`browser_runtime_js.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/browser_runtime_js.py))**: Exposes a single `cua` MCP tool (`268`-token schema) supporting stateful REPL scripts (`cua.createBrowserTab`, `cua.getTab`, `cua.getApp`, `cua.fetch`, `cua.runSite`, `cua.opencli`), declarative `steps` batches, 2026 W3C WebMCP (`document.modelContext` / `navigator.modelContext`, Chrome `navigator.modelContextTesting`, declarative `<form toolname>`, and `window.__fmu.listWebMcpTools()`), reusable per-domain Virtual WebMCP macros (`~/.fmu/macros/`), concurrent swarms (`{"parallel": [...]}`), and 18-token tombstones that mask superseded snapshots so long runs stay linear in tokens.
+- **Stateful Python/JS REPL, 2026 W3C WebMCP & context compaction ([`cua_runtime.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/cua_runtime.py), [`browser_runtime_js.py`](https://github.com/lifan-builds/faster-mac-use/blob/main/src/fmu/browser_runtime_js.py))**: Exposes a single `cua` MCP tool (1,315 schema tokens in this run) supporting stateful REPL scripts (`cua.createBrowserTab`, `cua.getTab`, `cua.getApp`, `cua.fetch`, `cua.runSite`, `cua.opencli`), declarative `steps` batches, 2026 W3C WebMCP (`document.modelContext` / `navigator.modelContext`, Chrome `navigator.modelContextTesting`, declarative `<form toolname>`, and `window.__fmu.listWebMcpTools()`), reusable per-domain Virtual WebMCP macros (`~/.fmu/macros/`), concurrent swarms (`{"parallel": [...]}`), and 18-token tombstones that mask superseded snapshots so long runs stay linear in tokens.
 
 ## Install and CLI usage
 
@@ -284,33 +299,20 @@ Native Windows actions use UI Automation patterns and explicitly supported backg
 
 ### macOS installation
 
-Install `fmu` permanently with `uv`, `pip`, or Homebrew (first macOS run compiles the universal2 `fmu-ax` helper automatically):
+Install `fmu` permanently with `uv`, `pip`, or Homebrew (first native run compiles the `fmu-ax` helper automatically):
 
 ```bash
 uv tool install faster-mac-use      # or: pip install faster-mac-use
 # From source: git clone https://github.com/lifan-builds/faster-mac-use.git && cd faster-mac-use && pip install -e .
-# Homebrew:    brew install --Formula ./Formula/faster-mac-use.rb
 ```
 
 Once installed globally, you can run `fmu setup --antigravity --use-installed-bin` or invoke `fmu` directly from the shell.
 
-**Automatic updates & skill/plugin sync:** Enabled by default for `uvx`, `uv tool`, `pipx`, and writable `pip` installs — `fmu` refreshes the package in a detached background worker (zero startup latency, offline-safe) and automatically re-syncs already-installed skills/plugins when a newer version boots (skipped on local `git` checkouts, Homebrew/system installs, and CI). Run `fmu update` (`fmu update --check` to check only) to upgrade immediately, or set `DISABLE_AUTOUPDATER=1` or `FMU_NO_AUTO_UPDATE=1` to opt out (`FMU_NO_UPDATE_CHECK=1` disables checks too). Claude Code users can also subscribe via the bundled native marketplace (`.claude-plugin/marketplace.json`).
+Run `fmu update --check` to check for a release. Run `fmu update` to upgrade and refresh your installed skills, plugins and Chrome bridge. Add `--no-setup` to update the package only. The CLI and MCP show hints from the last successful check. Set `FMU_NO_UPDATE_CHECK=1` to silence them. Claude Code users can also subscribe via the bundled native marketplace (`.claude-plugin/marketplace.json`).
 
-### Load the bundled Chrome MV3 extension (for logged-in Chrome tabs)
+### Chrome extension updates
 
-Headless mode (`"headless"`) works out of the box with no extension. To drive your logged-in Chrome tabs (`"chrome"`) without Chrome 144 `DevToolsActivePort` prompts, load the bundled unpacked MV3 extension once:
-
-1. Locate the bundled extension directory:
-   ```bash
-   # From a pip or editable install:
-   python3 -c "import fmu.extension; print(list(fmu.extension.__path__)[0])"
-   # From a `uv tool install faster-mac-use` install:
-   "$(head -n1 "$(command -v fmu)" | sed 's/^#!//')" -c "import fmu.extension; print(list(fmu.extension.__path__)[0])"
-   # From a git checkout: use ./extension directly
-   ```
-2. Open `chrome://extensions` in Chrome and toggle **Developer mode** on (top right).
-3. Click **Load unpacked** and select that `extension` directory (containing `manifest.json` and `background.js`).
-4. (Optional, for local `file://` upload workflows) Click **Details** on *Faster Mac Use — Agent Bridge* and enable **Allow access to file URLs**.
+After an update, reload **Faster Mac Use — Agent Bridge** in `chrome://extensions`. For local file uploads, enable **Allow access to file URLs** in the extension's details.
 
 Now you can run logged-in Chrome, headless, and macOS AX commands directly:
 
@@ -334,13 +336,12 @@ The warm daemon reads each caller's PID over the Unix socket (`LOCAL_PEERPID`) a
 ### Platform scope & tests
 
 - Native `fmu-ax` accessibility and `Vision.framework` OCR require macOS (Apple Silicon / macOS 14+ recommended) and Accessibility permission.
-- Driving logged-in Chrome tabs without `DevToolsActivePort` modals uses the bundled unpacked MV3 extension (`extension/`); headless mode works without the extension.
+- Driving logged-in Chrome tabs without `DevToolsActivePort` modals uses the bundled unpacked MV3 extension (`~/.fmu/extension`); headless mode works without the extension.
 
 ```bash
 python3 tests/test_fmu.py
 python3 tests/test_headlessify.py
 python3 tests/test_opencli_relay.py
-python3 tests/test_doc_contracts.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 python3 benchmarks/run_captcha_benchmark.py --repeat 3 --strict
 ```
@@ -351,7 +352,9 @@ Thanks to the [LINUX DO](https://linux.do) open-source developer community for d
 
 ## License
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/faster-mac-use/blob/main/ATTRIBUTION.md), summary notices in [NOTICE](https://github.com/lifan-builds/faster-mac-use/blob/main/NOTICE), and trademark rules in [TRADEMARKS.md](https://github.com/lifan-builds/faster-mac-use/blob/main/TRADEMARKS.md). Under AGPL-3.0 Section 13, anyone modifying or hosting this software for remote network interaction (including Remote MCP endpoints or cloud browser services) must prominently offer users the Complete Corresponding Source under `AGPL-3.0-only`. The standalone `browser-routing` skill documentation (`src/fmu/bundle/skills/browser-routing/` and `.agents/skills/browser-routing/`) is separately licensed under `MIT`. Copies and modified versions must keep this credit in their README and `--version`, About, or MCP `serverInfo` output, mark their changes, and may not use the `Faster Mac Use`, `faster-mac-use`, `fmu`, or `lifan-builds` marks without written permission:
+Running `fmu` locally as a CLI or MCP server [does not by itself apply the AGPL to your proprietary repositories](https://www.gnu.org/licenses/agpl-3.0.html#section2).
+
+Open source under [AGPL-3.0-only](https://github.com/lifan-builds/faster-mac-use/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/faster-mac-use/blob/main/ATTRIBUTION.md), summary notices in [NOTICE](https://github.com/lifan-builds/faster-mac-use/blob/main/NOTICE), and trademark rules in [TRADEMARKS.md](https://github.com/lifan-builds/faster-mac-use/blob/main/TRADEMARKS.md). Under AGPL-3.0 Section 13, anyone modifying or hosting this software for remote network interaction (including Remote MCP endpoints or cloud browser services) must prominently offer users the Complete Corresponding Source under `AGPL-3.0-only`. Top-level agent skills (`skills/**`, `src/fmu/bundle/skills/browser-routing/`, `.agents/skills/browser-routing/`), the thin `npx` launcher (`npm/faster-mac-use/`), and community site adapters (`sites/*.yaml`) are separately licensed under **`MIT`** and **exempt from `CLA.md`**. Copies and modified versions must keep this credit in their README and `--version`, About, or MCP `serverInfo` output, mark their changes, and may not use the `Faster Mac Use`, `faster-mac-use`, `fmu`, or `lifan-builds` marks without written permission:
 
 > Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)
 

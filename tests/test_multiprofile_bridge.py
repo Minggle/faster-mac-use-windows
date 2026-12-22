@@ -11,11 +11,13 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,8 @@ for p in (SRC, TESTS_DIR):
 
 from _bg_harness import spawn_bg_node, stop_bg_node  # noqa: E402
 from fmu.browser_engine import BrowserEngine  # noqa: E402
+from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS  # noqa: E402
+from fmu.cli import can_connect_runtime_daemon  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
 from fmu.ext_bridge import ExtensionWebSocketBridge  # noqa: E402
 
@@ -187,6 +191,12 @@ class _MockMv3ProfileClient:
         return None
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "sweepTabs":
+            return {"tabs": self.tabs, "reapedTabs": []}
+        if method == "reapAgentTabs":
+            return {"reapedTabs": [{"tabId": t["tabId"]} for t in params["tabs"]]}
+        if method == "restoreTabClaims":
+            return {"restored": [t["tabId"] for t in params["claims"]]}
         if method == "listTabs":
             wid = params.get("windowId")
             q = str(params.get("query") or params.get("window") or "").strip().lower()
@@ -281,6 +291,67 @@ class _MockMv3ProfileClient:
         if method == "ping":
             return {"pong": True, "attachedTabs": [t["tabId"] for t in self.tabs], "allowFileSchemeAccess": self.allow_file_access}
         raise RuntimeError(f"Unknown method {method}")
+
+
+class TestBridgePortConflict(unittest.TestCase):
+    def test_unidentified_listener_is_not_reported_as_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with mock.patch.dict(os.environ, {"FMU_RUNTIME_SOCK": f"{tmp}/absent.sock"}):
+                engine = BrowserEngine()
+                self.addCleanup(engine.shutdown)
+                engine._ext_bridge_inst = ExtensionWebSocketBridge(preferred_port=port)
+                self.assertNotEqual(engine.bridge_port, port)
+                with self.assertRaises(RuntimeError) as error:
+                    engine._should_use_extension_bridge("extension")
+                self.assertIn(f"port {port} held by an unidentified listener", str(error.exception))
+                self.assertNotIn("daemon", str(error.exception))
+
+    def test_route_to_runtime_only_when_it_owns_the_conflicting_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            with socket.socket() as reserved:
+                reserved.bind(("127.0.0.1", 0))
+                port = reserved.getsockname()[1]
+            path = f"{tmp}/runtime.sock"
+            env = {"FMU_RUNTIME_SOCK": path, "FMU_BRIDGE_PORT": str(port), "FMU_LOG_DIR": tmp}
+            with mock.patch.dict(os.environ, env), subprocess.Popen(
+                [sys.executable, str(ROOT / "bin/fmu"), "--daemon", path]
+            ) as daemon:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not can_connect_runtime_daemon(path) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    # The daemon listens on its Unix socket before binding the bridge.
+                    # A status response confirms it has acquired the intended TCP port.
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(5)
+                        probe.connect(path)
+                        probe.sendall(b'{"bridgeStatus":true}\n')
+                        with probe.makefile("r", encoding="utf-8") as reply:
+                            self.assertIn(f"connected=false port={port} ", reply.readline())
+                    engine = BrowserEngine()
+                    self.addCleanup(engine.shutdown)
+                    bridge = engine.ensure_bridge()
+                    self.assertNotEqual(bridge.port, port)
+                    self.assertIs(bridge.daemon_bridge_status(), False)
+                    self.assertIn("FMU runtime daemon", engine._extension_diagnostic_error())
+                    client = _MockMv3ProfileClient(port, name="Live", profile_id="live", window_id=15, tabs=[])
+                    client.connect()
+                    self.addCleanup(client.close)
+                    self.assertTrue(engine._should_use_extension_bridge("extension"))
+                    response = engine.bg_fetch("https://example.test/data", {"profile": "live"})
+                    self.assertEqual(response["profile"], "Live", response)
+                    self.assertEqual([method for method, params in client.calls], ["bgFetch"])
+                    unrelated = ExtensionWebSocketBridge(preferred_port=other.getsockname()[1])
+                    self.addCleanup(unrelated.shutdown)
+                    self.assertIsNone(unrelated.daemon_bridge_status())
+                    self.assertFalse(unrelated.is_connected())
+                finally:
+                    daemon.terminate()
 
 
 class TestMultiProfileBridge(unittest.TestCase):
@@ -381,6 +452,54 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual(self.bridge.connected_client_count(), 2)
         return default_prof, profile5
 
+    def test_reap_and_restore_stay_with_matching_profile_even_on_partial_reconnect(self) -> None:
+        first, second = self._make_two_profiles()
+        second.tabs[0]["tabId"] = 101
+        sweep = self.bridge.call_rpc("sweepTabs", {"dryRun": True})
+        shared = [r for r in sweep["tabs"] if r["tabId"] == 101]
+        self.assertEqual({r["profileId"] for r in shared}, {"prof-default", "prof-5"})
+        a, b = sorted(shared, key=lambda r: r["profileId"], reverse=True)
+        self.bridge.call_rpc("restoreTabClaims", {"claims": [a]})
+        self.assertEqual(first.calls[-1], ("restoreTabClaims", {"claims": [a]}))
+        self.assertFalse(any(m == "restoreTabClaims" for m, _ in second.calls))
+        res = self.bridge.call_rpc("reapAgentTabs", {"tabs": [a, b]})
+        self.assertEqual(first.calls[-1][1]["tabs"], [a])
+        self.assertEqual(second.calls[-1][1]["tabs"], [b])
+        self.assertEqual({r["profileId"] for r in res["reapedTabs"]}, {"prof-default", "prof-5"})
+        second.close()
+        deadline = time.monotonic() + 3
+        while self.bridge.connected_client_count() != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.bridge.connected_client_count(), 1)
+        count = len(first.calls)
+        skipped = self.bridge.call_rpc("reapAgentTabs", {"tabs": [b]})
+        self.assertEqual(skipped["skipped"][0]["profileId"], "prof-5")
+        self.assertEqual(len(first.calls), count)
+
+    def test_empty_profile_is_reported_but_failed_sweep_is_not(self) -> None:
+        first, second = self._make_two_profiles()
+        first.tabs.clear()
+        call = self.bridge._call_rpc_on_client
+
+        def fail_second(client, method, *args, **kwargs):
+            if client.profile_id == second.profile_id and method == "sweepTabs":
+                raise ConnectionError("fixture disconnected")
+            return call(client, method, *args, **kwargs)
+
+        with mock.patch.object(self.bridge, "_call_rpc_on_client", side_effect=fail_second):
+            result = self.bridge.call_rpc("sweepTabs", {"dryRun": True})
+        self.assertEqual(result["tabs"], [])
+        self.assertEqual(result["sweptProfiles"], [first.profile_id])
+
+    def test_explicit_close_ack_retires_only_the_receiving_profiles_id(self) -> None:
+        first, _ = self._make_two_profiles()
+        events = []
+        self.bridge.on_event = events.append
+        self.bridge.call_rpc("listTabs", {})
+        self.bridge.call_rpc("closeTab", {"tabId": 102})
+        removed = [(e["profileId"], e["tabId"]) for e in events if e["type"] == "tabRemoved"]
+        self.assertEqual(removed, [(first.profile_id, 102)])
+
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 
@@ -446,6 +565,215 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertTrue(b2["hadRuntimeJs"])
         self.assertFalse(b1_again["hadRuntimeJs"])
         self.assertFalse(b2_again["hadRuntimeJs"])
+
+    def test_fused_creation_after_failed_other_version_proxy_batch(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        cached = ""
+
+        def mv3(method, params):
+            nonlocal cached
+            # execute_batch.js caches a supplied bundle before checking tab liveness.
+            cached = params.get("runtimeJs") or cached
+            result = dispatch(method, params)
+            if method == "createBrowserTab":
+                result["batchResult"] = {"current": cached == IN_PAGE_RUNTIME_JS}
+            return result
+
+        def create():
+            session = engine._create_tab_inner(
+                mode="extension", profile=first.profile_id, initial_batch_req={"steps": [{"wait": 10}]},
+            )
+            self.assertEqual(session._prefetched_batch[0], {"current": True})
+            return session._raw_page.chrome_tab_id
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(first, "_dispatch", side_effect=mv3):
+            tab = create()
+            first.tabs.remove(first._find_tab(tab))
+            with self.assertRaisesRegex(RuntimeError, "No tab"):
+                engine.execute_batch({"_bridgeRpc": {
+                    "port": self.bridge.port, "method": "executeBatch", "timeout": 3, "client_id": None,
+                    "params": {"tabId": tab, "runtimeVersion": "other", "runtimeJs": "other source"},
+                }})
+            self.assertEqual(cached, "other source")
+            create()
+        self.assertEqual([m for m, _ in first.calls], ["createBrowserTab", "executeBatch", "createBrowserTab"])
+        self.assertFalse(second.calls)
+
+    def test_proxy_waits_before_forwarding_dependent_steps(self) -> None:
+        first, second = self._make_two_profiles()
+        owner = BrowserEngine()
+        owner._ext_bridge_inst = self.bridge
+        self.addCleanup(owner.shutdown)
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        proxy = ExtensionWebSocketBridge(preferred_port=0)
+        engine._ext_bridge_inst = proxy
+        proxy.preferred_port = self.bridge.port
+        dispatch = first._dispatch
+        batches = []
+        compatible = True
+
+        def mv3(method, params):
+            result = dispatch(method, params)
+            if method == "createBrowserTab":
+                self.assertNotIn("batchReq", params)
+            if method == "executeBatch":
+                self.assertNotIn("steps", params)
+                if not compatible:
+                    return result
+                ops = [step["op"] for step in params["guardedSteps"]]
+                batches.append(ops)
+                result.update(timings={"execMs": 1}, lines=[], errors=[], guarded=True)
+                if ops == ["waitFor"]:
+                    step = params["guardedSteps"][0]
+                    if step.get("readValue") or step.get("target") == "ready":
+                        result["rawEvalValues"] = [{"confirmed": True, "value": 0}]
+                    else:
+                        result["errors"] = ["step 1 (waitFor): timed out"]
+            return result
+
+        def forward(request, timeout):
+            return owner.execute_batch(request)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(proxy, "daemon_bridge_status", return_value=True), \
+                mock.patch.object(proxy, "_daemon_request", side_effect=forward), \
+                mock.patch.object(first, "_dispatch", side_effect=mv3):
+            req = {"session": "guarded", "mode": "extension", "profile": first.profile_id,
+                   "url": "https://fixture.invalid/", "ocr": False}
+            gate = {"op": "waitFor", "target": "missing", "required": True}
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                engine.execute_batch({**req, "steps": [gate, {"click": "Submit"}]})
+            self.assertEqual(batches, [["waitFor"]])
+            gate["target"] = "ready"
+            engine.execute_batch({**req, "steps": [gate, {"click": "Submit"}]})
+            self.assertEqual(batches, [["waitFor"], ["waitFor"], ["click"]])
+            self.assertEqual(engine.evaluate_value(
+                "", session="guarded", mode="extension", step_override={
+                    "op": "waitFor", "js": "0", "required": True, "readValue": True,
+                },
+            ), {"confirmed": True, "value": 0})
+            compatible = False
+            with self.assertRaisesRegex(RuntimeError, "Extension lacks condition waits"):
+                engine.execute_batch({**req, "steps": [{"eval": "first()"}, gate, {"click": "Submit"}]})
+            self.assertEqual(batches.count(["click"]), 1)
+        self.assertFalse(second.calls)
+
+    def test_recycled_split_request_stops_before_write_on_lost_claim(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        writes = []
+
+        def respond(method, params):
+            if method == "createBrowserTab":
+                return {**dispatch(method, params), "recycleGuard": "claim"}
+            if method == "executeBatch":
+                if params.get("recycleGuard") == "claim":
+                    raise RuntimeError("Tab reuse interrupted: target ownership changed")
+                writes.append(params["tabId"])
+            return dispatch(method, params)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(first, "_dispatch", side_effect=respond):
+            with self.assertRaisesRegex(RuntimeError, "Tab reuse interrupted"):
+                engine.execute_batch({"mode": "extension", "url": "https://fixture.invalid/next",
+                                      "steps": [{"wait": 100}, {"eval": "++n"}], "ocr": False})
+        self.assertFalse(writes)
+        self.assertFalse(engine._tabs)
+        self.assertEqual([m for m, _ in first.calls].count("createBrowserTab"), 1)
+        self.assertNotIn("createBrowserTab", [m for m, _ in second.calls])
+
+    def test_recycled_handle_options_check_claim_even_without_a_following_batch(self) -> None:
+        first, second = self._make_two_profiles()
+        rt = FasterMacUseRuntime()
+        self.addCleanup(rt.shutdown)
+        rt.browser._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        applied = []
+        taken = True
+
+        def respond(method, params):
+            if method == "createBrowserTab":
+                return {**dispatch(method, params), "recycled": True, "recycleToken": "proof",
+                        "recycleGuard": "proof", "batchResult": {"lines": [], "warnings": []}}
+            if method == "finishTabRecycle":
+                return {"bound": True}
+            if method in ("setTabKeep", "setTabMuted", "startNetworkCapture", "stopNetworkCapture"):
+                if taken and params.get("recycleGuard") == "proof":
+                    raise RuntimeError("Tab reuse interrupted: target ownership changed")
+                applied.append((method, params.get("recycleGuard")))
+                return {"ok": True}
+            return dispatch(method, params)
+
+        create = 't = cua.createBrowserTab("extension", "https://fixture.invalid/next")\n'
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(first, "_dispatch", side_effect=respond):
+            for op in ("mute", "unmute", "keep", "unkeep", "startCapture", "stopCapture"):
+                with self.subTest(op=op), self.assertRaisesRegex(RuntimeError, "Tab reuse interrupted"):
+                    rt.execute({"code": create + f"t.{op}()\n42"})
+            self.assertFalse(applied)
+            self.assertFalse(rt.browser._tabs)
+            taken = False
+            self.assertEqual(rt.execute({"code": create + "t.mute().keep()\n42"}), "42")
+            taken = True
+            self.assertEqual(rt.execute({"code": "t.unmute()\n42"}), "42")
+        self.assertEqual(applied, [("setTabMuted", "proof"), ("setTabKeep", "proof"), ("setTabMuted", None)])
+        self.assertFalse(second.calls)
+
+    def test_create_disconnect_after_dispatch_does_not_replay_on_other_profile(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        dispatch = first._dispatch
+        effects = []
+
+        def disconnect(method, params):
+            reply = dispatch(method, params)
+            if method == "createBrowserTab":
+                effects.append(params["batchReq"]["steps"])
+                first.sock.shutdown(socket.SHUT_RDWR)
+            return reply
+
+        with mock.patch.object(first, "_dispatch", side_effect=disconnect):
+            with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
+                engine.execute_batch({"mode": "extension", "url": "https://fixture.invalid/next",
+                                      "steps": [{"op": "eval", "code": "++n"}]})
+        self.assertEqual(len(effects), 1)
+        self.assertEqual(effects[0][0]["code"], "++n")
+        self.assertNotIn("createBrowserTab", [m for m, _ in second.calls])
+        self.assertFalse(engine._tabs)
+
+    def test_create_disconnect_before_send_still_recovers(self) -> None:
+        first, second = self._make_two_profiles()
+        engine = BrowserEngine()
+        self.addCleanup(engine.shutdown)
+        engine._ext_bridge_inst = self.bridge
+        call = self.bridge._call_rpc_on_client
+        attempts = []
+
+        def reconnect(client, method, *args, **kwargs):
+            if method == "createBrowserTab":
+                attempts.append(method)
+                if len(attempts) == 1:
+                    client = mock.Mock(closed=True)
+            return call(client, method, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": f"{tmp}/tabs.json"}), \
+                mock.patch.object(self.bridge, "_call_rpc_on_client", side_effect=reconnect):
+            engine.execute_batch({"mode": "extension", "profile": first.profile_id,
+                                  "url": "https://fixture.invalid/next", "steps": []})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual([m for m, _ in first.calls].count("createBrowserTab"), 1)
+        self.assertNotIn("createBrowserTab", [m for m, _ in second.calls])
 
     def test_create_tab_window_routing_and_get_tab_search(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
@@ -542,6 +870,9 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual(self.bridge.connected_client_count(), 1)
         res_p5 = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
         self.assertEqual(res_p5["profile"], "Profile 5")
+        batch = {"tabId": 201, "runtimeVersion": "v-test"}
+        self.assertTrue(self.bridge.call_rpc("executeBatch", batch)["hadRuntimeJs"])
+        self.assertFalse(self.bridge.call_rpc("executeBatch", batch)["hadRuntimeJs"])
 
         # Same profileId reconnect replaces only the stale duplicate socket for prof-5
         profile5_reconn = _MockMv3ProfileClient(
@@ -561,7 +892,10 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertEqual(self.bridge.connected_client_count(), 1)
         res_reconn = self.bridge.call_rpc("evaluate", {"tabId": 201, "expression": "document.title"}, timeout=3.0)
         self.assertEqual(res_reconn["profile"], "Profile 5 Reconn")
+        self.assertTrue(self.bridge.call_rpc("executeBatch", batch)["hadRuntimeJs"])
 
+    # Keep browser RPCs from launching a native menu bar worker during the daemon lock tests.
+    @mock.patch.dict(os.environ, {"FMU_MENUBAR": "0"})
     def test_two_real_background_js_nodes_end_to_end(self) -> None:
         def _preamble(profile_name: str, win_id: int, tab_id: int, url: str, title: str, extra_ext: str) -> str:
             return f"""

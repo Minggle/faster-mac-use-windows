@@ -2,6 +2,7 @@
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
+import io
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -13,7 +14,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from fmu import captcha_solver  # noqa: E402
+from fmu import captcha_solver, setup_cmd  # noqa: E402
 
 
 @pytest.fixture
@@ -92,3 +93,21 @@ def test_configure_solver_validates_then_saves_private_config(provider, tmp_path
         assert captcha_solver.configure_solver("capsolver", " good\n") == 1.5
     assert cfg.stat().st_mode & 0o777 == 0o600
     assert '"api_key": "good"' in cfg.read_text()
+
+
+def test_solver_setup_dry_run_skips_key_read_validation_and_write(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / ".fmu" / "captcha_solver.json"
+    monkeypatch.setattr(captcha_solver, "_CONFIG_PATH", cfg)
+    stdin = io.StringIO("dummy-key\n")
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    with patch.object(captcha_solver, "get_balance", return_value=1.5) as get_balance:
+        assert setup_cmd.run_setup(["--captcha-solver", "capsolver", "--dry-run"]) == 0
+
+    get_balance.assert_not_called()
+    assert stdin.tell() == 0
+    assert not cfg.exists()
+    preview = capsys.readouterr().out
+    assert "would" in preview.lower()
+    assert "capsolver" in preview
+    assert "~/.fmu/captcha_solver.json" in preview

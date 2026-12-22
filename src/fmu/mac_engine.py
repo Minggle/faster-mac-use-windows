@@ -8,12 +8,19 @@ import subprocess
 
 from fmu.platform.macos.desktop import (
     DEFAULT_SOCK,
+    LIVE_SOCK,
     PKG_DIR,
     ROOT,
     MacNativeEngine,
     _atomic_copy_binary,
     _pkill_daemon_pattern,
     _resolve_ax_binary,
+    parse_menubar_ax_trusted,
+    parse_menubar_fields,
+    parse_menubar_pid,
+    parse_menubar_screen_capture,
+    request_accessibility_permission,
+    request_screen_capture_permission,
 )
 from fmu.stop_control import (
     USER_STOPPED_ERROR,
@@ -36,6 +43,7 @@ DEFAULT_STOP_FILE = "/tmp/fmu-stop.json"
 __all__ = [
     "DEFAULT_SOCK",
     "DEFAULT_STOP_FILE",
+    "LIVE_SOCK",
     "PKG_DIR",
     "ROOT",
     "USER_STOPPED_ERROR",
@@ -53,7 +61,13 @@ __all__ = [
     "is_standalone_stop_control_request",
     "is_user_stopped",
     "notify_menubar_status",
+    "parse_menubar_ax_trusted",
+    "parse_menubar_fields",
+    "parse_menubar_pid",
+    "parse_menubar_screen_capture",
     "reap_process_in_background",
     "record_perf_event",
+    "request_accessibility_permission",
+    "request_screen_capture_permission",
     "subprocess",
 ]

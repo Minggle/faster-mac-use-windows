@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: linux-do
+domain: linux.do
+shareable: true
+rate_limit_ms: 2000
+auto_learned: false
+actions:
+  latest:
+    description: Latest topics on LINUX DO
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://linux.do/latest.json
+      auth:
+        kind: public
+    extract:
+      items: topic_list.topics
+      fields: [id, slug, title, views, posts_count, created_at, bumped_at]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [topic_list.topics]
+      min_items: 1
+    fallback: browser
+  develop:
+    description: Latest topics in LINUX DO develop category
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://linux.do/c/develop/4.json
+      auth:
+        kind: public
+    extract:
+      items: topic_list.topics
+      fields: [id, slug, title, views, posts_count, created_at]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [topic_list.topics]
+      min_items: 1
+    fallback: browser
+  search:
+    description: Search LINUX DO topics using your Chrome session cookies (0 tabs)
+    side_effect: read
+    tier: mv3_fetch
+    args:
+      q:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://linux.do/search.json
+      query:
+        q: '{{q}}'
+      auth:
+        kind: chrome_session
+      headers:
+        Accept: application/json
+    extract:
+      items: topics
+      fields: [id, slug, title, posts_count, views, created_at]
+    contract:
+      status: 200
+      content_type: json
+    fallback: browser

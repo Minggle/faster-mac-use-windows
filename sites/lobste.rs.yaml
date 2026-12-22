@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: lobsters
+domain: lobste.rs
+shareable: true
+rate_limit_ms: 500
+auto_learned: false
+actions:
+  hottest:
+    description: Hottest stories on Lobsters
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://lobste.rs/hottest.json
+      auth:
+        kind: public
+    extract:
+      items: $
+      fields: [short_id, title, url, score, comment_count, tags, created_at]
+    contract:
+      status: 200
+      content_type: json
+      min_items: 1
+    fallback: browser
+  newest:
+    description: Newest stories on Lobsters
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://lobste.rs/newest.json
+      auth:
+        kind: public
+    extract:
+      items: $
+      fields: [short_id, title, url, score, comment_count, tags, created_at]
+    contract:
+      status: 200
+      content_type: json
+      min_items: 1
+    fallback: browser

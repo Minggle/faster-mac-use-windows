@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: bilibili-api
+domain: api.bilibili.com
+shareable: true
+rate_limit_ms: 1000
+auto_learned: false
+actions:
+  popular:
+    description: Fetch Bilibili popular videos (0 tabs via Chrome session or HTTP)
+    side_effect: read
+    tier: mv3_fetch
+    args:
+      pn:
+        type: int
+        default: 1
+      ps:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://api.bilibili.com/x/web-interface/popular
+      query:
+        pn: '{{pn}}'
+        ps: '{{ps}}'
+      auth:
+        kind: chrome_session
+    extract:
+      items: data.list
+      fields: [bvid, title, owner.name, stat.view, stat.like, stat.reply]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [data.list]
+      min_items: 1
+    fallback: browser

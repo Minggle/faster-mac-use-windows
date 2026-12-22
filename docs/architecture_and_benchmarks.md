@@ -13,15 +13,15 @@ Full per-system matrices: [`benchmarks/results/latest_benchmark.md`](../benchmar
 
 ## 2. 5-Workload Summary (`o200k_base`)
 
-`fmu` (`live`, 268 schema tok, 0px/0-focus BG-safe, Agent TabGroup, Mac AX, Multi-Cursor) vs baselines:
+The December 13, 2026 run counted 1,315 tokens for the FMU MCP schema. Across all five live FMU workloads, the guard recorded 0.0 px of cursor movement and zero focus changes. The Codex column models the reference protocol. Times exclude model inference.
 
-| Workload | `fmu` (`live`) | Closest Baseline | Stacked / Pixel |
-| :--- | :--- | :--- | :--- |
-| **Workload A** (SaaS, 10 ops, 140+ controls) | 2–3 turns, 1,290 (WebMCP) / 2,024 cum tok, 94–133 ms | Codex CUA: 3t, 5,732 tok, 359 ms | `@playwright/mcp`: 10t, 231,125 tok, 1,850 ms |
-| **Workload B** (macOS `Calculator`, 11 ops) | 2 turns, 1,264 cum tok, 395 ms | Codex CUA: 2t, 1,502 tok, 554 ms | `ocu` v0.2.1: 11t, 48,477 tok, 12,718 ms |
-| **Workload C** (Hybrid Chrome + Native, 14 ops) | 3 turns, 2,179 cum tok, 335 ms | Codex CUA: 3t, 2,437 tok, 568 ms | Stacked MCPs: 14t, 129,010 tok, 3,200 ms |
-| **Workload D** (3-Cursor Swarm, 25 ops) | 2 turns, 1,510 cum tok, 326 ms | Codex CUA (serial): 6t, 15,923 tok, 1,122 ms | Pixel CUA (collides): 25t, 430,800 tok, 7,600 ms |
-| **Workload E** (30-Op Triage + Native OCR) | 5 turns, 4,584 cum tok, 494 ms | Codex CUA + shots: 5t, 8,355 tok, 942 ms | Pixel CUA: 30t, 620,535 tok, 9,200 ms |
+| Workload | FMU live · cumulative tokens / engine time | Codex CUA reference |
+| --- | --- | --- |
+| **Workload A** (web console, 10 operations) | 3,382 / 104 ms WebMCP or 5,161 / 281 ms DOM diff | 7,390 / 559 ms |
+| **Workload B** (Calculator, 11 operations) | 3,358 / 359 ms | 1,502 / 509 ms |
+| **Workload C** (web and native, 14 operations) | 5,422 / 424 ms | 2,736 / 683 ms |
+| **Workload D** (three agents, 25 operations) | 3,590 / 626 ms | 20,192 / 1,842 ms |
+| **Workload E** (triage and OCR, 30 operations) | 9,708 / 841 ms | 8,910 / 1,420 ms |
 
 ## 3. CAPTCHA Detection & Solving
 

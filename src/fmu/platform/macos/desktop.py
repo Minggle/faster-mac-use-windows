@@ -27,9 +27,11 @@ from fmu.telemetry import record_perf_event, sanitize_error
 
 PKG_DIR = Path(__file__).resolve().parents[2]
 ROOT = PKG_DIR.parents[1]
-DEFAULT_SOCK = "/tmp/fmu-ax.sock"
+LIVE_SOCK = "/tmp/fmu-ax.sock"
+DEFAULT_SOCK = os.environ.get("FMU_AX_SOCK", LIVE_SOCK)
 
 _daemon_boot_lock = threading.Lock()
+_STATUS_FIELD_RE = re.compile(r'(?:^|\s)(\w+)=(?:"[^"]*"|(\S+))(?=\s|$)')
 
 
 def default_ax_socket_path() -> str:
@@ -39,7 +41,7 @@ def default_ax_socket_path() -> str:
     fmu_home = os.environ.get("FMU_HOME", "").strip()
     if fmu_home:
         return str(Path(fmu_home).expanduser() / "fmu-ax.sock")
-    return DEFAULT_SOCK
+    return _shim_attr("LIVE_SOCK", LIVE_SOCK)
 
 
 def _shim_attr(name: str, default: Any) -> Any:
@@ -47,6 +49,108 @@ def _shim_attr(name: str, default: Any) -> Any:
     if shim is not None and hasattr(shim, name):
         return getattr(shim, name)
     return default
+
+
+def parse_menubar_fields(status_line: str) -> dict[str, str | None] | None:
+    """Parse unquoted key=value fields from a # fmu-menubar status line.
+
+    Quoted values (such as window titles) map to None so injected substrings
+    like title="axTrusted=true screenCapture=true" are never mistaken for real fields.
+    """
+    first_line = status_line.splitlines()[0].strip() if status_line else ""
+    if not first_line.startswith("# fmu-menubar "):
+        return None
+    return {
+        m.group(1): m.group(2)
+        for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-menubar "):])
+    }
+
+
+def parse_menubar_ax_trusted(status_line: str) -> bool | None:
+    """Return True/False only when # fmu-menubar explicitly sets unquoted axTrusted=true|false."""
+    fields = parse_menubar_fields(status_line)
+    if fields is None:
+        return None
+    val = fields.get("axTrusted")
+    return True if val == "true" else False if val == "false" else None
+
+
+def parse_menubar_screen_capture(status_line: str) -> bool | None:
+    """Return True/False only when # fmu-menubar explicitly sets unquoted screenCapture=true|false."""
+    fields = parse_menubar_fields(status_line)
+    if fields is None:
+        return None
+    val = fields.get("screenCapture")
+    return True if val == "true" else False if val == "false" else None
+
+
+def parse_menubar_pid(status_line: str) -> int | None:
+    """Return integer PID only when # fmu-menubar explicitly sets unquoted numeric pid=<int>."""
+    fields = parse_menubar_fields(status_line)
+    if fields is None:
+        return None
+    val = fields.get("pid")
+    if val and val.isdigit():
+        return int(val)
+    return None
+
+
+def request_accessibility_permission(socket_path: str | None = None) -> tuple[str, str]:
+    """Ask the running fmu-ax helper to request macOS Accessibility trust.
+
+    Returns ``(status, detail)`` where ``status`` is ``"trusted"``,
+    ``"requested"``, ``"untrusted"``, ``"unsupported_helper"``, or
+    ``"missing_helper"``. Only explicit ``fmu doctor --fix`` calls this.
+    """
+    engine_cls = _shim_attr("MacNativeEngine", MacNativeEngine)
+    engine = engine_cls(socket_path=socket_path)
+    try:
+        raw = engine.execute({"requestAccessibility": True}, _allow_ax_prompt=True)
+    except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
+        return ("missing_helper", str(exc))
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    if not first_line.startswith("# fmu-ax accessibility "):
+        return ("unsupported_helper", first_line or "empty response")
+    fields = {
+        m.group(1): m.group(2)
+        for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-ax accessibility "):])
+    }
+    trusted = fields.get("trusted")
+    requested = fields.get("requested")
+    if trusted not in ("true", "false") or requested not in ("true", "false"):
+        return ("unsupported_helper", first_line)
+    if trusted == "true":
+        return ("trusted", "")
+    return ("requested" if requested == "true" else "untrusted", "")
+
+
+def request_screen_capture_permission(socket_path: str | None = None) -> tuple[str, str]:
+    """Ask the running fmu-ax helper to request macOS Screen Recording access once.
+
+    Returns ``(status, detail)`` where ``status`` is ``"granted"``,
+    ``"requested"``, ``"denied"``, ``"unsupported_helper"``, or
+    ``"missing_helper"``. Only explicit user-triggered fix/setup calls this.
+    """
+    engine_cls = _shim_attr("MacNativeEngine", MacNativeEngine)
+    engine = engine_cls(socket_path=socket_path)
+    try:
+        raw = engine.execute({"requestScreenCapture": True}, _allow_capture_prompt=True)
+    except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as exc:
+        return ("missing_helper", str(exc))
+    first_line = raw.splitlines()[0].strip() if raw else ""
+    if not first_line.startswith("# fmu-ax screenCapture "):
+        return ("unsupported_helper", first_line or "empty response")
+    fields = {
+        m.group(1): m.group(2)
+        for m in _STATUS_FIELD_RE.finditer(first_line[len("# fmu-ax screenCapture "):])
+    }
+    granted = fields.get("granted")
+    requested = fields.get("requested")
+    if granted not in ("true", "false") or requested not in ("true", "false"):
+        return ("unsupported_helper", first_line)
+    if granted == "true":
+        return ("granted", "")
+    return ("requested" if requested == "true" else "denied", "")
 
 
 def _atomic_copy_binary(src: Path, dst: Path) -> None:
@@ -95,11 +199,12 @@ def _resolve_ax_binary(
         or Path(os.environ.get("FMU_HOME", str(Path.home() / ".fmu"))).expanduser() / "bin"
     ) / "fmu-ax"
 
+    sync_cache = root_dir is None and os.environ.get("FMU_NO_CACHE_SYNC") != "1"
     if repo_bin.is_file():
         if not swift_src.is_file() or repo_bin.stat().st_mtime >= swift_src.stat().st_mtime:
-            if root_dir is None:
+            if sync_cache and user_cache_bin.is_file():
                 try:
-                    if user_cache_bin.is_file() and user_cache_bin.stat().st_mtime < repo_bin.stat().st_mtime:
+                    if user_cache_bin.stat().st_mtime < repo_bin.stat().st_mtime:
                         _atomic_copy_binary(repo_bin, user_cache_bin)
                 except OSError:
                     pass
@@ -122,56 +227,53 @@ def _resolve_ax_binary(
         except OSError:
             target_bin = user_cache_bin
             target_bin.parent.mkdir(parents=True, exist_ok=True)
-        tmp_compile_path: Path | None = None
+        fd, tmp_compile_name = tempfile.mkstemp(
+            prefix=f".{target_bin.name}.",
+            suffix=".tmp",
+            dir=str(target_bin.parent),
+        )
+        os.close(fd)
+        tmp_compile_path = Path(tmp_compile_name)
         try:
-            fd, tmp_compile_name = tempfile.mkstemp(
-                prefix=f".{target_bin.name}.",
-                suffix=".tmp",
-                dir=str(target_bin.parent),
-            )
-            os.close(fd)
-            tmp_compile_path = Path(tmp_compile_name)
-            subproc.run(
-                ["swiftc", "-O", str(swift_src), "-o", str(tmp_compile_path)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            try:
+                subproc.run(
+                    ["swiftc", "-O", str(swift_src), "-o", str(tmp_compile_path)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+                if target_bin.is_file():
+                    return target_bin
+                if repo_bin.is_file():
+                    return repo_bin
+                detail = (
+                    "'swiftc' not found. Install Xcode Command Line Tools with: xcode-select --install"
+                    if isinstance(exc, FileNotFoundError)
+                    else (exc.stderr or "").strip()
+                )
+                raise RuntimeError(f"Cannot compile {swift_src}: {detail}") from exc
+
+            identity = os.environ.get("FMU_CODESIGN_IDENTITY") or "-"
+            try:
+                subproc.run(
+                    ["codesign", "-f", "-s", identity, "--identifier", "com.lifanbuilds.fmu-ax", str(tmp_compile_path)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(f"Cannot sign fmu-ax: {(exc.stderr or '').strip()}") from exc
             os.replace(tmp_compile_path, target_bin)
-            tmp_compile_path = None
-            if root_dir is None and target_bin == repo_bin:
-                try:
-                    if user_cache_bin.parent.is_dir():
-                        _atomic_copy_binary(repo_bin, user_cache_bin)
-                except OSError:
-                    pass
-        except FileNotFoundError as exc:
-            if tmp_compile_path is not None:
-                tmp_compile_path.unlink(missing_ok=True)
-            if target_bin.is_file():
-                return target_bin
-            if repo_bin.is_file():
-                return repo_bin
-            raise RuntimeError(
-                f"Cannot compile {swift_src}: 'swiftc' not found. "
-                "Install Xcode Command Line Tools with: xcode-select --install"
-            ) from exc
-        except subprocess.CalledProcessError as exc:
-            if tmp_compile_path is not None:
-                tmp_compile_path.unlink(missing_ok=True)
-            if target_bin.is_file():
-                return target_bin
-            if repo_bin.is_file():
-                return repo_bin
-            err_detail = (exc.stderr or "").strip()
-            raise RuntimeError(
-                f"Failed to compile {swift_src} with swiftc: {err_detail}"
-            ) from exc
-        except BaseException:
-            if tmp_compile_path is not None:
-                tmp_compile_path.unlink(missing_ok=True)
-            raise
+        finally:
+            tmp_compile_path.unlink(missing_ok=True)
+        if sync_cache and target_bin == repo_bin and user_cache_bin.parent.is_dir():
+            try:
+                _atomic_copy_binary(repo_bin, user_cache_bin)
+            except OSError:
+                pass
         if target_bin.is_file():
             return target_bin
     return repo_bin if repo_bin.is_file() else target_bin
@@ -200,6 +302,7 @@ class MacNativeEngine:
     def ensure_daemon(self, *, force_restart: bool = False) -> bool:
         resolve_fn = _shim_attr("_resolve_ax_binary", _resolve_ax_binary)
         subproc = _shim_attr("subprocess", subprocess)
+        live_sock = _shim_attr("LIVE_SOCK", LIVE_SOCK)
         now_mono = time.monotonic()
         if (
             not force_restart
@@ -213,8 +316,6 @@ class MacNativeEngine:
             ax_bin = resolve_fn()
             self._cached_ax_bin = ax_bin
             self._last_bin_check_mono = now_mono
-            if not ax_bin.is_file():
-                raise FileNotFoundError(f"Native binary not found at {ax_bin}")
             sock_path = Path(self.socket_path)
             sock_path.parent.mkdir(parents=True, exist_ok=True)
             boot_lock_path = Path(f"{self.socket_path}.boot.lock")
@@ -222,14 +323,12 @@ class MacNativeEngine:
                 if fcntl is not None:
                     fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
                 try:
-                    owner_marker = Path(f"{self.socket_path}.bin")
-                    identity = f"{ax_bin.resolve()}:{ax_bin.stat().st_mtime_ns}"
-                    if not force_restart and self._can_connect():
-                        try:
-                            if owner_marker.read_text(encoding="utf-8") == identity:
-                                return False
-                        except OSError:
-                            pass
+                    # Share the running binary's metadata under the same lock used to launch it.
+                    binary = ax_bin.stat()
+                    identity = f"{binary.st_mtime_ns}:{binary.st_size}"
+                    lock_fp.seek(0)
+                    if not force_restart and self._can_connect() and lock_fp.read() == identity:
+                        return False
                     if self._daemon_proc and self._daemon_proc.poll() is None:
                         self._daemon_proc.terminate()
                     subproc.run(
@@ -246,7 +345,7 @@ class MacNativeEngine:
                         else [str(ax_bin), "--daemon", self.socket_path]
                     )
                     spawn_env = None
-                    if self.socket_path == DEFAULT_SOCK:
+                    if self.socket_path == live_sock:
                         spawn_env = {
                             k: v
                             for k, v in os.environ.items()
@@ -273,7 +372,9 @@ class MacNativeEngine:
                     )
                     stop_control.reap_process_in_background(proc, name="fmu-ax-reaper")
                     self._daemon_proc = proc
-                    owner_marker.write_text(identity, encoding="utf-8")
+                    lock_fp.truncate(0)
+                    lock_fp.write(identity)
+                    lock_fp.flush()
                     for _ in range(80):
                         if self._can_connect():
                             return True
@@ -302,8 +403,18 @@ class MacNativeEngine:
                     time.sleep(0.015)
         return False
 
-    def execute(self, req: dict[str, Any], *, _retried_tcc: bool = False) -> str:
-        subproc = _shim_attr("subprocess", subprocess)
+    def execute(
+        self,
+        req: dict[str, Any],
+        *,
+        _retried_tcc: bool = False,
+        _allow_ax_prompt: bool = False,
+        _allow_capture_prompt: bool = False,
+    ) -> str:
+        if not _allow_ax_prompt and "requestAccessibility" in req:
+            req = {k: v for k, v in req.items() if k != "requestAccessibility"}
+        if not _allow_capture_prompt and "requestScreenCapture" in req:
+            req = {k: v for k, v in req.items() if k != "requestScreenCapture"}
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         t0 = time.perf_counter()
@@ -314,6 +425,8 @@ class MacNativeEngine:
                 "stop",
                 "resume",
                 "statusBar",
+                "requestAccessibility",
+                "requestScreenCapture",
                 "clickStatusBar",
                 "highlightWindow",
                 "togglePreview",
@@ -329,7 +442,7 @@ class MacNativeEngine:
         if "steps" in req and req["steps"] is not None:
             if not isinstance(req["steps"], list):
                 return "Error: 'steps' must be a JSON array of step objects"
-            from fmu.browser_engine import normalize_step_dict
+            from fmu.request import normalize_step_dict
 
             norm_steps_list: list[dict[str, Any]] = []
             for idx, st in enumerate(req["steps"]):
@@ -354,6 +467,8 @@ class MacNativeEngine:
                     "stop",
                     "resume",
                     "statusBar",
+                    "requestAccessibility",
+                    "requestScreenCapture",
                     "clickStatusBar",
                     "highlightWindow",
                     "togglePreview",
@@ -418,8 +533,12 @@ class MacNativeEngine:
                 else:
                     extra_s += 0.35
             deadline = time.perf_counter() + min(90.0, max(15.0, 15.0 + extra_s))
+            stop_deadline = None
             while True:
-                if not is_control and stop_control.is_user_stopped():
+                if not is_control and stop_deadline is None and stop_control.is_user_stopped():
+                    # Give the native interruptible step time to return its release receipt.
+                    stop_deadline = time.perf_counter() + 0.15
+                if stop_deadline is not None and time.perf_counter() >= stop_deadline:
                     return stop_control.USER_STOPPED_ERROR
                 try:
                     buf = s.recv(16384)
@@ -431,11 +550,14 @@ class MacNativeEngine:
                     break
                 chunks.append(buf)
             out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            if stop_deadline is not None and "[USER_STOPPED]" not in out:
+                return stop_control.USER_STOPPED_ERROR
         finally:
             s.close()
 
         if (
-            out.startswith("Error:")
+            not is_control
+            and out.startswith("Error:")
             and "AXIsProcessTrusted=false" in out.split("\n", 1)[0]
             and not was_cold
             and not _retried_tcc

@@ -16,6 +16,8 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     environment:
       name: pypi
       url: https://pypi.org/project/faster-mac-use/
@@ -30,7 +32,50 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - name: Build clean sdist and wheel
-        run: uv build
+        id: build
+        run: |
+          uv build
+          echo "version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" >> "$GITHUB_OUTPUT"
 
       - name: Publish distributions with PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A release can follow a verified manual publish of the same tag.
+          skip-existing: ${{ github.event_name == 'release' }}
+
+  formula:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Pin Homebrew to the published PyPI source distribution
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+          formula=Formula/faster-mac-use.rb
+          current=$(sed -nE 's/^  url ".*\/faster_mac_use-([0-9.]+)\.tar\.gz"$/\1/p' "$formula")
+          if dpkg --compare-versions "$current" gt "$VERSION"; then
+            echo "Formula already tracks newer version $current"
+            exit 0
+          fi
+          curl -fsSL --retry 6 --retry-all-errors "https://pypi.org/pypi/faster-mac-use/$VERSION/json" -o metadata.json
+          url=$(jq -er '.urls[] | select(.packagetype == "sdist") | .url' metadata.json)
+          expected=$(jq -er '.urls[] | select(.packagetype == "sdist") | .digests.sha256' metadata.json)
+          [[ "$url" == https://files.pythonhosted.org/packages/*/faster_mac_use-"$VERSION".tar.gz ]]
+          curl -fsSL --retry 6 --retry-all-errors "$url" -o published.tar.gz
+          digest=$(sha256sum published.tar.gz | cut -d' ' -f1)
+          test "$digest" = "$expected"
+          sed -i -E "s|^  url .*|  url \"$url\"|; s|^  sha256 .*|  sha256 \"$digest\"|" "$formula"
+          grep -Fxq "  url \"$url\"" "$formula"
+          grep -Fxq "  sha256 \"$digest\"" "$formula"
+          if git diff --quiet -- "$formula"; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Pin Homebrew formula to PyPI $VERSION" -- "$formula"
+          git push origin HEAD:main

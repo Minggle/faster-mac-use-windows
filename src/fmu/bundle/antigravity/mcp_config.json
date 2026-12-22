@@ -2,7 +2,7 @@
   "mcpServers": {
     "faster-mac-use": {
       "command": "uvx",
-      "args": ["--from", "faster-mac-use", "fmu", "mcp"]
+      "args": ["faster-mac-use", "mcp"]
     }
   }
 }

@@ -11,8 +11,9 @@
   "platforms": [
     "macos"
   ],
-  "command": "fmu",
+  "command": "uvx",
   "args": [
+    "faster-mac-use",
     "mcp"
   ]
 }

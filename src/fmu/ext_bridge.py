@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+from contextvars import ContextVar
 import hashlib
 import json
 import mimetypes
@@ -25,8 +26,11 @@ from fmu.browser_cdp import (
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
+from fmu.cli import DEFAULT_RUNTIME_SOCK
 from fmu.platform import get_platform_backend
+from fmu.platform.base import RuntimeNotConnectedError
 from fmu.prefs import get_profile_prefs
+from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
 MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -34,6 +38,9 @@ MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_CHUNKED_UPLOAD_BYTES: int | None = None
 UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024
 UPLOAD_STREAM_CHUNK_BYTES = 256 * 1024
+
+# Also crosses the existing daemon's text error channel.
+CREATE_OUTCOME_UNKNOWN = "Tab creation interrupted: outcome unknown after dispatch"
 
 
 def _build_inline_files_payload(
@@ -151,6 +158,43 @@ def _call_is_user_stopped() -> bool:
     return bool(is_user_stopped())
 
 
+def _prepare_extension_batch(
+    request: dict[str, Any], page: _ExtensionPageAdapter | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Normalize fused and standalone batches with the same wait budget."""
+    batch = dict(request)
+    if not _preview_enabled():
+        batch["skipPreview"] = True
+    wait_s = 0.0
+    steps: list[Any] = []
+    for raw in batch.get("steps") or []:
+        if not isinstance(raw, dict):
+            steps.append(raw)
+            continue
+        step = normalize_step_dict(raw)
+        op = str(step.get("op") or step.get("action") or "").lower()
+        if op in ("waitfor", "wait_for", "waituntil"):
+            ms = step.get("timeoutMs") or step.get("timeout") or step.get("ms") or 5000
+            wait_s += max(0.2, float(ms) / 1000.0)
+        elif op in ("wait", "sleep", "delay", "settle"):
+            wait_s += max(0.0, float(step.get("ms") or 30) / 1000.0)
+        files = step.get("files") or (step.get("value") if op == "upload" else None)
+        if (
+            page is not None and files and "inlineFiles" not in step and not batch.get("skipSnapshot")
+            and page._bridge.allow_file_scheme_access_for_tab(page.chrome_tab_id) is not True
+        ):
+            paths = [files] if isinstance(files, (str, Path)) else files
+            inline, skipped = _call_build_inline_files_payload([os.path.abspath(os.path.expanduser(str(f))) for f in paths])
+            if inline:
+                step = {**step, "inlineFiles": inline}
+            elif skipped:
+                step = {**step, "inlineSkipped": skipped}
+        steps.append(step)
+    if steps:
+        batch["steps"] = steps
+    return batch, wait_s
+
+
 class _BridgeClient:
     """One connected MV3 Chrome extension WebSocket client (one Chrome profile)."""
 
@@ -259,7 +303,7 @@ class ExtensionWebSocketBridge:
         t.start()
 
     def ensure_preferred_port(self) -> None:
-        if self._stopped or self.preferred_port == 0 or self.port == self.preferred_port or self.is_connected():
+        if self._stopped or self.preferred_port == 0 or self.port == self.preferred_port or self._ready_event.is_set():
             return
         test_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -281,9 +325,57 @@ class ExtensionWebSocketBridge:
         t = threading.Thread(target=self._accept_loop, name="fmu-ext-ws-bridge", daemon=True)
         t.start()
 
+    def _daemon_request(self, request: dict[str, Any], timeout: float) -> str:
+        if sys.platform == "win32":
+            ipc = get_platform_backend().make_runtime_ipc()
+            if hasattr(ipc, "_read_endpoint"):
+                if getattr(ipc, "discovery_file", None) is not None:
+                    try:
+                        disc = json.loads(ipc.discovery_file.read_text(encoding="utf-8"))
+                        if isinstance(disc, dict) and int(disc.get("pid") or 0) == os.getpid():
+                            raise ConnectionError("Local runtime owns this socket")
+                    except (OSError, ValueError, TypeError):
+                        pass
+                try:
+                    resp = ipc.request(request, timeout=timeout)
+                    return str(resp.get("text") or "").strip()
+                except (OSError, UnicodeError, RuntimeNotConnectedError) as exc:
+                    if request.get("_bridgeRpc", {}).get("method") == "createBrowserTab":
+                        raise RuntimeError(CREATE_OUTCOME_UNKNOWN) from exc
+                    raise
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(os.environ.get("FMU_RUNTIME_SOCK", DEFAULT_RUNTIME_SOCK))
+            if peer_pid(conn) == os.getpid():
+                raise ConnectionError("Local runtime owns this socket")
+            try:
+                conn.sendall((json.dumps(request) + "\n").encode())
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                with conn.makefile("r", encoding="utf-8") as response:
+                    return response.read().strip()
+            except (OSError, UnicodeError) as exc:
+                if request.get("_bridgeRpc", {}).get("method") == "createBrowserTab":
+                    raise RuntimeError(CREATE_OUTCOME_UNKNOWN) from exc
+                raise
+
+    def daemon_bridge_status(self) -> bool | None:
+        """Only a runtime reporting the actual bound port can own this bridge."""
+        if not self.port_fallback_reason or self._stopped or self._ready_event.is_set():
+            return None
+        try:
+            reply = self._daemon_request({"bridgeStatus": True}, 0.5)
+        except (OSError, UnicodeError):
+            return None
+        match = re.match(r"# fmu-web bridge connected=(true|false) port=(\d+) ", reply)
+        if not match or int(match[2]) != self.preferred_port:
+            return None
+        return match[1] == "true"
+
     def is_connected(self) -> bool:
-        with self._client_lock:
-            return bool(self._clients) and self._ready_event.is_set()
+        return self._ready_event.is_set() or self.daemon_bridge_status() is True
 
     def connected_client_count(self) -> int:
         with self._client_lock:
@@ -301,7 +393,7 @@ class ExtensionWebSocketBridge:
 
     def wait_connected(self, timeout: float = 2.0) -> bool:
         self.ensure_preferred_port()
-        return self._ready_event.wait(timeout=timeout) and self.is_connected()
+        return self._ready_event.wait(timeout=timeout) or self.daemon_bridge_status() is True
 
     def _cold_wait_limit_s(self) -> float:
         raw = os.environ.get("FMU_BRIDGE_COLD_WAIT_S", "").strip()
@@ -987,10 +1079,11 @@ class ExtensionWebSocketBridge:
                     elif msg_type == "tabsReaped" and isinstance(msg.get("tabs"), list):
                         for t_rec in msg["tabs"]:
                             if isinstance(t_rec, dict):
+                                t_rec["profileId"] = client.profile_id
                                 self._drop_tab_route(t_rec.get("tabId"), only_client_id=client.client_id)
                     if msg_type and self.on_event is not None:
                         try:
-                            self.on_event(msg)
+                            self.on_event({**msg, "profileId": client.profile_id})
                         except _BROWSER_OPS_ERRORS:
                             pass
                         continue
@@ -1072,7 +1165,7 @@ class ExtensionWebSocketBridge:
             return p
         paths = get_platform_backend().browser_paths
         for browser_name in ("chrome", "edge"):
-            prefs_path = paths.chromium_preferences_path(browser_name)
+            prefs_path = paths.find_browser_preferences(browser_name)
             try:
                 if prefs_path and prefs_path.is_file():
                     prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
@@ -1333,6 +1426,10 @@ class ExtensionWebSocketBridge:
         if client.closed:
             raise ConnectionError("Extension WebSocket disconnected")
         send_params = dict(params) if params else {}
+        if "ledgerClaims" in send_params:
+            send_params["ledgerClaims"] = [
+                row for row in send_params["ledgerClaims"] if (row.get("profileId") or "") == client.profile_id
+            ]
         rt_ver = str(send_params.get("runtimeVersion") or "")
         wants_rt = (
             bool(rt_ver)
@@ -1352,6 +1449,9 @@ class ExtensionWebSocketBridge:
         except Exception as exc:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
+            if method == "createBrowserTab":
+                # sendall cannot tell us whether the peer received the frame.
+                raise RuntimeError(CREATE_OUTCOME_UNKNOWN) from exc
             raise ConnectionError(f"Failed sending to extension bridge: {exc}") from exc
         deadline = time.monotonic() + timeout
         while True:
@@ -1363,11 +1463,15 @@ class ExtensionWebSocketBridge:
             if rem <= 0:
                 with self._pending_lock:
                     self._pending.pop(req_id, None)
+                if method == "createBrowserTab":
+                    raise RuntimeError(f"{CREATE_OUTCOME_UNKNOWN} (timed out after {timeout}s)")
                 raise TimeoutError(f"Extension bridge RPC '{method}' timed out after {timeout}s")
             if ev.wait(timeout=min(0.05, rem)):
                 break
         if len(box) >= 2 and box[1]:
             err_str = str(box[1])
+            if method == "createBrowserTab" and err_str == "Extension WebSocket disconnected":
+                raise RuntimeError(f"{CREATE_OUTCOME_UNKNOWN} ({err_str})")
             if wants_rt and "No runtimeJs available" in err_str:
                 client.sent_runtime_version = ""
             raise RuntimeError(err_str)
@@ -1380,6 +1484,24 @@ class ExtensionWebSocketBridge:
                     client.sent_runtime_version = rt_ver
                 elif isinstance(res.get("batchError"), str) and "No runtimeJs available" in res["batchError"]:
                     client.sent_runtime_version = ""
+        if method == "sweepTabs" and isinstance(res, dict) and isinstance(res.get("tabs"), list):
+            # A successful empty query is evidence too. Failed profiles never enter this list.
+            res["sweptProfiles"] = [client.profile_id]
+        if method == "closeTab" and isinstance(res, dict) and res.get("closed") and "tabId" in send_params:
+            # The close reply is authoritative even if onRemoved was lost during reconnect.
+            self._drop_tab_route(send_params["tabId"], only_client_id=client.client_id)
+            if self.on_event is not None:
+                self.on_event({"type": "tabRemoved", "profileId": client.profile_id, "tabId": send_params["tabId"]})
+        if method == "createBrowserTab" and isinstance(res, dict) and (res.get("recycleToken") or res.get("recycleGuard")):
+            # Finish the handoff on this connection, even when profiles share tab IDs.
+            res["recycleClient"] = client.client_id
+        if isinstance(res, dict) and client.profile_id:
+            if method in ("createBrowserTab", "getTab", "getTabInfo", "reopenTab"):
+                res["profileId"] = client.profile_id
+            if method in ("sweepTabs", "reapAgentTabs", "restoreTabClaims", "listTabs", "closeAgentTabs"):
+                for field in ("tabs", "reapedTabs", "closedTabs", "skipped"):
+                    for row in res.get(field) or []:
+                        row["profileId"] = client.profile_id
         return res
 
     def _record_result_routes(self, client_id: str, method: str, res: Any) -> None:
@@ -1387,7 +1509,7 @@ class ExtensionWebSocketBridge:
             return
         if method in ("listTabs", "sweepTabs") and isinstance(res.get("tabs"), list):
             self._record_tabs_routes(client_id, res["tabs"])
-        if method == "sweepTabs" and isinstance(res.get("reapedTabs"), list):
+        if method in ("sweepTabs", "reapAgentTabs") and not res.get("dryRun") and isinstance(res.get("reapedTabs"), list):
             for rec in res["reapedTabs"]:
                 if isinstance(rec, dict):
                     self._drop_tab_route(rec.get("tabId"), only_client_id=client_id)
@@ -1637,8 +1759,56 @@ class ExtensionWebSocketBridge:
         check_stopped: bool = True,
         client_id: str | None = None,
     ) -> Any:
+        if self.daemon_bridge_status() is True:
+            request = {"_bridgeRpc": {
+                "port": self.preferred_port, "method": method, "params": params,
+                "timeout": timeout, "client_id": client_id,
+            }}
+            reply = self._daemon_request(request, timeout)
+            if reply.startswith("Error: "):
+                raise RuntimeError(reply[7:])
+            try:
+                return json.loads(reply)
+            except json.JSONDecodeError as exc:
+                if method == "createBrowserTab":
+                    raise RuntimeError(CREATE_OUTCOME_UNKNOWN) from exc
+                raise
         p = dict(params) if params else {}
         profile_sel = str(p.pop("profile", "") or "").strip()
+        if method in ("reapAgentTabs", "restoreTabClaims"):
+            # Route by the full persisted ID even on the single-client fast path:
+            # the intended profile may still be offline after a reconnect.
+            field = "tabs" if method == "reapAgentTabs" else "claims"
+            clients = self._snapshot_clients()
+            by_profile = {
+                c.profile_id: c for c in clients
+                if (c.profile_id or len(clients) == 1) and (client_id is None or client_id == c.client_id)
+            }
+            batches: dict[str, list[dict[str, Any]]] = {}
+            merged: dict[str, list[Any]] = {"skipped": []}
+            for row in p.get(field, []):
+                pid = row.get("profileId") or ""
+                if pid not in by_profile:
+                    merged["skipped"].append({"profileId": pid, "tabId": row["tabId"], "reason": "profile-offline"})
+                else:
+                    batches.setdefault(pid, []).append(row)
+            for pid, batch in batches.items():
+                target = by_profile[pid]
+                try:
+                    result = self._call_rpc_on_client(
+                        target, method, {**p, field: batch}, timeout, check_stopped=check_stopped
+                    )
+                except (ConnectionError, TimeoutError):
+                    merged["skipped"].extend(
+                        {"profileId": pid, "tabId": row["tabId"], "reason": "profile-offline"} for row in batch
+                    )
+                    continue
+                self._record_result_routes(target.client_id, method, result)
+                for key, values in result.items():
+                    if isinstance(values, list):
+                        merged.setdefault(key, []).extend(values)
+            return merged
+
         if client_id is not None:
             target = self._get_client(client_id)
             if target is None:
@@ -2053,6 +2223,7 @@ class ExtensionWebSocketBridge:
 
         if method == "sweepTabs":
             merged_counts: dict[str, int] = {}
+            swept_profiles: list[str] = []
             parked_ids: list[Any] = []
             collapsed_ids: list[Any] = []
             reaped_tabs: list[Any] = []
@@ -2082,6 +2253,7 @@ class ExtensionWebSocketBridge:
                     collapsed_ids.extend(res.get("collapsedGroupIds") or [])
                     reaped_tabs.extend(res.get("reapedTabs") or [])
                     all_tabs.extend(res.get("tabs") or [])
+                    swept_profiles.extend(res.get("sweptProfiles", []))
             if not any_ok and first_err is not None:
                 raise first_err
             return {
@@ -2091,6 +2263,7 @@ class ExtensionWebSocketBridge:
                 "collapsedGroupIds": collapsed_ids,
                 "reapedTabs": reaped_tabs,
                 "tabs": all_tabs,
+                "sweptProfiles": swept_profiles,
             }
 
         if method == "setCleanupPolicy":
@@ -2245,18 +2418,23 @@ class ExtensionWebSocketBridge:
             self._srv_sock = None
 
 
+# Each public request may use multiple adapters, including the same numeric
+# tab ID in different profiles. Only the pages acquired in this request qualify.
+_recycle_targets: ContextVar[dict[_ExtensionPageAdapter, tuple[str, str, str]] | None] = ContextVar(
+    "recycle_targets", default=None
+)
+
+
 class _ExtensionCdpAdapter:
-    def __init__(self, bridge: ExtensionWebSocketBridge, chrome_tab_id: int) -> None:
-        self._bridge = bridge
-        self.chrome_tab_id = chrome_tab_id
+    def __init__(self, page: _ExtensionPageAdapter) -> None:
+        self._page = page
 
     def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
         cmd_params = params or {}
         rpc_timeout = 20.0 if method == "Page.captureScreenshot" else 10.0
-        return self._bridge.call_rpc(
+        return self._page._rpc(
             "cdp",
             {
-                "tabId": self.chrome_tab_id,
                 "method": method,
                 "cdpMethod": method,
                 "commandParams": cmd_params,
@@ -2275,23 +2453,46 @@ class _ExtensionPageAdapter:
         initial_title: str = "",
         window_id: int | None = None,
         on_preview: Callable[[dict[str, Any], str], None] | None = None,
+        profile_id: str = "",
     ) -> None:
         self._bridge = bridge
         self.chrome_tab_id = chrome_tab_id
+        self.profile_id = profile_id
         self.url = initial_url
         self.title = initial_title
         self.window_id = window_id
         self._on_preview = on_preview
         self._closed = False
+        self.reuse_error = ""
+
+    def _rpc(self, method: str, params: dict[str, Any], *, connected_only: bool = False, **options: Any) -> Any:
+        params = {**params, "tabId": self.chrome_tab_id}
+        targets = _recycle_targets.get()
+        if not targets or self not in targets:
+            # Disconnected handles retain local preferences. A recycled page
+            # still needs confirmation from the connection that granted it.
+            if connected_only and not self._bridge.is_connected():
+                return None
+            return self._bridge.call_rpc(method, params, **options)
+        if self.reuse_error:
+            raise RuntimeError(self.reuse_error)
+        _, client, guard = targets[self]
+        params["recycleGuard"] = guard
+        try:
+            return self._bridge.call_rpc(method, params, client_id=client, **options)
+        except (RuntimeError, OSError) as exc:
+            if isinstance(exc, OSError) or "disconnected" in str(exc) or "Tab reuse interrupted" in str(exc):
+                self.reuse_error = f"Tab reuse interrupted: {exc}" if not str(exc).startswith("Tab reuse interrupted") else str(exc)
+                raise RuntimeError(self.reuse_error) from exc
+            raise
 
     def is_closed(self) -> bool:
         return self._closed or not self._bridge.is_connected()
 
     def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 15000) -> dict[str, Any]:
-        res = self._bridge.call_rpc(
+        res = self._rpc(
             "navigate",
             {
-                "tabId": self.chrome_tab_id,
                 "url": url,
                 "timeoutMs": timeout,
                 "skipPreview": not _preview_enabled(),
@@ -2334,10 +2535,9 @@ class _ExtensionPageAdapter:
                 specs.append({"url": url, "name": p.name, "type": mime, "size": size})
             stream_timeout = max(15.0, (total_bytes / (20 * 1024 * 1024)) + 15.0)
             try:
-                res = self._bridge.call_rpc(
+                res = self._rpc(
                     "uploadFilesStream",
                     {
-                        "tabId": self.chrome_tab_id,
                         "selector": selector,
                         "files": specs,
                     },
@@ -2386,18 +2586,17 @@ class _ExtensionPageAdapter:
             )
         upload_id = f"up-{int(time.time() * 1000)}-{id(paths) & 0xFFFF:x}"
         chunk_size = UPLOAD_CHUNK_BYTES
-        self._bridge.call_rpc(
+        self._rpc(
             "uploadFileChunk",
-            {"tabId": self.chrome_tab_id, "uploadId": upload_id, "stage": "begin"},
+            {"uploadId": upload_id, "stage": "begin"},
             timeout=10.0,
         )
         try:
             for p in paths:
                 mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-                self._bridge.call_rpc(
+                self._rpc(
                     "uploadFileChunk",
                     {
-                        "tabId": self.chrome_tab_id,
                         "uploadId": upload_id,
                         "stage": "fileStart",
                         "name": p.name,
@@ -2410,20 +2609,18 @@ class _ExtensionPageAdapter:
                         raw_chunk = fp.read(chunk_size)
                         if not raw_chunk:
                             break
-                        self._bridge.call_rpc(
+                        self._rpc(
                             "uploadFileChunk",
                             {
-                                "tabId": self.chrome_tab_id,
                                 "uploadId": upload_id,
                                 "stage": "chunk",
                                 "dataB64": base64.b64encode(raw_chunk).decode("ascii"),
                             },
                             timeout=20.0,
                         )
-            res = self._bridge.call_rpc(
+            res = self._rpc(
                 "uploadFileChunk",
                 {
-                    "tabId": self.chrome_tab_id,
                     "uploadId": upload_id,
                     "stage": "commit",
                     "selector": selector,
@@ -2433,9 +2630,9 @@ class _ExtensionPageAdapter:
             return res if isinstance(res, dict) else {"ok": True}
         except Exception:
             try:
-                self._bridge.call_rpc(
+                self._rpc(
                     "uploadFileChunk",
-                    {"tabId": self.chrome_tab_id, "uploadId": upload_id, "stage": "abort"},
+                    {"uploadId": upload_id, "stage": "abort"},
                     timeout=5.0,
                     check_stopped=False,
                 )
@@ -2454,7 +2651,6 @@ class _ExtensionPageAdapter:
         if bridge_file_access is not True:
             inline_files, inline_skipped = _call_build_inline_files_payload(file_list)
         rpc_params: dict[str, Any] = {
-            "tabId": self.chrome_tab_id,
             "selector": selector,
             "files": file_list,
         }
@@ -2463,7 +2659,7 @@ class _ExtensionPageAdapter:
         if inline_skipped:
             rpc_params["inlineSkipped"] = inline_skipped
         try:
-            res = self._bridge.call_rpc(
+            res = self._rpc(
                 "setInputFiles",
                 rpc_params,
                 timeout=30.0,
@@ -2490,65 +2686,35 @@ class _ExtensionPageAdapter:
     def evaluate(self, expression: str, arg: Any = None) -> Any:
         expr_str = expression.strip()
         if expr_str == IN_PAGE_RUNTIME_JS.strip():
-            return self._bridge.call_rpc(
+            return self._rpc(
                 "evaluate",
-                {"tabId": self.chrome_tab_id, "expression": expr_str, "runtimeInit": True},
+                {"expression": expr_str, "runtimeInit": True},
             )
         if "window.__fmu.executeBatch" in expr_str and isinstance(arg, dict):
-            batch_arg = dict(arg)
-            if not _preview_enabled():
-                batch_arg["skipPreview"] = True
-            step_wait_s = 0.0
-            norm_steps: list[Any] = []
-            for st in batch_arg.get("steps") or []:
-                if isinstance(st, dict):
-                    st_norm = normalize_step_dict(st)
-                    sop = str(st_norm.get("op") or st_norm.get("action") or "").lower()
-                    if sop in ("waitfor", "wait_for", "waituntil"):
-                        step_wait_s += max(
-                            0.2,
-                            float(st_norm.get("timeoutMs") or st_norm.get("timeout") or st_norm.get("ms") or 5000) / 1000.0,
-                        )
-                    elif sop in ("wait", "sleep", "delay", "settle"):
-                        step_wait_s += max(0.0, float(st_norm.get("ms") or 30) / 1000.0)
-                    raw_files = st_norm.get("files") or (st_norm.get("value") if sop == "upload" else None)
-                    if (
-                        raw_files
-                        and "inlineFiles" not in st_norm
-                        and not batch_arg.get("skipSnapshot")
-                        and self._bridge.allow_file_scheme_access_for_tab(self.chrome_tab_id) is not True
-                    ):
-                        flist = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
-                        ]
-                        inline_f, inline_skipped = _call_build_inline_files_payload(flist)
-                        if inline_f:
-                            st_norm = {**st_norm, "inlineFiles": inline_f}
-                        elif inline_skipped:
-                            st_norm = {**st_norm, "inlineSkipped": inline_skipped}
-                    norm_steps.append(st_norm)
-                else:
-                    norm_steps.append(st)
-            if norm_steps:
-                batch_arg["steps"] = norm_steps
+            batch_arg, step_wait_s = _prepare_extension_batch(arg, self)
             rpc_timeout = max(18.0, step_wait_s + 12.0)
             rpc_payload: dict[str, Any] = {
                 **batch_arg,
-                "tabId": self.chrome_tab_id,
                 "runtimeVersion": _FMU_RUNTIME_VERSION,
             }
+            # A stale extension must receive no executable steps. Only a peer
+            # that disables replay can unwrap and acknowledge this batch.
+            guarded = rpc_payload.pop("guarded", False)
+            if guarded:
+                rpc_payload["guardedSteps"] = rpc_payload.pop("steps", [])
             if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
                 rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
             try:
-                res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
+                res = self._rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
             except Exception as exc:
-                if "No runtimeJs available" in str(exc):
+                if not guarded and "No runtimeJs available" in str(exc):
                     self._bridge.invalidate_runtime_js(tab_id=self.chrome_tab_id)
                     rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
-                    res = self._bridge.call_rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
+                    res = self._rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
                 else:
                     raise
+            if guarded and (not isinstance(res, dict) or res.get("guarded") is not True):
+                raise RuntimeError("Extension lacks condition waits. Refresh and reload when idle.")
             if isinstance(res, dict):
                 if not batch_arg.get("skipSnapshot"):
                     escs = res.get("escalations")
@@ -2595,10 +2761,9 @@ class _ExtensionPageAdapter:
                                     "fullPage": bool(batch_arg.get("fullPage")),
                                     "useDiff": bool(res.get("useDiff")),
                                 }
-                                refreshed = self._bridge.call_rpc(
+                                refreshed = self._rpc(
                                     "evaluate",
                                     {
-                                        "tabId": self.chrome_tab_id,
                                         "expression": "opts => window.__fmu && window.__fmu.refreshAfterOcr ? window.__fmu.refreshAfterOcr(opts) : null",
                                         "arg": refresh_opts,
                                     },
@@ -2620,19 +2785,21 @@ class _ExtensionPageAdapter:
                     except _BROWSER_OPS_ERRORS:
                         pass
             return res
-        return self._bridge.call_rpc(
+        return self._rpc(
             "evaluate",
-            {"tabId": self.chrome_tab_id, "expression": expr_str, "arg": arg},
+            {"expression": expr_str, "arg": arg},
         )
 
-    def close(self, *, force: bool = False) -> dict[str, Any]:
+    def close(self, *, force: bool = False, ledger_claims: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         if not self._closed:
             self._closed = True
             try:
-                params: dict[str, Any] = {"tabId": self.chrome_tab_id}
+                params: dict[str, Any] = {}
                 if force:
                     params["force"] = True
-                res = self._bridge.call_rpc("closeTab", params, timeout=4.0)
+                if ledger_claims:
+                    params["ledgerClaims"] = ledger_claims
+                res = self._rpc("closeTab", params, timeout=4.0)
                 return res if isinstance(res, dict) else {"closed": True}
             except _BROWSER_OPS_ERRORS:
                 pass

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 import ast
+from contextvars import copy_context
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -13,10 +14,11 @@ import textwrap
 import time
 from typing import Any
 
-from .cli import execute_via_daemon
-from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _url_matches_target
+from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
+from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
 from .platform import DesktopBackend, get_platform_backend
-from .sessions import AgentClient, CallerIdentity, resolve_caller
+from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
 from .stop_control import (
     USER_STOPPED_ERROR,
     clear_user_stop,
@@ -79,7 +81,7 @@ class ContextWindowTracker:
 
     def record_turn(self, surface: str, output: str) -> TurnRecord:
         lines = output.splitlines()
-        is_full = any(l.startswith("@u") or l.startswith("@a") or l.startswith("[") for l in lines[1:])
+        is_full = any(line.startswith("@u") or line.startswith("@a") or line.startswith("[") for line in lines[1:])
         rec = TurnRecord(
             turn_id=len(self.turns) + 1,
             surface=surface,
@@ -121,6 +123,10 @@ class ContextWindowTracker:
         }
 
 
+def _runtime_desktop(runtime: Any) -> Any:
+    return getattr(runtime, "desktop", None) or runtime.mac
+
+
 class AppHandle:
     def __init__(
         self,
@@ -131,31 +137,28 @@ class AppHandle:
         *,
         defer_init: bool = False,
         prefer_diff: bool = False,
+        allowCrossSpace: bool = False,
     ) -> None:
         self.runtime = runtime
         self.app_name = app_name
         self.window = window
         self.agent_id = agent_id
         self._pending_steps: list[dict[str, Any]] = []
+        self._target: dict[str, Any] = {"app": app_name, "window": window, "agent": agent_id}
+        if allowCrossSpace:
+            self._target["allowCrossSpace"] = True
         self._prefer_diff = prefer_diff
-        if defer_init:
-            self._uninitialized = True
-            self._initial_state = ""
-        else:
-            self._uninitialized = False
-            req_init: dict[str, Any] = {"app": app_name, "window": window, "agent": agent_id}
-            if prefer_diff:
-                req_init["diff"] = True
-            self._initial_state = self.runtime.desktop.execute(req_init)
         self._fresh = True
+        self._uninitialized = True
+        self._initial_state = ""
+        if not defer_init:
+            self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
         if self._uninitialized:
             self._uninitialized = False
-            req_init: dict[str, Any] = {"app": self.app_name, "window": self.window, "agent": self.agent_id}
-            if self._prefer_diff:
-                req_init["diff"] = True
-            self._initial_state = self.runtime.mac.execute(req_init)
+            mode = {"diff": True} if self._prefer_diff else {"full": True}
+            self._initial_state = _runtime_desktop(self.runtime).execute({**self._target, **mode})
 
     @property
     def initial_state(self) -> str:
@@ -177,22 +180,40 @@ class AppHandle:
         *,
         rx: float | None = None,
         ry: float | None = None,
+        button: str = "left",
+        clicks: int = 1,
+        modifiers: list[str] | None = None,
     ) -> AppHandle:
-        self._fresh = False
+        """Click once by default. Right, middle, repeated and modified clicks use window events."""
+        if button not in ("left", "right", "middle"):
+            raise ValueError("button must be left, right or middle")
+        if type(clicks) is not int or not 1 <= clicks <= 3:
+            raise ValueError("clicks must be 1, 2 or 3")
+        if isinstance(modifiers, str):
+            raise TypeError("modifiers must be a list of key names")
+        step: dict[str, Any] = {"op": "click"}
+        if button != "left":
+            step["button"] = button
+        if clicks != 1:
+            step["clicks"] = clicks
+        if modifiers is not None:
+            step["modifiers"] = list(modifiers)
         if rx is not None and ry is not None:
-            self._pending_steps.append({"op": "click", "rx": float(rx), "ry": float(ry)})
+            step.update(rx=float(rx), ry=float(ry))
         elif isinstance(target, dict) and "rx" in target and "ry" in target:
-            self._pending_steps.append({"op": "click", "rx": float(target["rx"]), "ry": float(target["ry"])})
+            step.update(rx=float(target["rx"]), ry=float(target["ry"]))
         elif y is not None and isinstance(target, (int, float)):
-            self._pending_steps.append({"op": "click", "x": int(target), "y": int(y)})
+            step.update(x=int(target), y=int(y))
         elif isinstance(target, dict) and "x" in target and "y" in target:
-            self._pending_steps.append({"op": "click", "x": int(target["x"]), "y": int(target["y"])})
+            step.update(x=int(target["x"]), y=int(target["y"]))
         elif isinstance(target, int):
-            self._pending_steps.append({"op": "click", "index": target})
+            step["index"] = target
         elif str(target).startswith(("@a", "@u", "@e", "@o")):
-            self._pending_steps.append({"op": "click", "uid": str(target)})
+            step["uid"] = str(target)
         else:
-            self._pending_steps.append({"op": "click", "name": str(target)})
+            step["name"] = str(target)
+        self._fresh = False
+        self._pending_steps.append(step)
         return self
 
     tap = click
@@ -211,6 +232,7 @@ class AppHandle:
         rx: float | None = None,
         ry: float | None = None,
         duration_ms: int | None = None,
+        allowForegroundFallback: bool = False,
     ) -> AppHandle:
         self._fresh = False
         dur = int(duration_ms if duration_ms is not None else ms)
@@ -240,14 +262,16 @@ class AppHandle:
             step["uid"] = str(target)
         elif target is not None:
             step["name"] = str(target)
+        if allowForegroundFallback is True or (isinstance(target, dict) and target.get("allowForegroundFallback") is True):
+            step["allowForegroundFallback"] = True
         self._pending_steps.append(step)
         return self
 
     long_press = longPress
     hold = longPress
 
-    def longPressRel(self, rx: float, ry: float, ms: int = 650) -> AppHandle:
-        return self.longPress(rx=rx, ry=ry, ms=ms)
+    def longPressRel(self, rx: float, ry: float, ms: int = 650, *, allowForegroundFallback: bool = False) -> AppHandle:
+        return self.longPress(rx=rx, ry=ry, ms=ms, allowForegroundFallback=allowForegroundFallback)
 
     long_press_rel = longPressRel
 
@@ -352,6 +376,7 @@ class AppHandle:
         ry: float | None = None,
         to_rx: float | None = None,
         to_ry: float | None = None,
+        allowForegroundFallback: bool = False,
     ) -> AppHandle:
         self._fresh = False
         if isinstance(from_x, str):
@@ -382,6 +407,8 @@ class AppHandle:
                 step["durationMs"] = int(duration_ms)
             if count is not None:
                 step["count"] = int(count)
+        if allowForegroundFallback is True:
+            step["allowForegroundFallback"] = True
         self._pending_steps.append(step)
         return self
 
@@ -417,69 +444,44 @@ class AppHandle:
         self._pending_steps.append({"op": "menu", "path": list(path)})
         return self
 
-    def ocr(self) -> AppHandle:
+    def ocr(self, clip: dict[str, float] | None = None) -> AppHandle:
         self._fresh = False
-        self._pending_steps.append({"op": "ocr"})
-        return self
-
-    def ocrValue(self) -> str:
-        self._fresh = False
-        steps = list(self._pending_steps)
-        self._pending_steps.clear()
-        steps.append({"op": "ocr"})
-        out = self.runtime.mac.execute(
-            {
-                "app": self.app_name,
-                "window": self.window,
-                "agent": self.agent_id,
-                "steps": steps,
-                "diff": True,
-            }
-        )
-        ocr_lines = [
-            line
-            for line in out.splitlines()
-            if line.startswith(("[ocr:", "@ocr", "# continuity_status=", "! errors:"))
-        ]
-        return "\n".join(ocr_lines) if ocr_lines else out
-
-    def screenshot(self, path: str | dict[str, Any] | None = None) -> AppHandle:
-        self._fresh = False
-        shot_path = ""
-        if isinstance(path, dict):
-            shot_path = str(path.get("path") or path.get("file") or "")
-        elif path is not None:
-            shot_path = str(path)
-        step: dict[str, Any] = {"op": "screenshot"}
-        if shot_path:
-            step["value"] = shot_path
+        step: dict[str, Any] = {"op": "ocr"}
+        if clip is not None:
+            step["clip"] = clip
         self._pending_steps.append(step)
         return self
 
-    def screenshotValue(self, path: str | dict[str, Any] | None = None) -> str:
+    def ocrValue(self, clip: dict[str, float] | None = None) -> str:
+        out = self.ocr(clip).flush(diff=True)
+        ocr_lines = [
+            line
+            for line in out.splitlines()
+            if line.startswith(("[ocr:", "@ocr", "@ax-text ", "# continuity_status=", "# ax_blind ", "# ocr_recovery ", "! errors:"))
+        ]
+        return "\n".join(ocr_lines) if ocr_lines else out
+
+    def screenshot(self, path: str | dict[str, Any] | None = None, *, clip: dict[str, float] | None = None) -> AppHandle:
         self._fresh = False
+        if isinstance(path, dict):
+            if clip is None:
+                clip = path.get("clip")
+            path = path.get("path") or path.get("file")
+        step: dict[str, Any] = {"op": "screenshot"}
+        if path:
+            step["value"] = str(path)
+        if clip is not None:
+            step["clip"] = clip
+        self._pending_steps.append(step)
+        return self
+
+    def screenshotValue(self, path: str | dict[str, Any] | None = None, *, clip: dict[str, float] | None = None) -> str:
         if self.has_pending():
             flushed = self.flush(diff=True)
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
-        shot_path = ""
-        if isinstance(path, dict):
-            shot_path = str(path.get("path") or path.get("file") or "")
-        elif path is not None:
-            shot_path = str(path)
-        step: dict[str, Any] = {"op": "screenshot"}
-        if shot_path:
-            step["value"] = shot_path
-        out = self.runtime.desktop.execute(
-            {
-                "app": self.app_name,
-                "window": self.window,
-                "agent": self.agent_id,
-                "steps": [step],
-                "diff": True,
-            }
-        )
+        out = self.screenshot(path, clip=clip).flush(diff=True)
         m = re.search(r'^# screenshot path="([^"]+)"', out, re.MULTILINE)
         if m:
             return m.group(1)
@@ -498,39 +500,24 @@ class AppHandle:
     def diff(self) -> str:
         return self.flush(diff=True)
 
-    def snapshot(self) -> str:
-        if self._fresh and not self._pending_steps:
+    def snapshot(self, rootUid: str | None = None) -> str:
+        if rootUid is None and self._fresh and not self._prefer_diff and not self._pending_steps:
             self._fresh = False
             return self.initial_state
-        return self.flush(diff=False)
+        return self.flush(diff=False, rootUid=rootUid)
 
-    def flush(self, diff: bool = True) -> str:
+    def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None) -> str:
         self._fresh = False
-        was_uninit = self._uninitialized
-        self._uninitialized = False
-        eff_diff = diff
-        if was_uninit and not self._prefer_diff and not self._pending_steps:
-            eff_diff = False
-        if not self._pending_steps:
-            out = self.runtime.desktop.execute(
-                {"app": self.app_name, "window": self.window, "agent": self.agent_id, "diff": eff_diff}
-            )
-            if was_uninit:
-                self._initial_state = out
-            return out
-        steps = list(self._pending_steps)
-        self._pending_steps.clear()
-        out = self.runtime.desktop.execute(
-            {
-                "app": self.app_name,
-                "window": self.window,
-                "agent": self.agent_id,
-                "steps": steps,
-                "diff": False if (was_uninit and not self._prefer_diff) else eff_diff,
-            }
-        )
-        if was_uninit:
-            self._initial_state = out
+        if diff is None:
+            diff = self._prefer_diff or not self._uninitialized
+        req = {**self._target, "diff": diff and not full and rootUid is None}
+        if rootUid is not None:
+            req["rootUid"] = rootUid
+        if self._pending_steps:
+            req["steps"], self._pending_steps = self._pending_steps, []
+        out = _runtime_desktop(self.runtime).execute(req)
+        if self._uninitialized:
+            self.initial_state = out
         self._prefer_diff = True
         return out
 
@@ -586,6 +573,7 @@ class TabHandle:
         self.profile = profile
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
+        self._guarded_next = False
         self._force_ocr: bool = False
         init_req: dict[str, Any] = {
             "agent": agent_id,
@@ -645,6 +633,12 @@ class TabHandle:
 
     @property
     def id(self) -> int | str:
+        chrome_id = self.chromeTabId
+        return chrome_id if chrome_id is not None else self.tab_id
+
+    @property
+    def chromeTabId(self) -> int | None:
+        """Numeric Chrome ID for MV3 attachment, absent for non-Chrome tabs."""
         if self.chrome_tab_id is not None:
             return self.chrome_tab_id
         if self._uninitialized and self.tab_id not in self.runtime.browser._tabs:
@@ -654,7 +648,7 @@ class TabHandle:
             ctid = getattr(sess._raw_page, "chrome_tab_id", None)
             if ctid is not None:
                 return int(ctid)
-        return self.tab_id
+        return None
 
     def _flush_pending_for_read(self) -> None:
         if self.has_pending():
@@ -801,6 +795,35 @@ class TabHandle:
         timeoutMs: int | float | dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> TabHandle:
+        step = self._wait_step(condition, timeoutMs, kwargs)
+        if step.get("required"):
+            raise ValueError("[WAIT_FAILED] use tab.requireWait(...) for a required condition")
+        self._pending_steps.append(step)
+        return self
+
+    wait_for = waitFor
+    waitUntil = waitFor
+
+    def requireWait(
+        self,
+        condition: str | list[str] | dict[str, Any] | None = None,
+        timeoutMs: int | float | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> TabHandle:
+        """Confirm before queuing any dependent action, even an immediate host call."""
+        step = self._wait_step(condition, timeoutMs, kwargs)
+        self._pending_steps.append({**step, "op": "waitFor", "required": True})
+        if self.flush() == USER_STOPPED_ERROR:
+            raise RuntimeError(USER_STOPPED_ERROR)
+        self._guarded_next = True
+        return self
+
+    def _wait_step(
+        self,
+        condition: str | list[str] | dict[str, Any] | None,
+        timeoutMs: int | float | dict[str, Any] | None,
+        kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
         self._fresh = False
         step: dict[str, Any] = {"op": "waitFor"}
         if isinstance(condition, dict):
@@ -850,11 +873,7 @@ class TabHandle:
             elif step.get("timeout") is not None:
                 tv = float(step.pop("timeout"))
                 step["timeoutMs"] = max(0, int(round(tv * 1000.0 if 0 < tv <= 120 else tv)))
-        self._pending_steps.append(step)
-        return self
-
-    wait_for = waitFor
-    waitUntil = waitFor
+        return step
 
     def waitForEval(
         self,
@@ -865,6 +884,32 @@ class TabHandle:
         return self.waitFor({"js": str(code)}, timeoutMs, **kwargs)
 
     wait_for_eval = waitForEval
+
+    def waitForValue(self, code: str, timeoutMs: int = 5000, *, intervalMs: int | None = None) -> Any:
+        """Poll a read-only JS expression or function. Only undefined means pending."""
+        self._fresh = False
+        if self.has_pending():
+            self._guarded_next = True
+        self._flush_pending_for_read()
+        step = {
+            "op": "waitFor", "timeoutMs": max(1, int(timeoutMs)), "js": str(code),
+            "required": True, "readValue": True, "captchaSolve": False, "captchaHandoff": False,
+        }
+        if intervalMs is not None:
+            step["intervalMs"] = max(50, int(intervalMs))
+        result = self.runtime.browser.evaluate_value(
+            code="", agent=self.agent_id, session=self.tab_id, mode=self.mode,
+            session_name=self.session_name, window=self.window, window_id=self.window_id,
+            chrome_tab_id=self.chrome_tab_id, require_extension=self.require_extension,
+            step_override=step,
+        )
+        if is_user_stopped():
+            raise RuntimeError(USER_STOPPED_ERROR)
+        if not isinstance(result, dict) or "value" not in result:
+            raise RuntimeError("[WAIT_FAILED] waitForValue interrupted or missing a serializable value")
+        return result["value"]
+
+    wait_for_value = waitForValue
 
     def waitForChange(
         self,
@@ -1009,6 +1054,9 @@ class TabHandle:
             if not isinstance(st, dict):
                 return False
             op = str(st.get("op") or st.get("action") or "").strip().lower()
+            if self._guarded_next and op == "eval":
+                # Flush deferred evals before sending a dependent operation.
+                return False
             if st.get("files") or op in (
                 "upload",
                 "goto",
@@ -1020,6 +1068,8 @@ class TabHandle:
                 "resetviewport",
                 "errors",
                 "clearerrors",
+                "webmcp",
+                "calltool",
                 "close",
             ):
                 return False
@@ -1070,6 +1120,9 @@ class TabHandle:
             eval_kwargs["reuse_existing"] = True
         if fused_pre:
             eval_kwargs["pre_steps"] = fused_pre
+        if self._guarded_next:
+            eval_kwargs["guarded"] = True
+            self._guarded_next = False
         val = self.runtime.browser.evaluate_value(**eval_kwargs)
         return "" if val is None else str(val)
 
@@ -1101,6 +1154,7 @@ class TabHandle:
             sess_cur.cua._materialize_deferred_handles(exclude=self)
         init_url: str | None = None
         fused_pre: list[dict[str, Any]] | None = None
+        guarded = self._guarded_next
         if self._can_fuse_into_value_eval():
             if self._uninitialized:
                 self._uninitialized = False
@@ -1142,6 +1196,9 @@ class TabHandle:
             eval_kwargs["pre_steps"] = fused_pre
         if cap is not None:
             eval_kwargs["max_chars"] = cap
+        if guarded:
+            eval_kwargs["guarded"] = True
+            self._guarded_next = False
         val = self.runtime.browser.evaluate_value(**eval_kwargs)
         if cap is not None and cap > 0 and isinstance(val, str) and len(val) > cap:
             return val[:cap]
@@ -1349,7 +1406,7 @@ class TabHandle:
         """Tier 3 in-page authenticated fetch inheriting Origin/Referer/CSRF/cookies without DOM clicks."""
         self._fresh = False
         self._flush_pending_for_read()
-        return self.runtime.browser.tab_fetch(self.tab_id, str(url), opts)
+        return self.runtime.browser.tab_fetch(self.tab_id, str(url), opts, agent=self.agent_id)
 
     def startCapture(self, opts: dict[str, Any] | None = None) -> dict[str, Any]:
         self._fresh = False
@@ -1474,31 +1531,32 @@ class TabHandle:
 
     def keep(self, reason: str = "handoff") -> TabHandle:
         self._ensure_initialized()
+        reason = str(reason or "handoff")
+        self.runtime.browser.set_tab_keep(self.tab_id, keep=True, reason=reason, ephemeral=False)
         self.keep_flag = True
-        self.keep_reason = str(reason or "handoff")
+        self.keep_reason = reason
         self.ephemeral = False
-        self.runtime.browser.set_tab_keep(self.tab_id, keep=True, reason=self.keep_reason, ephemeral=False)
         return self
 
     def unkeep(self, *, ephemeral: bool | None = None) -> TabHandle:
         self._ensure_initialized()
+        self.runtime.browser.set_tab_keep(self.tab_id, keep=False, reason="", ephemeral=ephemeral)
         self.keep_flag = False
         self.keep_reason = ""
         if ephemeral is not None:
             self.ephemeral = bool(ephemeral)
-        self.runtime.browser.set_tab_keep(self.tab_id, keep=False, reason="", ephemeral=ephemeral)
         return self
 
     def mute(self) -> TabHandle:
         self._ensure_initialized()
-        self.allow_audio = False
         self.runtime.browser.set_tab_muted(self.tab_id, muted=True)
+        self.allow_audio = False
         return self
 
     def unmute(self) -> TabHandle:
         self._ensure_initialized()
-        self.allow_audio = True
         self.runtime.browser.set_tab_muted(self.tab_id, muted=False)
+        self.allow_audio = True
         return self
 
     def close(self, options: dict[str, Any] | bool | None = None, *, force: bool = False) -> str:
@@ -1601,6 +1659,9 @@ class TabHandle:
         if self._pending_steps:
             payload["steps"] = list(self._pending_steps)
             self._pending_steps.clear()
+        if self._guarded_next:
+            payload["_guarded"] = True
+            self._guarded_next = False
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
             self._initial_state = out
@@ -2394,7 +2455,9 @@ class CuaNamespace:
             win_str = str(window)
         if kwargs.get("window"):
             win_str = str(kwargs["window"])
-        key = f"app:{identifier}:{win_str or ''}"
+        options = {**window, **kwargs} if isinstance(window, dict) else kwargs
+        cross_space = options.get("allowCrossSpace") is True
+        key = f"app:{identifier}:{win_str or ''}" + (":crossSpace" if cross_space else "")
         sess_obj = self.runtime._agents.get(self.agent_id)
         defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
         if key not in self.handles:
@@ -2404,18 +2467,15 @@ class CuaNamespace:
                 window=win_str,
                 agent_id=self.agent_id,
                 defer_init=defer_init,
+                allowCrossSpace=cross_space,
             )
         else:
             h: AppHandle = self.handles[key]
-            h._prefer_diff = True
-            if defer_init:
-                h._uninitialized = True
-                h._fresh = True
-            else:
-                h.initial_state = self.runtime.desktop.execute(
-                    {"app": identifier, "window": win_str, "agent": self.agent_id, "diff": True}
-                )
-                h._fresh = True
+            h._prefer_diff = not options.get("full", False) and options.get("diff") is not False
+            h._uninitialized = True
+            h._fresh = True
+            if not defer_init:
+                h._ensure_initialized()
         return self.handles[key]
 
     def saveMacro(
@@ -2435,7 +2495,7 @@ class CuaNamespace:
         lines = [f"# macros count={len(items)}"]
         for m in items:
             lines.append(
-                f'@macro name="{m.get("name")}" domain="{m.get("domain")}" steps={len(m.get("steps") or [])}'
+                f'@macro name="{m.get("name")}" domain="{m.get("domain")}" steps={len(m.get("steps") or m.get("guardedSteps") or [])}'
             )
         return "\n".join(lines)
 
@@ -2576,10 +2636,10 @@ class CuaNamespace:
         return highlight_target_window(socket_path=self._desktop_socket_path())
 
     def toggleZoom(self) -> str:
-        return self.runtime.desktop.execute({"toggleZoom": True})
+        return _runtime_desktop(self.runtime).execute({"toggleZoom": True})
 
     def liveView(self, enabled: bool = True) -> str:
-        return self.runtime.desktop.execute({"liveView": bool(enabled)})
+        return _runtime_desktop(self.runtime).execute({"liveView": bool(enabled)})
 
     def stop(self, reason: str = "User stopped fmu") -> str:
         return engage_user_stop(reason=reason, socket_path=self._desktop_socket_path())
@@ -3106,6 +3166,9 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "waitFor",
         "wait_for",
         "waitUntil",
+        "requireWait",
+        "waitForValue",
+        "wait_for_value",
         "waitForCaptchaClear",
         "wait_for_captcha_clear",
         "waitForCaptcha",
@@ -3495,7 +3558,7 @@ def _rewrite_js_length(expr: str) -> str:
         pos = 0
 
 
-_RAW_EVAL_CALL_RE = re.compile(r"\.(?:eval|evaluate|evalValue|evaluateValue|evaluate_value)\s*\(")
+_RAW_EVAL_CALL_RE = re.compile(r"\.(?:eval|evaluate|evalValue|evaluateValue|evaluate_value|waitForValue|wait_for_value)\s*\(")
 _RAW_JS_FN_START_RE = re.compile(
     r"^(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[a-zA-Z_$][a-zA-Z0-9_$]*\s*=>)"
 )
@@ -3758,7 +3821,7 @@ def _repair_broken_quoted_eval_arg(code: str, arg_start: int, ws_end: int) -> tu
 
 def _quote_raw_eval_callbacks(code: str) -> str:
     """Wrap unquoted JS callbacks/IIFEs and repair unescaped nested quotes in `.eval(...)` before REPL parsing."""
-    if "eval" not in code:
+    if not _RAW_EVAL_CALL_RE.search(code):
         return code
     out: list[str] = []
     n = len(code)
@@ -4004,6 +4067,30 @@ def _format_repl_syntax_error(exc: SyntaxError, normalized_src: str, raw_src: st
     return SyntaxError(hint, (exc.filename or "<repl>", line_no, exc.offset, exc.text))
 
 
+def format_agent_tabs_report(report: dict[str, Any]) -> str:
+    c = report["counts"]
+    lines = [
+        f'# agent tabs total={c["total"]} windows={c["windows"]} groups={c["groups"]} human={c["human"]} '
+        f'agent={c["agent"]} active={c["active"]} idle={c["idle"]} orphaned={c["orphaned"]} keep={c["keep"]} '
+        f'reapable={c["reapable"]} idle_or_orphaned={report["idleOrOrphanedPct"]}% ttl={report["idleTtlSec"]}s'
+    ]
+    for t in report["tabs"]:
+        flags = " ".join(
+            f for f, on in (("keep", t["keep"]), ("touched", t["userTouched"]), ("reapable", t["reapable"])) if on
+        )
+        lines.append(
+            f'@tab id={t["tabId"]} win={t["windowId"]} group="{t["groupTitle"]}" status={t["status"]} '
+            f'idle={t["idleSec"]}s owner_pid={t["ownerPid"]} alive={t["ownerAlive"]} '
+            f'{t["url"]}' + (f" protected={t['protectedReason']}" if t["protectedReason"] else "") + (f" [{flags}]" if flags else "")
+        )
+    if "reaped" in report:
+        verb = "would_close" if report.get("dryRun") else "closed"
+        lines.append(f'# cleanup {verb}={len(report["reaped"])} skipped={len(report["skipped"])}')
+        lines.extend(f'@{verb} id={r["tabId"]} {r["url"]}' for r in report["reaped"])
+        lines.extend(f'@skipped id={r.get("tabId")} reason={r.get("reason")}' for r in report["skipped"])
+    return "\n".join(lines)
+
+
 class FasterMacUseRuntime:
     def __init__(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -4020,6 +4107,7 @@ class FasterMacUseRuntime:
         self.bounds_agents: set[str] = set()
         self.desktop.bounds_agents = self.browser.bounds_agents = self.bounds_agents
         self._agents: dict[str, AgentSession] = {}
+        self._seen_hosts: set[tuple[int, int]] = set()
         default_sess = self._get_agent_session("default")
         self.cua = default_sess.cua
         self.context_tracker = default_sess.context_tracker
@@ -4061,7 +4149,7 @@ class FasterMacUseRuntime:
         mac_lines: list[str] = []
         try:
             mac_raw = self.desktop.execute({"getCursors": True})
-            mac_lines = [l for l in mac_raw.splitlines() if l.startswith("@cursor ")]
+            mac_lines = [line for line in mac_raw.splitlines() if line.startswith("@cursor ")]
         except (OSError, RuntimeError, TimeoutError, NotImplementedError):
             mac_lines = []
         out_lines: list[str] = []
@@ -4560,7 +4648,7 @@ class FasterMacUseRuntime:
         from fmu.telemetry import _telemetry_ctx, reset_telemetry_context, set_telemetry_context
 
         sess = self._get_agent_session(agent_id)
-        with sess.lock:
+        with sess.lock, _tab_request(self.browser):
             outer_ep = getattr(_telemetry_ctx, "entrypoint", None)
             outer_bid = getattr(_telemetry_ctx, "batch_id", None)
             bid = outer_bid or f"repl-{int(time.time() * 1000) % 1_000_000_000:x}"
@@ -4766,6 +4854,8 @@ class FasterMacUseRuntime:
                 if last_handle is not None and not outputs and last_handle._fresh:
                     last_handle._fresh = False
                     outputs.append(last_handle.initial_state)
+                elif not outputs and isinstance(last_handle, AppHandle):
+                    outputs.append(last_handle.flush())
                 elif not outputs:
                     for h in list(sess.cua.handles.values()):
                         if isinstance(h, (AppHandle, TabHandle)) and id(h) not in fresh_before and h._fresh:
@@ -4810,7 +4900,7 @@ class FasterMacUseRuntime:
                 req_copy = dict(sub_req)
                 if not req_copy.get("agent") and not req_copy.get("cursor"):
                     req_copy["agent"] = f"agent-{idx + 1}"
-                futures.append((req_copy["agent"], self._pool.submit(_run_subtask, req_copy)))
+                futures.append((req_copy["agent"], self._pool.submit(copy_context().run, _run_subtask, req_copy)))
             parts: list[str] = []
             for aid, fut in futures:
                 try:
@@ -4935,29 +5025,47 @@ class FasterMacUseRuntime:
 
     def execute_for_client(self, req: dict[str, Any], ident: CallerIdentity | None) -> str:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
+        from fmu.tab_ledger import TabLedger
+
         for dead in self.browser.clients.take_dead():
             self._pool.submit(self._retire_client, dead)
-        self._prune_idle_clients()
+        for idle in self._prune_idle_clients():
+            if ident is None or idle.owner != ident.owner:
+                self._pool.submit(self.browser.retire_client, idle, idle=True)
+        if req.get("sessionEnd"):
+            if ident is None:
+                return "# fmu session end ignored (unknown caller)"
+            TabLedger().end_host(ident.host_pid, ident.host_start)
+            self._seen_hosts.discard((ident.host_pid, ident.host_start))
+            return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
         if ident is None:
             return self.execute(req)
-        client = self.browser.clients.client_for(ident)
-        from fmu.telemetry import reset_telemetry_context, set_telemetry_context
-
-        if ident.project and ident.project_path:
-            url_hint = str(req.get("url") or "")
-            if not url_hint and isinstance(req.get("code"), str):
-                m_u = re.search(r"https?://[^\s'\"`)]+", req["code"])
-                if m_u:
-                    url_hint = m_u.group(0)
-            if url_hint:
-                from fmu.headlessify import record_project_host
-
-                record_project_host(ident.project, ident.project_path, url_hint)
-        prev_ctx = set_telemetry_context(project=ident.project)
+        clients = self.browser.clients
+        client = clients.client_for(ident, reserved=lambda: TabLedger().reserved_labels(ident.owner), begin_request=True)
         try:
-            return self.execute(self._scope_request(req, client.short_id))
+            host_key = (ident.host_pid, ident.host_start)
+            if host_key not in self._seen_hosts:
+                self._seen_hosts.add(host_key)
+                TabLedger().clear_host(*host_key)
+            from fmu.telemetry import reset_telemetry_context, set_telemetry_context
+
+            if ident.project and ident.project_path:
+                url_hint = str(req.get("url") or "")
+                if not url_hint and isinstance(req.get("code"), str):
+                    m_u = re.search(r"https?://[^\s'\"`)]+", req["code"])
+                    if m_u:
+                        url_hint = m_u.group(0)
+                if url_hint:
+                    from fmu.headlessify import record_project_host
+
+                    record_project_host(ident.project, ident.project_path, url_hint)
+            prev_ctx = set_telemetry_context(project=ident.project)
+            try:
+                return self.execute(self._scope_request(req, client.short_id))
+            finally:
+                reset_telemetry_context(prev_ctx)
         finally:
-            reset_telemetry_context(prev_ctx)
+            clients.finish_request(client)
 
     def _prune_closed_tab_handles(self) -> None:
         with self._global_lock:
@@ -4975,11 +5083,21 @@ class FasterMacUseRuntime:
     ) -> list[AgentClient]:
         from fmu.prefs import get_tab_cleanup_policy
 
+        clients = self.browser.clients
+        if min_interval_s > 0 and not clients.idle_prune_due(min_interval_s, now):
+            return []
         eff_idle = float(get_tab_cleanup_policy().get("sessionIdleSec", 1800)) if idle_sec is None else float(idle_sec)
+        if eff_idle <= 0:
+            return []
+        # Liveness probes can wait on the browser worker and re-enter the registry.
+        # A request that finishes during the scan may have created a tab after
+        # the snapshot. Keep its namespace until a fresh scan can see that tab.
+        scan_started = time.monotonic()
         busy = self.browser.active_session_short_ids()
-        idle_clients = self.browser.clients.take_idle(
+        idle_clients = clients.take_idle(
             eff_idle,
             busy_short_ids=busy,
+            scan_started=scan_started,
             min_interval_s=min_interval_s,
             now=now,
         )
@@ -5002,12 +5120,14 @@ class FasterMacUseRuntime:
         for dead in self.browser.clients.take_dead(min_interval_s=0.0):
             if not dry_run:
                 self._retire_client(dead)
+        live: list[dict[str, Any]] = []
         sweep_res = self.browser.sweep_tabs(
             dry_run=dry_run,
             mode=mode,
             force_safe_reap=force_safe_reap,
             now_ms=now_ms,
             policy_override=policy_override,
+            live_tabs=live if not dry_run else None,
         )
         retired_idle: list[str] = []
         if not dry_run:
@@ -5018,7 +5138,11 @@ class FasterMacUseRuntime:
                 min_interval_s=0.0,
                 now=now_s,
             )
+            for client in idle_clients:
+                self.browser.retire_client(client, idle=True)
             retired_idle = [c.short_id for c in idle_clients]
+            if isinstance(sweep_res.get("chrome"), dict):
+                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(live_tabs=live, policy=pol or None, now=now_s)
             self._prune_closed_tab_handles()
         sweep_res["retiredIdleSessions"] = retired_idle
         return sweep_res
@@ -5098,7 +5222,7 @@ class FasterMacUseRuntime:
             return self.desktop.execute({"dumpUiSnapshots": str(req["dumpUiSnapshots"])})
 
         if req.get("bridgeStatus"):
-            return self.browser.execute_batch({"bridgeStatus": True})
+            return self.browser.execute_batch(req)
 
         if req.get("agentSessions"):
             sessions = self.browser.agent_sessions()
@@ -5111,6 +5235,18 @@ class FasterMacUseRuntime:
                     f'tabs={ses["tabs"]} idle={ses["idleSec"]}s'
                 )
             return "\n".join(lines)
+
+        if req.get("agentTabs") not in (None, False):
+            spec = req["agentTabs"] if isinstance(req["agentTabs"], dict) else {}
+            report = self.browser.agent_tabs_report(
+                cleanup=str(spec.get("op") or "status") == "cleanup",
+                dry_run=bool(spec.get("dryRun")),
+                idle_minutes=float(spec["idleMinutes"]) if spec.get("idleMinutes") is not None else None,
+                orphans_only=bool(spec.get("orphansOnly")),
+            )
+            if str(spec.get("format") or "text").lower() == "json":
+                return json.dumps(report, ensure_ascii=False)
+            return format_agent_tabs_report(report)
 
         if req.get("closeAgentTabs") or req.get("closeMyTabs"):
             spec = req.get("closeMyTabs") if isinstance(req.get("closeMyTabs"), dict) else (
@@ -5424,88 +5560,25 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
         threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
 
     def _handle_req(req: dict[str, Any], pid: int | None) -> dict[str, Any]:
-        ident = resolve_caller(pid, label=str(req.get("sessionLabel") or "").strip() or None)
-        return {"text": runtime_box[0].execute_for_client(req, ident)}
+        if req.get("runtimeHandshake"):
+            from fmu import __version__
+
+            return {"text": json.dumps({"runtimeVersion": __version__, "conditionWaits": True})}
+        from time import monotonic
+        from fmu.cli import listener_timeout_s
+        from fmu.request import listener_deadline
+
+        # Include caller lookup, queueing and earlier actions in the same
+        # window. A retained handle must use the current caller's deadline.
+        token = listener_deadline.set(monotonic() + listener_timeout_s(req, include_uploads=False))
+        try:
+            ident = resolve_caller(pid, label=str(req.get("sessionLabel") or "").strip() or None)
+            return {"text": runtime_box[0].execute_for_client(req, ident)}
+        finally:
+            listener_deadline.reset(token)
 
     try:
         ipc.serve(_handle_req, stop_ev, on_ready=_on_ready)
     finally:
         if runtime_box:
             runtime_box[0].shutdown()
-
-
-MCP_TOOL_SCHEMA = {
-    "name": "cua",
-    "description": (
-        "Computer-Use Agent (cua): Background Chrome ('Agent' Tab Group), Windows UIA and macOS Accessibility control with multi-cursor isolation, stateful REPL (`code`), "
-        "declarative `steps` batching, and `+/~/-` UID diffs. Zero focus/cursor theft. "
-        "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.fetch(url)` for zero-tab logged-in Chrome fetch, `cua.runSite(site,action,args)` for headlessified sites, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
-        "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
-        "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
-        "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened). "
-        "Use `tab.keep('reason')` / `{handoff:true}` to pin pending handoff tabs, `{ephemeral:true}` for short-lived lookups, `cua.listTabs({stale:true})` to inspect lifecycle state, and `cua.cleanupTabs()` / `cua.reopenClosedTab()` to sweep or undo."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "code": {"type": "string", "description": "Stateful JS/Python REPL script driving cua.createBrowserTab / cua.getTab / cua.getApp"},
-            "agent": {"type": "string", "description": "Optional sub-agent cursor ID"},
-            "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
-            "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},
-            "closeAgentTabs": {"type": ["boolean", "object"]},
-            "cleanupTabs": {"type": ["boolean", "object"], "description": "Run safe Park/Reap sweep ({dryRun, forceSafeReap, mode})"},
-            "reopenClosedTab": {"type": ["boolean", "integer", "object"], "description": "Reopen a recently auto-reaped agent tab"},
-            "closedTabs": {"type": ["boolean", "object"], "description": "List recently auto-reaped agent tabs"},
-            "handoff": {"type": "boolean", "description": "Mark tab as human handoff (never auto-closed)"},
-            "ephemeral": {"type": "boolean", "description": "Mark tab as short-TTL ephemeral lookup"},
-            "audio": {"type": "boolean", "description": "Allow tab audio (agent tabs auto-mute when audible by default)"},
-            "keep": {"type": "array", "items": {"type": ["integer", "string"]}},
-            "tabs": {"type": "array", "items": {"type": ["integer", "string"]}},
-            "parallel": {"type": "array", "items": {"type": "object"}, "description": "Concurrent multi-cursor requests"},
-            "surface": {"type": "string", "enum": ["web", "browser", "app"], "description": "Target surface ('web' or macOS 'app')"},
-            "app": {"type": "string", "description": "macOS app name or bundle ID (e.g. 'Calculator')"},
-            "window": {"type": "string"},
-            "windowId": {"type": "integer"},
-            "profile": {"type": "string", "description": "Target Chrome profile label/ID (or 'default') when multiple profiles are connected"},
-            "chromeTabId": {"type": "integer"},
-            "url": {"type": "string", "description": "Target web URL"},
-            "mode": {"type": "string", "enum": ["chrome", "extension", "headless"], "description": "Browser mode ('chrome' MV3 or 'headless')"},
-            "requireExtension": {"type": "boolean"},
-            "reuseExisting": {"type": "boolean"},
-            "listTabs": {"type": ["boolean", "string", "object"]},
-            "listExtensions": {"type": ["boolean", "string", "object"]},
-            "setExtensionEnabled": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string"},
-                    "name": {"type": "string"},
-                    "enabled": {"type": "boolean"},
-                },
-                "required": ["enabled"],
-            },
-            "installExtension": {"type": ["string", "object"], "description": "Install/reload unpacked Chrome extension from absolute path"},
-            "triggerExtensionAction": {"type": ["string", "object"], "description": "Trigger a Chrome extension toolbar action by id/name"},
-            "bridgeStatus": {"type": "boolean"},
-            "reloadExtension": {"type": ["boolean", "string", "object"], "description": "Reload FMU bridge (true) or another unpacked extension in place (id/name/path)"},
-            "perfReport": {"type": ["boolean", "object"]},
-            "statusBar": {"type": "boolean"},
-            "liveView": {"type": "boolean"},
-            "togglePreview": {"type": "boolean"},
-            "menuOutline": {"type": "boolean"},
-            "menuAction": {"type": "string"},
-            "dumpUiSnapshots": {"type": "string"},
-            "highlightWindow": {"type": "boolean"},
-            "toggleZoom": {"type": "boolean"},
-            "stop": {"type": "boolean"},
-            "resume": {"type": "boolean"},
-            "session": {"type": "string"},
-            "query": {"type": "string"},
-            "diff": {"type": "boolean"},
-            "fullTable": {"type": "boolean"},
-            "fullPage": {"type": "boolean"},
-            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value})"},
-            "reset": {"type": "boolean"},
-        },
-    },
-}
-

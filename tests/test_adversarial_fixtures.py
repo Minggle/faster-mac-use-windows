@@ -16,9 +16,7 @@ import http.server
 import json
 import os
 from pathlib import Path
-import socket
 import socketserver
-import subprocess
 import sys
 import tempfile
 import threading
@@ -118,37 +116,482 @@ def _start_route_server(
 
 
 class TestAdversarialRedirectsAndStrictCsp(unittest.TestCase):
-    _log_tmp: tempfile.TemporaryDirectory[str]
-    _port_guard: socket.socket | None = None
     rt: FasterMacUseRuntime
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-adv-logs-")
-        os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("127.0.0.1", 19222))
-            s.listen(1)
-            cls._port_guard = s
-        except OSError:
-            s.close()
-            cls._port_guard = None
         cls.rt = FasterMacUseRuntime()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.rt.shutdown()
-        if cls._port_guard is not None:
-            try:
-                cls._port_guard.close()
-            except Exception:
-                pass
-        cls._log_tmp.cleanup()
 
     def setUp(self) -> None:
-        self.rt.execute({"reset": True, "resume": True})
+        self.rt.execute({"reset": True})
+
+    def test_wait_for_value_reads_first_match_including_falsey_json(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        for value in (None, False, 0, "", [], {"items": [1, False]}):
+            got = tab.waitForValue(json.dumps(value), 500)
+            self.assertIs(type(got), type(value))
+            self.assertEqual(got, value)
+        tab.evalValue("""() => {
+            window.reads = 0;
+            Object.defineProperty(window, 'sample', {get: () => ++reads < 3 ? undefined : reads});
+        }""")
+        self.assertEqual(tab.wait_for_value("() => window.sample", 1000), 3)
+        self.assertEqual(tab.evalValue("window.reads"), 3)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            tab.waitForValue("undefined", 60)
+        self.assertEqual(self.rt.execute({"code": """
+            t = cua.createBrowserTab("headless")
+            JSON.stringify(t.waitForValue(() => null, 500))
+        """}), "null")
+
+    def test_required_wait_gates_actions_and_host_boundaries(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("""() => {
+            window.effects = [];
+            document.body.innerHTML = '<button>Submit</button>';
+            document.querySelector('button').onclick = () => effects.push('submit');
+        }""")
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            tab.requireWait("#missing", 60).click("Submit").close()
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            self.rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [
+                {"eval": "effects.push('before')"}, {"wait": 90},
+                {"waitFor": {"selector": "#missing", "timeoutMs": 60, "required": True}},
+                {"click": "Submit"}, {"op": "viewport", "width": 640, "height": 480},
+                {"goto": "about:blank"}, {"op": "close"},
+            ]})
+        self.assertEqual(tab.evalValue("effects"), ["before"])
+        tab.evalValue("setTimeout(() => document.body.id='ready', 120)")
+        tab.requireWait("#ready", 1000).click("Submit").diff()
+        self.assertEqual(tab.evalValue("effects"), ["before", "submit"])
+        out = tab.waitFor("#missing", 50).click("Submit").diff()
+        self.assertIn("timed out", out)
+        self.assertEqual(tab.evalValue("effects"), ["before", "submit", "submit"])
+
+    def test_required_wait_across_split_batches_does_not_replay_prefix(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("window.effects = []")
+        gate = {"waitFor": {"js": "true", "required": True}}
+        req = {"mode": "headless", "session": tab.tab_id, "steps": [
+            {"eval": "effects.push('first')"}, gate, {"op": "viewport", "width": 740, "height": 480},
+            {"eval": "effects.push('second')"}, gate, {"eval": "effects.push('last')"},
+        ]}
+        self.rt.execute(req)
+        self.assertEqual(tab.evalValue("[innerWidth, ...effects]"), [740, "first", "second", "last"])
+        with mock.patch.object(self.rt.browser, "_require_condition", side_effect=RuntimeError("Connection closed")):
+            with self.assertRaisesRegex(RuntimeError, "Connection closed"):
+                self.rt.execute(req)
+        self.assertEqual(tab.evalValue("effects"), ["first", "second", "last", "first"])
+        with self.assertRaisesRegex(ValueError, "condition"):
+            tab.requireWait().evalValue("effects.push('bad')")
+        with self.assertRaisesRegex(ValueError, "optional"):
+            tab.requireWait("x", optional=True)
+        with self.assertRaisesRegex(RuntimeError, "failOn"):
+            tab.eval("document.body.innerText = 'Denied'").requireWait("missing", failOn="Denied")
+
+    def test_required_wait_and_typed_value_on_strict_page(self) -> None:
+        srv, port = _start_route_server({"/": {
+            "headers": {"Content-Security-Policy": "script-src 'none'"},
+            "body": "<!doctype html><p>Ready T42</p>",
+        }})
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        tab = self.rt.cua.createBrowserTab("headless", f"http://127.0.0.1:{port}/")
+        # Playwright can bypass the page CSP. Exercise the same blocked constructor
+        # as the strict-CSP fixtures below and require real CDP fallback.
+        tab.evalValue("""() => {
+            Object.defineProperty(Object.getPrototypeOf(async function(){}), "constructor", {
+                value: function() { throw new EvalError("Content Security Policy blocks unsafe-eval"); }
+            });
+        }""")
+        self.assertIs(tab.waitForValue("false", 500), False)
+        self.assertIn("127.0.0.1", self.rt.browser._strict_csp_hosts)
+        self.assertIsNone(tab.waitForValue("null", 500))
+        tab.evalValue("window.writes = 0")
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            tab.requireWait({"js": "false"}, 60).evalValue("++writes")
+        self.assertEqual(tab.evalValue("writes"), 0)
+        tab.requireWait({"js": "document.querySelector('p') !== null"}, 500).evalValue("++writes")
+        self.assertEqual(tab.evalValue("writes"), 1)
+
+    def test_required_wait_strict_document_identity_and_deadline(self) -> None:
+        routes = {path: {"body": f"<title>{path}</title>"} for path in ("/before", "/after")}
+        srv, port = _start_route_server(routes)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{port}/before"
+        tab = self.rt.cua.createBrowserTab("headless", url)
+        self.rt.browser._strict_csp_hosts.add("127.0.0.1")
+        for action in ("location.reload()", "location.assign('/after')"):
+            for typed in (False, True):
+                tab.goto(url).diff()
+                tab.evalValue(f"document.title='wait';setTimeout(()=>{action},120)")
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    if typed:
+                        tab.waitForValue("document.title==='wait'?undefined:document.title", 1200, intervalMs=60)
+                    else:
+                        tab.requireWait({"js": "document.title!=='wait'"}, 1200, intervalMs=60).evalValue("window.bad=1")
+                self.assertIsNone(tab.evalValue("window.bad"))
+        tab.evalValue("window.count=0;setTimeout(()=>document.title='ready',110)")
+        self.assertEqual(tab.waitForValue("document.title==='ready'?0:undefined", 1000, intervalMs=60), 0)
+        tab.requireWait({"js": "document.title==='ready'"}, 500).evalValue("++count")
+        self.assertEqual(tab.evalValue("count"), 1)
+
+    def test_required_wait_async_deadline_including_late_settlement(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("window.count=0")
+        slow = "() => new Promise(resolve => setTimeout(() => resolve(113), 180))"
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            tab.waitForValue(slow, 50)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            tab.requireWait({"js": slow}, 50).evalValue("++count")
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            self.rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [
+                {"waitFor": {"js": slow, "required": True, "timeoutMs": 50}}, {"eval": "++count"},
+            ]})
+        time.sleep(0.2)
+        self.assertEqual(tab.evalValue("count"), 0)
+        fast = slow.replace("180", "20")
+        self.assertEqual(tab.waitForValue(fast, 500), 113)
+        self.assertEqual(tab.requireWait({"js": fast}, 500).evalValue("++count"), 1)
+
+    def test_required_wait_checks_deadline_after_blocked_selector_and_text(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        for condition in ({"selector": "#ready"}, {"text": "Ready T42"}):
+            for eager in (True, False):
+                for late in (True, False):
+                    with self.subTest(condition=condition, eager=eager, late=late):
+                        tab.evalValue("""() => {
+                            window.n=0; document.body.id=""; document.body.innerText="pending";
+                            setTimeout(() => {
+                                const until=performance.now()+150;
+                                while(performance.now()<until) {}
+                                document.body.id="ready"; document.body.innerText="Ready T42";
+                            }, 25)
+                        }""")
+                        timeout = 70 if late else 600
+
+                        def run():
+                            if eager:
+                                return tab.requireWait(condition, timeout).evalValue("++n")
+                            return self.rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [
+                                {"waitFor": {**condition, "timeoutMs": timeout, "required": True}}, {"eval": "++n"},
+                            ]})
+
+                        if late:
+                            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                                run()
+                        else:
+                            run()
+                        tab.waitFor("#ready", 500).diff()
+                        self.assertEqual(tab.evalValue("[document.body.id,n]"), ["ready", int(not late)])
+
+    def test_required_wait_macro_uses_dispatch_document(self) -> None:
+        routes = {"/": {"body": "<p>First</p>"}, "/same": {"body": "<p>Same</p>"}}
+        srv, port = _start_route_server(routes)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        origin = f"http://127.0.0.1:{port}"
+        routes["/redirect"] = {"status": 302, "headers": {"Location": f"http://localhost:{port}/same"}}
+        routes["/local"] = {"status": 302, "headers": {"Location": "/same"}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_MACROS_DIR": tmp}):
+            tab = self.rt.cua.createBrowserTab("headless", origin + "/")
+            tab.saveMacro("apply", [{"waitFor": {"required": True, "js": "true"}}, {"eval": "window.n=(window.n||0)+1"}])
+            for target in ("data:text/html,<p>Other</p>", origin + "/redirect"):
+                tab.goto(origin + "/").diff()
+                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                    tab.goto(target).callTool("apply").eval("window.suffix=1").diff()
+                self.assertEqual(tab.evalValue("[window.n,window.suffix]"), [None, None])
+            tab.goto(origin + "/local").callTool("apply").diff()
+            self.assertEqual(tab.evalValue("[location.pathname,n]"), ["/same", 1])
+            tab.eval("window.n+=1").goto(origin + "/").callTool("apply").diff()
+            self.assertEqual(tab.evalValue("n"), 1)
+            engine = self.rt.browser
+            confirm = engine._require_condition
+
+            def replace_document(sess, *args):
+                confirm(sess, *args)
+                sess._raw_page.reload()
+                sess.ensure_runtime(force=True)
+
+            with mock.patch.object(engine, "_require_condition", side_effect=replace_document):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    tab.callTool("apply").diff()
+            self.assertIsNone(tab.evalValue("window.n"))
+            # A strict-policy page defers eval to CDP, including a macro's suffix.
+            tab.evalValue("window.__fmuStore.strictCsp = true")
+            tab.callTool("apply").diff()
+            self.assertEqual(tab.evalValue("window.n"), 1)
+            evaluate = engine._eval_step_via_cdp
+
+            def replace_before_eval(sess, code, macro_document=None):
+                if macro_document:
+                    sess._raw_page.reload()
+                    sess.ensure_runtime(force=True)
+                return evaluate(sess, code, macro_document)
+
+            with mock.patch.object(engine, "_eval_step_via_cdp", side_effect=replace_before_eval):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    tab.callTool("apply").diff()
+            self.assertIsNone(tab.evalValue("window.n"))
+
+    def test_required_wait_legacy_macro_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_MACROS_DIR": tmp}):
+            tab = self.rt.cua.createBrowserTab("headless")
+            tab.evalValue("window.n=0; window.ready=false")
+            write = {"eval": "++n"}
+            wait = {"required": True, "js": "window.ready", "timeoutMs": 60}
+            bodies = {
+                "long": [{"op": "waitFor", **wait}, write],
+                "short": [{"waitFor": wait}, write],
+                "nested": [{"op": "webmcp", "name": "short"}, write],
+                "plain": [{"waitFor": {"js": "false", "timeoutMs": 40}}, write],
+            }
+            Path(tmp, "global.json").write_text(json.dumps({
+                name: {"name": name, "domain": "global", "steps": steps} for name, steps in bodies.items()
+            }))
+            for name in ("short", "long"):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    tab.callTool(name).evalValue("++n")
+            with self.assertRaisesRegex(ValueError, "nest"):
+                tab.callTool("nested").diff()
+            with self.assertRaisesRegex(ValueError, "nest"):
+                tab.saveMacro("invalid", bodies["nested"])
+            self.assertNotIn("invalid", {m["name"] for m in self.rt.browser.list_macros()})
+            self.assertEqual(tab.evalValue("n"), 0)
+            tab.evalValue("window.ready=true")
+            for count, name in enumerate(("long", "short", "plain"), 1):
+                tab.callTool(name).diff()
+                self.assertEqual(tab.evalValue("n"), count)
+
+    def test_required_wait_normalizes_before_splitting(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("window.count=0")
+        for value in ([""], [], [" "], "not a list"):
+            with self.assertRaisesRegex(ValueError, "condition"):
+                tab.requireWait(anyText=value).evalValue("++count")
+        for op in (" waitFor ", "wait", "waitForEval", "wait_for", "waitUntil"):
+            for ready in (False, True):
+                step = {"op": op, "required": True, "js": json.dumps(ready), "timeoutMs": 60}
+                request = {"mode": "headless", "session": tab.tab_id, "steps": [step, {"eval": "++count"}]}
+                if ready:
+                    self.rt.execute(request)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "timed out"):
+                        self.rt.execute(request)
+                self.assertEqual(tab.evalValue("count"), int(ready))
+            tab.evalValue("window.count=0")
+
+    def test_required_wait_macro_record_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_MACROS_DIR": tmp}):
+            tab = self.rt.cua.createBrowserTab("headless")
+            tab.evalValue("window.ready=true;window.count=0")
+            tab.requireWait({"js": "window.ready"}, 120).eval("++count").saveMacro("recorded").diff()
+            tab.saveMacro("explicit", [{"waitFor": {"js": "window.ready", "timeoutMs": 120, "required": True}}, {"eval": "++count"}])
+            for i, name in enumerate(("recorded", "explicit"), 1):
+                tab.evalValue("window.ready=false")
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    tab.callTool(name).diff()
+                self.assertEqual(tab.evalValue("count"), i)
+                tab.evalValue("window.ready=true")
+                tab.callTool(name).diff()
+                self.assertEqual(tab.evalValue("count"), i + 1)
+            with self.assertRaisesRegex(ValueError, "nested"):
+                tab.saveMacro("invalid", [{"waitFor": {"js": "true", "required": True}}, {"op": "webmcp", "name": "explicit"}])
+            self.assertEqual({m["name"] for m in self.rt.browser.list_macros()}, {"recorded", "explicit"})
+            self.rt.browser._record_tab_steps(tab.tab_id, [{"op": "eval", "code": "1"}] * 40)
+            with self.assertRaisesRegex(ValueError, "too many guarded steps"):
+                self.rt.browser.save_macro("partial", tab_id=tab.tab_id)
+            self.assertNotIn("partial", {m["name"] for m in self.rt.browser.list_macros()})
+
+    def test_required_wait_resolved_macro_budget_precedes_all_body_effects(self) -> None:
+        from fmu.request import listener_deadline
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_MACROS_DIR": tmp}):
+            tab = self.rt.cua.createBrowserTab("headless")
+            tab.evalValue("window.effects=[]")
+            tab.saveMacro("checked", [
+                {"eval": "effects.push('inside')"},
+                {"waitUntil": {"js": "true", "required": True, "timeout_s": 20}},
+                {"delay": 100},
+                {"wait_for": {"js": "true", "required": True, "timeout_ms": 21000}},
+                {"eval": "effects.push('after')"},
+            ])
+            for window in (45, 90):
+                token = listener_deadline.set(time.monotonic() + window)
+                try:
+                    tab.eval("effects.push('prefix')").callTool("checked")
+                    if window == 45:
+                        with self.assertRaisesRegex(RuntimeError, "top-level timeout"):
+                            tab.diff()
+                        self.assertEqual(tab.evalValue("effects.splice(0)"), ["prefix"])
+                    else:
+                        tab.diff()
+                        self.assertEqual(tab.evalValue("effects"), ["prefix", "inside", "after"])
+                finally:
+                    listener_deadline.reset(token)
+
+            tab.saveMacro("unknown", [
+                {"eval": "effects.push('unexpected')"},
+                {"waitFor": {"js": "true", "required": True, "timeoutMs": "Infinity"}},
+            ])
+            token = listener_deadline.set(time.monotonic() + 90)
+            try:
+                with self.assertRaisesRegex(ValueError, "wait duration"):
+                    tab.callTool("unknown").diff()
+                self.assertNotIn("unexpected", tab.evalValue("effects"))
+            finally:
+                listener_deadline.reset(token)
+
+    def test_required_wait_bound_handles_use_remaining_request_time(self) -> None:
+        from fmu.request import listener_deadline
+
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("window.n=0")
+        gate = tab.requireWait
+        read = tab.wait_for_value
+        for remaining in (62, 90):
+            token = listener_deadline.set(time.monotonic() + remaining)
+            try:
+                if remaining == 62:
+                    with self.assertRaisesRegex(RuntimeError, "top-level timeout"):
+                        gate(js="true", timeoutMs=60000).evalValue("++n")
+                    with self.assertRaisesRegex(RuntimeError, "top-level timeout"):
+                        read("false", 60000)
+                    self.assertEqual(tab.evalValue("n"), 0)
+                else:
+                    self.assertIs(read("false", 60000), False)
+                    self.assertEqual(gate(js="true", timeoutMs=60000).evalValue("++n"), 1)
+            finally:
+                listener_deadline.reset(token)
+
+    def test_required_wait_eval_selects_syntax_before_running_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_MACROS_DIR": tmp}):
+            for strict in (False, True):
+                tab = self.rt.cua.createBrowserTab("headless", "data:text/html,<button>Ready</button>")
+                tab.evalValue("""() => {
+                    window.actions=[];
+                    document.querySelector("button").onclick=()=>actions.push("clicked");
+                }""")
+                if strict:
+                    tab.evalValue("window.__fmuStore.strictCsp = true")
+                gate = {"waitFor": {"required": True, "js": "true", "timeoutMs": 250}}
+                bad = "(() => { actions.push('A'); JSON.parse('bad') })()"
+                multi = "actions.push('A'); actions.push('B')"
+                tab.saveMacro("multi", [gate, {"eval": multi}])
+                self.assertIn("> 2", tab.callTool("multi").diff())
+                self.assertEqual(tab.evalValue("actions.splice(0)"), ["A", "B"])
+                self.assertEqual(tab.evalValue("const n = await Promise.resolve(6); n * 7"), 42)
+                self.assertIsNone(tab.evalValue("const n = 3; window.n = n"))
+                tab.saveMacro("broken", [gate, {"eval": bad}, {"eval": "actions.push('bad')"}])
+                with self.assertRaisesRegex(RuntimeError, "SyntaxError"):
+                    tab.callTool("broken").diff()
+                self.assertEqual(tab.evalValue("actions.splice(0)"), ["A"])
+                with self.assertRaisesRegex(RuntimeError, "SyntaxError"):
+                    tab.requireWait("Ready", 250).eval(bad).click("Ready").evalValue("actions.push('bad')")
+                self.assertEqual(tab.evalValue("actions.splice(0)"), ["A"])
+                with self.assertRaisesRegex(RuntimeError, "SyntaxError"):
+                    self.rt.execute({"mode": "headless", "session": tab.tab_id, "steps": [
+                        {"eval": bad}, {"waitFor": {"required": True, "js": "false", "timeoutMs": 40}},
+                        {"eval": "actions.push('bad')"},
+                    ]})
+                self.assertEqual(tab.evalValue("actions.splice(0)"), ["A"])
+                with self.assertRaisesRegex(RuntimeError, "SyntaxError"):
+                    tab.requireWait("Ready", 250).evalValue("actions.push('bad'); const =")
+                self.assertEqual(tab.evalValue("actions"), [])
+                with self.assertRaisesRegex(RuntimeError, "unsafe-eval"):
+                    tab.requireWait("Ready", 250).evalValue("actions.push('A'); throw new EvalError('unsafe-eval')")
+                self.assertEqual(tab.evalValue("actions"), ["A"])
+
+    def test_required_wait_macro_rechecks_document_before_host_dispatch(self) -> None:
+        srv, port = _start_route_server({"/": {"body": "<p>Before</p>"}, "/after": {"body": "<p>After</p>"}})
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FMU_MACROS_DIR": tmp}):
+            for mode in ("stay", "reload", "navigate", "miss"):
+                tab = self.rt.cua.createBrowserTab("headless", f"http://127.0.0.1:{port}/")
+                tab.saveMacro("resize", [
+                    {"waitFor": {"required": True, "js": "window.ready", "timeoutMs": 100}},
+                    {"wait": 300}, {"op": "viewport", "width": 802, "height": 538},
+                    {"eval": "window.n=(window.n||0)+1"},
+                ])
+                change = {"reload": "location.reload()", "navigate": "location.assign('/after')"}.get(mode, "")
+                tab.evalValue(f"() => {{window.ready={json.dumps(mode != 'miss')};setTimeout(()=>{{{change}}},150)}}")
+                session = self.rt.browser._tabs[tab.tab_id]
+                with mock.patch.object(session, "set_viewport", wraps=session.set_viewport) as resize:
+                    if mode == "stay":
+                        tab.callTool("resize").diff()
+                        resize.assert_called_once()
+                        self.assertEqual(tab.evalValue("[innerWidth,window.n]"), [802, 1])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "timed out" if mode == "miss" else "interrupted"):
+                            tab.callTool("resize").diff()
+                        resize.assert_not_called()
+                        self.assertEqual(tab.evalValue("[innerWidth,window.n]"), [1280, None])
+
+    def test_required_wait_does_not_retry_ambiguous_effects(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("window.actions=[]")
+        prefix = """() => {
+            actions.push("A");
+            Object.defineProperty(document, "title", {configurable:true,
+                get(){delete document.title;return (void 0).id}});
+        }"""
+        with self.assertRaisesRegex(RuntimeError, "uncertain"):
+            tab.eval(prefix).eval("actions.push('B')").requireWait({"js": "true"}, 200).evalValue("actions.push('bad')")
+        self.assertEqual(tab.evalValue("actions"), ["A", "B"])
+        tab.evalValue("window.actions = []")
+        with self.assertRaisesRegex(RuntimeError, "uncertain"):
+            tab.eval(prefix).eval("actions.push('B')").waitForValue("true", 200)
+        self.assertEqual(tab.evalValue("actions"), ["A", "B"])
+
+    def test_required_wait_stops_on_navigation_or_cancellation(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("setTimeout(() => location.reload(), 100)")
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            tab.requireWait("#missing", 1000).evalValue("window.ran = 1")
+        self.assertIsNone(tab.evalValue("window.ran"))
+        engine = self.rt.browser
+        real = engine._eval_batch_handling_navigation
+        with mock.patch("fmu.browser_engine.is_user_stopped", return_value=False) as stopped:
+            def cancel(*args, **kwargs):
+                result = real(*args, **kwargs)
+                stopped.return_value = True
+                return result
+            with mock.patch.object(engine, "_eval_batch_handling_navigation", side_effect=cancel):
+                with self.assertRaisesRegex(RuntimeError, "USER_STOPPED"):
+                    tab.requireWait({"js": "true"}, 500).evalValue("window.ran = 1")
+        self.assertIsNone(tab.evalValue("window.ran"))
+
+    def test_wait_for_visibility_across_light_and_shadow_dom(self) -> None:
+        tab = self.rt.cua.createBrowserTab("headless")
+        tab.evalValue("""() => {
+          document.body.innerHTML = `
+            <button class="mixed" hidden>First</button><button class="mixed">Second</button>
+            <button class="none" hidden>Hidden</button><button class="none" style="opacity:0">Transparent</button>
+            <button class="deep" hidden>Light</button><div id="host"></div>`;
+          document.querySelector('#host').attachShadow({mode:'open'}).innerHTML =
+            '<button class="deep" hidden>Shadow one</button><button class="deep">Shadow two</button>';
+        }""")
+        tab.flush()
+        uid = tab.evalValue("window.__fmuStore.elToUid.get(document.querySelector('.mixed:not([hidden])'))")
+        self.assertTrue(uid.startswith("@u"))
+        for selector, state, found in [
+            (".mixed", "visible", True), (".mixed", "hidden", False),
+            (".none", "visible", False), (".none", "attached", True),
+            (".none", "hidden", True), (".deep", "visible", True),
+            (uid, "visible", True),
+        ]:
+            with self.subTest(selector=selector, state=state):
+                out = tab.waitFor(selector=selector, state=state, timeoutMs=50).flush()
+                self.assertEqual("timed out" in out, not found, out)
+        tab.evalValue("document.querySelector('.mixed:not([hidden])').hidden = true")
+        self.assertIn("timed out", tab.waitFor(selector=uid, timeoutMs=50).flush())
+        self.assertNotIn("! errors:", tab.waitFor(selector=uid, state="attached", timeoutMs=50).flush())
 
     def test_a1_client_side_redirects_meta_chain_pushstate_and_double_replacestate(self) -> None:
         cases = [
@@ -643,6 +1086,40 @@ class TestAdversarialReplTranspiler(unittest.TestCase):
 class TestAdversarialOopifAndDiscardedTabs(unittest.TestCase):
     def _run_mv3_node_harness(self, harness_body: str) -> dict[str, Any]:
         return run_bg_json(harness_body, "return await runScenario();", timeout=15)
+
+    def test_required_wait_mv3_eval_syntax_and_runtime_errors(self) -> None:
+        result = self._run_mv3_node_harness(r"""
+import vm from "node:vm";
+const page = vm.createContext({actions: [], window: {__fmuStore: {waitDocument: "original"}}});
+globalThis.chrome = {
+  alarms: {create(){}, onAlarm: {addListener(){}}},
+  tabs: {onRemoved: {addListener(){}}},
+  debugger: {sendCommand: async (_, method, params) => {
+    if (method !== "Runtime.evaluate") throw Error(method);
+    try {
+      return {result: {value: await vm.runInContext(params.expression, page)}};
+    } catch (e) {
+      return {exceptionDetails: {exception: {className: e.name, description: String(e)}}};
+    }
+  }}
+};
+async function runScenario() {
+  attachedDebuggers.add(1);
+  const out = [];
+  for (const token of [undefined, "original"]) {
+    for (const code of ["actions.push('A'); actions.push('B')",
+                        "(() => {actions.push('A'); JSON.parse('bad')})()",
+                        "actions.push('bad'); let = ;"]) {
+      let value;
+      try { value = (await evalStepCodeOnTab(1, code, token)).raw; }
+      catch (e) { value = e.message.split(":")[0]; }
+      out.push([value, page.actions.splice(0)]);
+    }
+  }
+  return out;
+}
+""")
+        self.assertEqual(result, [[2, ["A", "B"]], ["SyntaxError", ["A"]], ["SyntaxError", []]] * 2)
 
     def test_c1_mv3_sibling_oopif_disambiguation_and_readonly_shadow_offscreen(self) -> None:
         harness = r"""

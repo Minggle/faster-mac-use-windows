@@ -119,6 +119,18 @@ env:
         }
       }
 
+      const EXEMPT_RE = /^(?:sites\/(?:[^/]+\.(?:ya?ml)|README\.md)|skills\/|npm\/|docs\/|README(?:_ZH)?\.md$|CHANGELOG\.md$)/;
+      const prFiles = await ghPaginate(`/repos/${REPO}/pulls/${prNum}/files`);
+      const exemptOnly = prFiles.length > 0 && prFiles.every((f) => EXEMPT_RE.test(String(f.filename || '')));
+      if (exemptOnly) {
+        const msg = `${MARKER}\nThis PR only modifies CLA-exempt MIT skills, site adapters, npx launcher, or documentation — no CLA signature is required.`;
+        if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${msg}\n`);
+        if (MODE === 'sign') {
+          await gh('POST', `/repos/${REPO}/statuses/${pr.head.sha}`, { state: 'success', context: 'CLA', description: 'CLA-exempt MIT/docs PR', target_url: DOC_URL });
+        }
+        return;
+      }
+
       const commits = await ghPaginate(`/repos/${REPO}/pulls/${prNum}/commits`);
       const unsigned = [], seen = new Set(), unlinked = [];
       for (const c of commits) {

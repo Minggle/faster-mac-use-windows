@@ -1,19 +1,26 @@
 # Faster Mac Use (`fmu`)
 
-> Background-first, multi-cursor browser and native macOS computer-use engine for AI agents.
+> Building the most reliable and fastest token-saving computer-use harness for Mac — background Chrome and native macOS automation via CLI and MCP.
+
+- Reliability — Stable DOM and AX references, with 0.0 px cursor drift and zero focus changes across five local workloads.
+- Speed — Batch actions in one cua script. Median calls took 84.5 ms in headless Chromium, 137.8 ms in native apps and 540.0 ms in signed-in Chrome.
+- Token use — FMU averaged 404.3 estimated output tokens per call across all 23,186 calls in the seven-day sample ending December 13, 2026.
+- Measurements: https://github.com/lifan-builds/faster-mac-use#compare-tools
 
 ## Links
 - GitHub: https://github.com/lifan-builds/faster-mac-use
 - Showcase: https://clifan.com/faster-mac-use/
-- License: MIT
+- License: AGPL-3.0-only (core engine), MIT (browser-routing skill)
 
 ## Quick Start
 ```bash
-uvx --from faster-mac-use fmu setup --antigravity
+uvx faster-mac-use mcp
+uvx faster-mac-use doctor
+uvx faster-mac-use extension install
 ```
 
 ## Capabilities
 - Operates logged-in Chrome tabs in a dedicated background tab group without stealing mouse focus or clobbering the macOS clipboard.
 - Exposes compact accessibility-tree & DOM/CDP selectors alongside native macOS AX control (`cua` MCP server + `fmu` CLI).
 - Supports zero-tab site adapters (`fmu site`) for fast structured reads before opening a browser tab.
-- Ships default-on detached background auto-update (`DISABLE_AUTOUPDATER=1` to opt out).
+- Run `fmu update --check` to check for a release and `fmu update` to upgrade. CLI and MCP hints use the last successful check.

@@ -9,22 +9,22 @@ from typing import Any
 
 from fmu.autofill_extract import (
     LIVE_DOM_EXTRACT_JS,
-    _CONSENT_TERMS,
-    _MATCH_FORM_FIELD_KEYS,
-    _ORIGIN_ATTR_RE,
-    _PUNCT_RE,
-    _REQUIRED_SUFFIX_RE,
-    _SELECT_PLACEHOLDER_VALUES,
-    _SKIP_INPUT_TYPES,
-    _SNAPSHOT_LINE_RE,
-    _SPACE_RE,
-    _SUBMIT_BUTTON_TERMS,
+    _CONSENT_TERMS as _CONSENT_TERMS,
+    _MATCH_FORM_FIELD_KEYS as _MATCH_FORM_FIELD_KEYS,
+    _ORIGIN_ATTR_RE as _ORIGIN_ATTR_RE,
+    _PUNCT_RE as _PUNCT_RE,
+    _REQUIRED_SUFFIX_RE as _REQUIRED_SUFFIX_RE,
+    _SELECT_PLACEHOLDER_VALUES as _SELECT_PLACEHOLDER_VALUES,
+    _SKIP_INPUT_TYPES as _SKIP_INPUT_TYPES,
+    _SNAPSHOT_LINE_RE as _SNAPSHOT_LINE_RE,
+    _SPACE_RE as _SPACE_RE,
+    _SUBMIT_BUTTON_TERMS as _SUBMIT_BUTTON_TERMS,
     _UID_TOKEN_RE,
-    _VAL_ATTR_RE,
-    _VOID_HTML_TAGS,
-    _StaticFormHTMLParser,
+    _VAL_ATTR_RE as _VAL_ATTR_RE,
+    _VOID_HTML_TAGS as _VOID_HTML_TAGS,
+    _StaticFormHTMLParser as _StaticFormHTMLParser,
     _clean_text,
-    _detect_section_from_text,
+    _detect_section_from_text as _detect_section_from_text,
     _has_term,
     _norm_tokens,
     _parse_autocomplete_tokens,
@@ -106,6 +106,24 @@ _PAYMENT_IFRAME_HOSTS = (
     "worldpay.com",
     "paypal.com",
 )
+_AUTOFILL_TOOLS_ROUTER = "autofill_tools"
+
+
+def _build_core_router_fallback(operations: list[str]) -> dict[str, Any]:
+    """Return compact autofill_tools discovery guidance for non-Core operations."""
+    routed_ops = list(operations)
+    return {
+        "tool": _AUTOFILL_TOOLS_ROUTER,
+        "operations": routed_ops,
+        "list": {"action": "list"},
+        "describe": [{"action": "describe", "name": op} for op in routed_ops],
+        "note": (
+            "If absent from the direct MCP tool list (default Core profile), inspect schemas via "
+            "autofill_tools list/describe, then invoke action 'call' with only schema-valid, "
+            "approved, scoped arguments after the usual grants and confirmation checks "
+            "(never infer confirmed or pass placeholder/page values; full-profile clients can call directly)."
+        ),
+    }
 
 
 class JsonDict(dict):
@@ -204,14 +222,22 @@ def _extract_raw_from_source(
         if isinstance(raw, str):
             raw = json.loads(raw)
         if isinstance(raw, dict):
-            if not raw.get("url") and hasattr(source, "url"):
-                live_u = source.url() if callable(source.url) else str(source.url)
-                raw["url"] = live_u
+            tab_url = getattr(source, "url", None)
+            if callable(tab_url):
+                tab_url = tab_url()
+            document_url = raw.get("url")
+            live_url = tab_url or document_url
+            live_origin = normalize_target_origin(live_url)
+            if tab_url and document_url and normalize_target_origin(document_url) != live_origin:
+                raise ValueError("Extracted document origin does not match the live tab origin")
+            if live_url and target_origin is not None and normalize_target_origin(target_origin) != live_origin:
+                raise ValueError("Requested target_origin does not match the live tab origin")
+            raw["url"] = live_url or target_origin
             return raw
         raise RuntimeError(f"Unexpected form extraction response from tab: {type(raw).__name__}")
 
     if isinstance(source, dict):
-        return dict(source)
+        return {**source, "url": target_origin or source.get("url")}
 
     if isinstance(source, list):
         return {"fields": list(source), "url": target_origin or ""}
@@ -244,7 +270,7 @@ def prepare_autofill_plan(
             if cleaned:
                 fields.append(cleaned)
 
-    resolved_origin = normalize_target_origin(target_origin or raw.get("url"))
+    resolved_origin = normalize_target_origin(raw.get("url"))
     otp_fields: list[dict[str, Any]] = []
     credential_fields: list[dict[str, Any]] = []
     financial_fields: list[dict[str, Any]] = []
@@ -347,25 +373,31 @@ def prepare_autofill_plan(
         "tool_args": otp_tool_args if otp_fields else {},
     }
 
+    credential_recommended = (
+        ["generate_and_store_password", "write_records"]
+        if has_signup_or_change
+        else (["match_credentials", "request_credential"] if credential_fields else [])
+    )
     credential_handoff: dict[str, Any] = {
         "detected": bool(credential_fields),
         "mode": "signup_or_change" if has_signup_or_change else ("login" if credential_fields else "none"),
         "fields": credential_fields,
-        "recommended_tools": (
-            ["generate_and_store_password", "write_records"]
-            if has_signup_or_change
-            else (["match_credentials", "request_credential"] if credential_fields else [])
-        ),
+        "recommended_tools": credential_recommended,
     }
+    if has_signup_or_change:
+        credential_handoff["tool_router"] = _build_core_router_fallback(credential_recommended)
 
+    financial_recommended = (
+        ["match_financial_records", "request_financial_fields"] if has_financial else []
+    )
     financial_handoff: dict[str, Any] = {
         "detected": has_financial,
         "fields": financial_fields,
         "hosted_iframes": payment_iframes,
-        "recommended_tools": (
-            ["match_financial_records", "request_financial_fields"] if has_financial else []
-        ),
+        "recommended_tools": financial_recommended,
     }
+    if has_financial:
+        financial_handoff["tool_router"] = _build_core_router_fallback(financial_recommended)
 
     purpose_low = (eff_purpose or "").lower()
     routine_login_only = bool(

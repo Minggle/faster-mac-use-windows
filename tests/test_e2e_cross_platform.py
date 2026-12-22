@@ -30,11 +30,14 @@ import unittest
 TESTS_DIR = Path(__file__).resolve().parent
 ROOT = TESTS_DIR.parent
 SRC_DIR = ROOT / "src"
+BENCHMARKS_DIR = ROOT / "benchmarks"
 
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+if str(BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCHMARKS_DIR))
 
 from e2e_harness import (  # noqa: E402
     BIN_FMU,
@@ -1598,7 +1601,7 @@ class TestE7WebConcurrencyTier2(unittest.TestCase):
             self.assertEqual(rt.execute({"parallel": []}), "# parallel tasks=0")
 
     def test_e7_t2_04_background_intrusion_guard_invalid_and_unstarted(self) -> None:
-        from fmu.guard import BackgroundIntrusionGuard
+        from guard import BackgroundIntrusionGuard
 
         for bad_hz in (0, -5.0):
             with self.assertRaises(ValueError):

@@ -39,7 +39,7 @@ class MacProcessInspector:
             pid,
             int(struct.unpack_from("I", raw, 16)[0]),
             raw[64:96].split(b"\0", 1)[0].decode("utf-8", "replace"),
-            float(struct.unpack_from("Q", raw, 120)[0]),
+            int(struct.unpack_from("Q", raw, 120)[0]),
         )
 
     def proc_cwd(self, pid: int) -> str | None:

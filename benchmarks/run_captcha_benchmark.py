@@ -125,7 +125,7 @@ class CaseResult:
 
 
 def extract_eval_json(out: str) -> tuple[dict[str, Any], str]:
-    line = next((l[2:] for l in out.splitlines() if l.startswith("> {")), "")
+    line = next((line[2:] for line in out.splitlines() if line.startswith("> {")), "")
     if not line:
         return {"detected": False, "kind": "", "solved": False}, ""
     try:

@@ -21,9 +21,10 @@ This repository contains:
    users the Complete Corresponding Source under AGPL-3.0-only and retain all
    legal and attribution notices.
 
-2. Agent Skill Specification
-   (src/fmu/bundle/skills/browser-routing/, .agents/skills/browser-routing/):
-   Licensed under the MIT License (see LICENSE in each skill directory).
+2. Agent Skills, Thin npx Launcher, and Community Site Adapters
+   (skills/**, src/fmu/bundle/skills/browser-routing/,
+   .agents/skills/browser-routing/, npm/faster-mac-use/, sites/*.yaml):
+   Licensed under the MIT License (see the LICENSE file in each directory).
 
 3. Trademarks:
    "Faster Mac Use", "faster-mac-use", "fmu", "lifan-builds", and the Faster

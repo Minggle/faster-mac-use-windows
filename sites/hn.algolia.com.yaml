@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: hn-algolia
+domain: hn.algolia.com
+shareable: true
+rate_limit_ms: 300
+auto_learned: false
+actions:
+  front_page:
+    description: Current Hacker News front page stories (0 tabs)
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://hn.algolia.com/api/v1/search
+      query:
+        tags: front_page
+      auth:
+        kind: public
+    extract:
+      items: hits
+      fields: [objectID, title, url, points, num_comments, author, created_at]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [hits]
+      min_items: 1
+    fallback: browser
+  search:
+    description: Search Hacker News stories by keyword
+    side_effect: read
+    tier: http
+    args:
+      q:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://hn.algolia.com/api/v1/search
+      query:
+        query: '{{q}}'
+        tags: story
+      auth:
+        kind: public
+    extract:
+      items: hits
+      fields: [objectID, title, url, points, num_comments, author, created_at]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [hits]
+    fallback: browser

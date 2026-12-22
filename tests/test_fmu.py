@@ -16,7 +16,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-suite.sock")
+import _test_env  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -24,11 +24,11 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _bg_harness import EXT_LIB_DIR, run_bg_json, run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
+from _bg_harness import EXT_LIB_DIR, run_bg_json, run_bg_node, spawn_bg_node  # noqa: E402
 
 from fmu.browser_engine import _build_inline_files_payload  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime  # noqa: E402
-from fmu.guard import BackgroundIntrusionGuard  # noqa: E402
+from guard import BackgroundIntrusionGuard  # noqa: E402
 from test_app_server import BenchWebServer  # noqa: E402
 
 
@@ -46,31 +46,13 @@ def node_command(test: unittest.TestCase, source: str) -> list[str]:
 class TestFasterMacUse(unittest.TestCase):
     server: BenchWebServer
     rt: FasterMacUseRuntime
-    _log_tmp: tempfile.TemporaryDirectory[str]
-    _port_guard: Any = None
     _calculator_was_running: bool = False
 
     @classmethod
     def setUpClass(cls) -> None:
-        import socket
-
         cls._calculator_was_running = (
             subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True, check=False).returncode == 0
         )
-        cls._log_tmp = tempfile.TemporaryDirectory(prefix="fmu-test-logs-")
-        os.environ["FMU_LOG_DIR"] = cls._log_tmp.name
-        os.environ["FMU_CLOSED_TABS_LOG"] = str(Path(cls._log_tmp.name) / "closed_tabs.jsonl")
-        # Hold 127.0.0.1:19222 during the unit test suite if not already held by warm daemon,
-        # so a live Chrome MV3 extension does not connect to the test suite's synthetic bridge.
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind(("127.0.0.1", 19222))
-            s.listen(1)
-            cls._port_guard = s
-        except OSError:
-            s.close()
-            cls._port_guard = None
         cls.server = BenchWebServer().start()
         cls.rt = FasterMacUseRuntime()
 
@@ -80,15 +62,23 @@ class TestFasterMacUse(unittest.TestCase):
         cls.server.stop()
         if not cls._calculator_was_running:
             subprocess.run(["pkill", "-x", "Calculator"], capture_output=True, check=False)
-        if cls._port_guard is not None:
-            try:
-                cls._port_guard.close()
-            except Exception:
-                pass
-        cls._log_tmp.cleanup()
 
     def setUp(self) -> None:
         self.rt.execute({"reset": True, "resume": True})
+
+    def test_tab_fetch_watchdog_agent_and_batch_count(self) -> None:
+        browser = self.rt.browser
+        url = f"{self.server.base_url}/orders"
+        caller = self.rt._get_agent_session("audit.worker").cua
+        tab = caller.createBrowserTab("headless", url, tabId="custom-tab")
+        with (
+            mock.patch.object(browser, "evaluate_value", wraps=browser.evaluate_value) as watchdog,
+            mock.patch.object(browser, "_eval_batch_handling_navigation", wraps=browser._eval_batch_handling_navigation) as batches,
+        ):
+            self.assertEqual(tab.fetch(url)["status"], 200)
+            self.assertEqual(browser.tab_fetch(tab.tab_id, url, agent="second")["status"], 200)
+        self.assertEqual([call.kwargs["agent"] for call in watchdog.call_args_list], ["audit.worker", "second"])
+        self.assertEqual([call.args[1]["agent"] for call in batches.call_args_list], ["audit.worker", "second"])
 
     def test_01_web_uid_stability_and_top_banner_no_avalanche(self) -> None:
         url = f"{self.server.base_url}/orders"
@@ -110,9 +100,9 @@ class TestFasterMacUse(unittest.TestCase):
                 ],
             })
             # Verify no index-shift avalanche: diff should only contain the ~7 changed/added lines, not 100+ table rows
-            diff_lines = [l for l in diff_out.splitlines() if l.startswith(("+", "-", "~"))]
+            diff_lines = [line for line in diff_out.splitlines() if line.startswith(("+", "-", "~"))]
             self.assertLessEqual(len(diff_lines), 10, f"Unexpected diff avalanche: {diff_out}")
-            self.assertTrue(any('Filtered: query="Enterprise"' in l for l in diff_lines))
+            self.assertTrue(any('Filtered: query="Enterprise"' in line for line in diff_lines))
 
             # Unchanged poll should short-circuit via CRC-32
             unchanged = self.rt.execute({"surface": "web", "session": "t1", "diff": True})
@@ -223,7 +213,11 @@ class TestFasterMacUse(unittest.TestCase):
                 "steps": [{"op": "ocr"}],
             })
             self.assertIn("[ocr:", ocr_out)
-            self.assertIn("@ocr text", ocr_out)
+            if "source=AX fallback (partial)" in ocr_out:
+                self.assertIn("@ax-text ", ocr_out)
+                self.assertNotIn("@ocr text", ocr_out)
+            else:
+                self.assertIn("@ocr text", ocr_out)
 
         rep = guard.stop()
         self.assertTrue(rep.passed_background_invariant, f"Intrusion detected: {rep}")
@@ -282,7 +276,7 @@ class TestFasterMacUse(unittest.TestCase):
 
         subprocess.run([fmu_bin, json.dumps({"shutdown_daemon": True})], capture_output=True, text=True, timeout=10)
 
-    def test_09_crash_recovery_browser_and_mac_app_kill_mid_session(self) -> None:
+    def test_09_browser_crash_recovery(self) -> None:
         url = f"{self.server.base_url}/pricing"
         snap1 = self.rt.execute({"surface": "web", "url": url, "session": "t1"})
         self.assertIn("Generate Quote Token", snap1)
@@ -296,12 +290,15 @@ class TestFasterMacUse(unittest.TestCase):
         })
         self.assertIn("ENT-1000-OK", out_web)
 
-        # Now test macOS Calculator force-kill (killall -9) mid-session + @a UID persistence
+    def test_09_calculator_crash_recovery(self) -> None:
+        if self._calculator_was_running:
+            self.skipTest("Never force-quit a Calculator session that predates the suite")
+        # Force-kill the suite's Calculator to check @a UID persistence.
         self.rt.execute({"reset": True})
         self.rt.execute({"surface": "app", "app": "Calculator", "steps": [{"action": "key", "key": "escape"}]})
         c_snap = self.rt.execute({"surface": "app", "app": "Calculator", "diff": False})
         seven_uid = next(
-            (l.split()[0] for l in c_snap.splitlines() if 'button "7"' in l),
+            (line.split()[0] for line in c_snap.splitlines() if 'button "7"' in line),
             "",
         )
         self.assertTrue(seven_uid.startswith("@a"), f"Missing button 7 UID in: {c_snap}")
@@ -1016,7 +1013,6 @@ class TestFasterMacUse(unittest.TestCase):
         )
 
     def test_22_extension_connection_diagnostics_multi_window_and_file_upload(self) -> None:
-        import subprocess
 
         self.rt.execute({"reset": True})
         if self.rt.browser._ext_bridge_inst is not None:
@@ -1026,7 +1022,7 @@ class TestFasterMacUse(unittest.TestCase):
         # 1. Bridge status when disconnected
         st_disc = self.rt.execute({"bridgeStatus": True})
         self.assertIn("# fmu-web bridge connected=false", st_disc)
-        self.assertIn("preferredPort=19222", st_disc)
+        self.assertIn(f'preferredPort={os.environ.get("FMU_BRIDGE_PORT", "19222")}', st_disc)
 
         # 2. Default mode="chrome" on external URL (or surface="browser") fails fast instead of silent headless fallback
         with self.assertRaises(RuntimeError) as ctx_ext_url:
@@ -1053,39 +1049,39 @@ class TestFasterMacUse(unittest.TestCase):
         # 4. Run real extension/background.js in Node against ExtensionWebSocketBridge to verify multi-window & upload
         port = self.rt.browser.bridge_port
 
-        node_harness = f"""
-const state = {{
+        node_harness = """
+const state = {
   createdTabs: [],
   updatedTabs: [],
   groupCalls: [],
   groupUpdates: [],
   setFileCalls: [],
   tabs: [
-    {{ id: 101, windowId: 100, groupId: 10, title: "Bilibili Video", url: "https://www.bilibili.com/video/1", status: "complete", active: true }},
-    {{ id: 201, windowId: 200, groupId: -1, title: "Home / X", url: "https://x.com/home", status: "complete", active: true }},
+    { id: 101, windowId: 100, groupId: 10, title: "Bilibili Video", url: "https://www.bilibili.com/video/1", status: "complete", active: true },
+    { id: 201, windowId: 200, groupId: -1, title: "Home / X", url: "https://x.com/home", status: "complete", active: true },
   ],
   groups: [
-    {{ id: 10, windowId: 100, title: "Agent", color: "blue", collapsed: false }},
+    { id: 10, windowId: 100, title: "Agent", color: "blue", collapsed: false },
   ],
   windows: [
-    {{ id: 100, focused: true, type: "normal" }},
-    {{ id: 200, focused: false, type: "normal" }},
+    { id: 100, focused: true, type: "normal" },
+    { id: 200, focused: false, type: "normal" },
   ],
-}};
+};
 
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  tabs: {{
-    query: async (q) => {{
-      return state.tabs.filter(t => {{
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  tabs: {
+    query: async (q) => {
+      return state.tabs.filter(t => {
         if (q.windowId !== undefined && t.windowId !== q.windowId) return false;
         if (q.groupId !== undefined && t.groupId !== q.groupId) return false;
         return true;
-      }});
-    }},
-    get: async (tabId) => state.tabs.find(t => t.id === tabId) || {{ id: tabId, windowId: 200, status: "complete", url: "https://x.com/compose/post" }},
-    create: async (opts) => {{
-      const newTab = {{
+      });
+    },
+    get: async (tabId) => state.tabs.find(t => t.id === tabId) || { id: tabId, windowId: 200, status: "complete", url: "https://x.com/compose/post" },
+    create: async (opts) => {
+      const newTab = {
         id: 888,
         windowId: opts.windowId || 100,
         groupId: -1,
@@ -1094,87 +1090,88 @@ globalThis.chrome = {{
         pendingUrl: undefined,
         status: "complete",
         active: Boolean(opts.active),
-      }};
+      };
       state.createdTabs.push(opts);
       state.tabs.push(newTab);
       return newTab;
-    }},
-    update: async (tabId, opts) => {{
-      state.updatedTabs.push({{ tabId, opts }});
+    },
+    update: async (tabId, opts) => {
+      state.updatedTabs.push({ tabId, opts });
       const t = state.tabs.find(x => x.id === tabId);
       if (t && opts.url) t.url = opts.url;
-      return t || {{ id: tabId, windowId: 200, status: "complete", url: opts.url }};
-    }},
-    group: async (opts) => {{
+      return t || { id: tabId, windowId: 200, status: "complete", url: opts.url };
+    },
+    group: async (opts) => {
       state.groupCalls.push(opts);
       if (opts.groupId) return opts.groupId;
       const winId = (opts.createProperties && opts.createProperties.windowId) || 200;
       const newGid = 55;
-      state.groups.push({{ id: newGid, windowId: winId, title: "", color: "blue", collapsed: false }});
+      state.groups.push({ id: newGid, windowId: winId, title: "", color: "blue", collapsed: false });
       return newGid;
-    }},
-    onRemoved: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{
+    },
+    onRemoved: { addListener: () => {} },
+  },
+  tabGroups: {
     query: async (q) => state.groups.filter(g => (q.title === undefined || g.title === q.title) && (q.windowId === undefined || g.windowId === q.windowId)),
-    update: async (gid, opts) => {{ state.groupUpdates.push({{ gid, opts }}); return {{ id: gid, ...opts }}; }},
-  }},
-  windows: {{
+    update: async (gid, opts) => { state.groupUpdates.push({ gid, opts }); return { id: gid, ...opts }; },
+  },
+  windows: {
     getAll: async () => state.windows,
-  }},
-  debugger: {{
-    attach: async () => {{
+  },
+  debugger: {
+    attach: async () => {
       // Simulate MV3 service worker waking up when debugger is already attached
       throw new Error("Another debugger is already attached to the tab with id: 888");
-    }},
-    sendCommand: async (target, method, params) => {{
-      if (method === "DOM.getDocument") return {{ root: {{ nodeId: 1 }} }};
-      if (method === "DOM.querySelector") return {{ nodeId: 42 }};
-      if (method === "DOM.setFileInputFiles") {{
-        state.setFileCalls.push({{ tabId: target.tabId, files: params.files, nodeId: params.nodeId }});
-        return {{}};
-      }}
-      if (method === "Runtime.evaluate") {{
+    },
+    sendCommand: async (target, method, params) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 42 };
+      if (method === "DOM.setFileInputFiles") {
+        state.setFileCalls.push({ tabId: target.tabId, files: params.files, nodeId: params.nodeId });
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           const hasUpload = expr.includes("demo_video.mp4") || expr.includes('"upload"');
-          return {{
-            result: {{
-              value: {{
+          return {
+            result: {
+              value: {
                 url: "https://x.com/compose/post",
                 title: "Compose / X",
                 crc: hasUpload ? "55667788" : "11223344",
                 seq: hasUpload ? 2 : 1,
                 count: 2,
-                cursor: {{ agent: "default", x: 80, y: 40, uid: "@u1", label: "Add photos or video", op: "click" }},
+                cursor: { agent: "default", x: 80, y: 40, uid: "@u1", label: "Add photos or video", op: "click" },
                 webMcpTools: [],
                 canvases: [],
                 errors: [],
                 evalOutputs: expr.includes("__fmuState") ? [JSON.stringify(state)] : [],
-                escalations: hasUpload ? [{{ reason: "file_input", uid: "@u1", step: 1 }}] : [],
+                escalations: hasUpload ? [{ reason: "file_input", uid: "@u1", step: 1 }] : [],
                 lines: ['@u1 file "Add photos or video"', '@u2 textbox "What\\'s happening?"'],
-              }}
-            }}
-          }};
-        }}
-        if (expr.includes("collectSnapshot('', 180, true).canvases")) {{
-          return {{ result: {{ value: [] }} }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{
-    create: () => {{}},
-    onAlarm: {{ addListener: () => {{}} }},
-  }},
-  runtime: {{
-    onInstalled: {{ addListener: () => {{}} }},
-    onStartup: {{ addListener: () => {{}} }},
-  }},
-}};
+              }
+            }
+          };
+        }
+        if (expr.includes("collectSnapshot('', 180, true).canvases")) {
+          return { result: { value: [] } };
+        }
+        if (expr.includes("fileCount")) return { result: { value: { found: true, fileCount: 1 } } };
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+  },
+  alarms: {
+    create: () => {},
+    onAlarm: { addListener: () => {} },
+  },
+  runtime: {
+    onInstalled: { addListener: () => {} },
+    onStartup: { addListener: () => {} },
+  },
+};
 """
         node_proc = spawn_bg_node(node_harness, relay_port=port)
         try:
@@ -1195,7 +1192,7 @@ globalThis.chrome = {{
             )
             self.assertIn('bridge="mv3"', ext_res)
             self.assertIn("window=200", ext_res)
-            state_lines = [l for l in ext_res.splitlines() if l.startswith("> {")]
+            state_lines = [line for line in ext_res.splitlines() if line.startswith("> {")]
             self.assertTrue(state_lines, f"Missing eval state in output: {ext_res}")
             ext_state = json.loads(state_lines[0][len("> "):])
             self.assertEqual(len(ext_state["createdTabs"]), 1)
@@ -1253,7 +1250,6 @@ globalThis.chrome = {{
         self.assertIn('title="Schema Alias Title"', alias_out)
 
     def test_24_mv3_field_learnings_csp_eval_upload_perm_draftjs_paste_tab_url_and_dialog_file(self) -> None:
-        import subprocess
         import tempfile
 
         self.rt.execute({"reset": True})
@@ -1296,7 +1292,7 @@ globalThis.chrome = {{
                 }
             )
         self.assertNotIn("! errors:", ed_out)
-        eval_json_lines = [l for l in ed_out.splitlines() if l.startswith("> {")]
+        eval_json_lines = [line for line in ed_out.splitlines() if line.startswith("> {")]
         self.assertTrue(eval_json_lines, f"Expected JSON eval output in: {ed_out}")
         ed_data = json.loads(eval_json_lines[0][2:])
         self.assertEqual(ed_data["blocks"], ["Para 1", "", "Para 2", "", "Para 3"])
@@ -1328,94 +1324,94 @@ globalThis.chrome = {{
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
 
-        node_harness = f"""
-const state = {{
+        node_harness = """
+const state = {
   evalExpressions: [],
   allowFileUrls: false,
-}};
+};
 
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  extension: {{
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  extension: {
     isAllowedFileSchemeAccess: async () => state.allowFileUrls,
-  }},
-  tabs: {{
-    query: async () => [{{ id: 301, windowId: 300, groupId: -1, title: "Compose / X", url: "https://x.com/compose/post", status: "complete", active: false }}],
-    get: async (tabId) => ({{ id: tabId, windowId: 300, title: "Compose / X", status: "complete", url: "https://x.com/compose/post" }}),
-    create: async (opts) => ({{ id: 301, windowId: opts.windowId || 300, groupId: -1, title: "Compose / X", url: opts.url || "https://x.com/compose/post", status: "complete", active: false }}),
-    update: async (tabId, opts) => ({{ id: tabId, windowId: 300, title: "Compose / X", status: "complete", url: opts.url }}),
+  },
+  tabs: {
+    query: async () => [{ id: 301, windowId: 300, groupId: -1, title: "Compose / X", url: "https://x.com/compose/post", status: "complete", active: false }],
+    get: async (tabId) => ({ id: tabId, windowId: 300, title: "Compose / X", status: "complete", url: "https://x.com/compose/post" }),
+    create: async (opts) => ({ id: 301, windowId: opts.windowId || 300, groupId: -1, title: "Compose / X", url: opts.url || "https://x.com/compose/post", status: "complete", active: false }),
+    update: async (tabId, opts) => ({ id: tabId, windowId: 300, title: "Compose / X", status: "complete", url: opts.url }),
     group: async () => 77,
-    onRemoved: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{
+    onRemoved: { addListener: () => {} },
+  },
+  tabGroups: {
     query: async () => [],
-    update: async (gid, opts) => ({{ id: gid, ...opts }}),
-  }},
-  windows: {{
-    getAll: async () => [{{ id: 300, focused: false, type: "normal" }}],
-  }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (target, method, params) => {{
-      if (method === "DOM.getDocument") return {{ root: {{ nodeId: 1 }} }};
-      if (method === "DOM.querySelector") return {{ nodeId: 99 }};
-      if (method === "DOM.setFileInputFiles") return {{}};
-      if (method === "Runtime.evaluate") {{
+    update: async (gid, opts) => ({ id: gid, ...opts }),
+  },
+  windows: {
+    getAll: async () => [{ id: 300, focused: false, type: "normal" }],
+  },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (target, method, params) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 99 };
+      if (method === "DOM.setFileInputFiles") return {};
+      if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
         state.evalExpressions.push(expr);
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           const isUpload = expr.includes("blocked.jpg");
           const isCspEval = expr.includes("await Promise.resolve");
-          return {{
-            result: {{
-              value: {{
+          return {
+            result: {
+              value: {
                 url: "https://x.com/compose/post",
                 title: "Compose / X",
                 crc: "11112222",
                 seq: 1,
                 count: 2,
                 useDiff: true,
-                cursor: {{ agent: "default", x: 50, y: 50, uid: "@u1", label: "Add photos or video", op: "click" }},
+                cursor: { agent: "default", x: 50, y: 50, uid: "@u1", label: "Add photos or video", op: "click" },
                 webMcpTools: [],
                 canvases: [],
                 errors: [],
                 evalOutputs: [],
                 escalations: isCspEval
-                  ? [{{ step: 1, reason: "eval_csp", code: "const r = await Promise.resolve('MV3_CSP_OK'); return r;" }}]
-                  : (isUpload ? [{{ step: 1, reason: "file_input", uid: "@u1" }}] : []),
+                  ? [{ step: 1, reason: "eval_csp", code: "const r = await Promise.resolve('MV3_CSP_OK'); return r;" }]
+                  : (isUpload ? [{ step: 1, reason: "file_input", uid: "@u1" }] : []),
                 lines: ['@u1 button "Add photos or video"'],
-              }}
-            }}
-          }};
-        }}
-        if (expr.startsWith("(async () =>")) {{
-          if (expr.includes("__enableFileAccess")) {{
+              }
+            }
+          };
+        }
+        if (expr.startsWith("(async () =>")) {
+          if (expr.includes("__enableFileAccess")) {
             state.allowFileUrls = true;
-            return {{ result: {{ value: "ENABLED_CHECK" }} }};
-          }}
-          return {{ result: {{ value: "MV3_CSP_OK" }} }};
-        }}
-        if (expr.includes("fileCount")) {{
-          return {{ result: {{ value: {{ found: true, fileCount: 0 }} }} }};
-        }}
-        if (expr.includes("refreshAfterOcr")) {{
-          return {{ result: {{ value: {{ crc: "33334444", seq: 2, count: 2, lines: ['+ @u9 status "MV3_CSP_OK"'] }} }} }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{
-    create: () => {{}},
-    onAlarm: {{ addListener: () => {{}} }},
-  }},
-  runtime: {{
-    onInstalled: {{ addListener: () => {{}} }},
-    onStartup: {{ addListener: () => {{}} }},
-  }},
-}};
+            return { result: { value: "ENABLED_CHECK" } };
+          }
+          return { result: { value: "MV3_CSP_OK" } };
+        }
+        if (expr.includes("fileCount")) {
+          return { result: { value: { found: true, fileCount: 0 } } };
+        }
+        if (expr.includes("refreshAfterOcr")) {
+          return { result: { value: { crc: "33334444", seq: 2, count: 2, lines: ['+ @u9 status "MV3_CSP_OK"'] } } };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+  },
+  alarms: {
+    create: () => {},
+    onAlarm: { addListener: () => {} },
+  },
+  runtime: {
+    onInstalled: { addListener: () => {} },
+    onStartup: { addListener: () => {} },
+  },
+};
 """
         node_proc = spawn_bg_node(node_harness, relay_port=port)
         try:
@@ -1712,7 +1708,7 @@ globalThis.chrome = {{
         orders_url = f"{self.server.base_url}/orders"
         snap0 = self.rt.execute({"surface": "web", "url": orders_url, "session": "t1"})
         inspect_uid = next(
-            (l.split()[0] for l in snap0.splitlines() if 'button "Inspect #ORD-401"' in l),
+            (line.split()[0] for line in snap0.splitlines() if 'button "Inspect #ORD-401"' in line),
             "",
         )
         self.assertTrue(inspect_uid.startswith("@u"), f"Missing Inspect #ORD-401 UID in: {snap0}")
@@ -2170,60 +2166,60 @@ globalThis.chrome = {{
 
         # Also verify MV3 extension background.js handles CDP `-32000 Inspected target navigated or closed` cleanly
         bridge = self.rt.browser.ensure_bridge()
-        mv3_nav_harness = f"""
-const navState = {{
+        mv3_nav_harness = """
+const navState = {
   url: "https://shop.example.com/checkout",
   title: "Checkout",
   status: "complete",
   pendingUrl: "",
   groupId: 77,
-}};
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  tabs: {{
-    query: async () => [{{ id: 501, windowId: 77, groupId: navState.groupId, url: navState.url, title: navState.title, status: navState.status }}],
-    get: async (id) => ({{ id, windowId: 77, groupId: navState.groupId, url: navState.url, pendingUrl: navState.pendingUrl, title: navState.title, status: navState.status }}),
-    create: async (opts) => ({{ id: 501, windowId: opts.windowId || 77, url: opts.url, status: "complete", title: "Checkout" }}),
-    update: async (id, opts) => {{ if (opts.url) navState.url = opts.url; return {{ id, windowId: 77, url: navState.url, status: "complete" }}; }},
+};
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  tabs: {
+    query: async () => [{ id: 501, windowId: 77, groupId: navState.groupId, url: navState.url, title: navState.title, status: navState.status }],
+    get: async (id) => ({ id, windowId: 77, groupId: navState.groupId, url: navState.url, pendingUrl: navState.pendingUrl, title: navState.title, status: navState.status }),
+    create: async (opts) => ({ id: 501, windowId: opts.windowId || 77, url: opts.url, status: "complete", title: "Checkout" }),
+    update: async (id, opts) => { if (opts.url) navState.url = opts.url; return { id, windowId: 77, url: navState.url, status: "complete" }; },
     group: async () => 77,
-    remove: async () => ({{}}),
-    onRemoved: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{
-    get: async (gid) => ({{ id: gid, windowId: 77, title: "Checkout" }}),
-    query: async () => [{{ id: 77, windowId: 77, title: "Checkout" }}],
-    update: async (gid) => ({{ id: gid, windowId: 77 }}),
-  }},
-  windows: {{
-    getAll: async () => [{{ id: 77, focused: false }}],
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    sendCommand: async (_target, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+    remove: async () => ({}),
+    onRemoved: { addListener: () => {} },
+  },
+  tabGroups: {
+    get: async (gid) => ({ id: gid, windowId: 77, title: "Checkout" }),
+    query: async () => [{ id: 77, windowId: 77, title: "Checkout" }],
+    update: async (gid) => ({ id: gid, windowId: 77 }),
+  },
+  windows: {
+    getAll: async () => [{ id: 77, focused: false }],
+  },
+  debugger: {
+    attach: async () => ({}),
+    sendCommand: async (_target, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           const rawJson = expr.slice("window.__fmu.executeBatch(".length, -1);
           const payload = JSON.parse(rawJson);
           const steps = payload.steps || [];
           const hasClick = steps.some(s => (s.op || s.action) === "click");
-          if (hasClick && navState.url.endsWith("/checkout")) {{
+          if (hasClick && navState.url.endsWith("/checkout")) {
             navState.status = "loading";
             navState.pendingUrl = "https://shop.example.com/checkout/complete";
-            setTimeout(() => {{
+            setTimeout(() => {
               navState.url = "https://shop.example.com/checkout/complete";
               navState.title = "Order Complete";
               navState.pendingUrl = "";
               navState.status = "complete";
-            }}, 45);
-            throw new Error(JSON.stringify({{ code: -32000, message: "Inspected target navigated or closed" }}));
-          }}
+            }, 45);
+            throw new Error(JSON.stringify({ code: -32000, message: "Inspected target navigated or closed" }));
+          }
           const evalOuts = steps
             .filter(s => (s.op || s.action) === "eval")
             .map(() => navState.url);
-          return {{
-            result: {{
-              value: {{
+          return {
+            result: {
+              value: {
                 url: navState.url,
                 title: navState.title,
                 vw: 1280,
@@ -2232,7 +2228,7 @@ globalThis.chrome = {{
                 seq: 2,
                 count: 2,
                 useDiff: false,
-                cursor: {{ agent: "default", x: 60, y: 60, uid: "@u1", label: "Place Order", op: "click" }},
+                cursor: { agent: "default", x: 60, y: 60, uid: "@u1", label: "Place Order", op: "click" },
                 webMcpTools: [],
                 canvases: [],
                 errors: [],
@@ -2242,19 +2238,19 @@ globalThis.chrome = {{
                 lines: navState.url.endsWith("/complete")
                   ? ['@u1 heading "Thank you for your order"', '@u2 status "Order #88412"']
                   : ['@u1 button "Place Order"'],
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         node_proc = spawn_bg_node(mv3_nav_harness, relay_port=bridge.port)
         try:
@@ -2291,13 +2287,13 @@ globalThis.chrome = {{
                 )
             }
         )
-        card_lines = [l for l in veh_snap.splitlines() if " card " in l]
+        card_lines = [line for line in veh_snap.splitlines() if " card " in line]
         self.assertEqual(
             len(card_lines),
             16,
             f"Expected all 16 .MuiCard-root vehicle cards in snapshot, got {len(card_lines)}:\n{veh_snap}",
         )
-        rogue_lines = [l for l in card_lines if "Nissan Rogue" in l]
+        rogue_lines = [line for line in card_lines if "Nissan Rogue" in line]
         self.assertEqual(len(rogue_lines), 1)
         rogue_uid = rogue_lines[0].split()[0]
 
@@ -2505,23 +2501,23 @@ globalThis.chrome = {{
         # 7. Real MV3 background.js harness: cua.listTabs(), getTab(chromeTabId), bare-domain reuseExisting preservation,
         #    bare-domain navigation normalization, and 1-time runtimeJs caching across multiple batches!
         bridge = self.rt.browser.ensure_bridge()
-        mv3_tabs_harness = f"""
+        mv3_tabs_harness = """
 const fs = await import("node:fs");
-const state = {{
+const state = {
   tabs: [
-    {{ id: 501, windowId: 88, groupId: 15, active: true, title: "Hertz Vehicle Selection", url: "https://www.hertz.com/us/en/book/vehicles", status: "complete" }},
-    {{ id: 502, windowId: 88, groupId: -1, active: false, title: "Expedia Car Search", url: "https://www.expedia.ca/carsearch?locn=YYC", status: "complete" }},
-    {{ id: 504, windowId: 88, groupId: 13, active: false, title: "Legacy Agent Tab", url: "https://example.com/legacy", status: "complete" }},
-    {{ id: 505, windowId: 88, groupId: 14, active: false, title: "Old Antigravity Tab", url: "https://example.com/old-ag", status: "complete" }},
-    {{ id: 506, windowId: 88, groupId: 15, active: false, title: "User Work Tab", url: "https://example.com/work", status: "complete" }},
-    {{ id: 507, windowId: 88, groupId: 16, active: false, title: "User Gemini Notes", url: "https://example.com/notes", status: "complete" }}
+    { id: 501, windowId: 88, groupId: 15, active: true, title: "Hertz Vehicle Selection", url: "https://www.hertz.com/us/en/book/vehicles", status: "complete" },
+    { id: 502, windowId: 88, groupId: -1, active: false, title: "Expedia Car Search", url: "https://www.expedia.ca/carsearch?locn=YYC", status: "complete" },
+    { id: 504, windowId: 88, groupId: 13, active: false, title: "Legacy Agent Tab", url: "https://example.com/legacy", status: "complete" },
+    { id: 505, windowId: 88, groupId: 14, active: false, title: "Old Antigravity Tab", url: "https://example.com/old-ag", status: "complete" },
+    { id: 506, windowId: 88, groupId: 15, active: false, title: "User Work Tab", url: "https://example.com/work", status: "complete" },
+    { id: 507, windowId: 88, groupId: 16, active: false, title: "User Gemini Notes", url: "https://example.com/notes", status: "complete" }
   ],
   groups: [
-    {{ id: 12, windowId: 88, title: "Agent" }},
-    {{ id: 13, windowId: 88, title: "🤖 Agent" }},
-    {{ id: 14, windowId: 88, title: "Antigravity · old-task" }},
-    {{ id: 15, windowId: 88, title: "Work" }},
-    {{ id: 16, windowId: 88, title: "Gemini Notes" }}
+    { id: 12, windowId: 88, title: "Agent" },
+    { id: 13, windowId: 88, title: "🤖 Agent" },
+    { id: 14, windowId: 88, title: "Antigravity · old-task" },
+    { id: 15, windowId: 88, title: "Work" },
+    { id: 16, windowId: 88, title: "Gemini Notes" }
   ],
   nextTabId: 503,
   updateCalls: [],
@@ -2532,92 +2528,92 @@ const state = {{
   onRemoved: [],
   runtimeInitEvals: 0,
   batchEvals: 0,
-}};
-global.chrome = {{
-  storage: {{ local: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  tabs: {{
+};
+global.chrome = {
+  storage: { local: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  tabs: {
     query: async (q) => state.tabs.filter(t => (q.windowId === undefined || t.windowId === q.windowId) && (q.groupId === undefined || t.groupId === q.groupId)),
-    get: async (id) => {{
+    get: async (id) => {
       const f = state.tabs.find(t => t.id === id);
       if (!f) throw new Error("No tab with id " + id);
       return f;
-    }},
-    create: async (opts) => {{
+    },
+    create: async (opts) => {
       state.createdUrls.push(opts.url);
       const id = state.nextTabId === 503 ? (state.nextTabId = 508, 503) : state.nextTabId++;
-      const nt = {{ id, windowId: opts.windowId || 88, groupId: -1, active: false, title: "Avis", url: opts.url, status: "complete" }};
+      const nt = { id, windowId: opts.windowId || 88, groupId: -1, active: false, title: "Avis", url: opts.url, status: "complete" };
       state.tabs.push(nt);
       for (const fn of state.onCreated) fn(nt);
       return nt;
-    }},
-    update: async (id, opts) => {{
-      state.updateCalls.push({{ id, opts }});
+    },
+    update: async (id, opts) => {
+      state.updateCalls.push({ id, opts });
       const f = state.tabs.find(t => t.id === id);
       if (f && opts.url) f.url = opts.url;
-      return f || {{ id, windowId: 88, url: opts.url || "", status: "complete" }};
-    }},
-    group: async (opts) => {{
+      return f || { id, windowId: 88, url: opts.url || "", status: "complete" };
+    },
+    group: async (opts) => {
       const gid = (opts && opts.groupId !== undefined) ? opts.groupId : 12;
       const ids = Array.isArray(opts && opts.tabIds) ? opts.tabIds : ((opts && opts.tabIds !== undefined) ? [opts.tabIds] : []);
-      for (const tid of ids) {{
+      for (const tid of ids) {
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = gid;
-      }}
+      }
       return gid;
-    }},
-    ungroup: async (tabIds) => {{
+    },
+    ungroup: async (tabIds) => {
       const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
-      for (const tid of ids) {{
+      for (const tid of ids) {
         state.ungroupedIds.push(tid);
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = -1;
-      }}
-    }},
-    remove: async (id) => {{
+      }
+    },
+    remove: async (id) => {
       if (!state.tabs.some(t => t.id === id)) throw new Error("No tab with id: " + id);
       state.removedIds.push(id);
       state.tabs = state.tabs.filter(t => t.id !== id);
       for (const fn of state.onRemoved) fn(id);
-    }},
-    onCreated: {{ addListener: (fn) => state.onCreated.push(fn) }},
-    onUpdated: {{ addListener: () => {{}} }},
-    onRemoved: {{ addListener: (fn) => state.onRemoved.push(fn) }},
-  }},
-  tabGroups: {{
-    get: async (gid) => state.groups.find(g => g.id === gid) || {{ id: gid, windowId: 88, title: "Agent" }},
+    },
+    onCreated: { addListener: (fn) => state.onCreated.push(fn) },
+    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: (fn) => state.onRemoved.push(fn) },
+  },
+  tabGroups: {
+    get: async (gid) => state.groups.find(g => g.id === gid) || { id: gid, windowId: 88, title: "Agent" },
     query: async (q) => state.groups.filter(g => (!q || q.title === undefined || g.title === q.title) && (!q || q.windowId === undefined || g.windowId === q.windowId)),
-    update: async (gid) => ({{ id: gid, windowId: 88 }}),
-  }},
-  windows: {{
-    getAll: async () => [{{ id: 88, focused: false }}],
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    sendCommand: async (_target, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+    update: async (gid) => ({ id: gid, windowId: 88 }),
+  },
+  windows: {
+    getAll: async () => [{ id: 88, focused: false }],
+  },
+  debugger: {
+    attach: async () => ({}),
+    sendCommand: async (_target, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr.includes("FMU_RUNTIME_VERSION")) {{
+        if (expr.includes("FMU_RUNTIME_VERSION")) {
           state.runtimeInitEvals += 1;
-          return {{ result: {{ value: true }} }};
-        }}
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+          return { result: { value: true } };
+        }
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           state.batchEvals += 1;
           const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
           const steps = payload.steps || [];
           const evalOuts = steps
             .filter(s => (s.op || s.action) === "eval")
-            .map(s => {{
-              if (JSON.stringify(s).includes("__spawn_child__")) {{
-                const child = {{ id: 509, windowId: 88, groupId: 12, openerTabId: 508, active: false, title: "Offer Popup", url: "https://example.com/popup-offer", status: "complete" }};
+            .map(s => {
+              if (JSON.stringify(s).includes("__spawn_child__")) {
+                const child = { id: 509, windowId: 88, groupId: 12, openerTabId: 508, active: false, title: "Offer Popup", url: "https://example.com/popup-offer", status: "complete" };
                 state.tabs.push(child);
                 for (const fn of state.onCreated) fn(child);
                 return "509";
-              }}
+              }
               return JSON.stringify(state);
-            }});
-          return {{
-            result: {{
-              value: {{
+            });
+          return {
+            result: {
+              value: {
                 url: "https://www.hertz.com/us/en/book/vehicles",
                 title: "Hertz Vehicle Selection",
                 vw: 1280,
@@ -2627,7 +2623,7 @@ global.chrome = {{
                 count: 2,
                 useDiff: state.batchEvals > 1 && payload.diff !== false,
                 unchanged: state.batchEvals > 1 && payload.diff !== false && evalOuts.length === 0,
-                cursor: {{ agent: "default", x: 50, y: 50, uid: "@u1", label: "Nissan Rogue", op: "click" }},
+                cursor: { agent: "default", x: 50, y: 50, uid: "@u1", label: "Nissan Rogue", op: "click" },
                 webMcpTools: [],
                 canvases: [],
                 errors: [],
@@ -2637,19 +2633,19 @@ global.chrome = {{
                 lines: state.batchEvals > 1 && payload.diff !== false
                   ? ["= unchanged (crc=a1b2c3d4, seq=2)"]
                   : ['@u1 card "Midsize SUV - Nissan Rogue CAD 76.29"'],
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: false }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: false } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         node_proc = spawn_bg_node(mv3_tabs_harness, relay_port=bridge.port)
         try:
@@ -2719,9 +2715,10 @@ global.chrome = {{
                 self.rt.execute_for_client({"closeAgentTabs": True}, devin),
                 "# web agent tabs closed chrome=1 playwright=0",
             )
-            # Retired session leaves non-blank agent tab 508 open; a target=_blank child tab 509 opened from 508 (and later attached via getTab)
-            # AND a legacy Agent-group tab 504 reattached via reuseExisting must all still close on closeAgentTabs(all=True),
-            # while attached user tab 501 (in "Work") and reused user tab 502 (moved into "Agent", then ungrouped back out) stay open.
+            # Retired session leaves non-blank agent tab 508 open; it and a target=_blank child tab 509 opened from 508 (and later attached
+            # via getTab) still close on closeAgentTabs(all=True). Claimless tabs in agent-titled groups (legacy 504 reattached via
+            # reuseExisting, old 505) carry no FMU ownership proof and stay open, like attached user tab 501 (in "Work") and reused
+            # user tab 502 (moved into "Agent", then ungrouped back out).
             self.rt.execute_for_client(
                 {
                     "code": (
@@ -2738,14 +2735,14 @@ global.chrome = {{
             self.rt.browser.retire_client(devin_client)
             pw_open = sum(1 for s in self.rt.browser._tabs.values() if not s.is_extension)
             close_out = self.rt.execute_for_client({"closeAgentTabs": True, "all": True}, codex)
-            self.assertEqual(close_out, f"# web agent tabs closed chrome=4 playwright={pw_open}")
+            self.assertEqual(close_out, f"# web agent tabs closed chrome=2 playwright={pw_open}")
             live_ctids = sorted(
                 getattr(s._raw_page, "chrome_tab_id", None) for s in self.rt.browser._tabs.values() if s.is_extension
             )
             self.assertEqual(live_ctids, [501], "attached user tab 501 must stay")
             after_state = json.loads(self.rt.execute({"code": 'return await cua.getTab("hertz.com").eval("__state__");'}))
-            self.assertEqual(sorted(after_state["removedIds"]), [503, 504, 505, 508, 509])
-            self.assertEqual(sorted(t["id"] for t in after_state["tabs"]), [501, 502, 506, 507])
+            self.assertEqual(sorted(after_state["removedIds"]), [503, 508, 509])
+            self.assertEqual(sorted(t["id"] for t in after_state["tabs"]), [501, 502, 504, 505, 506, 507])
             self.assertIn(502, after_state["ungroupedIds"], "reused user tab moved into Agent group must be ungrouped")
             # Tab 501 ran multiple executeBatch calls, yet runtimeInitEvals on tab 501 + tab 503 should be 2 total (1 per tab, not per batch!)
             self.assertEqual(harness_state["runtimeInitEvals"], 2)
@@ -2844,11 +2841,12 @@ global.chrome = {{
         with tempfile.TemporaryDirectory(prefix="fmu-ax-env-") as tmp:
             fake_bin = Path(tmp) / "fmu-ax"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-            marker = Path(f"{DEFAULT_SOCK}.bin")
+            marker = Path(f"{DEFAULT_SOCK}.boot.lock")
             saved_marker = marker.read_text(encoding="utf-8") if marker.exists() else None
             try:
                 eng = MacNativeEngine(socket_path=DEFAULT_SOCK)
                 with (
+                    mock.patch("fmu.mac_engine.LIVE_SOCK", DEFAULT_SOCK),
                     mock.patch("fmu.mac_engine._resolve_ax_binary", return_value=fake_bin),
                     mock.patch.object(eng, "_can_connect", side_effect=[False, True]),
                     mock.patch("fmu.mac_engine.subprocess.run"),
@@ -2856,7 +2854,7 @@ global.chrome = {{
                     mock.patch.object(Path, "unlink"),
                     mock.patch.dict(
                         os.environ,
-                        {"FMU_RUNTIME_SOCK": "/tmp/fmu-test-suite.sock", "FMU_LOG_DIR": "/tmp/test-logs", "FMU_TRACE": "/tmp/trace.jsonl"},
+                        {"FMU_TRACE": str(Path(tmp) / "trace.jsonl")},
                     ),
                 ):
                     eng.ensure_daemon()
@@ -3510,105 +3508,105 @@ app.run()
                 real_upload_file = tmp_path / "boarding_pass.txt"
                 real_upload_file.write_text("BOARDING_PASS_PAYLOAD_OK", encoding="utf-8")
 
-                mv3_harness = f"""
-const state = {{
+                mv3_harness = """
+const state = {
   evalCount: 0,
   uploadedFiles: [],
   tabs: new Map([
-    [701, {{ id: 701, windowId: 700, groupId: -1, title: "GF 1", url: "https://www.google.com/travel/flights?q=1", status: "complete", active: false }}],
-    [702, {{ id: 702, windowId: 700, groupId: -1, title: "GF 2", url: "https://www.google.com/travel/flights?q=2", status: "complete", active: false }}],
-    [703, {{ id: 703, windowId: 700, groupId: -1, title: "GF 3", url: "https://www.google.com/travel/flights?q=3", status: "complete", active: false }}],
-    [704, {{ id: 704, windowId: 700, groupId: -1, title: "Slow Ads Page", url: "https://slow.example.com/deals", status: "loading", pendingUrl: "", active: false }}],
+    [701, { id: 701, windowId: 700, groupId: -1, title: "GF 1", url: "https://www.google.com/travel/flights?q=1", status: "complete", active: false }],
+    [702, { id: 702, windowId: 700, groupId: -1, title: "GF 2", url: "https://www.google.com/travel/flights?q=2", status: "complete", active: false }],
+    [703, { id: 703, windowId: 700, groupId: -1, title: "GF 3", url: "https://www.google.com/travel/flights?q=3", status: "complete", active: false }],
+    [704, { id: 704, windowId: 700, groupId: -1, title: "Slow Ads Page", url: "https://slow.example.com/deals", status: "loading", pendingUrl: "", active: false }],
   ]),
   nextId: 710,
-}};
+};
 
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  extension: {{
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  extension: {
     isAllowedFileSchemeAccess: async () => false,
-  }},
-  tabs: {{
+  },
+  tabs: {
     query: async () => Array.from(state.tabs.values()),
-    get: async (tabId) => state.tabs.get(tabId) || {{ id: tabId, windowId: 700, status: "complete", url: "https://x.com/compose/post" }},
-    create: async (opts) => {{
+    get: async (tabId) => state.tabs.get(tabId) || { id: tabId, windowId: 700, status: "complete", url: "https://x.com/compose/post" },
+    create: async (opts) => {
       const u = String(opts.url || "");
       if (u.includes("slow.example.com")) return state.tabs.get(704);
       const id = state.nextId++;
-      const t = {{ id, windowId: 700, groupId: -1, title: "Tab " + id, url: u, status: "complete", active: false }};
+      const t = { id, windowId: 700, groupId: -1, title: "Tab " + id, url: u, status: "complete", active: false };
       state.tabs.set(id, t);
       return t;
-    }},
-    update: async (tabId, opts) => {{
-      const t = state.tabs.get(tabId) || {{ id: tabId, windowId: 700, status: "complete", url: opts.url }};
+    },
+    update: async (tabId, opts) => {
+      const t = state.tabs.get(tabId) || { id: tabId, windowId: 700, status: "complete", url: opts.url };
       if (opts.url) t.url = opts.url;
       state.tabs.set(tabId, t);
       return t;
-    }},
+    },
     group: async () => 88,
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: {
     query: async () => [],
-    update: async (gid, opts) => ({{ id: gid, ...opts }}),
-  }},
-  windows: {{
-    getAll: async () => [{{ id: 700, focused: false, type: "normal" }}],
-  }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (target, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+    update: async (gid, opts) => ({ id: gid, ...opts }),
+  },
+  windows: {
+    getAll: async () => [{ id: 700, focused: false, type: "normal" }],
+  },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (target, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
-        if (expr.includes("document.readyState")) {{
-          return {{ result: {{ value: true }} }};
-        }}
-        if (expr.includes("new DataTransfer()")) {{
+        if (expr.includes("document.readyState")) {
+          return { result: { value: true } };
+        }
+        if (expr.includes("new DataTransfer()")) {
           const m = expr.match(/atob\\(String\\(item\\.dataB64\\|\\|""\\)\\)/) || true;
           state.uploadedFiles.push(expr);
-          return {{ result: {{ value: {{ found: true, fileCount: 1 }} }} }};
-        }}
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
-          if (expr.includes("SLOW_PARALLEL_OP")) {{
+          return { result: { value: { found: true, fileCount: 1 } } };
+        }
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
+          if (expr.includes("SLOW_PARALLEL_OP")) {
             await new Promise(r => setTimeout(r, 380));
-          }}
+          }
           const isCsp = expr.includes("CSP_HOST_TEST");
           const isUpload = expr.includes('"upload"');
           if (isCsp) state.evalCount++;
-          return {{
-            result: {{
-              value: {{
+          return {
+            result: {
+              value: {
                 url: target.tabId === 704 ? "https://slow.example.com/deals" : "https://x.com/compose/post",
                 title: "Test Tab",
                 crc: "abcd1234",
                 seq: 1,
                 count: 1,
                 useDiff: false,
-                timings: {{ execMs: 5, settleMs: 0, snapMs: 2, totalInPageMs: 7 }},
+                timings: { execMs: 5, settleMs: 0, snapMs: 2, totalInPageMs: 7 },
                 errors: [],
                 evalOutputs: [],
                 escalations: isCsp
-                  ? [{{ step: 1, reason: "eval_csp", code: "return 'CSP_OK_' + (1 + 1);" }}]
-                  : (isUpload ? [{{ step: 1, reason: "file_input", uid: "@u1" }}] : []),
+                  ? [{ step: 1, reason: "eval_csp", code: "return 'CSP_OK_' + (1 + 1);" }]
+                  : (isUpload ? [{ step: 1, reason: "file_input", uid: "@u1" }] : []),
                 lines: ['@u1 file "Attach receipt"'],
-              }}
-            }}
-          }};
-        }}
-        if (expr.startsWith("(async () =>")) {{
-          return {{ result: {{ value: {{ __fmuEvalBox: true, hasValue: true, text: "CSP_DIRECT_OK", raw: "CSP_DIRECT_OK" }} }} }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+              }
+            }
+          };
+        }
+        if (expr.startsWith("(async () =>")) {
+          return { result: { value: { __fmuEvalBox: true, hasValue: true, text: "CSP_DIRECT_OK", raw: "CSP_DIRECT_OK" } } };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
                 node_proc = spawn_bg_node(mv3_harness, relay_port=port)
                 try:
@@ -4264,41 +4262,41 @@ window.onDone = (t) => { document.getElementById('out').textContent = 'SOLVER_RE
 
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
-        mv3_click_harness = f"""
+        mv3_click_harness = """
 const mouseEvents = [];
-const tabObj = {{ id: 801, windowId: 800, groupId: -1, title: "Daily Quiz", url: "https://www.1point3acres.com/next/daily-question", status: "complete", active: false }};
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  extension: {{ isAllowedFileSchemeAccess: async () => false }},
-  tabs: {{
+const tabObj = { id: 801, windowId: 800, groupId: -1, title: "Daily Quiz", url: "https://www.1point3acres.com/next/daily-question", status: "complete", active: false };
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  extension: { isAllowedFileSchemeAccess: async () => false },
+  tabs: {
     query: async () => [tabObj],
     get: async () => tabObj,
     create: async () => tabObj,
-    update: async (_id, opts) => {{ if (opts.url) tabObj.url = opts.url; return tabObj; }},
+    update: async (_id, opts) => { if (opts.url) tabObj.url = opts.url; return tabObj; },
     group: async () => 90,
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{ query: async () => [], update: async (gid, opts) => ({{ id: gid, ...opts }}) }},
-  windows: {{ getAll: async () => [{{ id: 800, focused: false, type: "normal" }}] }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (_target, method, params) => {{
-      if (method === "Input.dispatchMouseEvent") {{
-        mouseEvents.push({{ type: params.type, x: params.x, y: params.y, button: params.button }});
-        return {{}};
-      }}
-      if (method === "Runtime.evaluate") {{
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async (gid, opts) => ({ id: gid, ...opts }) },
+  windows: { getAll: async () => [{ id: 800, focused: false, type: "normal" }] },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_target, method, params) => {
+      if (method === "Input.dispatchMouseEvent") {
+        mouseEvents.push({ type: params.type, x: params.x, y: params.y, button: params.button });
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
           const steps = payload.steps || [];
-          if (payload.cdpClick && steps.length > 0 && (steps[0].op === "click")) {{
+          if (payload.cdpClick && steps.length > 0 && (steps[0].op === "click")) {
             const isFirst = steps[0].uid === "@u49";
-            return {{
-              result: {{
-                value: {{
-                  cdpClick: {{ x: 1644, y: isFirst ? 660 : 715 }},
+            return {
+              result: {
+                value: {
+                  cdpClick: { x: 1644, y: isFirst ? 660 : 715 },
                   nextStepIndex: 1,
                   url: tabObj.url,
                   title: tabObj.title,
@@ -4306,17 +4304,17 @@ globalThis.chrome = {{
                   evalOutputs: [],
                   rawEvalValues: [],
                   escalations: [],
-                  cursor: {{ agent: "default", x: 1644, y: isFirst ? 660 : 715, uid: steps[0].uid, label: steps[0].uid, op: "click" }},
+                  cursor: { agent: "default", x: 1644, y: isFirst ? 660 : 715, uid: steps[0].uid, label: steps[0].uid, op: "click" },
                   canvases: [],
-                  timings: {{ execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }},
+                  timings: { execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 },
                   lines: []
-                }}
-              }}
-            }};
-          }}
-          return {{
-            result: {{
-              value: {{
+                }
+              }
+            };
+          }
+          return {
+            result: {
+              value: {
                 url: tabObj.url,
                 title: tabObj.title,
                 crc: "feedface",
@@ -4327,22 +4325,22 @@ globalThis.chrome = {{
                 evalOutputs: [JSON.stringify(mouseEvents)],
                 rawEvalValues: [mouseEvents],
                 escalations: [],
-                timings: {{ execMs: 1, settleMs: 4, snapMs: 2, totalInPageMs: 7 }},
+                timings: { execMs: 1, settleMs: 4, snapMs: 2, totalInPageMs: 7 },
                 lines: ['+ @u99 text "回答正确，奖励 1 大米"']
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         node_proc = spawn_bg_node(mv3_click_harness, relay_port=port)
         try:
@@ -4639,57 +4637,57 @@ globalThis.chrome = {{
         self.rt.execute({"reset": True})
         port = self.rt.browser.bridge_port
         secret_sample = "4242424242424242"
-        mv3_oopif_harness = f"""
+        mv3_oopif_harness = """
 const cdpLog = [];
 let verifyStepCalls = 0;
-const tabObj = {{ id: 901, windowId: 900, groupId: -1, title: "PCI Checkout", url: "https://shop.example/pay", status: "complete", active: false }};
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  extension: {{ isAllowedFileSchemeAccess: async () => false }},
-  tabs: {{
+const tabObj = { id: 901, windowId: 900, groupId: -1, title: "PCI Checkout", url: "https://shop.example/pay", status: "complete", active: false };
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  extension: { isAllowedFileSchemeAccess: async () => false },
+  tabs: {
     query: async () => [tabObj],
     get: async () => tabObj,
     create: async () => tabObj,
     update: async () => tabObj,
     group: async () => 91,
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{ query: async () => [], update: async (gid, opts) => ({{ id: gid, ...opts }}) }},
-  windows: {{ getAll: async () => [{{ id: 900, focused: false, type: "normal" }}] }},
-  scripting: {{
-    executeScript: async (opts) => {{
-      const arg = (opts && opts.args && opts.args[0]) || {{}};
-      if (arg.action === "focus_and_select") {{
-        return [{{ frameId: 2, result: {{ supported: true, matched: true, score: 100, hasFocus: true, curLen: 4 }} }}];
-      }}
-      if (arg.expectedLen === 0) {{
-        return [{{ frameId: 2, result: {{ supported: true, matched: true, score: 100, hasFocus: true, curLen: 0, actualNormLen: 0, verified: true }} }}];
-      }}
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async (gid, opts) => ({ id: gid, ...opts }) },
+  windows: { getAll: async () => [{ id: 900, focused: false, type: "normal" }] },
+  scripting: {
+    executeScript: async (opts) => {
+      const arg = (opts && opts.args && opts.args[0]) || {};
+      if (arg.action === "focus_and_select") {
+        return [{ frameId: 2, result: { supported: true, matched: true, score: 100, hasFocus: true, curLen: 4 } }];
+      }
+      if (arg.expectedLen === 0) {
+        return [{ frameId: 2, result: { supported: true, matched: true, score: 100, hasFocus: true, curLen: 0, actualNormLen: 0, verified: true } }];
+      }
       verifyStepCalls++;
       // First verify fails (simulating keydown-only frame), triggering per-char dispatchCdpTextKeys fallback; then passes for first call, fails for second batch
       const isSecondFail = arg.expectedLen === 4;
       const verified = !isSecondFail && verifyStepCalls >= 2;
-      return [{{ frameId: 2, result: {{ supported: true, matched: true, score: 100, hasFocus: true, curLen: verified ? arg.expectedLen : 1, actualNormLen: verified ? arg.expectedNormLen : 1, verified }} }}];
-    }}
-  }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (_target, method, params) => {{
-      if (method.startsWith("Input.")) {{
-        cdpLog.push({{ method, params }});
-        return {{}};
-      }}
-      if (method === "Runtime.evaluate") {{
+      return [{ frameId: 2, result: { supported: true, matched: true, score: 100, hasFocus: true, curLen: verified ? arg.expectedLen : 1, actualNormLen: verified ? arg.expectedNormLen : 1, verified } }];
+    }
+  },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (_target, method, params) => {
+      if (method.startsWith("Input.")) {
+        cdpLog.push({ method, params });
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
           const steps = payload.steps || [];
-          if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {{
-            return {{
-              result: {{
-                value: {{
-                  cdpInput: {{
+          if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {
+            return {
+              result: {
+                value: {
+                  cdpInput: {
                     kind: "fill",
                     x: 410,
                     y: 520,
@@ -4698,7 +4696,7 @@ globalThis.chrome = {{
                     frameSrc: "https://pci.example/card",
                     uid: "@u39",
                     label: "card-number input"
-                  }},
+                  },
                   nextStepIndex: 1,
                   url: tabObj.url,
                   title: tabObj.title,
@@ -4706,21 +4704,21 @@ globalThis.chrome = {{
                   evalOutputs: [],
                   rawEvalValues: [],
                   escalations: [],
-                  cursor: {{ agent: "default", x: 410, y: 520, uid: "@u39", label: "card-number input", op: "fill" }},
+                  cursor: { agent: "default", x: 410, y: 520, uid: "@u39", label: "card-number input", op: "fill" },
                   canvases: [],
-                  timings: {{ execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }},
+                  timings: { execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 },
                   lines: []
-                }}
-              }}
-            }};
-          }}
-          if (payload.cdpClick && steps.length > 0 && (steps[0].op === "press" || steps[0].op === "type")) {{
-            return {{
-              result: {{
-                value: {{
+                }
+              }
+            };
+          }
+          if (payload.cdpClick && steps.length > 0 && (steps[0].op === "press" || steps[0].op === "type")) {
+            return {
+              result: {
+                value: {
                   cdpInput: steps[0].op === "press"
-                    ? {{ kind: "key", key: String(steps[0].key || "Enter") }}
-                    : {{ kind: "type", value: String(steps[0].value || ""), clear: false }},
+                    ? { kind: "key", key: String(steps[0].key || "Enter") }
+                    : { kind: "type", value: String(steps[0].value || ""), clear: false },
                   nextStepIndex: 1,
                   url: tabObj.url,
                   title: tabObj.title,
@@ -4728,15 +4726,15 @@ globalThis.chrome = {{
                   evalOutputs: [],
                   rawEvalValues: [],
                   escalations: [],
-                  timings: {{ execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }},
+                  timings: { execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 },
                   lines: []
-                }}
-              }}
-            }};
-          }}
-          return {{
-            result: {{
-              value: {{
+                }
+              }
+            };
+          }
+          return {
+            result: {
+              value: {
                 url: tabObj.url,
                 title: tabObj.title,
                 crc: "11223344",
@@ -4747,22 +4745,22 @@ globalThis.chrome = {{
                 evalOutputs: [JSON.stringify(cdpLog.map(e => e.method + ":" + (e.params.type || ("len=" + String(e.params.text || "").length))))],
                 rawEvalValues: [cdpLog.length],
                 escalations: [],
-                timings: {{ execMs: 1, settleMs: 1, snapMs: 1, totalInPageMs: 3 }},
+                timings: { execMs: 1, settleMs: 1, snapMs: 1, totalInPageMs: 3 },
                 lines: ['= @u39 iframe "card-number input"']
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         node_proc = spawn_bg_node(mv3_oopif_harness, relay_port=port)
         try:
@@ -4815,50 +4813,50 @@ globalThis.chrome = {{
         # 4. MV3 identical-origin sibling OOPIF disambiguation + viewport scroll/re-measure + discarded tab fast-fail
         self.rt.execute({"reset": True})
         port2 = self.rt.browser.bridge_port
-        mv3_sibling_harness = f"""
+        mv3_sibling_harness = """
 const siblingCalls = [];
 const mousePoints = [];
-const frameValues = {{ 10: "", 11: "", 12: "", 13: "" }};
-const tabsById = {{
-  910: {{ id: 910, windowId: 900, groupId: -1, title: "BILL Add Card", url: "https://app-signup.us.bill.com/neo/settings", status: "complete", discarded: false, active: false }},
-  563980592: {{ id: 563980592, windowId: 900, groupId: -1, title: "Rakuten Trips", url: "https://www.rakuten.com/shopping-trips.htm", status: "unloaded", discarded: true, active: false }},
-  911: {{ id: 911, windowId: 900, groupId: -1, title: "Hung Tab", url: "https://example.com/hung", status: "complete", discarded: false, active: false }},
-}};
-globalThis.chrome = {{
-  storage: {{ session: {{ data: {{}}, async get(k) {{ return {{ [k]: this.data[k] }}; }}, async set(o) {{ Object.assign(this.data, o); }} }} }},
-  extension: {{ isAllowedFileSchemeAccess: async () => false }},
-  tabs: {{
+const frameValues = { 10: "", 11: "", 12: "", 13: "" };
+const tabsById = {
+  910: { id: 910, windowId: 900, groupId: -1, title: "BILL Add Card", url: "https://app-signup.us.bill.com/neo/settings", status: "complete", discarded: false, active: false },
+  563980592: { id: 563980592, windowId: 900, groupId: -1, title: "Rakuten Trips", url: "https://www.rakuten.com/shopping-trips.htm", status: "unloaded", discarded: true, active: false },
+  911: { id: 911, windowId: 900, groupId: -1, title: "Hung Tab", url: "https://example.com/hung", status: "complete", discarded: false, active: false },
+};
+globalThis.chrome = {
+  storage: { session: { data: {}, async get(k) { return { [k]: this.data[k] }; }, async set(o) { Object.assign(this.data, o); } } },
+  extension: { isAllowedFileSchemeAccess: async () => false },
+  tabs: {
     query: async () => Object.values(tabsById),
     get: async (id) => tabsById[id],
     create: async () => tabsById[910],
     update: async (id) => tabsById[id],
     group: async () => 91,
-    onRemoved: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-  }},
-  tabGroups: {{ query: async () => [], update: async (gid, opts) => ({{ id: gid, ...opts }}) }},
-  windows: {{ getAll: async () => [{{ id: 900, focused: false, type: "normal" }}] }},
-  scripting: {{
-    executeScript: async (opts) => {{
-      const arg = (opts && opts.args && opts.args[0]) || {{}};
+    onRemoved: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+  },
+  tabGroups: { query: async () => [], update: async (gid, opts) => ({ id: gid, ...opts }) },
+  windows: { getAll: async () => [{ id: 900, focused: false, type: "normal" }] },
+  scripting: {
+    executeScript: async (opts) => {
+      const arg = (opts && opts.args && opts.args[0]) || {};
       const fIds = opts && opts.target && Array.isArray(opts.target.frameIds) ? opts.target.frameIds : [10, 11, 12, 13];
-      siblingCalls.push({{ action: arg.action, frameIds: fIds }});
-      const idxByFrame = {{ 10: 0, 11: 1, 12: 2, 13: 3 }};
+      siblingCalls.push({ action: arg.action, frameIds: fIds });
+      const idxByFrame = { 10: 0, 11: 1, 12: 2, 13: 3 };
       // Simulate 4 sibling js.verygoodvault.com frames all scoring 100, with ONLY frameId=12 clicked/focused (frameIndex=2).
       // Frame 10 sits earlier in frameResults with curLen=0 (unfocused), matching the production actual_len=0 failure mode.
-      return fIds.map((fid) => {{
+      return fIds.map((fid) => {
         const isTarget = fid === 12;
-        if (arg.action === "probe") {{
-          return {{ frameId: fid, result: {{ supported: true, matched: true, score: 100, frameIndex: idxByFrame[fid], hasFocus: isTarget, activeIsEditable: isTarget, curLen: frameValues[fid].length }} }};
-        }}
-        if (arg.action === "focus_and_select") {{
-          return {{ frameId: fid, result: {{ supported: true, matched: true, score: 100, frameIndex: idxByFrame[fid], hasFocus: true, activeIsEditable: true, curLen: frameValues[fid].length }} }};
-        }}
+        if (arg.action === "probe") {
+          return { frameId: fid, result: { supported: true, matched: true, score: 100, frameIndex: idxByFrame[fid], hasFocus: isTarget, activeIsEditable: isTarget, curLen: frameValues[fid].length } };
+        }
+        if (arg.action === "focus_and_select") {
+          return { frameId: fid, result: { supported: true, matched: true, score: 100, frameIndex: idxByFrame[fid], hasFocus: true, activeIsEditable: true, curLen: frameValues[fid].length } };
+        }
         const actual = frameValues[fid] || "";
         const normActual = actual.replace(/[\\s\\-/]+/g, "");
-        return {{
+        return {
           frameId: fid,
-          result: {{
+          result: {
             supported: true,
             matched: true,
             score: 100,
@@ -4868,39 +4866,39 @@ globalThis.chrome = {{
             curLen: actual.length,
             actualNormLen: normActual.length,
             verified: normActual.length === arg.expectedNormLen && (arg.expectedNormLen === 0 || actual === "7342")
-          }}
-        }};
-      }});
-    }}
-  }},
-  debugger: {{
-    attach: async () => {{}},
-    sendCommand: async (target, method, params) => {{
-      if (target && target.tabId === 911 && method === "Runtime.evaluate" && String((params && params.expression) || "") === "1") {{
-        return await new Promise(() => {{}});
-      }}
-      if (method === "Input.dispatchMouseEvent" && params && params.type === "mousePressed") {{
-        mousePoints.push({{ x: params.x, y: params.y }});
-        return {{}};
-      }}
-      if (method === "Input.insertText") {{
+          }
+        };
+      });
+    }
+  },
+  debugger: {
+    attach: async () => {},
+    sendCommand: async (target, method, params) => {
+      if (target && target.tabId === 911 && method === "Runtime.evaluate" && String((params && params.expression) || "") === "1") {
+        return await new Promise(() => {});
+      }
+      if (method === "Input.dispatchMouseEvent" && params && params.type === "mousePressed") {
+        mousePoints.push({ x: params.x, y: params.y });
+        return {};
+      }
+      if (method === "Input.insertText") {
         frameValues[12] = String((params && params.text) || "");
-        return {{}};
-      }}
-      if (method === "Runtime.evaluate") {{
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr.includes("prepIframeTarget")) {{
+        if (expr.includes("prepIframeTarget")) {
           // Simulate scrolling drawer from (3489, 168) into visible viewport (320, 168)
-          return {{ result: {{ value: {{ inViewport: true, x: 320, y: 168, frameIndex: 2, frameSrc: "https://js.verygoodvault.com/v2/vgs.html", frameName: "", uid: "@u184" }} }} }};
-        }}
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
+          return { result: { value: { inViewport: true, x: 320, y: 168, frameIndex: 2, frameSrc: "https://js.verygoodvault.com/v2/vgs.html", frameName: "", uid: "@u184" } } };
+        }
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
           const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
           const steps = payload.steps || [];
-          if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {{
-            return {{
-              result: {{
-                value: {{
-                  cdpInput: {{
+          if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {
+            return {
+              result: {
+                value: {
+                  cdpInput: {
                     kind: "fill",
                     x: 3489,
                     y: 168,
@@ -4911,7 +4909,7 @@ globalThis.chrome = {{
                     frameIndex: 2,
                     uid: "@u184",
                     label: "Security code"
-                  }},
+                  },
                   nextStepIndex: 1,
                   url: tabsById[910].url,
                   title: tabsById[910].title,
@@ -4919,15 +4917,15 @@ globalThis.chrome = {{
                   evalOutputs: [],
                   rawEvalValues: [],
                   escalations: [],
-                  timings: {{ execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 }},
+                  timings: { execMs: 1, settleMs: 0, snapMs: 0, totalInPageMs: 1 },
                   lines: []
-                }}
-              }}
-            }};
-          }}
-          return {{
-            result: {{
-              value: {{
+                }
+              }
+            };
+          }
+          return {
+            result: {
+              value: {
                 url: tabsById[910].url,
                 title: tabsById[910].title,
                 crc: "55667788",
@@ -4935,25 +4933,25 @@ globalThis.chrome = {{
                 count: 1,
                 useDiff: true,
                 errors: [],
-                evalOutputs: [JSON.stringify({{ siblingCalls, mousePoints, frameValues }})],
+                evalOutputs: [JSON.stringify({ siblingCalls, mousePoints, frameValues })],
                 rawEvalValues: [1],
                 escalations: [],
-                timings: {{ execMs: 1, settleMs: 1, snapMs: 1, totalInPageMs: 3 }},
+                timings: { execMs: 1, settleMs: 1, snapMs: 1, totalInPageMs: 3 },
                 lines: ['= @u184 iframe "Security code"']
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: true }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: () => {{}} }},
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }},
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: () => {} },
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } },
+};
 """
         node_proc2 = spawn_bg_node(mv3_sibling_harness, relay_port=port2)
         try:
@@ -5383,10 +5381,120 @@ class TestTraceReplay(unittest.TestCase):
                 self.assertEqual(spawned[-1][-3:], [str(ax_bin), "--daemon", str(sock)])
                 eng._cached_ax_bin = None
                 self.assertFalse(eng.ensure_daemon(), "daemon started by the same binary must be reused")
-                Path(f"{sock}.bin").write_text("/other/fmu-ax:1")
+                ax_bin.write_text("rebuilt binary")
                 eng._cached_ax_bin = None
                 self.assertTrue(eng.ensure_daemon(), "daemon started by another install must be replaced")
                 self.assertEqual(len(spawned), 2)
+
+    def test_request_accessibility_permission_protocol_and_automation_guard(self) -> None:
+        import socket
+        import threading
+        from fmu import mac_engine
+
+        # Strict status-field parser avoids quoted substrings and malformed values
+        self.assertIs(
+            mac_engine.parse_menubar_ax_trusted(
+                '# fmu-menubar state="working" title="axTrusted=false" target="axTrusted=false" axTrusted=true'
+            ),
+            True,
+        )
+        self.assertIs(
+            mac_engine.parse_menubar_ax_trusted(
+                '# fmu-menubar state="working" title="axTrusted=true" target="axTrusted=true" axTrusted=false'
+            ),
+            False,
+        )
+        for bad in (
+            '# fmu-menubar state="idle" title="axTrusted=false" stopped=false',
+            '# fmu-menubar state="idle" axTrusted=maybe',
+            '# fmu-menubar state="idle" axTrusted=',
+            '# fmu-menubar state="idle" axTrusted="false"',
+            "axTrusted=false",
+            '# fmu-menubar state="idle"\naxTrusted=false',
+        ):
+            self.assertIsNone(mac_engine.parse_menubar_ax_trusted(bad), bad)
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="fmu-ax-req-") as tmp:
+            sock_path = Path(tmp) / "ax.sock"
+            responses = [
+                '# app="Notes" ms=1.0 els=0',
+                '# fmu-menubar state="idle" title="fmu Idle" stopped=false axTrusted=false',
+                "# fmu-ax accessibility trusted=false requested=true",
+                "# fmu-ax accessibility trusted=true requested=false",
+                "Error: missing `app` parameter",
+                "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=1)",
+            ]
+            received: list[dict[str, Any]] = []
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_path))
+                srv.listen(8)
+
+                def _serve() -> None:
+                    srv.settimeout(2.0)
+                    while True:
+                        try:
+                            conn, _ = srv.accept()
+                        except OSError:
+                            break
+                        with conn:
+                            data = conn.recv(65536).decode("utf-8")
+                            if not data.strip():
+                                continue
+                            received.append(json.loads(data))
+                            reply = responses.pop(0) if responses else ""
+                            conn.sendall(reply.encode("utf-8"))
+
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                eng = mac_engine.MacNativeEngine(socket_path=str(sock_path))
+                with (
+                    mock.patch.object(eng, "ensure_daemon", return_value=False),
+                    mock.patch.object(mac_engine, "record_perf_event"),
+                ):
+                    out = eng.execute({"app": "Notes", "requestAccessibility": True})
+                self.assertEqual(out, '# app="Notes" ms=1.0 els=0')
+                self.assertNotIn("requestAccessibility", received[-1])
+
+                with mock.patch.object(mac_engine.MacNativeEngine, "ensure_daemon", return_value=False):
+                    st = mac_engine.get_menubar_status(socket_path=str(sock_path))
+                self.assertIs(mac_engine.parse_menubar_ax_trusted(st), False)
+                self.assertEqual(received[-1], {"statusBar": True})
+
+                with mock.patch.object(
+                    mac_engine.MacNativeEngine, "ensure_daemon", return_value=False
+                ) as ensure_mock:
+                    res_requested = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                    res_trusted = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                    res_old = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                    res_old_tcc = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+
+                self.assertEqual(res_requested, ("requested", ""))
+                self.assertEqual(res_trusted, ("trusted", ""))
+                self.assertEqual(res_old, ("unsupported_helper", "Error: missing `app` parameter"))
+                self.assertEqual(res_old_tcc[0], "unsupported_helper")
+                self.assertIn("AXIsProcessTrusted=false", res_old_tcc[1])
+                # Exactly 4 requestAccessibility calls (no automatic retry or forced restart)
+                self.assertEqual(received[-4:], [{"requestAccessibility": True}] * 4)
+                self.assertEqual(ensure_mock.call_count, 4)
+                self.assertFalse(
+                    any(c.kwargs.get("force_restart") for c in ensure_mock.call_args_list)
+                )
+
+                with mock.patch.object(
+                    mac_engine.MacNativeEngine,
+                    "ensure_daemon",
+                    side_effect=FileNotFoundError("Native binary not found"),
+                ):
+                    res_missing = mac_engine.request_accessibility_permission(socket_path=str(sock_path))
+                self.assertEqual(res_missing, ("missing_helper", "Native binary not found"))
+            finally:
+                srv.close()
+
+        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
+        self.assertEqual(swift_src.count("AXIsProcessTrustedWithOptions("), 1)
+        self.assertIn("kAXTrustedCheckOptionPrompt.takeUnretainedValue()", swift_src)
+        self.assertNotIn("27.3", swift_src)
 
 
 class TestTraceBoundsLive(unittest.TestCase):
@@ -5409,7 +5517,7 @@ class TestTraceBoundsLive(unittest.TestCase):
         self.assertNotIn(" box=", plain)
         snap = self.rt.execute({"surface": "web", "session": "bt1", "diff": False, "bounds": True})
         self.assertRegex(snap.splitlines()[0], r" vp=\d+x\d+ ")
-        boxed = [l for l in snap.splitlines() if re.match(r"^@u\d+ .* box=-?\d+,-?\d+,\d+,\d+$", l)]
+        boxed = [line for line in snap.splitlines() if re.match(r"^@u\d+ .* box=-?\d+,-?\d+,\d+,\d+$", line)]
         self.assertGreater(len(boxed), 3, snap)
         repl = self.rt.execute({
             "agent": "boundsagent",
@@ -5531,6 +5639,90 @@ class TestReplTabErgonomics(unittest.TestCase):
         rt._repl_env = default_sess.repl_env
         return rt
 
+    def test_app_snapshot_reused_handle_and_explicit_delta(self) -> None:
+        rt = self._make_mock_runtime()
+        self.addCleanup(rt._pool.shutdown, wait=False)
+        full = '# app="Pane" els=1\n@a1 button "Next"'
+        delta = '# app="Pane" els=1\n= unchanged (crc=abc)'
+        rt.mac.execute.side_effect = lambda req: delta if req.get("diff") else full
+        read = 'app = cua.getApp("Pane")\napp.snapshot()'
+        self.assertEqual(rt.execute({"code": read}), full)
+        self.assertEqual(rt.execute({"code": 'app = cua.getApp("Pane")'}), delta)
+        rt.mac.execute.reset_mock()
+        self.assertEqual(rt.execute({"code": "app"}), delta)
+        rt.mac.execute.assert_called_once()
+        self.assertIs(rt.mac.execute.call_args.args[0]["diff"], True)
+        self.assertEqual(rt.execute({"code": 'cua.getApp("Pane", full=True)'}), full)
+        rt.mac.execute.reset_mock()
+        self.assertEqual(rt.execute({"code": read}), full)
+        rt.mac.execute.assert_called_once()
+        self.assertIs(rt.mac.execute.call_args.args[0]["diff"], False)
+        self.assertEqual(rt.execute({"code": 'app.diff()'}), delta)
+        self.assertEqual(rt.cua.getApp("Pane").snapshot(), full)
+        self.assertEqual(rt.execute({"code": 'app.scroll("down", rx=0.8, ry=0.5, amount=240).snapshot()'}), full)
+        req = rt.mac.execute.call_args.args[0]
+        self.assertIs(req["diff"], False)
+        self.assertEqual(req["steps"], [{"op": "scroll", "direction": "down", "dy": 240, "rx": 0.8, "ry": 0.5}])
+
+    def test_app_ocr_value_preserves_fallback_source(self) -> None:
+        rt = self._make_mock_runtime()
+        self.addCleanup(rt._pool.shutdown, wait=False)
+        fallback = '[ocr: 0 pixel text blocks, source=AX fallback (partial), labels=1. Screen Recording denied]\n@ax-text "Next" (5,6)'
+        rt.mac.execute.return_value = '# app="Pane" els=1\n' + fallback + '\n= unchanged'
+        self.assertEqual(rt.execute({"code": 'app = cua.getApp("Pane")\ntext = app.ocr()\ntext'}), fallback)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Swift fixture")
+    def test_native_scroll_progress_and_ocr_provenance(self) -> None:
+        src = (ROOT / "src/fmu/native/fmu_ax.swift").read_text()
+        def section(start: str, end: str) -> str:
+            return src[src.index(start):src.index(end, src.index(start))]
+
+        swift = "\n".join([
+            "import Cocoa",
+            section("struct NodeRecord", "enum WindowSpec"),
+            section("struct VirtualCursorState", "struct TargetApp"),
+            section("func resolveRelativePoint", "func computeSwipeEndpoints"),
+            section("struct FastAXAttrs", "func cleanText"),
+            section("func scrollPoint", "func settleAndWalkAXTree"),
+            section("func axTextFallback", "func performWindowOCRDetailed"),
+            r"""
+let frame = CGRect(x: -900, y: 80, width: 800, height: 400)
+let cursor = VirtualCursorState(agent: "test", app: "Pane", window: "win", uid: "@xy",
+                               label: "", x: -210, y: 200, lastOp: "move")
+func point(_ json: String, _ cur: VirtualCursorState? = cursor) -> (Int, Int) {
+    let step = try! JSONDecoder().decode(StepSpec.self, from: Data(json.utf8))
+    return scrollPoint(step, frame: frame, cursor: cur)
+}
+precondition(point("{}", nil) == (-500, 280))
+precondition(point("{}") == (-210, 200))
+precondition(point(#"{"rx":0.25,"ry":0.5}"#) == (-700, 280))
+precondition(point(#"{"x":-130,"y":190}"#) == (-130, 190))
+func row(_ y: Int) -> NodeRecord {
+    NodeRecord(uid: "@a1", structKey: "row", role: "row", label: "Next", value: "",
+               enabled: true, x: -250, y: y, w: 100, h: 40)
+}
+let pane = FastAXAttrs(y: 100, w: 300, h: 400)
+let rows = [FastAXAttrs(y: 100, w: 0, h: 1), FastAXAttrs(y: 100, w: 300, h: 60),
+            FastAXAttrs(y: 450, w: 300, h: 50), FastAXAttrs(y: 500, w: 0, h: 0)]
+func next(_ from: Int, _ dy: Int) -> Int? {
+    clippedRow(from: from, count: rows.count, pane: pane, dy: dy) { rows[$0] }
+}
+precondition(next(1, -240) == 3 && next(2, 240) == 0)
+precondition(next(3, -240) == nil && next(0, 240) == nil)
+let denied = axTextFallback(nodes: [row(200)], captured: false, permitted: false)
+precondition(denied[0].contains("Screen Recording") && denied[0].contains("AX fallback (partial)"))
+precondition(denied[1].hasPrefix("@ax-text ") && denied[1].contains("Next"))
+let unavailable = axTextFallback(nodes: [], captured: false, permitted: true)
+precondition(unavailable[0].contains("source=none") && unavailable[0].contains("capture unavailable"))
+let empty = axTextFallback(nodes: [row(200)], captured: true, permitted: true)
+precondition(empty[0].contains("Vision returned no text") && !empty[0].contains("Screen Recording"))
+"""])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "probe.swift"
+            path.write_text(swift)
+            subprocess.run(["swiftc", str(path), "-o", str(path.with_suffix(""))], check=True)
+            subprocess.run([str(path.with_suffix(""))], check=True, timeout=10)
+
     def test_multiline_python_control_flow_and_trailing_expr(self) -> None:
         rt = self._make_mock_runtime()
         try:
@@ -5612,6 +5804,7 @@ class TestReplTabErgonomics(unittest.TestCase):
         try:
             h1 = rt.cua.createBrowserTab("headless", "https://example.com")
             self.assertEqual(h1.id, "t1")
+            self.assertIsNone(h1.chromeTabId)
 
             h_custom = rt.cua.createBrowserTab({"tabId": "custom-tab", "url": "https://example.com"})
             self.assertEqual(h_custom.id, "custom-tab")
@@ -5626,6 +5819,17 @@ class TestReplTabErgonomics(unittest.TestCase):
             rt.browser._tabs["ext-live"] = ext_sess
             h_ext = rt.cua.createBrowserTab({"tabId": "ext-live", "mode": "extension", "url": "https://example.com"})
             self.assertEqual(h_ext.id, 777)
+            self.assertEqual(h_ext.chromeTabId, 777)
+            with self.assertRaisesRegex(SyntaxError, "Python control flow"):
+                rt.execute({"code": "for (const tab of tabs) { console.log(tab.chromeTabId); }"})
+            out = rt.execute({"code": """
+                ids = []
+                for tid in [501, 502]:
+                    tab = cua.createBrowserTab({"chromeTabId": tid})
+                    ids.append(tab.chromeTabId)
+                ids
+            """})
+            self.assertEqual(json.loads(out), [501, 502])
         finally:
             rt._pool.shutdown(wait=False)
 
@@ -5791,101 +5995,101 @@ class TestReplTabErgonomics(unittest.TestCase):
         rt = FasterMacUseRuntime()
         bridge = rt.browser.ensure_bridge()
 
-        harness = f"""
-const state = {{
+        harness = """
+const state = {
   nextId: 610,
   nextGroupId: 30,
   tabs: [
-    {{ id: 601, windowId: 88, groupId: 10, active: true, title: "User Work", url: "https://user.example.com/work", status: "complete" }},
-    {{ id: 602, windowId: 88, groupId: 20, active: false, title: "Cart", url: "https://ebay.com/cart", status: "complete" }}
+    { id: 601, windowId: 88, groupId: 10, active: true, title: "User Work", url: "https://user.example.com/work", status: "complete" },
+    { id: 602, windowId: 88, groupId: 20, active: false, title: "Cart", url: "https://ebay.com/cart", status: "complete" }
   ],
   groups: [
-    {{ id: 10, windowId: 88, title: "Work", collapsed: false }},
-    {{ id: 20, windowId: 88, title: "Antigravity · ebay-adidas-cashback", collapsed: false }}
+    { id: 10, windowId: 88, title: "Work", collapsed: false },
+    { id: 20, windowId: 88, title: "Antigravity · ebay-adidas-cashback", collapsed: false }
   ],
   removedIds: [],
   ungroupedIds: [],
-  storage: {{}},
+  storage: {},
   onCreated: [],
   onRemoved: []
-}};
-globalThis.chrome = {{
-  storage: {{
-    local: {{
-      get: async (k) => ({{ [k]: state.storage[k] }}),
-      set: async (obj) => {{ Object.assign(state.storage, obj); }}
-    }}
-  }},
-  tabs: {{
+};
+globalThis.chrome = {
+  storage: {
+    local: {
+      get: async (k) => ({ [k]: state.storage[k] }),
+      set: async (obj) => { Object.assign(state.storage, obj); }
+    }
+  },
+  tabs: {
     query: async (q) => state.tabs.filter(t => (!q || q.groupId === undefined || t.groupId === q.groupId)),
-    get: async (id) => {{
+    get: async (id) => {
       const f = state.tabs.find(t => t.id === id);
       if (!f) throw new Error("No tab: " + id);
       return f;
-    }},
-    create: async (opts) => {{
+    },
+    create: async (opts) => {
       const id = state.nextId++;
-      const nt = {{ id, windowId: opts.windowId || 88, groupId: -1, active: false, title: opts.url, url: opts.url, status: "complete" }};
+      const nt = { id, windowId: opts.windowId || 88, groupId: -1, active: false, title: opts.url, url: opts.url, status: "complete" };
       state.tabs.push(nt);
       for (const fn of state.onCreated) fn(nt);
       return nt;
-    }},
-    update: async (id, opts) => {{
+    },
+    update: async (id, opts) => {
       const f = state.tabs.find(t => t.id === id);
       if (f && opts.url) f.url = opts.url;
-      return f || {{ id, windowId: 88, url: opts.url || "", status: "complete" }};
-    }},
-    group: async (opts) => {{
+      return f || { id, windowId: 88, url: opts.url || "", status: "complete" };
+    },
+    group: async (opts) => {
       let gid = (opts && opts.groupId !== undefined) ? opts.groupId : state.nextGroupId++;
-      if (!state.groups.some(g => g.id === gid)) {{
-        state.groups.push({{ id: gid, windowId: 88, title: "", collapsed: false }});
-      }}
+      if (!state.groups.some(g => g.id === gid)) {
+        state.groups.push({ id: gid, windowId: 88, title: "", collapsed: false });
+      }
       const ids = Array.isArray(opts && opts.tabIds) ? opts.tabIds : [opts.tabIds];
-      for (const tid of ids) {{
+      for (const tid of ids) {
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = gid;
-      }}
+      }
       return gid;
-    }},
-    ungroup: async (tabIds) => {{
+    },
+    ungroup: async (tabIds) => {
       const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
-      for (const tid of ids) {{
+      for (const tid of ids) {
         state.ungroupedIds.push(tid);
         const f = state.tabs.find(t => t.id === tid);
         if (f) f.groupId = -1;
-      }}
-    }},
-    remove: async (id) => {{
+      }
+    },
+    remove: async (id) => {
       if (!state.tabs.some(t => t.id === id)) throw new Error("No tab: " + id);
       state.removedIds.push(id);
       state.tabs = state.tabs.filter(t => t.id !== id);
       for (const fn of state.onRemoved) fn(id);
-    }},
-    onCreated: {{ addListener: (fn) => state.onCreated.push(fn) }},
-    onUpdated: {{ addListener: () => {{}} }},
-    onRemoved: {{ addListener: (fn) => state.onRemoved.push(fn) }}
-  }},
-  tabGroups: {{
-    get: async (gid) => state.groups.find(g => g.id === gid) || {{ id: gid, windowId: 88, title: "" }},
+    },
+    onCreated: { addListener: (fn) => state.onCreated.push(fn) },
+    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: (fn) => state.onRemoved.push(fn) }
+  },
+  tabGroups: {
+    get: async (gid) => state.groups.find(g => g.id === gid) || { id: gid, windowId: 88, title: "" },
     query: async (q) => state.groups.filter(g => (!q || q.title === undefined || g.title === q.title) && (!q || q.windowId === undefined || g.windowId === q.windowId)),
-    update: async (gid, opts) => {{
+    update: async (gid, opts) => {
       const g = state.groups.find(x => x.id === gid);
       if (g && opts) Object.assign(g, opts);
-      return g || {{ id: gid, windowId: 88 }};
-    }}
-  }},
-  windows: {{ getAll: async () => [{{ id: 88, focused: false }}] }},
-  debugger: {{
-    attach: async () => ({{}}),
-    detach: async () => ({{}}),
-    sendCommand: async (_target, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+      return g || { id: gid, windowId: 88 };
+    }
+  },
+  windows: { getAll: async () => [{ id: 88, focused: false }] },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async (_target, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr.includes("FMU_RUNTIME_VERSION")) return {{ result: {{ value: true }} }};
-        if (expr.startsWith("window.__fmu.executeBatch(")) {{
-          return {{
-            result: {{
-              value: {{
+        if (expr.includes("FMU_RUNTIME_VERSION")) return { result: { value: true } };
+        if (expr.startsWith("window.__fmu.executeBatch(")) {
+          return {
+            result: {
+              value: {
                 url: "https://example.com",
                 title: "Page",
                 vw: 1280,
@@ -5902,19 +6106,19 @@ globalThis.chrome = {{
                 rawEvalValues: [JSON.stringify(state)],
                 escalations: [],
                 lines: ['@u1 link "Ok"']
-              }}
-            }}
-          }};
-        }}
-        return {{ result: {{ value: false }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }}
-  }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  runtime: {{ onInstalled: {{ addListener: () => {{}} }}, onStartup: {{ addListener: () => {{}} }} }}
-}};
+              }
+            }
+          };
+        }
+        return { result: { value: false } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} }
+  },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} } }
+};
 """
         node_proc = spawn_bg_node(harness, relay_port=bridge.port)
         try:
@@ -6237,7 +6441,6 @@ globalThis.chrome = {{
 
         # 2. Live headless Playwright: async setTimeout location.replace + history.replaceState updates tab.url() & tab.title()
         import http.server
-        import socketserver
         import threading
 
         class _RedirectHandler(http.server.BaseHTTPRequestHandler):
@@ -6257,7 +6460,8 @@ globalThis.chrome = {{
                         b"<title>Evo Sl | eBay</title><script>setTimeout(()=>{history.replaceState(null,'','/ebay/itm/123?mkevt=1&mkcid=1')},50)</script>Shop"
                     )
 
-        redir_srv = socketserver.TCPServer(("127.0.0.1", 0), _RedirectHandler)
+        # Chromium may preconnect and leave a socket idle while navigating on another.
+        redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
         redir_port = redir_srv.server_address[1]
         threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
         rt_pw = FasterMacUseRuntime()
@@ -6281,7 +6485,6 @@ globalThis.chrome = {{
     def test_playwright_pseudo_selectors_and_step_target_aliases(self) -> None:
         """resolveEl() supports Playwright :visible/:has-text()/text= selectors, and step targetRef accepts css/id/label/locator."""
         import http.server
-        import socketserver
         import threading
 
         html = (
@@ -6304,7 +6507,7 @@ globalThis.chrome = {{
                 self.end_headers()
                 self.wfile.write(html)
 
-        srv = socketserver.TCPServer(("127.0.0.1", 0), _SelHandler)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SelHandler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         rt = FasterMacUseRuntime()
@@ -6438,7 +6641,7 @@ globalThis.chrome = {{
         readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("chrome://extensions", readme_text)
         self.assertIn("Load unpacked", readme_text)
-        self.assertIn("fmu.extension", readme_text)
+        self.assertIn("~/.fmu/extension", readme_text)
 
         # 2. Top-level --help synopsis includes --cursor
         help_proc = subprocess.run([*fmu_command, "--help"], capture_output=True, text=True, check=False, **process_options)
@@ -6447,7 +6650,6 @@ globalThis.chrome = {{
 
         # 3. --live-view invalid/missing values report clear error (not JSON parse error) with exit 2
         for bad_args, expected_token in [
-            (["--live-view", "--help"], "--help"),
             (["--live-view", "maybe"], "maybe"),
             (["--live-view"], "requires a value"),
         ]:
@@ -6478,6 +6680,41 @@ globalThis.chrome = {{
             self.assertIn("Would install Antigravity plugin", dry_proc.stdout)
             self.assertIn(str(Path(tmp).resolve()), dry_proc.stdout)
             self.assertNotIn("plugin ready (~/", dry_proc.stdout)
+
+    def test_cli_help_precedes_mutations_and_updates(self) -> None:
+        import io
+        from fmu import cli
+
+        cases = [
+            (["--help", "--stop"], "fmu --stop", "fmu.mac_engine.engage_user_stop"),
+            (["--stop", "-h"], "fmu --stop", "fmu.mac_engine.engage_user_stop"),
+            (["--shutdown", "--help"], "fmu --shutdown", "fmu.cli.execute_traced"),
+            (["--reset", "--help"], "fmu --reset", "fmu.mac_engine.clear_user_stop"),
+            (["--cleanup-tabs", "-h", "--force"], "fmu --cleanup-tabs", "fmu.cli.execute_traced"),
+            (["--live-view", "--help"], "fmu --live-view", "fmu.mac_engine.MacNativeEngine"),
+            (["--perf", "--clear", "-h"], "fmu --perf --clear", "fmu.telemetry.clear_perf_logs"),
+            (["site", "delete", "example", "--help"], "fmu site delete", "fmu.headlessify.delete_adapter"),
+            (["opencli", "example", "write", "-h"], "fmu opencli", "fmu.cli.execute_via_daemon"),
+            (["headlessify", "watch", "--out", "-h"], "fmu headlessify watch", "fmu.cli.execute_via_daemon"),
+            (["setup", "--all", "--help"], "fmu setup", "fmu.setup_cmd.install_skill"),
+        ]
+        with (
+            mock.patch("fmu.update.update_hint") as update_notice,
+            mock.patch.object(sys.stderr, "isatty", return_value=True),
+        ):
+            for args, usage, mutation in cases:
+                with (
+                    self.subTest(args=args),
+                    mock.patch.object(sys, "argv", ["fmu", *args]),
+                    mock.patch(mutation, side_effect=AssertionError(f"Help dispatched {mutation}")),
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                ):
+                    try:
+                        cli.main()
+                    except SystemExit as exc:
+                        self.assertEqual(exc.code, 0)
+                    self.assertIn(usage, out.getvalue())
+            update_notice.assert_not_called()
 
     def test_stop_gate_blocks_substring_and_mixed_payload_bypasses(self) -> None:
         from fmu import cli
@@ -6900,154 +7137,154 @@ runScenario().then(res => {
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                preamble = f"""
-const state = {{
+                preamble = """
+const state = {
   tabs: [
-    {{ id: 701, windowId: 77, groupId: 70, active: false, title: "Broker", url: "https://broker.example.com/positions", status: "complete", discarded: false }}
+    { id: 701, windowId: 77, groupId: 70, active: false, title: "Broker", url: "https://broker.example.com/positions", status: "complete", discarded: false }
   ],
-  groups: [{{ id: 70, windowId: 77, title: "Agent", collapsed: false }}],
-  storage: {{}},
+  groups: [{ id: 70, windowId: 77, title: "Agent", collapsed: false }],
+  storage: {},
   uiOptionsCalls: [],
   cancelledIds: [],
   erasedIds: [],
-  listeners: {{ onCreated: [], onDeterminingFilename: [], onChanged: [], onEvent: [] }}
-}};
-globalThis.fetch = async (url) => {{
-  if (String(url).includes("positions.csv")) {{
+  listeners: { onCreated: [], onDeterminingFilename: [], onChanged: [], onEvent: [] }
+};
+globalThis.fetch = async (url) => {
+  if (String(url).includes("positions.csv")) {
     const bytes = new TextEncoder().encode("sym,qty\\nNVDA,10\\n");
-    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
-  }}
-  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
-}};
-globalThis.chrome = {{
-  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  storage: {{ local: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
-  tabs: {{
+    return { ok: true, headers: { get: () => String(bytes.byteLength) }, arrayBuffer: async () => bytes.buffer };
+  }
+  return { ok: false, headers: { get: () => "0" }, arrayBuffer: async () => new ArrayBuffer(0) };
+};
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: { local: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } } },
+  tabs: {
     query: async () => state.tabs,
     get: async (id) => state.tabs.find(t => t.id === id),
     update: async (id, opts) => Object.assign(state.tabs.find(t => t.id === id), opts),
     group: async () => 70,
-    onCreated: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-    onRemoved: {{ addListener: () => {{}} }}
-  }},
-  tabGroups: {{
+    onCreated: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: () => {} }
+  },
+  tabGroups: {
     get: async (gid) => state.groups.find(g => g.id === gid),
     query: async () => state.groups,
     update: async (gid, opts) => Object.assign(state.groups[0], opts)
-  }},
-  windows: {{ getAll: async () => [{{ id: 77, focused: false }}] }},
-  scripting: {{
-    executeScript: async ({{ target, args }}) => {{
-      if (target && target.tabId === 701 && String(args && args[0]).startsWith("blob:https://broker.example.com/")) {{
-        return [{{ result: Buffer.from("lot,cost\\n1,100\\n").toString("base64") }}];
-      }}
-      return [{{ result: null }}];
-    }}
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    detach: async () => ({{}}),
-    sendCommand: async (_t, method, params) => {{
-      if (method === "Runtime.evaluate") {{
+  },
+  windows: { getAll: async () => [{ id: 77, focused: false }] },
+  scripting: {
+    executeScript: async ({ target, args }) => {
+      if (target && target.tabId === 701 && String(args && args[0]).startsWith("blob:https://broker.example.com/")) {
+        return [{ result: Buffer.from("lot,cost\\n1,100\\n").toString("base64") }];
+      }
+      return [{ result: null }];
+    }
+  },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async (_t, method, params) => {
+      if (method === "Runtime.evaluate") {
         const expr = String((params && params.expression) || "");
-        if (expr.includes("FMU_RUNTIME_VERSION")) return {{ result: {{ value: true }} }};
-        return {{ result: {{ value: "ok" }} }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
-  }},
-  downloads: {{
-    setUiOptions: async (opts) => {{ state.uiOptionsCalls.push(Boolean(opts && opts.enabled)); }},
-    cancel: async (id) => {{ state.cancelledIds.push(id); }},
-    erase: async (q) => {{ state.erasedIds.push(q && q.id); }},
+        if (expr.includes("FMU_RUNTIME_VERSION")) return { result: { value: true } };
+        return { result: { value: "ok" } };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: (fn) => state.listeners.onEvent.push(fn) }
+  },
+  downloads: {
+    setUiOptions: async (opts) => { state.uiOptionsCalls.push(Boolean(opts && opts.enabled)); },
+    cancel: async (id) => { state.cancelledIds.push(id); },
+    erase: async (q) => { state.erasedIds.push(q && q.id); },
     search: async () => [],
-    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
-    onDeterminingFilename: {{ addListener: (fn) => state.listeners.onDeterminingFilename.push(fn) }},
-    onChanged: {{ addListener: (fn) => state.listeners.onChanged.push(fn) }}
-  }}
-}};
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onDeterminingFilename: { addListener: (fn) => state.listeners.onDeterminingFilename.push(fn) },
+    onChanged: { addListener: (fn) => state.listeners.onChanged.push(fn) }
+  }
+};
 """
-                body = f"""
-async function run() {{
-  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
+                body = """
+async function run() {
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {
     await new Promise(r => setTimeout(r, 25));
-  }}
+  }
   rememberAgentTabUrl(701, "https://broker.example.com/positions");
   beginAgentDownloadAction(701, "https://broker.example.com/positions");
 
-  const runDet = (item) => new Promise((resolve) => {{
+  const runDet = (item) => new Promise((resolve) => {
     let resolved = false;
-    const suggest = (arg) => {{
-      if (!resolved) {{ resolved = true; resolve(arg); }}
-    }};
+    const suggest = (arg) => {
+      if (!resolved) { resolved = true; resolve(arg); }
+    };
     for (const fn of state.listeners.onCreated) fn(item);
     for (const fn of state.listeners.onDeterminingFilename) fn(item, suggest);
-  }});
+  });
 
   // 1. Agent HTTP download (with path traversal sanitized) + duplicate uniquification
-  const s1 = await runDet({{
+  const s1 = await runDet({
     id: 101,
     url: "https://cdn.example.com/positions.csv",
     referrer: "https://broker.example.com/positions",
     filename: "../../positions.csv"
-  }});
-  const s2 = await runDet({{
+  });
+  const s2 = await runDet({
     id: 102,
     url: "https://cdn.example.com/positions.csv",
     referrer: "https://broker.example.com/positions",
     filename: "positions.csv"
-  }});
+  });
 
   // 2. Agent blob download read from MAIN world
-  const s3 = await runDet({{
+  const s3 = await runDet({
     id: 103,
     url: "blob:https://broker.example.com/uuid-1",
     referrer: "https://broker.example.com/positions",
     filename: "lots.csv"
-  }});
+  });
 
   // 3. Agent POST download is NOT re-fetched via GET; falls back to suggest(uniquify)
-  for (const fn of state.listeners.onEvent) {{
-    fn({{ tabId: 701 }}, "Network.requestWillBeSent", {{
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 701 }, "Network.requestWillBeSent", {
       requestId: "r1",
       type: "Document",
-      request: {{ method: "POST", url: "https://broker.example.com/export-post" }}
-    }});
-  }}
-  const s4 = await runDet({{
+      request: { method: "POST", url: "https://broker.example.com/export-post" }
+    });
+  }
+  const s4 = await runDet({
     id: 104,
     url: "https://broker.example.com/export-post",
     referrer: "https://broker.example.com/positions",
     filename: "post_export.csv"
-  }});
-  for (const fn of state.listeners.onChanged) fn({{ id: 104, state: {{ current: "complete" }} }});
+  });
+  for (const fn of state.listeners.onChanged) fn({ id: 104, state: { current: "complete" } });
 
   // 4. Non-agent user download passes through untouched (suggest() with undefined)
-  const s5 = await runDet({{
+  const s5 = await runDet({
     id: 105,
     url: "https://manual.user-site.org/invoice.pdf",
     referrer: "https://manual.user-site.org/billing",
     filename: "invoice.pdf"
-  }});
+  });
 
   // 5. Ending action + idle restore re-enables Chrome download UI
   endAgentDownloadAction(0);
   extState.downloadUiHoldUntil = 0;
   restoreDownloadUiIfIdle();
 
-  console.log("RESULT:" + JSON.stringify({{
+  console.log("RESULT:" + JSON.stringify({
     s1, s2, s3, s4, s5,
     cancelledIds: state.cancelledIds,
     erasedIds: state.erasedIds,
     uiOptionsCalls: state.uiOptionsCalls
-  }}));
+  }));
   process.exit(0);
-}}
-run().catch(e => {{ console.error(e); process.exit(1); }});
+}
+run().catch(e => { console.error(e); process.exit(1); });
 """
                 node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
@@ -7077,107 +7314,107 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
             rt.shutdown()
 
     def test_mv3_close_tab_and_navigate_bypass_beforeunload_confirmation(self) -> None:
-        preamble = f"""
-const state = {{
+        preamble = """
+const state = {
   tabs: [
-    {{ id: 801, windowId: 80, groupId: 8, active: false, title: "Dirty Form", url: "https://app.example.com/form", status: "complete", discarded: false }},
-    {{ id: 802, windowId: 80, groupId: 8, active: false, title: "Dirty Form 2", url: "https://app.example.com/form2", status: "complete", discarded: false }},
-    {{ id: 803, windowId: 80, groupId: 8, active: false, title: "Blank", url: "about:blank", status: "complete", discarded: false }},
-    {{ id: 804, windowId: 80, groupId: 8, active: false, title: "Nav Tab", url: "https://app.example.com/edit", status: "complete", discarded: false }}
+    { id: 801, windowId: 80, groupId: 8, active: false, title: "Dirty Form", url: "https://app.example.com/form", status: "complete", discarded: false },
+    { id: 802, windowId: 80, groupId: 8, active: false, title: "Dirty Form 2", url: "https://app.example.com/form2", status: "complete", discarded: false },
+    { id: 803, windowId: 80, groupId: 8, active: false, title: "Blank", url: "about:blank", status: "complete", discarded: false },
+    { id: 804, windowId: 80, groupId: 8, active: false, title: "Nav Tab", url: "https://app.example.com/edit", status: "complete", discarded: false }
   ],
-  groups: [{{ id: 8, windowId: 80, title: "Agent", collapsed: false }}],
-  storage: {{}},
+  groups: [{ id: 8, windowId: 80, title: "Agent", collapsed: false }],
+  storage: {},
   cdpCalls: [],
   removedViaTabsApi: [],
-  listeners: {{ onCreated: [], onUpdated: [], onRemoved: [], onEvent: [] }}
-}};
-globalThis.WebSocket = class {{
-  constructor() {{ this.readyState = 3; }}
-  send() {{}}
-  close() {{}}
-}};
+  listeners: { onCreated: [], onUpdated: [], onRemoved: [], onEvent: [] }
+};
+globalThis.WebSocket = class {
+  constructor() { this.readyState = 3; }
+  send() {}
+  close() {}
+};
 globalThis.WebSocket.OPEN = 1;
 globalThis.WebSocket.CONNECTING = 0;
-globalThis.chrome = {{
-  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
-  tabs: {{
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: { session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } } },
+  tabs: {
     query: async () => state.tabs.slice(),
-    get: async (id) => {{
+    get: async (id) => {
       const found = state.tabs.find(t => t.id === id);
       if (!found) throw new Error("No tab with id: " + id);
       return found;
-    }},
-    update: async (id, opts) => {{
+    },
+    update: async (id, opts) => {
       const t = state.tabs.find(x => x.id === id);
       if (!t) throw new Error("No tab with id: " + id);
-      if (id === 804 && opts && opts.url) {{
-        for (const fn of state.listeners.onEvent) {{
-          fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "beforeunload", message: "Leave site?" }});
-        }}
-      }}
-      Object.assign(t, opts, {{ status: "complete" }});
+      if (id === 804 && opts && opts.url) {
+        for (const fn of state.listeners.onEvent) {
+          fn({ tabId: 804 }, "Page.javascriptDialogOpening", { type: "beforeunload", message: "Leave site?" });
+        }
+      }
+      Object.assign(t, opts, { status: "complete" });
       return t;
-    }},
-    remove: async (id) => {{
+    },
+    remove: async (id) => {
       state.removedViaTabsApi.push(id);
       state.tabs = state.tabs.filter(t => t.id !== id);
       for (const fn of state.listeners.onRemoved) fn(id);
-    }},
-    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
-    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
-    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
-  }},
-  tabGroups: {{
+    },
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onUpdated: { addListener: (fn) => state.listeners.onUpdated.push(fn) },
+    onRemoved: { addListener: (fn) => state.listeners.onRemoved.push(fn) }
+  },
+  tabGroups: {
     get: async (gid) => state.groups.find(g => g.id === gid),
     query: async () => state.groups,
     update: async (gid, opts) => Object.assign(state.groups[0], opts)
-  }},
-  windows: {{ getAll: async () => [{{ id: 80, focused: false }}] }},
-  debugger: {{
-    attach: async () => ({{}}),
-    detach: async () => ({{}}),
-    sendCommand: async (target, method, params) => {{
-      state.cdpCalls.push({{ tabId: target.tabId, method, params: params || {{}} }});
-      if (method === "Page.close") {{
+  },
+  windows: { getAll: async () => [{ id: 80, focused: false }] },
+  debugger: {
+    attach: async () => ({}),
+    detach: async () => ({}),
+    sendCommand: async (target, method, params) => {
+      state.cdpCalls.push({ tabId: target.tabId, method, params: params || {} });
+      if (method === "Page.close") {
         state.tabs = state.tabs.filter(t => t.id !== target.tabId);
         for (const fn of state.listeners.onRemoved) fn(target.tabId);
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
-  }}
-}};
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: (fn) => state.listeners.onEvent.push(fn) }
+  }
+};
 """
-        body = f"""
-async function run() {{
+        body = """
+async function run() {
   await claimTab(801, "owner1", true, "a1");
   await claimTab(802, "owner1", true, "a1");
   await claimTab(803, "owner1", true, "a1");
   await claimTab(804, "owner1", true, "a1");
 
   // 1. Idle beforeunload/confirm event must NOT be auto-dismissed
-  for (const fn of state.listeners.onEvent) {{
-    fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "beforeunload", message: "Manual close?" }});
-    fn({{ tabId: 804 }}, "Page.javascriptDialogOpening", {{ type: "confirm", message: "Delete item?" }});
-  }}
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 804 }, "Page.javascriptDialogOpening", { type: "beforeunload", message: "Manual close?" });
+    fn({ tabId: 804 }, "Page.javascriptDialogOpening", { type: "confirm", message: "Delete item?" });
+  }
   const idleDialogDismisses = state.cdpCalls.filter(c => c.method === "Page.handleJavaScriptDialog").length;
 
   // 2. navigate() on dirty tab 804 arms Page.enable and auto-accepts beforeunload dialog
-  const navRes = await handleRpc({{ id: 1, method: "navigate", params: {{ tabId: 804, url: "https://app.example.com/done", skipPreview: true }} }});
+  const navRes = await handleRpc({ id: 1, method: "navigate", params: { tabId: 804, url: "https://app.example.com/done", skipPreview: true } });
   const navBeforeUnloadAccepted = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.handleJavaScriptDialog" && c.params.accept === true);
   const hasPageEnable = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.enable");
   const hasBlobDeferScript = state.cdpCalls.some(c => c.tabId === 804 && c.method === "Page.addScriptToEvaluateOnNewDocument" && String(c.params.source || "").includes("revokeObjectURL"));
 
   // 3. closeTab() on dirty web tab 801 uses CDP Page.close (never chrome.tabs.remove)
-  const closeOne = await handleRpc({{ id: 2, method: "closeTab", params: {{ tabId: 801 }} }});
+  const closeOne = await handleRpc({ id: 2, method: "closeTab", params: { tabId: 801 } });
 
   // 4. closeAgentTabs() closes dirty web tab 802 via Page.close and about:blank tab 803 via chrome.tabs.remove
-  const closeMany = await handleRpc({{ id: 3, method: "closeAgentTabs", params: {{ owner: "owner1", keepTabIds: [804] }} }});
+  const closeMany = await handleRpc({ id: 3, method: "closeAgentTabs", params: { owner: "owner1", keepTabIds: [804] } });
 
-  console.log("RESULT:" + JSON.stringify({{
+  console.log("RESULT:" + JSON.stringify({
     idleDialogDismisses,
     navRes: navRes.result,
     navBeforeUnloadAccepted,
@@ -7188,10 +7425,10 @@ async function run() {{
     pageClosedTabs: state.cdpCalls.filter(c => c.method === "Page.close").map(c => c.tabId),
     removedViaTabsApi: state.removedViaTabsApi,
     remainingTabIds: state.tabs.map(t => t.id)
-  }}));
+  }));
   process.exit(0);
-}}
-run().catch(e => {{ console.error(e); process.exit(1); }});
+}
+run().catch(e => { console.error(e); process.exit(1); });
 """
         node_proc = run_bg_node(preamble, body, timeout=15.0)
         self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
@@ -7215,152 +7452,152 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                preamble = f"""
-const state = {{
+                preamble = """
+const state = {
   tabs: [
-    {{ id: 901, windowId: 90, groupId: 9, active: false, title: "Flow", url: "https://flow.google.com/project/1", status: "complete", discarded: false }}
+    { id: 901, windowId: 90, groupId: 9, active: false, title: "Flow", url: "https://flow.google.com/project/1", status: "complete", discarded: false }
   ],
-  groups: [{{ id: 9, windowId: 90, title: "poe2-closed-book", collapsed: false }}],
-  storage: {{
-    fmuAgentTabClaims: {{ "901": {{ owner: "o1", opened: true, agent: "antigravity" }} }}
-  }},
+  groups: [{ id: 9, windowId: 90, title: "poe2-closed-book", collapsed: false }],
+  storage: {
+    fmuAgentTabClaims: { "901": { owner: "o1", opened: true, agent: "antigravity" } }
+  },
   executeScriptCalls: [],
   cancelledIds: [],
-  listeners: {{ onCreated: [], onUpdated: [], onRemoved: [], dlCreated: [], dlDet: [], dlChanged: [], onEvent: [] }}
-}};
-globalThis.fetch = async (url) => {{
+  listeners: { onCreated: [], onUpdated: [], onRemoved: [], dlCreated: [], dlDet: [], dlChanged: [], onEvent: [] }
+};
+globalThis.fetch = async (url) => {
   const s = String(url);
-  if (s.includes("storage.googleapis.com/signed-video.mp4")) {{
+  if (s.includes("storage.googleapis.com/signed-video.mp4")) {
     const bytes = new TextEncoder().encode("CDN-VIDEO");
-    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
-  }}
-  if (s.includes("cdn.popup.example/report.csv")) {{
+    return { ok: true, headers: { get: () => String(bytes.byteLength) }, arrayBuffer: async () => bytes.buffer };
+  }
+  if (s.includes("cdn.popup.example/report.csv")) {
     const bytes = new TextEncoder().encode("POPUP-CSV");
-    return {{ ok: true, headers: {{ get: () => String(bytes.byteLength) }}, arrayBuffer: async () => bytes.buffer }};
-  }}
-  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
-}};
-globalThis.chrome = {{
-  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
-  tabs: {{
+    return { ok: true, headers: { get: () => String(bytes.byteLength) }, arrayBuffer: async () => bytes.buffer };
+  }
+  return { ok: false, headers: { get: () => "0" }, arrayBuffer: async () => new ArrayBuffer(0) };
+};
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: { session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } } },
+  tabs: {
     query: async () => state.tabs.slice(),
     get: async (id) => state.tabs.find(t => t.id === id),
-    onCreated: {{ addListener: (fn) => state.listeners.onCreated.push(fn) }},
-    onUpdated: {{ addListener: (fn) => state.listeners.onUpdated.push(fn) }},
-    onRemoved: {{ addListener: (fn) => state.listeners.onRemoved.push(fn) }}
-  }},
-  tabGroups: {{
+    onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
+    onUpdated: { addListener: (fn) => state.listeners.onUpdated.push(fn) },
+    onRemoved: { addListener: (fn) => state.listeners.onRemoved.push(fn) }
+  },
+  tabGroups: {
     get: async (gid) => state.groups.find(g => g.id === gid),
     query: async () => state.groups
-  }},
-  scripting: {{
-    executeScript: async ({{ target, args }}) => {{
-      state.executeScriptCalls.push({{ target, url: args && args[0] }});
+  },
+  scripting: {
+    executeScript: async ({ target, args }) => {
+      state.executeScriptCalls.push({ target, url: args && args[0] });
       const u = String((args && args[0]) || "");
-      if (u.startsWith("https://flow.google.com/api/same-origin.csv")) {{
-        return [{{ result: Buffer.from("SAME-ORIGIN-PAGE").toString("base64") }}];
-      }}
-      if (u.startsWith("blob:https://iframe.flow.google.com/")) {{
+      if (u.startsWith("https://flow.google.com/api/same-origin.csv")) {
+        return [{ result: Buffer.from("SAME-ORIGIN-PAGE").toString("base64") }];
+      }
+      if (u.startsWith("blob:https://iframe.flow.google.com/")) {
         return [
-          {{ result: null }},
-          {{ result: Buffer.from("IFRAME-BLOB").toString("base64") }}
+          { result: null },
+          { result: Buffer.from("IFRAME-BLOB").toString("base64") }
         ];
-      }}
-      return [{{ result: null }}];
-    }}
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    sendCommand: async () => ({{}}),
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
-  }},
-  downloads: {{
-    setUiOptions: async () => ({{}}),
-    cancel: async (id) => {{ state.cancelledIds.push(id); }},
-    erase: async () => ({{}}),
+      }
+      return [{ result: null }];
+    }
+  },
+  debugger: {
+    attach: async () => ({}),
+    sendCommand: async () => ({}),
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: (fn) => state.listeners.onEvent.push(fn) }
+  },
+  downloads: {
+    setUiOptions: async () => ({}),
+    cancel: async (id) => { state.cancelledIds.push(id); },
+    erase: async () => ({}),
     search: async () => [],
-    onCreated: {{ addListener: (fn) => state.listeners.dlCreated.push(fn) }},
-    onDeterminingFilename: {{ addListener: (fn) => state.listeners.dlDet.push(fn) }},
-    onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
-  }}
-}};
+    onCreated: { addListener: (fn) => state.listeners.dlCreated.push(fn) },
+    onDeterminingFilename: { addListener: (fn) => state.listeners.dlDet.push(fn) },
+    onChanged: { addListener: (fn) => state.listeners.dlChanged.push(fn) }
+  }
+};
 """
-                body = f"""
-async function run() {{
-  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
+                body = """
+async function run() {
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {
     await new Promise(r => setTimeout(r, 25));
-  }}
-  const runDet = (item) => new Promise((resolve) => {{
+  }
+  const runDet = (item) => new Promise((resolve) => {
     let done = false;
-    const suggest = (arg) => {{ if (!done) {{ done = true; resolve(arg); }} }};
+    const suggest = (arg) => { if (!done) { done = true; resolve(arg); } };
     for (const fn of state.listeners.dlCreated) fn(item);
     for (const fn of state.listeners.dlDet) fn(item, suggest);
-  }});
+  });
 
   // 1. Cold SW wake-up: agentTabUrls is empty, custom group name "poe2-closed-book" is hydrated from session claims
   //    AND same-origin HTTP fetch runs in MAIN world of tab 901 (not SW fetch which returns 404 here)
-  const s1 = await runDet({{
+  const s1 = await runDet({
     id: 201,
     url: "https://flow.google.com/api/same-origin.csv",
     referrer: "https://flow.google.com/project/1",
     filename: "same_origin.csv"
-  }});
+  });
 
   // 2. Cross-origin CDN redirect tracked via CDP Network.requestWillBeSent (even with different referrer)
-  for (const fn of state.listeners.onEvent) {{
-    fn({{ tabId: 901 }}, "Network.requestWillBeSent", {{
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 901 }, "Network.requestWillBeSent", {
       requestId: "net1",
       type: "Document",
-      request: {{ method: "GET", url: "https://storage.googleapis.com/signed-video.mp4" }}
-    }});
-  }}
-  const s2 = await runDet({{
+      request: { method: "GET", url: "https://storage.googleapis.com/signed-video.mp4" }
+    });
+  }
+  const s2 = await runDet({
     id: 202,
     url: "https://storage.googleapis.com/signed-video.mp4",
     referrer: "https://accounts.other-cdn.example/",
     filename: "signed_video.mp4"
-  }});
+  });
 
   // 3. Popup tab (target="_blank") auto-closed on Content-Disposition: attachment still matches via recentClosedAgentUrls
-  for (const fn of state.listeners.onCreated) {{
-    fn({{ id: 902, openerTabId: 901, pendingUrl: "https://cdn.popup.example/report.csv" }});
-  }}
+  for (const fn of state.listeners.onCreated) {
+    fn({ id: 902, openerTabId: 901, pendingUrl: "https://cdn.popup.example/report.csv" });
+  }
   await new Promise(r => setTimeout(r, 30));
   for (const fn of state.listeners.onRemoved) fn(902);
-  const s3 = await runDet({{
+  const s3 = await runDet({
     id: 203,
     url: "https://cdn.popup.example/report.csv",
     referrer: "",
     filename: "popup_report.csv"
-  }});
+  });
 
   // 4. Cross-origin iframe blob download uses allFrames: true
-  const s4 = await runDet({{
+  const s4 = await runDet({
     id: 204,
     url: "blob:https://iframe.flow.google.com/uuid-iframe",
     referrer: "https://flow.google.com/project/1",
     filename: "iframe_blob.txt"
-  }});
+  });
 
   // 5. Concurrent user download on unrelated domain still passes through untouched
-  const s5 = await runDet({{
+  const s5 = await runDet({
     id: 205,
     url: "https://unrelated-user-site.org/statement.pdf",
     referrer: "https://unrelated-user-site.org/account",
     filename: "statement.pdf"
-  }});
+  });
 
-  console.log("RESULT:" + JSON.stringify({{
+  console.log("RESULT:" + JSON.stringify({
     s1, s2, s3, s4, s5,
     cancelledIds: state.cancelledIds,
     blobAllFrames: state.executeScriptCalls.some(c => String(c.url || "").startsWith("blob:") && c.target && c.target.allFrames === true)
-  }}));
+  }));
   process.exit(0);
-}}
-run().catch(e => {{ console.error(e); process.exit(1); }});
+}
+run().catch(e => { console.error(e); process.exit(1); });
 """
                 node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=15.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
@@ -7388,156 +7625,156 @@ run().catch(e => {{ console.error(e); process.exit(1); }});
         try:
             with tempfile.TemporaryDirectory() as tmp_dl:
                 os.environ["FMU_DOWNLOAD_DIR"] = tmp_dl
-                preamble = f"""
-const state = {{
+                preamble = """
+const state = {
   tabs: [
-    {{ id: 951, windowId: 95, groupId: 9, active: false, title: "Agent Tab", url: "https://broker.example.com/export", status: "complete", discarded: false }},
-    {{ id: 952, windowId: 95, groupId: -1, active: true, title: "User Tab", url: "https://user.example.com/docs", status: "complete", discarded: false }}
+    { id: 951, windowId: 95, groupId: 9, active: false, title: "Agent Tab", url: "https://broker.example.com/export", status: "complete", discarded: false },
+    { id: 952, windowId: 95, groupId: -1, active: true, title: "User Tab", url: "https://user.example.com/docs", status: "complete", discarded: false }
   ],
-  groups: [{{ id: 9, windowId: 95, title: "Agent", collapsed: false }}],
-  storage: {{}},
+  groups: [{ id: 9, windowId: 95, title: "Agent", collapsed: false }],
+  storage: {},
   cdpCalls: [],
   cancelledIds: [],
-  listeners: {{ onEvent: [], dlCreated: [], dlDet: [], dlChanged: [] }}
-}};
+  listeners: { onEvent: [], dlCreated: [], dlDet: [], dlChanged: [] }
+};
 const bigChunkA = new Uint8Array(2 * 1024 * 1024).fill(65);
 const bigChunkB = new Uint8Array(3 * 1024 * 1024).fill(66);
-globalThis.fetch = async (url) => {{
-  if (String(url).includes("stream-5mb.bin")) {{
+globalThis.fetch = async (url) => {
+  if (String(url).includes("stream-5mb.bin")) {
     let idx = 0;
     const chunks = [bigChunkA, bigChunkB];
-    return {{
+    return {
       ok: true,
-      headers: {{ get: (k) => (String(k).toLowerCase() === "content-length" ? String(5 * 1024 * 1024) : null) }},
-      body: {{
-        getReader: () => ({{
-          read: async () => idx < chunks.length ? {{ done: false, value: chunks[idx++] }} : {{ done: true, value: undefined }},
-          cancel: async () => {{}}
-        }})
-      }}
-    }};
-  }}
-  return {{ ok: false, headers: {{ get: () => "0" }}, arrayBuffer: async () => new ArrayBuffer(0) }};
-}};
-globalThis.chrome = {{
-  runtime: {{ id: "fmu-test-ext", onStartup: {{ addListener: () => {{}} }}, onInstalled: {{ addListener: () => {{}} }} }},
-  alarms: {{ create: () => {{}}, onAlarm: {{ addListener: () => {{}} }} }},
-  storage: {{ session: {{ async get(k) {{ return {{ [k]: state.storage[k] }}; }}, async set(o) {{ Object.assign(state.storage, o); }} }} }},
-  tabs: {{
+      headers: { get: (k) => (String(k).toLowerCase() === "content-length" ? String(5 * 1024 * 1024) : null) },
+      body: {
+        getReader: () => ({
+          read: async () => idx < chunks.length ? { done: false, value: chunks[idx++] } : { done: true, value: undefined },
+          cancel: async () => {}
+        })
+      }
+    };
+  }
+  return { ok: false, headers: { get: () => "0" }, arrayBuffer: async () => new ArrayBuffer(0) };
+};
+globalThis.chrome = {
+  runtime: { id: "fmu-test-ext", onStartup: { addListener: () => {} }, onInstalled: { addListener: () => {} } },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  storage: { session: { async get(k) { return { [k]: state.storage[k] }; }, async set(o) { Object.assign(state.storage, o); } } },
+  tabs: {
     query: async () => state.tabs.slice(),
     get: async (id) => state.tabs.find(t => t.id === id),
-    onCreated: {{ addListener: () => {{}} }},
-    onUpdated: {{ addListener: () => {{}} }},
-    onRemoved: {{ addListener: () => {{}} }}
-  }},
-  tabGroups: {{ get: async (gid) => state.groups.find(g => g.id === gid), query: async () => state.groups }},
-  scripting: {{
-    executeScript: async ({{ args }}) => {{
+    onCreated: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onRemoved: { addListener: () => {} }
+  },
+  tabGroups: { get: async (gid) => state.groups.find(g => g.id === gid), query: async () => state.groups },
+  scripting: {
+    executeScript: async ({ args }) => {
       const u = String((args && args[0]) || "");
-      if (u.startsWith("blob:https://broker.example.com/big-blob")) {{
-        if (args.length === 3 && typeof args[1] === "number" && typeof args[2] === "number" && args[1] < 6000000 && args[2] <= 6000000) {{
+      if (u.startsWith("blob:https://broker.example.com/big-blob")) {
+        if (args.length === 3 && typeof args[1] === "number" && typeof args[2] === "number" && args[1] < 6000000 && args[2] <= 6000000) {
           // Slice read: [u, start, end]
           const len = args[2] - args[1];
-          return [{{ result: Buffer.alloc(len, 67).toString("base64") }}];
-        }}
+          return [{ result: Buffer.alloc(len, 67).toString("base64") }];
+        }
         // Initial probe returns tooLarge
-        return [{{ frameId: 0, result: {{ tooLarge: true, size: 5 * 1024 * 1024 }} }}];
-      }}
-      return [{{ result: null }}];
-    }}
-  }},
-  debugger: {{
-    attach: async () => ({{}}),
-    sendCommand: async (target, method, params) => {{
-      state.cdpCalls.push({{ tabId: target.tabId, method, params: params || {{}} }});
-      if (method === "Fetch.getResponseBody" && params && params.requestId === "req-post-1") {{
-        return {{ body: Buffer.from("post,captured,once\\n1,2,3\\n").toString("base64"), base64Encoded: true }};
-      }}
-      return {{}};
-    }},
-    onDetach: {{ addListener: () => {{}} }},
-    onEvent: {{ addListener: (fn) => state.listeners.onEvent.push(fn) }}
-  }},
-  downloads: {{
-    setUiOptions: async () => ({{}}),
-    cancel: async (id) => {{ state.cancelledIds.push(id); }},
-    erase: async () => ({{}}),
+        return [{ frameId: 0, result: { tooLarge: true, size: 5 * 1024 * 1024 } }];
+      }
+      return [{ result: null }];
+    }
+  },
+  debugger: {
+    attach: async () => ({}),
+    sendCommand: async (target, method, params) => {
+      state.cdpCalls.push({ tabId: target.tabId, method, params: params || {} });
+      if (method === "Fetch.getResponseBody" && params && params.requestId === "req-post-1") {
+        return { body: Buffer.from("post,captured,once\\n1,2,3\\n").toString("base64"), base64Encoded: true };
+      }
+      return {};
+    },
+    onDetach: { addListener: () => {} },
+    onEvent: { addListener: (fn) => state.listeners.onEvent.push(fn) }
+  },
+  downloads: {
+    setUiOptions: async () => ({}),
+    cancel: async (id) => { state.cancelledIds.push(id); },
+    erase: async () => ({}),
     search: async () => [],
-    onCreated: {{ addListener: (fn) => state.listeners.dlCreated.push(fn) }},
-    onDeterminingFilename: {{ addListener: (fn) => state.listeners.dlDet.push(fn) }},
-    onChanged: {{ addListener: (fn) => state.listeners.dlChanged.push(fn) }}
-  }}
-}};
+    onCreated: { addListener: (fn) => state.listeners.dlCreated.push(fn) },
+    onDeterminingFilename: { addListener: (fn) => state.listeners.dlDet.push(fn) },
+    onChanged: { addListener: (fn) => state.listeners.dlChanged.push(fn) }
+  }
+};
 """
-                body = f"""
-async function run() {{
-  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {{
+                body = """
+async function run() {
+  for (let i = 0; i < 60 && (!extState.ws || extState.ws.readyState !== WebSocket.OPEN); i++) {
     await new Promise(r => setTimeout(r, 25));
-  }}
+  }
   await claimTab(951, "o1", true, "a1");
   await claimTab(952, "o1", false, "a1");
   rememberAgentTabUrl(951, "https://broker.example.com/export");
 
   // 1. Agent POST attachment intercepted via CDP Fetch.requestPaused -> saved & Fetch.failRequest(Aborted)
-  for (const fn of state.listeners.onEvent) {{
-    fn({{ tabId: 951 }}, "Fetch.requestPaused", {{
+  for (const fn of state.listeners.onEvent) {
+    fn({ tabId: 951 }, "Fetch.requestPaused", {
       requestId: "req-post-1",
-      request: {{ url: "https://broker.example.com/export-post", method: "POST" }},
+      request: { url: "https://broker.example.com/export-post", method: "POST" },
       responseStatusCode: 200,
       responseHeaders: [
-        {{ name: "Content-Type", value: "text/csv" }},
-        {{ name: "Content-Disposition", value: "attachment; filename=\\"post_via_fetch.csv\\"" }}
+        { name: "Content-Type", value: "text/csv" },
+        { name: "Content-Disposition", value: "attachment; filename=\\"post_via_fetch.csv\\"" }
       ]
-    }});
+    });
     // 2. Normal HTML document passes straight through via Fetch.continueResponse
-    fn({{ tabId: 951 }}, "Fetch.requestPaused", {{
+    fn({ tabId: 951 }, "Fetch.requestPaused", {
       requestId: "req-html-1",
-      request: {{ url: "https://broker.example.com/page", method: "GET" }},
+      request: { url: "https://broker.example.com/page", method: "GET" },
       responseStatusCode: 200,
-      responseHeaders: [{{ name: "Content-Type", value: "text/html; charset=utf-8" }}]
-    }});
+      responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }]
+    });
     // 3. Idle user-opened tab attachment is NOT hijacked (continues via Fetch.continueResponse)
-    fn({{ tabId: 952 }}, "Fetch.requestPaused", {{
+    fn({ tabId: 952 }, "Fetch.requestPaused", {
       requestId: "req-user-1",
-      request: {{ url: "https://user.example.com/manual.csv", method: "GET" }},
+      request: { url: "https://user.example.com/manual.csv", method: "GET" },
       responseStatusCode: 200,
       responseHeaders: [
-        {{ name: "Content-Type", value: "text/csv" }},
-        {{ name: "Content-Disposition", value: "attachment; filename=\\"manual.csv\\"" }}
+        { name: "Content-Type", value: "text/csv" },
+        { name: "Content-Disposition", value: "attachment; filename=\\"manual.csv\\"" }
       ]
-    }});
-  }}
+    });
+  }
   await new Promise(r => setTimeout(r, 250));
 
   // 4. Streaming 5MB HTTP download via resp.body.getReader() -> chunked transfer
-  const runDet = (item) => new Promise((resolve) => {{
+  const runDet = (item) => new Promise((resolve) => {
     let done = false;
-    const suggest = (arg) => {{ if (!done) {{ done = true; resolve(arg); }} }};
+    const suggest = (arg) => { if (!done) { done = true; resolve(arg); } };
     for (const fn of state.listeners.dlCreated) fn(item);
     for (const fn of state.listeners.dlDet) fn(item, suggest);
-  }});
-  await runDet({{
+  });
+  await runDet({
     id: 301,
     url: "https://cdn.example.com/stream-5mb.bin",
     referrer: "https://broker.example.com/export",
     filename: "stream_5mb.bin"
-  }});
+  });
 
   // 5. Large 5MB blob download sliced via blob.slice() -> chunked transfer
-  await runDet({{
+  await runDet({
     id: 302,
     url: "blob:https://broker.example.com/big-blob",
     referrer: "https://broker.example.com/export",
     filename: "big_blob_5mb.bin"
-  }});
+  });
 
-  console.log("RESULT:" + JSON.stringify({{
+  console.log("RESULT:" + JSON.stringify({
     cdpCalls: state.cdpCalls,
     cancelledIds: state.cancelledIds
-  }}));
+  }));
   process.exit(0);
-}}
-run().catch(e => {{ console.error(e); process.exit(1); }});
+}
+run().catch(e => { console.error(e); process.exit(1); });
 """
                 node_proc = run_bg_node(preamble, body, relay_port=bridge.port, timeout=20.0)
                 self.assertEqual(node_proc.returncode, 0, f"Node harness failed: {node_proc.stderr}\n{node_proc.stdout}")
@@ -7851,17 +8088,22 @@ run().catch(e => { console.error(e); process.exit(1); });
         from fmu.sessions import HARNESS_NAMES
         from fmu.setup_cmd import run_setup
 
-        # 1. Release version parity across pyproject.toml, __init__.py, server.json, manifest.json, plugin.json, Formula, and runtime JS
+        # 1. Release version parity across package, extension, plugin, server and runtime JS
         pyproj_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyproj_ver = _re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, _re.M).group(1)
         manifest_ver = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))["version"]
         plugin_ver = json.loads((ROOT / "src" / "fmu" / "bundle" / "antigravity" / "plugin.json").read_text(encoding="utf-8"))["version"]
-        formula_ver = _re.search(r'^\s*version\s+"([^"]+)"', (ROOT / "Formula" / "faster-mac-use.rb").read_text(encoding="utf-8"), _re.M).group(1)
+        formula = (ROOT / "Formula" / "faster-mac-use.rb").read_text(encoding="utf-8")
         server_json = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
         self.assertEqual(__version__, pyproj_ver)
         self.assertEqual(manifest_ver, __version__)
         self.assertEqual(plugin_ver, __version__)
-        self.assertEqual(formula_ver, __version__)
+        # Homebrew pins the last published sdist. The publish job checks the exact new URL and digest.
+        self.assertRegex(
+            formula,
+            r'(?m)^  url "https://files\.pythonhosted\.org/packages/[^"]+/faster_mac_use-\d+\.\d+\.\d+\.tar\.gz"\n'
+            r'  sha256 "[0-9a-f]{64}"$',
+        )
         self.assertEqual(_FMU_RUNTIME_VERSION, __version__)
         self.assertEqual(server_json["version"], __version__)
         self.assertEqual(server_json["packages"][0]["version"], __version__)

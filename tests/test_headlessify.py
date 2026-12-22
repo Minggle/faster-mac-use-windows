@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -25,8 +26,8 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from _bg_harness import spawn_bg_node  # noqa: E402
 
-from fmu.browser_engine import ExtensionWebSocketBridge
-from fmu.headlessify import (
+from fmu.browser_engine import ExtensionWebSocketBridge  # noqa: E402
+from fmu.headlessify import (  # noqa: E402
     AutoHeadlessifier,
     audit_adapter_for_secrets,
     export_adapter,
@@ -45,7 +46,7 @@ from fmu.headlessify import (
     suggest_headlessify_candidates,
     synthesize_actions_from_trace,
 )
-from fmu.telemetry import flush_telemetry, record_perf_event
+from fmu.telemetry import flush_telemetry, record_perf_event  # noqa: E402
 
 
 class _MockApiHandler(BaseHTTPRequestHandler):
@@ -573,6 +574,46 @@ class TestHeadlessifyCore(unittest.TestCase):
         )
         self.assertTrue(cands_after[0]["skill_exists"])
 
+    def test_installed_site_by_slug_and_domain(self) -> None:
+        sites = self.tmp / ".fmu" / "sites"
+        sites.mkdir(parents=True)
+        os.environ.pop("FMU_SITES_DIR")
+        os.environ["FMU_HOME"] = str(sites.parent)
+        # Unrelated malformed files must not prevent slug discovery.
+        (sites / "a.yaml").write_text("actions: [", encoding="utf-8")
+        for suffix in ("yaml", "yml", "json"):
+            with self.subTest(suffix=suffix):
+                path = sites / f"api.bilibili.com.{suffix}"
+                actions = {"msg_replies": {"tier": "mv3_fetch"}, "custom": {"description": "保留"}}
+                spec = {"domain": "api.bilibili.com", "actions": actions}
+                raw = json.dumps(spec) if suffix == "json" else (
+                    "domain: api.bilibili.com\nactions:\n"
+                    "  msg_replies: {tier: mv3_fetch}\n  custom: {description: 保留}\n"
+                )
+                path.write_bytes(raw.encode())
+                for name in ("api-bilibili-com", "api.bilibili.com"):
+                    self.assertEqual(load_adapter(name), {**spec, "_path": str(path)})
+                self.assertEqual(path.read_bytes(), raw.encode())
+                path.unlink()
+
+    def test_cli_explicit_yaml_adapter(self) -> None:
+        path = self.tmp / "custom.yaml"
+        raw = (
+            "site: api-bilibili-com\ndomain: api.bilibili.com\nactions:\n"
+            "  msg_replies: {tier: mv3_fetch}\n"
+            "  custom_read:\n"
+            f"    request: {{method: GET, url: 'http://127.0.0.1:{self.port}/api/topics'}}\n"
+        ).encode()
+        path.write_bytes(raw)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "bin/fmu"), "site", "run", "api-bilibili-com",
+             "custom_read", "--adapter", str(path), "--json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(json.loads(result.stdout)["status"], 200)
+        self.assertEqual(path.read_bytes(), raw)
+
     def test_cli_site_and_headlessify_end_to_end(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(SRC)
@@ -814,6 +855,17 @@ class TestHeadlessifyHardeningAndAttribution(unittest.TestCase):
         else:
             os.environ["FMU_PERF_LOG_DIR"] = self._prev_log_dir
         self._tmp.cleanup()
+
+    def test_starter_site_adapters_secret_free(self) -> None:
+        import yaml
+
+        site_files = sorted((ROOT / "sites").glob("*.yaml"))
+        self.assertGreaterEqual(len(site_files), 8)
+        for path in site_files:
+            with self.subTest(adapter=path.name):
+                data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                self.assertIsInstance(data, dict)
+                self.assertEqual(audit_adapter_for_secrets(data), [])
 
     def test_sensitive_query_scrub_audit_and_auto_learn_filters(self) -> None:
         ev = scrub_network_event(

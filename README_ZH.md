@@ -1,4 +1,4 @@
-# Faster Mac Use (`fmu`) + `browser-routing` 技能包
+# Faster Mac Use (`fmu`)
 
 [English README](README.md)
 
@@ -59,77 +59,99 @@ Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use)
 
-`faster-mac-use` (`fmu`) 是一个面向 macOS 的后台多光标浏览器与原生应用控制引擎，现已直接捆绑 **[`browser-routing` 路由技能](.agents/skills/browser-routing/SKILL.md)** 和 **Antigravity 一键原生插件**。Agent 在 Chrome 后台 `"Agent"` 标签组和原生 Mac 软件里并行操作时，你的物理鼠标纹丝不动（`0.0 px` 偏移）、当前窗口不丢焦点、Chrome 144 无远程调试弹窗，每步返回几百 token 的 `+/~/-` `@uid` 增量 diff，而不是整张截图或几十万 token 的完整 DOM 树。
+**后台驱动已登录 Chrome、171+ 零标签页站点 CLI 与原生 Mac 应用 — 你继续打字，鼠标 0.0 px 偏移、Chrome 144 零弹窗、Token 省 78%–94%。**
 
-> **强烈推荐给 Antigravity 用户：** Antigravity 内置的电脑/浏览器子代理跑在独立的沙盒 webview 里，既偏慢又没法复用你平时已登录的 Chrome 标签页。用这一套 `faster-mac-use` + `browser-routing` 打包插件，一条命令就能把 MCP 引擎、五通道路由技能和常驻路由规则一起装进 Antigravity，让它默认走高速后台通道，彻底告别笨重的内置浏览器子代理。
-
-![Faster Mac Use + Browser Routing 5-Lane Agent Harness](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/browser-routing-bundle.png)
-
-## 一行安装（也可以直接把本仓库链接丢给你的 AI 客户端帮你装）
-
-### 1. Antigravity 用户（推荐：一键原生插件）
-
-自动把 `faster-mac-use` MCP + `browser-routing` 技能 + 常驻路由规则装到 `~/.gemini/config/plugins/faster-mac-use/`（不改 `config.json`，下一轮对话自动生效）：
-
-```bash
-uvx --from faster-mac-use fmu setup --antigravity
-
-# 或一键安装完整的「Agent Hands + Vault」组合（faster-mac-use + Agent Autofill 自动填表与零 FDA 验证码）：
-uvx --from faster-mac-use fmu setup --antigravity --with-autofill
+```sh
+npx skills add lifan-builds/faster-mac-use   # 一键安装 4 个 MIT Agent 技能（Claude Code / Cursor / Codex / OpenClaw）
+uvx faster-mac-use mcp                       # 直接启动 stdio MCP（或：brew install lifan-builds/tap/fmu）
 ```
 
-### 2. Claude Code / Codex / Cursor 用户
+> **直接复制发给 Claude Code / Cursor / Codex / 任意 Agent：**
+> `安装 faster-mac-use（运行 npx skills add lifan-builds/faster-mac-use 和 uvx faster-mac-use mcp），用 fmu doctor 验证环境，后续后台操作 Chrome、零标签页站点 CLI 与原生 Mac 应用统一走 fmu。`
 
-```bash
-# 安装 browser-routing 技能到 ~/.agents/skills 以及已检测到的客户端目录（加 --with-autofill 同时配好 agent-autofill）
-uvx --from faster-mac-use fmu setup --all --with-autofill
+**[▶ 免安装在线体验：4 工具同屏竞速回放 & 186 站点 CLI 命令浏览器 → clifan.com/faster-mac-use](https://clifan.com/faster-mac-use/)**
 
-# 注册 MCP 服务
-claude mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
-codex mcp add faster-mac-use -- uvx --from faster-mac-use fmu mcp
+[![1× 原速 Mac 实屏录制：左侧前台实时编码，右侧后台驱动已登录 Chrome 与原生 Mac 应用，鼠标偏移 0.0 px](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
+
+> 协议说明：仅在本机把 `fmu` 当作 CLI 或 MCP 服务使用，[不会让你的私有代码受 AGPL 约束](https://www.gnu.org/licenses/agpl-3.0.html#section2)。顶层 [`skills/`](skills/)、[`sites/*.yaml`](sites/) 与 [`npx` 启动器](npm/faster-mac-use/) 均按 **MIT** 授权且**免签 CLA**。
+
+- **真后台零打扰** — Chrome MV3 主动桥接后台 `"Agent"` 标签组（Chrome 144 零远程调试弹窗）+ Swift `AXObserver` 守护进程。[五组实测](benchmarks/results/latest_benchmark.md)中鼠标偏移 **0.0 px**、焦点切换 **0 次**。
+- **零标签页极速** — 重复站点自动降维成 `fmu site` / 复用 MV3 直跑 `171+` 个 `fmu opencli` 站点。[中位耗时](#工具对比)：无头 **84.5 ms**、原生 AX **137.8 ms**、零标签页 HTTP **300.2 ms**、已登录 Chrome **540 ms**。
+- **省 78%–94% Token** — 7 天 23,186 次实测平均每次仅 **404.3 token**；[10 步网页任务](benchmarks/results/latest_benchmark.md)累计 **5,161 tok**，对比 `agent-browser`（23,288）和 `Playwright MCP`（231,305）。
+
+[在线交互体验](https://clifan.com/faster-mac-use/) · [3 行实战命令](#试用命令行) · [4 个 MIT 技能](skills/) · [内置站点配置](sites/) · [接入客户端](#接入客户端) · [工具对比](#工具对比)
+
+[四条路径与权限](docs/routes.zh-CN.md) · [录制说明](docs/background-demo.md) · [FMU 与 Cua Driver 配对实测](benchmarks/paired/README.md)
+
+## 试用命令行
+
+用 `uv tool install faster-mac-use` 或 `brew install lifan-builds/tap/fmu` 安装。只想试一条命令的话，把下面的 `fmu` 换成 `uvx faster-mac-use` 即可。
+
+```sh
+# 1. 一行直跑 171+ 热门站点（HN、B站、Reddit、小红书、V2EX）— 0 额外插件/守护进程
+fmu opencli hackernews top --limit 5
+
+# 2. 把高频站点降维成 0 标签页 ~300 ms CLI（也可直接导入 sites/*.yaml）
+fmu headlessify probe https://linux.do/latest.json && fmu site linux-do latest --limit 5
+
+# 3. 授予辅助功能权限后，让计算器在后台算出 7 × 6
+fmu app Calculator click 7 Multiply 6 Equals
 ```
 
-### 3. DeepSeek Harness（dsh）桌面版用户
+网页交互同样支持终端快捷命令（`fmu open <url>`、`fmu snapshot -i`、`fmu click @u2`、`fmu diff`、`fmu close`），每次操作直接返回 `+/~/-` 增量，无变化时 `diff` 仅需约 `2 ms`。Homebrew 7 需先查看[配方](https://github.com/lifan-builds/homebrew-tap/blob/main/Formula/faster-mac-use.rb)，确认后执行 `brew trust --formula lifan-builds/tap/faster-mac-use`。
 
-一键安装 `browser-routing` 技能（`~/.agents/skills`）并写入 `~/.dsh/profiles/desktop/cordis.patch.yml`（保存即热加载、无需重启；新会话中出现 `mcp__faster-mac-use__cua` 工具）：
+### 首次设置与权限
 
-```bash
-uvx --from faster-mac-use fmu setup --dsh
+在终端运行 `fmu onboard`，或用 `fmu onboard --web` 打开仅本机可访问的 `/setup` 页面。按需选择 `web`、`chrome`、`native` 或 `capture`。想单独检查网页环境，可以运行 `fmu doctor --task web`。检查时不会弹出权限申请。
+
+- **公开网页和已登录的 Chrome** 都不需要辅助功能或屏幕录制权限。如果找不到无头浏览器，运行 `uvx playwright install chromium`。要用 Chrome 里的登录状态，先运行 `fmu extension install`，再到 `chrome://extensions` 开启开发者模式，点「加载已解压的扩展程序」，选择 `~/.fmu/extension`。最后用 `fmu doctor --task chrome` 检查连接。
+- **原生应用** 需要辅助功能权限。首次编译助手需要 Xcode 命令行工具。可以在设置页申请权限，也可以运行 `fmu doctor --task native --fix --only ax --wait`。在「隐私与安全性 → 辅助功能」或系统跳转的保护设置页核对应用名称，可能是终端或 IDE。只给你信任的应用授权。
+- **窗口截图和图像文字识别（OCR）** 另需屏幕录制权限。按需运行 `fmu doctor --task capture --fix --only capture --wait` 申请。不开启也能用常规辅助功能操作。
+
+用 `fmu tabs status` 查看各个 Chrome 配置文件中由 Agent 打开的标签页。运行 `fmu tabs cleanup --dry-run` 可预览哪些会被清理。
+
+## 接入客户端
+
+在支持 stdio MCP 的客户端里，把命令设为 `uvx`，参数依次填 `faster-mac-use` 和 `mcp`。进程启动后会等待客户端输入。如果配置文件使用 `mcpServers`，合并下面这条记录即可。
+
+```json
+{"mcpServers":{"faster-mac-use":{"command":"uvx","args":["faster-mac-use","mcp"]}}}
 ```
 
-也可手动配置（运行 `uvx --from faster-mac-use fmu setup --skill-only` 后在 `~/.dsh/profiles/desktop/cordis.patch.yml` 中添加以下条目，若原文件仅有占位 `[]` 请直接替换）：
+| 客户端 | 接入方式 |
+| --- | --- |
+| Claude Code | `claude mcp add faster-mac-use -- uvx faster-mac-use mcp` |
+| Codex | `codex mcp add faster-mac-use -- uvx faster-mac-use mcp` |
+| Cursor / Windsurf | 在 MCP 设置中添加上面的 stdio 配置。 |
+| OpenClaw | 直接使用上面的终端命令，或配置 stdio MCP 桥接。 |
+| Antigravity | 运行 `uvx faster-mac-use setup --antigravity`，将原生插件、MCP 配置、技能和路由规则安装到 `~/.gemini/config/plugins/faster-mac-use/`。下一轮对话生效。 |
+| DeepSeek Harness | 运行 `uvx faster-mac-use setup --dsh` 安装共享技能并注册桌面版 MCP。 |
 
-```yaml
-- insert:
-    - id: mcp-faster-mac-use
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: "faster-mac-use"
-        transport: "stdio"
-        command: "uvx"
-        args: [ "--from", "faster-mac-use", "fmu", "mcp" ]
-        startupTimeoutMs: 120000
-```
+用 `uvx faster-mac-use setup --all` 安装 [browser-routing 技能](.agents/skills/browser-routing/SKILL.md)。加 `--with-autofill` 可同时接入 [Agent Autofill](https://github.com/lifan-builds/agent-autofill)，加 `--dry-run` 可先查看将写入的文件。
 
-操控已登录 Chrome 后台标签页还需一次性加载仓库内附带的本地未打包 MV3 扩展（`extension/`）：打开 `chrome://extensions` → 开启开发者模式 → 加载已解压的扩展程序 → 选择该 `extension` 目录。
+## 工具对比
 
-### 4. 五秒体验（不抢焦点、零安装）
+| 工具 | 常见用途 | FMU 的做法 |
+| --- | --- | --- |
+| **Faster Mac Use** | 同一会话操作已登录的 Chrome DOM 和 macOS 辅助功能（AX） | [本地回放](docs/background-demo.md)中鼠标偏移 **0.0 px**，增量读取耗时 **2.0 ms**，HTTP 返回的订单数据约 **8 token**。 |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) | 用 DevTools 检查运行中的浏览器 | MV3 扩展主动连接本机，Chrome 144 远程调试授权弹窗 **0 次**。 |
+| [agent-browser](https://github.com/vercel-labs/agent-browser) | 通过终端操作带编号的网页元素 | `snapshot` 和 `diff` 共用编号，实测平均每次调用约 **404.3 token**。 |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | 通过无障碍树快照操作页面 | 首次快照后只读变化的行。参见[十步任务对比](README.md#benchmarks)。 |
+| [Browser Use](https://github.com/browser-use/browser-use) | 运行浏览器智能体 | 由现有智能体决定步骤，FMU 执行操作。 |
+| [OpenCLI](https://github.com/jackwener/OpenCLI) | 按站点调用命令 | `fmu opencli` 复用扩展接入 **171+ 个站点**。`fmu site` 的 HTTP 读取中位耗时 **300.2 ms**，打开 **0 个标签页**。 |
+| [Peekaboo](https://github.com/openclaw/Peekaboo) | 操作原生 Mac 应用，读取屏幕内容 | 一次请求可以组合 AX、本地 OCR 和网页 DOM。 |
+| [Cua](https://github.com/trycua/cua) | 桌面自动化和虚拟机 | 直接使用当前 Mac 上的应用和浏览器登录状态。 |
 
-直接在后台用 macOS 计算器算 `7 × 6 =`：
+表中数据来自 FMU，各项目链接介绍对应工具的用法。截至 **2026 年 12 月 13 日**，`fmu --perf 7` 的七天样本共 **23,186 次调用**，有快照记录的结果里 **77.5%** 只返回变化或标记未变化。无头浏览器、原生 AX、已登录 MV3 和零标签页 MV3 fetch 的中位耗时分别为 **84.5、137.8、540.0 和 375.0 ms**。性能日志只保存在本机。
 
-```bash
-uvx --from faster-mac-use fmu '{
-  "surface": "app",
-  "app": "Calculator",
-  "steps": [
-    {"op": "key", "name": "escape"},
-    {"op": "click", "name": "7"},
-    {"op": "click", "name": "Multiply"},
-    {"op": "click", "name": "6"},
-    {"op": "click", "name": "Equals"}
-  ]
-}'
-```
+在[十步网页任务](benchmarks/results/latest_benchmark.md)中，实跑 agent-browser 的累计输入为 23,288 token，耗时 1,608 ms。FMU 使用 DOM 增量更新，累计输入为 5,161 token，耗时 281 ms。两者的鼠标偏移和焦点切换均为零。报告里的 Codex 和 Playwright MCP 数据由协议模拟得出。
+
+### [v1.0.2 更新](CHANGELOG.md#102-2026-12-16)
+
+- 辅助功能读不到按钮文字时，按名称点击可以对目标窗口重新做 OCR。不可变的 `SnapshotToken` 把目标绑定到对应窗口和快照。快照过期或有多个匹配项时，FMU 会拒绝点击。
+- v2 标签页记录按 Chrome 配置文件分开保存，重启后依然有效。FMU 会清理闲置或所属进程已退出的标签页。用户接手过的验证码页面，只有在确认所属进程已退出、保留期已满且宽限期已过后，才会解除这层保护。
+- 用 `fmu onboard --task native` 检查原生应用环境，用 `fmu update` 主动升级。日常运行 CLI 和 MCP 时，更新提示只读取本地缓存。
+- 仓库新增 4 个 MIT 技能、10 个站点适配器示例、npm 启动器和 Agent Autofill Core 使用指引。测试使用隔离的用户目录。发布脚本统一更新 10 份版本信息，并在校验 PyPI 源码包后自动更新 Homebrew 配方。
 
 ## 为什么要把 `faster-mac-use` 和 `browser-routing` 打包在一起？
 
@@ -140,15 +162,15 @@ uvx --from faster-mac-use fmu '{
 | 任务类型 | `browser-routing` 路由去向 | 实测速度 / 开销 |
 | --- | --- | --- |
 | **结构化数据 / Git / 接口** | 优先 CLI / API / 本地 MCP（`gh`、`curl` 等） | `0` 浏览器 token |
-| **高频复用站点** | `fmu site` / `cua.fetch()`（自动学习的 T1 `curl_cffi` 与 T2 零标签页 MV3 SW 抓取） | **`~370 ms` p50**，`0` 标签页 |
+| **高频复用站点** | `fmu site` / `cua.fetch()`（自动学习的 T1 `curl_cffi` 与 T2 零标签页 MV3 SW 抓取） | **`300–375 ms` p50**，`0` 标签页 |
 | **171+ 热门站点适配器** | `fmu opencli` / `cua.opencli()`（复用 FMU MV3 扩展直连 [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI)） | `0` 额外扩展/守护进程；公开命令 `0` 标签页 |
 | **YouTube / B站 视频内容** | `youtube_transcript_api` + oEmbed / `yt-dlp --skip-download` | 约 `1.5s`，不开网页 |
 | **公开信息检索** | 先用内置 `search_web`，只打开选中的目标页 | 不在搜索结果页瞎点 |
-| **公开页 / 本地前端调试 QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`49–198 ms` p50** |
-| **已登录 Chrome / 扩展管理** | `fmu` MV3 扩展桥接（`ws://127.0.0.1:19222/ext`）后台标签组 | **`90.5 ms` p50**（实测） |
+| **公开页 / 本地前端调试 QA** | `fmu` headless + `setViewport()` + `layoutAudit()` + `errors()` | **`84.5 ms` p50** |
+| **已登录 Chrome / 扩展管理** | `fmu` MV3 扩展桥接（`ws://127.0.0.1:19222/ext`）后台标签组 | **`540.0 ms` p50**（实测） |
 | **原生 Mac 应用与 `<canvas>`** | Swift `AXObserver` 守护进程 + Apple Silicon `Vision` 本地 OCR | **`<1 ms`** 脏子树 diff，`0` 视觉 token |
 | **表单 / 登录 / 结账 / 验证码** | `tab.prepareAutofill()` + [`agent-autofill`](https://github.com/lifan-builds/agent-autofill)（`--with-autofill`） | **1 轮** `@uid` 匹配 + 零 FDA 短信/邮件验证码 |
-| **CAPTCHA / 反爬人机验证** | 可见 Chrome 中自动同标签页人工接管/恢复 | 识别 provider/stage；不点击、不注入 token、不换浏览器 |
+| **CAPTCHA / 反爬人机验证** | 可见 Chrome 中自动处理，失败后可在原标签页人工接管 | 支持复选框、本地视觉和可选的第三方服务 |
 
 ### CAPTCHA 自动求解与同标签页接管
 
@@ -174,7 +196,7 @@ Solver 配置：`fmu setup --captcha-solver capsolver` 会提示输入 key（或
 ### 高频站点无头化（`fmu headlessify` / `fmu site`）与 `fmu opencli`（171+ 站点）
 
 - **自动学习零标签页适配器（`fmu headlessify` / `fmu site`）：** 后台自动把高频只读 JSON 接口沉淀为脱敏的 `~/.fmu/sites/<domain>.yaml`（支持 T1 `curl_cffi` 直连、T2 零标签页 Chrome MV3 Service Worker `cua.fetch()` 与 T3 页内 `tab.fetch()`，写操作默认 dry-run 并强制 `--confirm-write`）。
-- **零额外插件运行 1,291 条 OpenCLI 命令（`fmu opencli`）：** 通过本地临时 `OPENCLI_CDP_ENDPOINT` 中继（`src/fmu/cdp_relay.py`）直接复用 FMU 现有 MV3 扩展运行 [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI)（Apache-2.0，覆盖 B站、小红书、X/Twitter、Reddit、V2EX、LINUX DO、一亩三分地、Hacker News 等 171+ 站点），**无需安装第二个 Chrome 扩展，无需常驻 OpenCLI daemon**；公开命令 `0` 标签页，登录态/签名 SPA 命令按需拉起 1 个后台 `"Agent"` 标签页并在结束后自动关闭。
+- **零额外插件运行 1,291 条 OpenCLI 命令（`fmu opencli`）：** 通过[本地 CDP 中继](src/fmu/cdp_relay.py) 和 `OPENCLI_CDP_ENDPOINT`直接复用 FMU 现有 MV3 扩展运行 [`jackwener/OpenCLI`](https://github.com/jackwener/OpenCLI)（Apache-2.0，覆盖 B站、小红书、X/Twitter、Reddit、V2EX、LINUX DO、一亩三分地、Hacker News 等 171+ 站点），**无需安装第二个 Chrome 扩展，无需常驻 OpenCLI daemon**；公开命令 `0` 标签页，登录态/签名 SPA 命令按需拉起 1 个后台 `"Agent"` 标签页并在结束后自动关闭。
 - **2026 W3C WebMCP 支持：** 原生支持 `document.modelContext` / `navigator.modelContext`、Chrome `navigator.modelContextTesting`、声明式 `<form toolname>` 表单工具及本地可复用 Virtual WebMCP 宏（`~/.fmu/macros/`）。
 
 ```bash
@@ -187,21 +209,16 @@ fmu opencli hackernews top --limit 2
 fmu opencli bilibili creator-stats BV1pFkrzkENm
 ```
 
-### 7 天真实生产遥测（`fmu --perf 7`）
-
-来自日常 Antigravity 高强度使用的 **16,190 次真实调用**（非玩具 benchmark）：
-- **紧凑 diff / unchanged 命中率：** **`79.2%`**（`9,535` 次未变化 + `3,052` 次增量 diff 对比 `3,313` 次快照；平均单次 `884.4` tokens）。
-- **分通道中位延迟：** 已登录 Chrome MV3 **`90.5 ms`**（`13,832` 次） · headless Playwright **`197.9 ms`**（`961` 次） · 零标签页 `headlessify` HTTP/MV3 **`372–374 ms`**（`238` 次） · 原生 macOS AX **`374.9 ms`**（`1,107` 次）。
-- **单回合批量执行：** `15,286` 次有状态 REPL 链式调用 + `555` 次批量 steps + `82` 次多光标并行调用 + `3,754` 次严格 CSP 缓存直通。
-
 ## 局限说明
 
 - 原生 Swift `AXObserver` 和 Apple Silicon `Vision.framework` OCR 仅支持 macOS（需要给终端开辅助功能权限）。
-- 操控已登录 Chrome 后台标签页需要加载仓库内附带的本地未打包 MV3 扩展（`extension/`）；无头模式 `headless` 无需扩展即可直接跑。
-- **后台自动更新与技能/插件同步默认开启**（支持 `uvx`、`uv tool`、`pipx` 和可写 `pip` 安装，本地 `git` 仓库、Homebrew 与 CI 自动跳过）；可随时运行 `fmu update` 立即更新，或设置 `DISABLE_AUTOUPDATER=1` / `FMU_NO_AUTO_UPDATE=1` 关闭自动更新。
+- 操控已登录 Chrome 后台标签页需要加载仓库内附带的本地未打包 MV3 扩展（`~/.fmu/extension`）；无头模式 `headless` 无需扩展即可直接跑。
+- 运行 `fmu update --check` 检查新版本，运行 `fmu update` 升级并同步已安装的技能、插件和 Chrome 桥接扩展。只想升级软件包时，加上 `--no-setup`。CLI 和 MCP 会根据上次检查的结果提示更新，设置 `FMU_NO_UPDATE_CHECK=1` 可关闭提示。
 
 ## 社区与开源协议
 
+仅在本机把 `fmu` 当作 CLI 或 MCP 服务使用，[不会让你的私有代码仓库受 AGPL 约束](https://www.gnu.org/licenses/agpl-3.0.html#section2)。顶层技能包（`skills/**`）、社区站点适配器（`sites/*.yaml`）及 `npx` 启动器（`npm/faster-mac-use/`）单独按 **MIT** 协议授权且**免签 CLA**。
+
 感谢 [LINUX DO](https://linux.do) 社区的开源氛围与技术交流支持。
 
-本项目基于 [AGPL-3.0-only](LICENSE) 开源，并附带 [ATTRIBUTION.md](ATTRIBUTION.md) 中的 Section 7 署名条款；向本仓库提交 PR 需一次性签署 [CLA](CLA.md)。觉得顺手的话，欢迎点个 Star 支持一下。
+核心引擎与扩展基于 [AGPL-3.0-only](LICENSE) 开源，并附带 [ATTRIBUTION.md](ATTRIBUTION.md) 中的 Section 7 署名条款；仅修改核心代码（`src/`、`extension/`）的 PR 需一次性签署 [CLA](CLA.md)，站点配置 / 技能 / 文档 PR 无需签署。觉得顺手的话，欢迎点个 Star 支持一下。

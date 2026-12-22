@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
+"""Tool description shared by the MCP server and runtime."""
+
+MCP_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "Faster Mac Use",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "openWorldHint": True,
+    },
+    "name": "cua",
+    "description": (
+        "Computer-Use Agent (cua): Background Chrome ('Agent' Tab Group), Windows UIA and macOS Accessibility control with multi-cursor isolation, stateful REPL (`code`), "
+        "declarative `steps` batching, and `+/~/-` UID diffs. Zero focus/cursor theft. "
+        "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.fetch(url)` for zero-tab logged-in Chrome fetch, `cua.runSite(site,action,args)` for headlessified sites, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
+        "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
+        "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
+        "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened). "
+        "Use `tab.keep('reason')` / `{handoff:true}` to pin pending handoff tabs, `{ephemeral:true}` for short-lived lookups, `cua.listTabs({stale:true})` to inspect lifecycle state, and `cua.cleanupTabs()` / `cua.reopenClosedTab()` to sweep or undo."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "description": "Use indented Python for loops and control flow. Run page JavaScript in tab.evalValue(...). tab.waitForValue(readOnlyJS, timeoutMs) returns the first value other than undefined. tab.requireWait(condition, timeoutMs) stops on failure. tab.id identifies any tab, tab.chromeTabId is numeric or None. app.snapshot() reads full AX, app.diff() returns changes; on # ax_blind canvas apps, use app.ocr() (if permitted) or ask the user before optional handoff to an exposed host computer-use tool or manual Skydive."},
+            "agent": {"type": "string", "description": "Optional sub-agent cursor ID"},
+            "sessionLabel": {"type": "string", "description": "Task label for the Chrome Agent tab group"},
+            "timeout": {"type": "number", "description": "Total response window in seconds for long indirect waits, up to 180. Can extend the automatic window without changing the page condition deadline."},
+            "closeMyTabs": {"type": ["boolean", "object"], "description": "Close tabs opened by this session when finished"},
+            "closeAgentTabs": {"type": ["boolean", "object"]},
+            "cleanupTabs": {"type": ["boolean", "object"], "description": "Run safe Park/Reap sweep ({dryRun, forceSafeReap, mode})"},
+            "reopenClosedTab": {"type": ["boolean", "integer", "object"], "description": "Reopen a recently auto-reaped agent tab"},
+            "closedTabs": {"type": ["boolean", "object"], "description": "List recently auto-reaped agent tabs"},
+            "handoff": {"type": "boolean", "description": "Mark tab as human handoff (never auto-closed)"},
+            "ephemeral": {"type": "boolean", "description": "Mark tab as short-TTL ephemeral lookup"},
+            "audio": {"type": "boolean", "description": "Allow tab audio (agent tabs auto-mute when audible by default)"},
+            "keep": {"type": "array", "items": {"type": ["integer", "string"]}},
+            "tabs": {"type": "array", "items": {"type": ["integer", "string"]}},
+            "parallel": {"type": "array", "items": {"type": "object"}, "description": "Concurrent multi-cursor requests"},
+            "surface": {"type": "string", "enum": ["web", "browser", "app"], "description": "Target surface ('web' or macOS 'app')"},
+            "app": {"type": "string", "description": "macOS app name or bundle ID (e.g. 'Calculator')"},
+            "window": {"type": "string"},
+            "windowId": {"type": "integer"},
+            "profile": {"type": "string", "description": "Target Chrome profile label/ID (or 'default') when multiple profiles are connected"},
+            "chromeTabId": {"type": "integer"},
+            "url": {"type": "string", "description": "Target web URL"},
+            "mode": {"type": "string", "enum": ["chrome", "extension", "headless"], "description": "Browser mode ('chrome' MV3 or 'headless')"},
+            "requireExtension": {"type": "boolean"},
+            "reuseExisting": {"type": "boolean"},
+            "listTabs": {"type": ["boolean", "string", "object"]},
+            "listExtensions": {"type": ["boolean", "string", "object"]},
+            "setExtensionEnabled": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                },
+                "required": ["enabled"],
+            },
+            "installExtension": {"type": ["string", "object"], "description": "Install/reload unpacked Chrome extension from absolute path"},
+            "triggerExtensionAction": {"type": ["string", "object"], "description": "Trigger a Chrome extension toolbar action by id/name"},
+            "bridgeStatus": {"type": "boolean"},
+            "reloadExtension": {"type": ["boolean", "string", "object"], "description": "Reload FMU bridge (true) or another unpacked extension in place (id/name/path)"},
+            "perfReport": {"type": ["boolean", "object"]},
+            "statusBar": {"type": "boolean"},
+            "liveView": {"type": "boolean"},
+            "togglePreview": {"type": "boolean"},
+            "menuOutline": {"type": "boolean"},
+            "menuAction": {"type": "string"},
+            "dumpUiSnapshots": {"type": "string"},
+            "highlightWindow": {"type": "boolean"},
+            "toggleZoom": {"type": "boolean"},
+            "stop": {"type": "boolean"},
+            "resume": {"type": "boolean"},
+            "session": {"type": "string"},
+            "query": {"type": "string"},
+            "diff": {"type": "boolean"},
+            "fullTable": {"type": "boolean"},
+            "fullPage": {"type": "boolean"},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value}). In structured web steps only, set required:true on waitFor to stop later steps on failure."},
+            "reset": {"type": "boolean"},
+        },
+    },
+}

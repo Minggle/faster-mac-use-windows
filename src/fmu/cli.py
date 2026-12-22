@@ -4,14 +4,12 @@
 
 from __future__ import annotations
 import json
-import math
 import os
 from pathlib import Path
 import re
 import socket
 import subprocess
 import sys
-import threading
 import time
 from typing import Any
 
@@ -19,11 +17,14 @@ _SRC_DIR = str(Path(__file__).resolve().parents[1])
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
+from fmu import ATTRIBUTION, __version__  # noqa: E402
+
 DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock")
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )
 _CODE_WAIT_CALL_RE = re.compile(r"\b(?:waitFor|wait_for|waitUntil)\s*\(")
+_CODE_CONDITION_WAIT_RE = re.compile(r"\b(?:requireWait|waitForValue|wait_for_value)\s*\(")
 _CODE_GOTO_CALL_RE = re.compile(r"\b(?:goto|navigate)\s*\(")
 _CODE_SLEEP_S_RE = re.compile(r"\btime\.sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)")
 _CODE_LOOP_RE = re.compile(r"\b(?:for|while)\b")
@@ -77,35 +78,10 @@ def _estimate_upload_bytes(req: dict[str, Any]) -> int:
     return total_bytes
 
 
-def _parse_wait_ms(val: Any) -> float:
-    if isinstance(val, bool) or val is None:
-        return 0.0
-    try:
-        ms = float(val)
-    except (TypeError, ValueError):
-        return 0.0
-    return ms if math.isfinite(ms) and ms > 0.0 else 0.0
-
-
-def _step_wait_ms(st_item: dict[str, Any]) -> float:
-    for key in ("timeoutMs", "timeout", "ms", "wait", "waitFor", "wait_for"):
-        val = st_item.get(key)
-        if isinstance(val, dict):
-            for sub_key in ("timeoutMs", "timeout", "ms"):
-                ms = _parse_wait_ms(val.get(sub_key))
-                if ms > 0.0:
-                    return ms
-        else:
-            ms = _parse_wait_ms(val)
-            if ms > 0.0:
-                return ms
-    return 0.0
-
-
 # waitFor can escalate into the autonomous CAPTCHA pipeline (click, local
 # vision, solver service, then same-tab handoff), which outlives the step's own
 # timeout; the CLI must keep listening for the daemon's answer.
-_CAPTCHA_SOLVE_OPS = {"waitfor", "wait_for", "waituntil", "solvecaptcha", "solve_captcha", "waitforcaptchaclear", "captchatiles", "captcha_tiles", "click"}
+_CAPTCHA_SOLVE_OPS = {"waitfor", "solvecaptcha", "solve_captcha", "waitforcaptchaclear", "captchatiles", "captcha_tiles", "click"}
 _CAPTCHA_PIPELINE_ALLOWANCE_S = 300.0
 
 
@@ -124,34 +100,84 @@ def _estimate_code_loop_multiplier(code_str: str, loop_count: int) -> float:
     return min(40.0, max(base, float(max_range_iters)))
 
 
-def _estimate_request_wait_s(req: dict[str, Any]) -> float:
+def _condition_wait_budget(code: str) -> float:
+    """Sum sequential waits once per call, including the steps before a condition."""
+    import ast
+
+    try:
+        tree = ast.parse(code.strip())
+    except (SyntaxError, RecursionError):
+        return 120.0
+    total = 0.0
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        name = call.func.attr
+        if name == "sleep" and isinstance(call.func.value, ast.Name) and call.func.value.id == "time":
+            # Counted separately in seconds with the other time.sleep calls.
+            continue
+        fixed = name in ("wait", "sleep")
+        condition = name in (
+            "requireWait", "waitForValue", "wait_for_value", "waitFor", "wait_for", "waitUntil",
+            "waitForEval", "wait_for_eval", "waitForChange", "wait_for_change",
+        )
+        keys = ("ms",) if fixed else ("timeoutMs", "timeout_ms", "timeout_s", "timeoutSeconds", "timeout")
+        keyword = next((k for k in call.keywords if k.arg in keys), None)
+        pos = 0 if fixed else 1
+        timeout = keyword.value if keyword else (call.args[pos] if len(call.args) > pos else None)
+        if not (fixed or condition or keyword):
+            continue
+        if isinstance(timeout, ast.Constant) and type(timeout.value) in (int, float):
+            ms = timeout.value
+            if keyword and (keyword.arg in ("timeout_s", "timeoutSeconds") or (keyword.arg == "timeout" and 0 < ms <= 120)):
+                ms *= 1000
+            total += min(120000, max(0, ms)) / 1000
+        elif (
+            timeout is None
+            and not any(isinstance(arg, ast.Starred) for arg in call.args)
+            and all(k.arg for k in call.keywords)
+            and (fixed or name in ("waitForValue", "wait_for_value") or (call.args and isinstance(call.args[0], ast.Constant)))
+        ):
+            total += 0.25 if fixed else 5
+        else:
+            total += 120
+    return total
+
+
+def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
     extra_s = 0.0
     steps = req.get("steps")
-    if isinstance(steps, list):
-        for st_item in steps:
-            if isinstance(st_item, dict):
-                extra_s += _step_wait_ms(st_item) / 1000.0
-        if any(
-            isinstance(st, dict)
-            and str(st.get("op") or st.get("action") or "").lower() in _CAPTCHA_SOLVE_OPS
-            and st.get("captchaHandoff") is not False
-            for st in steps
-        ):
+    if isinstance(steps, list) and steps:
+        from fmu.request import normalize_step_dict, step_wait_ms
+
+        allow_handoff = False
+        for raw in steps:
+            if not isinstance(raw, dict):
+                continue
+            step = normalize_step_dict(raw)
+            extra_s += step_wait_ms(step) / 1000.0
+            # Keep the existing explicit-operation handoff allowance. Required
+            # waits stop on failure and never enter that pipeline.
+            if (
+                (raw.get("op") or raw.get("action"))
+                and str(step.get("op") or step.get("action")).lower() in _CAPTCHA_SOLVE_OPS
+                and not step.get("required")
+                and step.get("captchaHandoff") is not False
+            ):
+                allow_handoff = True
+        if allow_handoff:
             extra_s += _CAPTCHA_PIPELINE_ALLOWANCE_S
     code_str = str(req.get("code") or "")
     if code_str:
-        code_wait_s = 0.0
-        explicit_wait_matches = 0
-        for m in _CODE_WAIT_MS_RE.finditer(code_str):
-            raw_ms = m.group(1) or m.group(2)
-            if raw_ms:
-                explicit_wait_matches += 1
-                code_wait_s += min(30.0, float(raw_ms) / 1000.0)
+        if _CODE_CONDITION_WAIT_RE.search(code_str):
+            code_wait_s = _condition_wait_budget(code_str)
+        else:
+            matches = list(_CODE_WAIT_MS_RE.finditer(code_str))
+            code_wait_s = sum(min(30.0, float(m.group(1) or m.group(2)) / 1000.0) for m in matches)
+            wait_calls = len(_CODE_WAIT_CALL_RE.findall(code_str))
+            code_wait_s += max(0, wait_calls - len(matches)) * 8.0
         for m in _CODE_SLEEP_S_RE.finditer(code_str):
             code_wait_s += min(30.0, float(m.group(1)))
-        wait_calls = len(_CODE_WAIT_CALL_RE.findall(code_str))
-        if wait_calls > explicit_wait_matches:
-            code_wait_s += (wait_calls - explicit_wait_matches) * 8.0
         goto_calls = len(_CODE_GOTO_CALL_RE.findall(code_str))
         if goto_calls > 0:
             code_wait_s += goto_calls * 5.0
@@ -160,14 +186,24 @@ def _estimate_request_wait_s(req: dict[str, Any]) -> float:
             if loop_count >= 1:
                 code_wait_s *= _estimate_code_loop_multiplier(code_str, loop_count)
             extra_s += min(155.0, code_wait_s)
-    upload_bytes = _estimate_upload_bytes(req)
+    upload_bytes = _estimate_upload_bytes(req) if include_uploads else 0
     if upload_bytes > 0:
         extra_s += max(30.0, (upload_bytes / (20 * 1024 * 1024)) + 30.0)
     par = req.get("parallel")
     if isinstance(par, list) and par:
-        sub_waits = [_estimate_request_wait_s(sub) for sub in par if isinstance(sub, dict)]
+        sub_waits = [_estimate_request_wait_s(sub, include_uploads=include_uploads) for sub in par if isinstance(sub, dict)]
         extra_s = max(extra_s, 30.0, (max(sub_waits) + 15.0) if sub_waits else 30.0)
     return extra_s
+
+
+def listener_timeout_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
+    """The daemon cannot rely on file sizes from the client's working directory."""
+    extra_s = _estimate_request_wait_s(req, include_uploads=include_uploads)
+    limit = 600.0 if extra_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S or (include_uploads and _estimate_upload_bytes(req)) else 180.0
+    # An explicit total can extend the window for waits known only at execution.
+    total = req.get("timeout")
+    declared = min(180.0, total) if isinstance(total, (int, float)) and total > 0 else 0.0
+    return min(limit, max(45.0, 25.0 + extra_s, declared))
 
 
 def can_connect_runtime_daemon(socket_path: str | None = None) -> bool:
@@ -188,6 +224,48 @@ def _boot_diagnostic(path: Path) -> str:
     except OSError:
         summary = 'stderr log unavailable'
     return f'; startup log={path}; stderr: {summary}'
+
+
+def _daemon_handshake(socket_path: str | None, check_peer: bool) -> tuple[str | None, int | None]:
+    """Older daemons understand JSON bridge status but cannot enforce guarded actions."""
+    from fmu.platform import get_platform_backend
+    from fmu.platform.base import RuntimeNotConnectedError
+
+    ipc = get_platform_backend().make_runtime_ipc(socket_path)
+    target_sock = getattr(ipc, "socket_path", None)
+    if target_sock is not None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            try:
+                conn.connect(target_sock)
+            except (FileNotFoundError, ConnectionRefusedError):
+                return None, None
+            pid = None
+            if check_peer:
+                from fmu.request import peer_pid
+
+                pid = peer_pid(conn)
+            conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
+            with conn.makefile("r", encoding="utf-8") as response:
+                reply = response.readline()
+    else:
+        pid = None
+        if check_peer and getattr(ipc, "discovery_file", None) is not None:
+            try:
+                disc = json.loads(ipc.discovery_file.read_text(encoding="utf-8"))
+                if isinstance(disc, dict) and isinstance(disc.get("pid"), int):
+                    pid = int(disc["pid"])
+            except (OSError, ValueError, TypeError):
+                pid = None
+        try:
+            resp = ipc.request({"runtimeHandshake": True, "bridgeStatus": True, "format": "json"}, timeout=5.0)
+        except (RuntimeNotConnectedError, OSError, TimeoutError):
+            return None, None
+        reply = str(resp.get("text") or "").splitlines()[0] if resp.get("text") else ""
+    if not reply or reply.startswith("# fmu-web bridge"):
+        return "", None
+    info = json.loads(reply)
+    return str(info.get("runtimeVersion") or ""), pid if info.get("conditionWaits") is True else None
 
 
 def execute_via_daemon(
@@ -246,6 +324,7 @@ def execute_via_daemon(
                 "reopenClosedTab",
                 "closedTabs",
                 "agentSessions",
+                "agentTabs",
                 "listSites",
             )
         )
@@ -281,10 +360,20 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    if not can_connect_runtime_daemon(socket_path):
-        if req.get("shutdown_daemon"):
+    check_peer = False
+    if req.get("steps") or req.get("saveMacro") or req.get("parallel"):
+        from fmu.request import requires_condition_wait
+
+        check_peer = requires_condition_wait(req) and not req.get("shutdown_daemon")
+    timeout_budget_s = listener_timeout_s(req)
+    if req.get("shutdown_daemon"):
+        version, pid = __version__, None
+        if not can_connect_runtime_daemon(socket_path):
             return "# fmu daemon stopped"
-        if req.get("reset") and len(req) == 1 or (req.get("reset") and req.get("resume") and len(req) == 2):
+    else:
+        version, pid = _daemon_handshake(socket_path, check_peer)
+    if version != __version__:
+        if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):
                 clear_user_stop()
             backend.desktop.reset()
@@ -294,7 +383,17 @@ def execute_via_daemon(
         if not spawn_lock.acquire(timeout=-1.0):
             raise RuntimeError('DAEMON_START_LOCK: could not acquire daemon spawn lock')
         try:
-            if not can_connect_runtime_daemon(socket_path):
+            # Another CLI may have replaced it while we waited for the lock.
+            version, pid = _daemon_handshake(socket_path, check_peer)
+            if version is not None and version != __version__:
+                execute_via_daemon({"shutdown_daemon": True}, fmu_bin_path, socket_path)
+                for _ in range(200):
+                    if not can_connect_runtime_daemon(socket_path):
+                        break
+                    time.sleep(0.025)
+                else:
+                    raise TimeoutError("Stale fmu daemon did not shut down")
+            if version != __version__:
                 t_spawn0 = time.perf_counter()
                 log_dir = ipc.spawn_lock_path().parent / 'daemon-boot'
                 log_dir.mkdir(parents=True, exist_ok=True)
@@ -332,6 +431,8 @@ def execute_via_daemon(
                 finally:
                     if proc.returncode is None:
                         reap_process_in_background(proc, name="fmu-daemon-reaper")
+                if check_peer:
+                    _, pid = _daemon_handshake(socket_path, True)
                 from fmu.telemetry import record_perf_event
 
                 record_perf_event(
@@ -347,15 +448,79 @@ def execute_via_daemon(
         finally:
             spawn_lock.release()
 
-    extra_wait_s = _estimate_request_wait_s(req)
-    max_budget_s = 600.0 if _estimate_upload_bytes(req) > 0 or extra_wait_s >= _CAPTCHA_PIPELINE_ALLOWANCE_S else 180.0
-    timeout_budget_s = min(max_budget_s, max(45.0, 25.0 + extra_wait_s))
-    abort_fn = None if is_control else (lambda: is_user_stopped() and not is_standalone_stop_control_request(req))
+    if check_peer and pid is None:
+        return "Error: [WAIT_FAILED] Runtime lacks condition waits. Update and restart when idle."
+
+    def _normalize_wait_error(text: str) -> str:
+        if text in (
+            "Error: 'TabHandle' object has no attribute 'requireWait'",
+            "Error: 'TabHandle' object has no attribute 'waitForValue'",
+            "Error: 'TabHandle' object has no attribute 'wait_for_value'",
+        ):
+            return "Error: [WAIT_FAILED] Runtime lacks condition waits. Update and restart when idle."
+        return text
+
+    target_sock = getattr(ipc, "socket_path", None)
     try:
-        resp = ipc.request(req, timeout=timeout_budget_s, abort_check=abort_fn)
-        if resp.get("aborted"):
-            return USER_STOPPED_ERROR
-        return str(resp.get("text") or "")
+        if target_sock is not None:
+            payload = (json.dumps(req) + "\n").encode("utf-8")
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connected_to_daemon = False
+            try:
+                s.settimeout(1.5)
+                s.connect(target_sock)
+                connected_to_daemon = True
+                if check_peer:
+                    from fmu.request import peer_pid
+
+                    if peer_pid(s) != pid:
+                        return "Error: [WAIT_FAILED] Runtime changed before dispatch"
+                s.sendall(payload)
+                try:
+                    s.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                chunks: list[bytes] = []
+                s.settimeout(0.05)
+                deadline = time.perf_counter() + timeout_budget_s
+                while True:
+                    if not is_control and is_user_stopped():
+                        if not is_standalone_stop_control_request(req):
+                            return USER_STOPPED_ERROR
+                    try:
+                        buf = s.recv(16384)
+                    except socket.timeout:
+                        if time.perf_counter() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out after {timeout_budget_s:.0f}s waiting for fmu runtime daemon"
+                            )
+                        continue
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                return _normalize_wait_error(b"".join(chunks).decode("utf-8", errors="replace").strip())
+            except TimeoutError:
+                raise
+            except OSError:
+                if connected_to_daemon:
+                    raise
+                raise RuntimeNotConnectedError("Unix runtime socket unavailable") from None
+            finally:
+                s.close()
+        else:
+            if check_peer and getattr(ipc, "discovery_file", None) is not None:
+                try:
+                    disc = json.loads(ipc.discovery_file.read_text(encoding="utf-8"))
+                    disc_pid = int(disc.get("pid") or 0) if isinstance(disc, dict) else 0
+                except (OSError, ValueError, TypeError):
+                    disc_pid = 0
+                if disc_pid != pid:
+                    return "Error: [WAIT_FAILED] Runtime changed before dispatch"
+            abort_fn = None if is_control else (lambda: is_user_stopped() and not is_standalone_stop_control_request(req))
+            resp = ipc.request(req, timeout=timeout_budget_s, abort_check=abort_fn)
+            if resp.get("aborted"):
+                return USER_STOPPED_ERROR
+            return _normalize_wait_error(str(resp.get("text") or ""))
     except RuntimeNotConnectedError:
         from fmu.cua_runtime import FasterMacUseRuntime
 
@@ -394,7 +559,52 @@ def _ensure_utf8_stdio() -> None:
                 pass
 
 
+def notify_session_end(socket_path: str | None = None) -> None:
+    """Tell an already-running daemon this MCP client is gone so its agent tabs get reaped; never spawns one."""
+    from fmu.platform import get_platform_backend
+
+    ipc = get_platform_backend().make_runtime_ipc(socket_path)
+    target_sock = getattr(ipc, "socket_path", None)
+    if target_sock is not None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1.5)
+        try:
+            s.connect(target_sock)
+            s.sendall(b'{"sessionEnd": true}\n')
+            s.shutdown(socket.SHUT_WR)
+            s.recv(256)
+        except OSError:
+            pass
+        finally:
+            s.close()
+        return
+    if not ipc.is_daemon_running():
+        return
+    try:
+        ipc.request({"sessionEnd": True}, timeout=1.5)
+    except (OSError, TimeoutError):
+        pass
+
+
 def serve_mcp(bin_path: Path | None = None) -> None:
+    import signal
+
+    _ensure_utf8_stdio()
+
+    def _exit_on_signal(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    for sig_name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _exit_on_signal)
+    try:
+        _serve_mcp_loop(bin_path)
+    finally:
+        notify_session_end()
+
+
+def _serve_mcp_loop(bin_path: Path | None) -> None:
     _ensure_utf8_stdio()
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
     while True:
@@ -420,44 +630,15 @@ def serve_mcp(bin_path: Path | None = None) -> None:
         mid = msg.get("id")
         method = msg.get("method")
         if method == "initialize":
-            from fmu import ATTRIBUTION, __version__
+            from fmu.update import MCP_RELOAD_HINT, update_hint
 
             result: dict[str, Any] = {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "faster-mac-use", "title": ATTRIBUTION, "version": __version__},
             }
-            try:
-                from fmu.update import (
-                    get_update_status,
-                    is_update_check_disabled,
-                    maybe_sync_installed_setup_on_version_change,
-                    parse_version_tuple,
-                )
-
-                maybe_sync_installed_setup_on_version_change()
-                upd = get_update_status(cached_only=True)
-                auto_ver = upd.auto_updated_to
-                if auto_ver and parse_version_tuple(auto_ver) > parse_version_tuple(__version__):
-                    result["instructions"] = (
-                        f"faster-mac-use auto-updated to v{auto_ver} in the background "
-                        f"(running v{__version__}). {upd.mcp_reload_hint}"
-                    )
-                elif upd.update_available and upd.latest_version:
-                    result["instructions"] = (
-                        f"A newer version of faster-mac-use is available "
-                        f"(v{__version__} -> v{upd.latest_version}). "
-                        f"Briefly let the user know they can upgrade with `{upd.upgrade_command}`. "
-                        f"{upd.mcp_reload_hint}"
-                    )
-                if not is_update_check_disabled():
-                    threading.Thread(
-                        target=_run_bg_update_check_and_auto_update,
-                        args=(upd if upd.update_available else None,),
-                        daemon=True,
-                    ).start()
-            except (OSError, ValueError):
-                pass
+            if hint := update_hint():
+                result["instructions"] = f"{hint} {MCP_RELOAD_HINT}"
             resp = {
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -466,7 +647,9 @@ def serve_mcp(bin_path: Path | None = None) -> None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         elif method == "tools/list":
-            from fmu.cua_runtime import MCP_TOOL_SCHEMA
+            # Load the client transport here so the first tools/call stays warm.
+            from fmu import mac_engine  # noqa: F401
+            from fmu.mcp_schema import MCP_TOOL_SCHEMA
 
             resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [MCP_TOOL_SCHEMA]}}
             sys.stdout.write(json.dumps(resp) + "\n")
@@ -534,6 +717,17 @@ def serve_mcp(bin_path: Path | None = None) -> None:
 
 
 USAGE_TEXT = """Usage:
+  fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
+  fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
+  fmu click TARGET        Click an @uid or label
+  fmu fill TARGET VALUE   Fill a field by @uid or label
+  fmu diff                Show changes since the last action or snapshot
+  fmu close               Close the shell tab, leaving user tabs alone
+  fmu app APP click TARGET [TARGET ...]  Click native controls in sequence
+  fmu doctor [--task T] [--json] [--fix] Check local components and permissions
+  fmu onboard [--task T | --web]         Task-first onboarding CLI or local /setup workbench
+  fmu extension install   Set up the Chrome bridge in ~/.fmu/extension
+  fmu repl [CODE|-|@FILE] Run Python inline, from stdin, or from a UTF-8 file
   fmu '<json>'            Execute a web, native desktop, REPL, or parallel CUA request
   '<json>' | fmu          Read JSON from stdin (recommended in Windows PowerShell)
   fmu mcp                 Run as an MCP stdio server
@@ -553,6 +747,10 @@ USAGE_TEXT = """Usage:
   fmu --cleanup-tabs [--dry-run] [--force]
                           Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
   fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
+  fmu tabs status [--json]
+                          Count human vs FMU-opened tabs and list idle/orphaned agent tabs
+  fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]
+                          Close idle/orphaned FMU-opened tabs only (human tabs are never touched)
   fmu replay <trace.jsonl> [-o out.html|out.svg]
                           Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay
                           with @uid bounds, +/~/- diff counts, and per-step ms HUD
@@ -592,93 +790,6 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
     return True
 
 
-def _should_run_cli_auto_update(argv: list[str]) -> bool:
-    if len(argv) >= 2 and argv[1] in (
-        "mcp",
-        "--mcp",
-        "--daemon",
-        "daemon",
-        "update",
-        "--update",
-    ):
-        return False
-    return True
-
-
-def _run_bg_update_check_and_auto_update(cached_status: Any = None) -> None:
-    try:
-        from fmu.update import get_update_status, maybe_trigger_auto_update
-
-        if cached_status is not None and getattr(cached_status, "update_available", False):
-            maybe_trigger_auto_update(cached_status)
-        status = get_update_status()
-        if status.update_available:
-            maybe_trigger_auto_update(status)
-    except (ImportError, OSError, RuntimeError, ValueError):
-        return
-
-
-def _start_bg_update_check(*, run_sync: bool = False) -> threading.Thread | None:
-    if (
-        os.environ.get("PYTEST_CURRENT_TEST")
-        or os.environ.get("FMU_NO_UPDATE_CHECK", "").strip().lower() in {"1", "true", "yes"}
-        or os.environ.get("NO_UPDATE_NOTIFIER", "").strip().lower() in {"1", "true", "yes"}
-        or os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
-    ):
-        return None
-
-    def _worker() -> None:
-        try:
-            from fmu.update import get_update_status, maybe_sync_installed_setup_on_version_change
-
-            if run_sync:
-                maybe_sync_installed_setup_on_version_change()
-            cached = get_update_status(cached_only=True)
-            _run_bg_update_check_and_auto_update(cached if cached.update_available else None)
-        except (ImportError, OSError, RuntimeError, ValueError):
-            return
-
-    try:
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-        return thread
-    except RuntimeError:
-        return None
-
-
-def _maybe_print_tty_update_notice(bg_thread: threading.Thread | None = None) -> None:
-    if not sys.stderr.isatty():
-        return
-    try:
-        if bg_thread is not None:
-            bg_thread.join(timeout=0.05)
-        from fmu import __version__
-        from fmu.update import get_update_status, mark_update_notified, parse_version_tuple
-
-        upd = get_update_status(cached_only=True)
-        auto_ver = upd.auto_updated_to
-        if (
-            upd.should_notify
-            and auto_ver
-            and parse_version_tuple(auto_ver) > parse_version_tuple(__version__)
-        ):
-            sys.stderr.write(
-                f"Auto-updated: faster-mac-use v{__version__} -> v{auto_ver} in background · "
-                f"{upd.mcp_reload_hint}\n"
-            )
-            sys.stderr.flush()
-            mark_update_notified(auto_ver)
-        elif upd.should_notify and upd.latest_version:
-            sys.stderr.write(
-                f"Update available: faster-mac-use v{__version__} -> v{upd.latest_version} · "
-                f"{upd.upgrade_command}\n"
-            )
-            sys.stderr.flush()
-            mark_update_notified(upd.latest_version)
-    except (OSError, ValueError):
-        return
-
-
 def _run_update_cli(argv: list[str]) -> int:
     import argparse
 
@@ -693,7 +804,7 @@ def _run_update_cli(argv: list[str]) -> int:
     parser.add_argument(
         "--no-setup",
         action="store_true",
-        help="Skip re-syncing installed Antigravity/DSH plugin and browser-routing skill",
+        help="Skip refreshing installed skills, plugins and the Chrome bridge",
     )
     args = parser.parse_args(argv)
     result = run_update(check_only=args.check, resync_setup=not args.no_setup)
@@ -717,13 +828,7 @@ def _run_update_cli(argv: list[str]) -> int:
             sys.stdout.write(
                 f"faster-mac-use v{cur} (could not check latest version; install: {kind}).\n"
             )
-        return 0
-
-    if result.get("action_required"):
-        sys.stdout.write(f"{result.get('message')}\n")
-        if result.get("mcp_reload_hint"):
-            sys.stdout.write(f"Next: {result['mcp_reload_hint']}\n")
-        return 0
+        return 0 if result["ok"] else 1
 
     if result.get("ok"):
         sys.stdout.write(
@@ -733,7 +838,7 @@ def _run_update_cli(argv: list[str]) -> int:
         sys.stderr.write(f"Update failed: {result.get('error')}\n")
 
     for step in result.get("steps") or []:
-        state = "SKIPPED" if step.get("skipped") else ("OK" if step.get("ok") else "FAILED")
+        state = "OK" if step["ok"] else "FAILED"
         sys.stdout.write(f"  - {step.get('step')}: {state}\n")
 
     if result.get("ok"):
@@ -746,9 +851,8 @@ def _run_update_cli(argv: list[str]) -> int:
 
 
 def _run_status_cli(argv: list[str]) -> None:
-    from fmu import __version__
     from fmu.mac_engine import get_menubar_status
-    from fmu.update import get_update_status, mark_update_notified
+    from fmu.update import get_update_status
 
     menubar = get_menubar_status()
     upd = get_update_status()
@@ -757,23 +861,21 @@ def _run_status_cli(argv: list[str]) -> None:
             "version": __version__,
             "menubar": menubar,
             "daemon_running": can_connect_runtime_daemon(),
-            "update": upd.to_dict(),
+            "update": upd,
         }
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
         return
 
     print(menubar)
-    latest_label = upd.latest_version or "unknown"
-    avail_label = str(upd.update_available).lower()
+    latest = upd["latest_version"] or "unknown"
+    available = str(upd["update_available"]).lower()
     line = (
-        f'# fmu-update current="{upd.current_version}" latest="{latest_label}" '
-        f'available={avail_label} install="{upd.install_kind}"'
+        f'# fmu-update current="{__version__}" latest="{latest}" '
+        f'available={available} install="{upd["install_kind"]}"'
     )
-    if upd.update_available:
-        line += f' upgrade="{upd.upgrade_command}"'
+    if upd["update_available"]:
+        line += f' upgrade="{upd["upgrade_command"]}"'
     print(line)
-    if upd.should_notify and upd.latest_version:
-        mark_update_notified(upd.latest_version)
 
 
 def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
@@ -885,7 +987,8 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
             opts["confirm_write"] = True
             i += 1
         elif tok == "--adapter" and i + 1 < len(extra):
-            opts["adapter"] = extra[i + 1]
+            # The warm daemon may have a different working directory.
+            opts["adapter"] = str(Path(extra[i + 1]).expanduser().absolute())
             i += 2
         elif tok.startswith("--"):
             key_raw = tok[2:]
@@ -1427,24 +1530,145 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         except ValueError:
             return 1
 
+    if "--help" in rest:
+        sys.stdout.write(usage)
+        return 0
     sys.stderr.write(f"Unknown headlessify subcommand: {sub}\n{usage}")
     return 2
 
 
-def _dispatch_cli(bin_path: Path | None = None) -> int:
-    if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help", "help"):
+_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close", "repl")
+
+
+def _run_shell(command: str, args: list[str], entry: Path) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog=f"fmu {command}", allow_abbrev=False)
+    req: dict[str, Any] = {"session": "shell", "mode": "current"}
+    if command == "open":
+        parser.add_argument("url")
+        target = parser.add_mutually_exclusive_group()
+        target.add_argument("--chrome", action="store_true", help="Use logged-in Chrome via the extension")
+        target.add_argument("--headless", action="store_true", help="Use isolated Chromium (default)")
+        opts = parser.parse_args(args)
+        from fmu.request import _normalize_nav_url
+
+        req.update(url=_normalize_nav_url(opts.url), mode="extension" if opts.chrome else "headless", diff=False)
+    elif command == "repl":
+        parser.add_argument("code", nargs="?", help="Inline Python, @file, or - for stdin (default when piped)")
+        parser.add_argument("-s", "--session-label", help="Chrome Agent tab group label")
+        parser.add_argument("--timeout", type=float, help="Pass a timeout in seconds with the REPL request")
+        opts = parser.parse_args(args)
+        code = opts.code
+        if code is None and sys.stdin.isatty():
+            parser.error("provide Python code, @file, or - for stdin")
+        if code is None or code == "-":
+            code = sys.stdin.read()
+        elif code.startswith("@"):
+            try:
+                code = Path(code[1:]).expanduser().read_text(encoding="utf-8")
+            except (OSError, UnicodeError, RuntimeError) as exc:
+                parser.error(f"cannot read {code[1:]}: {exc}")
+        if not code.strip():
+            parser.error("REPL code cannot be empty")
+        req = {"code": code}
+        if opts.session_label is not None:
+            req["sessionLabel"] = opts.session_label
+        if opts.timeout is not None:
+            req["timeout"] = opts.timeout
+    elif command == "app":
+        parser.add_argument("app")
+        parser.add_argument("action", choices=["click"])
+        parser.add_argument("targets", nargs="+")
+        opts = parser.parse_args(args)
+        req = {"surface": "app", "app": opts.app, "steps": [
+            {"op": "click", "name": target} for target in opts.targets
+        ]}
+    elif command in ("snap", "snapshot", "diff"):
+        if command != "diff":
+            parser.add_argument("-i", action="store_true", help="Only show interactive elements")
+        opts = parser.parse_args(args)
+        req["diff"] = command == "diff"
+    elif command == "close":
+        parser.parse_args(args)
+        req["steps"] = [{"op": "close"}]
+    else:
+        parser.add_argument("target", help="@uid or visible label")
+        if command == "fill":
+            parser.add_argument("value")
+        opts = parser.parse_args(args)
+        req["steps"] = [{"op": command, **vars(opts)}]
+
+    out = execute_traced(req, lambda r: execute_via_daemon(r, entry))
+    if out.startswith("Error:") or "! errors:" in out:
+        print(out, file=sys.stderr)
+        return 1
+    if command in ("snap", "snapshot") and opts.i:
+        out = "\n".join(line for line in out.splitlines()
+                        if re.match(r"^@u\d+ (?!heading|row |text |canvas|iframe)", line))
+    print(out)
+    return 0
+
+
+def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
+    command = sys.argv[1] if len(sys.argv) >= 2 else ""
+    args = ["--help"] if help_requested else sys.argv[2:]
+    if command in _SHELL_VERBS:
+        return _run_shell(command, args, bin_path or Path(__file__).resolve())
+    if command in ("doctor", "extension", "onboard"):
+        from fmu.onboarding import run_onboarding
+
+        return run_onboarding(command, args, bin_path or Path(__file__).resolve())
+    if command in ("update", "--update"):
+        return _run_update_cli(args)
+    if command in ("setup", "install-skill", "--install-skill"):
+        from fmu.setup_cmd import run_setup
+
+        return run_setup(args)
+    if command in ("autofill-plan", "--autofill-plan"):
+        return _run_autofill_plan_cli(args, bin_path=bin_path)
+    if command in ("site", "--site"):
+        return _run_site_cli(args, bin_path=bin_path)
+    if command in ("opencli", "--opencli"):
+        return _run_opencli_cli(args, bin_path=bin_path)
+    if command in ("headlessify", "--headlessify"):
+        if help_requested:
+            args = sys.argv[2:3] + ["--help"]
+        return _run_headlessify_cli(args, bin_path=bin_path)
+    if command in ("replay", "--replay", "trace-html"):
+        if help_requested or "help" in args:
+            sys.stdout.write(
+                "Usage: fmu replay <trace.jsonl> [-o out.html|out.svg]\n"
+                "  Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay\n"
+                "  with @uid bounds, +/~/- diff counts, and per-step ms HUD.\n"
+            )
+            return 0
+        from fmu.replay import render_trace
+
+        out_path = None
+        if "-o" in args:
+            i = args.index("-o")
+            out_path = args[i + 1] if i + 1 < len(args) else None
+            args = args[:i] + args[i + 2 :]
+        if len(args) != 1 or (("-o" in sys.argv[2:]) and not out_path):
+            sys.stderr.write("Usage: fmu replay <trace.jsonl> [-o out.html|out.svg]\n")
+            return 2
+        try:
+            dest = render_trace(args[0], out_path)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        sys.stdout.write(f'# fmu-replay out="{dest}"\n')
+        return 0
+    if help_requested:
         sys.stdout.write(USAGE_TEXT)
         return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("-v", "--version", "version"):
-        from fmu import ATTRIBUTION, __version__
-
         sys.stdout.write(f"faster-mac-use {__version__}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n")
         return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--status", "status", "--menubar"):
         _run_status_cli(sys.argv[2:])
         return 0
-    if len(sys.argv) >= 2 and sys.argv[1] in ("update", "--update"):
-        return _run_update_cli(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("--highlight", "highlight"):
         from fmu.stop_control import highlight_target_window
 
@@ -1494,44 +1718,6 @@ def _dispatch_cli(bin_path: Path | None = None) -> int:
                 days = max(1, int(arg))
         sys.stdout.write(build_perf_report(days=days, fmt=fmt) + "\n")
         return 0
-    if len(sys.argv) >= 2 and sys.argv[1] in ("replay", "--replay", "trace-html"):
-        args = sys.argv[2:]
-        if any(a in ("-h", "--help", "help") for a in args):
-            sys.stdout.write(
-                "Usage: fmu replay <trace.jsonl> [-o out.html|out.svg]\n"
-                "  Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay\n"
-                "  with @uid bounds, +/~/- diff counts, and per-step ms HUD.\n"
-            )
-            return 0
-        from fmu.replay import render_trace
-
-        out_path = None
-        if "-o" in args:
-            i = args.index("-o")
-            out_path = args[i + 1] if i + 1 < len(args) else None
-            args = args[:i] + args[i + 2 :]
-        if len(args) != 1 or (("-o" in sys.argv[2:]) and not out_path):
-            sys.stderr.write("Usage: fmu replay <trace.jsonl> [-o out.html|out.svg]\n")
-            return 2
-        try:
-            dest = render_trace(args[0], out_path)
-        except (OSError, ValueError) as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            return 1
-        sys.stdout.write(f'# fmu-replay out="{dest}"\n')
-        return 0
-    if len(sys.argv) >= 2 and sys.argv[1] in ("setup", "install-skill", "--install-skill"):
-        from fmu.setup_cmd import run_setup
-
-        return run_setup(sys.argv[2:])
-    if len(sys.argv) >= 2 and sys.argv[1] in ("autofill-plan", "--autofill-plan"):
-        return _run_autofill_plan_cli(sys.argv[2:], bin_path=bin_path)
-    if len(sys.argv) >= 2 and sys.argv[1] in ("site", "--site"):
-        return _run_site_cli(sys.argv[2:], bin_path=bin_path)
-    if len(sys.argv) >= 2 and sys.argv[1] in ("opencli", "--opencli"):
-        return _run_opencli_cli(sys.argv[2:], bin_path=bin_path)
-    if len(sys.argv) >= 2 and sys.argv[1] in ("headlessify", "--headlessify"):
-        return _run_headlessify_cli(sys.argv[2:], bin_path=bin_path)
     if len(sys.argv) >= 2 and sys.argv[1] in ("mcp", "--mcp"):
         serve_mcp(bin_path)
         return 0
@@ -1556,6 +1742,25 @@ def _dispatch_cli(bin_path: Path | None = None) -> int:
         if "--json" in flags:
             spec["format"] = "json"
         req = {"cleanupTabs": spec or True}
+    elif len(sys.argv) >= 2 and sys.argv[1] == "tabs":
+        import argparse
+
+        tabs_parser = argparse.ArgumentParser(prog="fmu tabs")
+        tabs_parser.add_argument("op", choices=("status", "cleanup"), nargs="?", default="status")
+        tabs_parser.add_argument("--json", action="store_true")
+        tabs_parser.add_argument("--dry-run", "-n", action="store_true")
+        tabs_parser.add_argument("--idle-minutes", type=float)
+        tabs_parser.add_argument("--orphans-only", action="store_true")
+        tabs_args = tabs_parser.parse_args(sys.argv[2:])
+        tabs_spec: dict[str, object] = {
+            "op": tabs_args.op,
+            "dryRun": tabs_args.dry_run,
+            "orphansOnly": tabs_args.orphans_only,
+            "format": "json" if tabs_args.json else "text",
+        }
+        if tabs_args.idle_minutes is not None:
+            tabs_spec["idleMinutes"] = tabs_args.idle_minutes
+        req = {"agentTabs": tabs_spec}
     elif len(sys.argv) >= 2 and sys.argv[1] in ("--reopen-tab", "reopen-tab"):
         idx = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0
         req = {"reopenClosedTab": {"index": idx, "active": True}}
@@ -1605,18 +1810,21 @@ def _dispatch_cli(bin_path: Path | None = None) -> int:
         return 0
 
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
-    print(execute_traced(req, lambda r: execute_via_daemon(r, entry)))
-    return 0
+    out = execute_traced(req, lambda r: execute_via_daemon(r, entry))
+    print(out)
+    return int(out.startswith("Error: [WAIT_FAILED]"))
 
 
 def main(bin_path: Path | None = None) -> None:
     _ensure_utf8_stdio()
-    want_auto = _should_run_cli_auto_update(sys.argv)
-    want_notice = _should_emit_tty_update_notice(sys.argv)
-    bg_thread = _start_bg_update_check(run_sync=want_auto) if (want_auto or want_notice) else None
-    rc = _dispatch_cli(bin_path)
-    if want_notice and rc == 0:
-        _maybe_print_tty_update_notice(bg_thread)
+    args = sys.argv[1:]
+    help_requested = args[:1] == ["help"] or "-h" in args or "--help" in args
+    rc = _dispatch_cli(bin_path, help_requested=help_requested)
+    if rc == 0 and not help_requested and _should_emit_tty_update_notice(sys.argv):
+        from fmu.update import update_hint
+
+        if hint := update_hint():
+            print(hint, file=sys.stderr)
     if rc != 0:
         sys.exit(rc)
 

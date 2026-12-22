@@ -2,6 +2,8 @@
 // Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 import {
   sessionTabs,
+  recycledAliases,
+  recycleChecks,
   attachedDebuggers,
   debuggerLastUsedAt,
   verifiedRendererTabs,
@@ -18,6 +20,7 @@ import {
   fmuSuppressTouchUntil,
   fileChooserInterceptSeq,
   fmuGroupingUntil,
+  pendingGroupChecks,
   inFlightRpcCounts,
   swStartedAt,
   agentTabUrls,
@@ -35,7 +38,7 @@ import {
   isAgentDownloadWindowActive,
   pushBridgeEvent,
   markFmuGroupingTabs,
-  isFmuGroupingTab,
+  fmuGroupingTarget,
   isTabInFlight,
   isNavigationError,
   formatExtensionInfo
@@ -46,7 +49,6 @@ import {
   disableAllFetchInterception,
   ensureDebuggerAndFocusEmulation,
   sendDebuggerCommand,
-  waitForNavigationSettlement,
   getLiveTabOrThrow,
   ensureResponsiveTabDebugger,
   evalInTab
@@ -66,10 +68,13 @@ import {
   saveAgentTabClaims,
   isAgentGroupId,
   claimTab,
+  markUserTouch,
   touchAgentTab,
   releaseTabClaims,
   maybeAutoMuteTab,
-  sweepAgentTabs
+  sweepAgentTabs,
+  reapAgentTabs,
+  restoreTabClaims
 } from "./lib/tab_claims.js";
 import {
   extractUrlOriginInfo,
@@ -92,6 +97,8 @@ import {
 import { handleExecuteBatch } from "./lib/execute_batch.js";
 import {
   handleCreateBrowserTab,
+  finishTabRecycle,
+  checkRecycleTarget,
   handleNavigate,
   handleListTabs,
   handleGetTab,
@@ -127,11 +134,13 @@ chrome.tabs.onRemoved.addListener(tabId => {
   tabChildSessions.delete(tabId);
   clearAgentTabDownloadState(tabId);
   fmuGroupingUntil.delete(Number(tabId));
+  pendingGroupChecks.delete(tabId);
   recentlyActivatedTabIds.delete(Number(tabId));
   fmuRestoringTabIds.delete(Number(tabId));
   fmuSuppressTouchUntil.delete(Number(tabId));
   fileChooserInterceptSeq.delete(Number(tabId));
   clearTabNavGeneration(tabId);
+  recycledAliases.delete(tabId);
   for (const [sid, tid] of Array.from(sessionTabs.entries())) {
     if (tid === tabId) sessionTabs.delete(sid);
   }
@@ -146,6 +155,29 @@ chrome.tabs.onRemoved.addListener(tabId => {
   pushBridgeEvent({ type: "tabRemoved", tabId });
   return releaseTabClaims([tabId]);
 });
+
+function recordUserTouch(tabId, reason) {
+  for (const sid of recycledAliases.get(tabId) || []) {
+    if (sessionTabs.get(sid) === tabId) sessionTabs.delete(sid);
+  }
+  recycledAliases.delete(tabId);
+  const claim = agentTabClaims.get(tabId);
+  if (claim) {
+    const ungrouped = reason === "ungrouped" && claim.opened;
+    if (ungrouped) claim.opened = false;
+    if (!markUserTouch(claim, reason) && !ungrouped) return;
+    void saveAgentTabClaims();
+  } else {
+    // The daemon may still hold the claim after an extension reload.
+    recentlyActivatedTabIds.set(tabId, { ...recentlyActivatedTabIds.get(tabId), activated: true });
+  }
+  pushBridgeEvent({
+    type: "tabUserTouched", tabId, reason,
+    touchKind: claim ? claim.touchKind : "human",
+    userTouchedAt: claim ? claim.userTouchedAt : Date.now(),
+    keepExpiresAt: claim ? claim.keepExpiresAt : 0
+  });
+}
 
 if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.addListener === "function") {
   chrome.tabs.onActivated.addListener(activeInfo => {
@@ -163,20 +195,9 @@ if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.add
     if (activeInfo.windowId !== undefined) {
       lastActiveTabByWindow.set(activeInfo.windowId, tid);
     }
-    recentlyActivatedTabIds.add(tid);
-    if (recentlyActivatedTabIds.size > 512) {
-      const oldest = recentlyActivatedTabIds.values().next().value;
-      if (oldest !== undefined) recentlyActivatedTabIds.delete(oldest);
-    }
     void (async () => {
       await loadAgentTabClaims();
-      const claim = agentTabClaims.get(tid);
-      if (claim && claim.opened && !claim.userTouched) {
-        claim.userTouched = true;
-        claim.parkedAt = 0;
-        await saveAgentTabClaims();
-        pushBridgeEvent({ type: "tabUserTouched", tabId: tid, reason: "activated" });
-      }
+      recordUserTouch(tid, "activated");
     })();
   });
 }
@@ -185,7 +206,13 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
   chrome.tabs.onCreated.addListener(tab => {
     if (!tab || tab.id === undefined) return;
     removedTabIds.delete(tab.id);
-    const createdActive = Boolean(tab.active || recentlyActivatedTabIds.has(Number(tab.id)));
+    pendingGroupChecks.delete(tab.id);
+    fmuGroupingUntil.delete(tab.id);
+    const createdActive = Boolean(tab.active);
+    // Tell the daemon before any async opener lookup. Keep local evidence for
+    // disconnected creation and already in-flight restores until removal or an FMU open.
+    recentlyActivatedTabIds.set(tab.id, { created: true });
+    pushBridgeEvent({ type: "tabCreated", tabId: tab.id });
     const createdUrl = String(tab.pendingUrl || tab.url || "");
     const openerInFlight = tab.openerTabId !== undefined && isTabInFlight(tab.openerTabId);
     if (openerInFlight) {
@@ -193,6 +220,10 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
     }
     void (async () => {
       await loadAgentTabClaims();
+      // A cached claim can belong to the previous occupant if onRemoved was missed.
+      if (recentlyActivatedTabIds.get(tab.id)?.created && agentTabClaims.delete(tab.id)) {
+        void saveAgentTabClaims();
+      }
       const openerClaim = tab.openerTabId !== undefined ? agentTabClaims.get(tab.openerTabId) : null;
       if (openerClaim && createdUrl) {
         const info = extractUrlOriginInfo(createdUrl);
@@ -215,20 +246,15 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
       if (tab.openerTabId !== undefined && chrome.tabs && typeof chrome.tabs.get === "function") {
         try { openerTab = await chrome.tabs.get(tab.openerTabId); } catch (_err) { openerTab = null; }
       }
-      if (openerClaim && openerClaim.opened) {
-        inheritedOwner = openerClaim.owner || "";
-        inheritedAgent = openerClaim.agent || "";
-        shouldClaim = true;
-      } else if (inAgentGroup) {
+      const fmuChild = Boolean(openerClaim && openerClaim.opened);
+      if (fmuChild || openerInFlight) {
         inheritedOwner = (openerClaim && openerClaim.owner) || "";
         inheritedAgent = (openerClaim && openerClaim.agent) || "";
         shouldClaim = true;
-      } else if (!openerClaim && openerTab && (await isAgentGroupId(openerTab.groupId))) {
-        shouldClaim = true;
       }
       if (shouldClaim && !removedTabIds.has(tab.id)) {
-        const userForeground = createdActive || recentlyActivatedTabIds.has(Number(tab.id));
-        if (userForeground && !openerInFlight) {
+        const userForeground = createdActive || recentlyActivatedTabIds.get(tab.id)?.activated;
+        if (userForeground && !openerInFlight && !fmuChild) {
           if (inAgentGroup) {
             await claimTab(tab.id, "", false, "", { userTouched: true });
           }
@@ -240,7 +266,10 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
           inheritedOwner,
           true,
           inheritedAgent,
-          openerInFlight ? { userTouched: false } : (userForeground ? { userTouched: true } : null)
+          {
+            ...(openerInFlight ? { userTouched: false } : (userForeground ? { userTouched: true } : {})),
+            parentTabId: Number(tab.openerTabId) || 0
+          }
         );
         if (tab.audible) {
           void maybeAutoMuteTab(tab.id, tab);
@@ -268,7 +297,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
           }
           if (openerTab.groupId !== undefined && openerTab.groupId >= 0 && tab.groupId !== openerTab.groupId && chrome.tabs && typeof chrome.tabs.group === "function") {
             try {
-              markFmuGroupingTabs([tab.id]);
+              markFmuGroupingTabs([tab.id], openerTab.groupId);
               await chrome.tabs.group({ tabIds: [tab.id], groupId: openerTab.groupId });
             } catch (grpErr) {
               console.debug("[fmu] popup regroup skipped:", grpErr && grpErr.message ? grpErr.message : grpErr);
@@ -354,6 +383,27 @@ if (chrome.debugger && chrome.debugger.onDetach) {
   });
 }
 
+function onTabGroupChanged(tabId, groupId) {
+  pendingGroupChecks.delete(tabId);
+  const target = fmuGroupingTarget(tabId);
+  if (target === groupId) return;
+  if (groupId === -1) {
+    recordUserTouch(tabId, "ungrouped");
+    return;
+  }
+  // The event can precede the result of tabs.group for a newly created group.
+  // Protect the tab immediately. Only the current move may settle its ownership.
+  const check = target instanceof Promise
+    ? target.catch(() => null).then(id => id === groupId || isAgentGroupId(groupId))
+    : isAgentGroupId(groupId);
+  pendingGroupChecks.set(tabId, check);
+  void check.then(agentGroup => {
+    if (pendingGroupChecks.get(tabId) !== check) return;
+    pendingGroupChecks.delete(tabId);
+    if (!agentGroup) recordUserTouch(tabId, "regrouped");
+  });
+}
+
 if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo && changeInfo.url && (agentTabClaims.has(tabId) || agentTabUrls.has(Number(tabId)))) {
@@ -367,6 +417,7 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
       void (async () => {
         await loadAgentTabClaims();
         const claim = agentTabClaims.get(tabId);
+        recordUserTouch(tabId, "unmuted");
         if (claim) {
           if (!claim.allowAudio || claim.autoMuted) {
             claim.allowAudio = true;
@@ -375,7 +426,7 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
             pushBridgeEvent({ type: "tabUserUnmuted", tabId });
           }
         } else if (tab && (await isAgentGroupId(tab.groupId))) {
-          await claimTab(tabId, "", true, "", { allowAudio: true, autoMuted: false });
+          await claimTab(tabId, "", false, "", { allowAudio: true, autoMuted: false });
           pushBridgeEvent({ type: "tabUserUnmuted", tabId });
         }
       })();
@@ -384,35 +435,9 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
       void maybeAutoMuteTab(tabId, tab || null);
     }
     if (changeInfo && changeInfo.pinned === true) {
-      const claim = agentTabClaims.get(tabId);
-      if (claim && claim.opened && !claim.userTouched) {
-        claim.userTouched = true;
-        void saveAgentTabClaims();
-        pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "pinned" });
-      }
+      recordUserTouch(tabId, "pinned");
     }
-    if (changeInfo && changeInfo.groupId !== undefined && !isFmuGroupingTab(tabId)) {
-      const claim = agentTabClaims.get(tabId);
-      if (claim && claim.opened) {
-        if (changeInfo.groupId === -1) {
-          claim.opened = false;
-          claim.userTouched = true;
-          void saveAgentTabClaims();
-          pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "ungrouped" });
-        } else {
-          void (async () => {
-            if (!(await isAgentGroupId(changeInfo.groupId))) {
-              const cur = agentTabClaims.get(tabId);
-              if (cur && cur.opened && !cur.userTouched) {
-                cur.userTouched = true;
-                await saveAgentTabClaims();
-                pushBridgeEvent({ type: "tabUserTouched", tabId, reason: "regrouped" });
-              }
-            }
-          })();
-        }
-      }
-    }
+    if (changeInfo && changeInfo.groupId !== undefined) onTabGroupChanged(tabId, changeInfo.groupId);
   });
 }
 
@@ -695,25 +720,37 @@ const PASSIVE_RPC_METHODS = new Set([
   "setCleanupPolicy",
   "reopenTab",
   "closeTab",
+  "finishTabRecycle",
   "closeAgentTabs",
   "retireOwner",
+  "reapAgentTabs",
+  "restoreTabClaims",
   "closeTabGroup",
   "listExtensions",
   "setExtensionEnabled",
   "reloadExtension"
 ]);
 
-async function handleRpc(msg) {
-  const { id, method, params = {} } = msg;
+async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
+  let { id, method, params = {} } = msg;
   const rawRpcTid = params && (params.tabId !== undefined ? params.tabId : params.chromeTabId);
-  const rpcTabId = (!PASSIVE_RPC_METHODS.has(method) && rawRpcTid !== undefined && rawRpcTid !== null && !Number.isNaN(Number(rawRpcTid)))
+  if (params?.recycleGuard) {
+    const { recycleGuard, ...payload } = params;
+    params = payload;
+    requireCurrent = () => checkRecycleTarget(rawRpcTid, recycleGuard);
+  }
+  if (requireCurrent) {
+    if (recycleChecks.has(rawRpcTid)) return { id, error: "Tab reuse interrupted: another request in progress" };
+    recycleChecks.set(rawRpcTid, requireCurrent);
+  }
+  // The enclosing recycle already tracks this batch's activity and in-flight tab.
+  const rpcTabId = (!nestedRecycle && !PASSIVE_RPC_METHODS.has(method) && rawRpcTid !== undefined && rawRpcTid !== null && !Number.isNaN(Number(rawRpcTid)))
     ? Number(rawRpcTid)
     : null;
-  if (rpcTabId !== null) {
-    inFlightRpcCounts.set(rpcTabId, (inFlightRpcCounts.get(rpcTabId) || 0) + 1);
-    touchAgentTab(rpcTabId);
-  }
+  if (rpcTabId !== null) inFlightRpcCounts.set(rpcTabId, (inFlightRpcCounts.get(rpcTabId) || 0) + 1);
   try {
+    requireCurrent?.();
+    if (rpcTabId !== null) touchAgentTab(rpcTabId);
     if (method === "ping") {
       let allowFileSchemeAccess = null;
       if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
@@ -820,6 +857,9 @@ async function handleRpc(msg) {
     if (method === "createBrowserTab") {
       return await handleCreateBrowserTab(id, params, handleRpc);
     }
+    if (method === "finishTabRecycle") {
+      return await finishTabRecycle(id, params);
+    }
     if (method === "navigate" || method === "goto") {
       return await handleNavigate(id, params);
     }
@@ -856,20 +896,15 @@ async function handleRpc(msg) {
           await enableFetchDownloadInterception(tabId);
         }
       }
-      let val;
       try {
-        try {
-          val = await evalInTab(tabId, wrappedExpr, awaitPromise);
-        } catch (evalErr) {
-          if (!isNavigationError(evalErr)) throw evalErr;
-          const navSt = await waitForNavigationSettlement(tabId, "", 10000);
-          if (!navSt.alive) throw evalErr;
-          val = await evalInTab(tabId, wrappedExpr, awaitPromise);
-        }
+        const result = await evalInTab(tabId, wrappedExpr, awaitPromise);
+        return { id, result };
+      } catch (err) {
+        if (!isNavigationError(err)) throw err;
+        return { id, error: `Evaluation outcome is indeterminate after navigation. ${err.message || err}` };
       } finally {
         if (trackDownloadAction) endAgentDownloadAction();
       }
-      return { id, result: val };
     }
     if (method === "executeBatch") {
       return await handleExecuteBatch(id, params);
@@ -903,14 +938,20 @@ async function handleRpc(msg) {
       const res = await sweepAgentTabs(params || {});
       return { id, result: res };
     }
+    if (method === "reapAgentTabs") {
+      return { id, result: await reapAgentTabs(params || {}) };
+    }
+    if (method === "restoreTabClaims") {
+      return { id, result: await restoreTabClaims(params || {}) };
+    }
     if (method === "setCleanupPolicy") {
       return await handleSetCleanupPolicy(id, params);
     }
     if (method === "setTabKeep") {
-      return await handleSetTabKeep(id, params);
+      return await handleSetTabKeep(id, params, requireCurrent);
     }
     if (method === "setTabMuted") {
-      return await handleSetTabMuted(id, params);
+      return await handleSetTabMuted(id, params, requireCurrent);
     }
     if (method === "reopenTab") {
       return await handleReopenTab(id, params);
@@ -981,6 +1022,7 @@ async function handleRpc(msg) {
         throw new Error("startNetworkCapture requires a valid numeric 'tabId'");
       }
       await ensureDebuggerAndFocusEmulation(tabId);
+      requireCurrent?.();
       const maxEvents = Math.max(10, Math.min(500, Number(params.maxEvents || 150)));
       const maxBodyChars = Math.max(4096, Math.min(2097152, Number(params.maxBodyChars || 524288)));
       capturingNetworkTabs.set(tabId, {
@@ -1068,6 +1110,7 @@ async function handleRpc(msg) {
   } catch (err) {
     return { id, error: String(err.message || err) };
   } finally {
+    if (requireCurrent) recycleChecks.delete(rawRpcTid);
     if (rpcTabId !== null) {
       const nextCount = Math.max(0, (inFlightRpcCounts.get(rpcTabId) || 1) - 1);
       if (nextCount === 0) inFlightRpcCounts.delete(rpcTabId);
@@ -1087,7 +1130,7 @@ function connectRelay() {
     extState.ws.onopen = async () => {
       extState.isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "0.9.3";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.0.2";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }

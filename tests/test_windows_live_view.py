@@ -5,11 +5,18 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import sys
 import time
 import unittest
+from pathlib import Path
+
+_BENCHMARKS_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
+if str(_BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCHMARKS_DIR))
+
 from e2e_harness import E2EEnv, WinGuiPair, runtime_session, E2EFixtureServer
 from fmu.platform.windows.status import WindowsStatusNotifier, state_dir, read_json
-from fmu.guard import BackgroundIntrusionGuard
+from guard import BackgroundIntrusionGuard
 from fmu.stop_control import is_user_stopped
 
 
