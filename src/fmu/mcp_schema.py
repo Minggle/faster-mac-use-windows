@@ -15,6 +15,8 @@ MCP_TOOL_SCHEMA = {
         "declarative `steps` batching, and `+/~/-` UID diffs. Zero focus/cursor theft. "
         "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.fetch(url)` for zero-tab logged-in Chrome fetch, `cua.runSite(site,action,args)` for headlessified sites, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
         "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
+        "For authorized Chrome fills request Agent Autofill delivery='fmu'. Use tab.autofillLogin(envelope, targetOrigin=origin) or "
+        "plan=tab.prepareAutofill(purpose,targetOrigin=origin) then tab.applyAutofill(plan,envelope).diff(). Confirm before submitting payment. "
         "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
         "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened). "
         "Use `tab.keep('reason')` / `{handoff:true}` to pin pending handoff tabs, `{ephemeral:true}` for short-lived lookups, `cua.listTabs({stale:true})` to inspect lifecycle state, and `cua.cleanupTabs()` / `cua.reopenClosedTab()` to sweep or undo."

@@ -44,6 +44,7 @@ _SENSITIVE_KV_RE = re.compile(
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 _SECRET_TOKEN_RE = re.compile(
     r"(?:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|afh_v1_[A-Za-z0-9_-]+"
     r"|\bgh[pousr]_[A-Za-z0-9_]{36,}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{22,}\b"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"

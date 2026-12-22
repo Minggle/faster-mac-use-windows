@@ -593,6 +593,7 @@ class TabHandle:
         self.recycle = recycle
         self.allow_audio = allow_audio
         self.profile = profile
+        self._autofill_receipt = ""
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
         self._guarded_next = False
@@ -651,7 +652,7 @@ class TabHandle:
         self._initial_state = val
 
     def has_pending(self) -> bool:
-        return bool(self._pending_steps or self._pending_macros or self._force_ocr)
+        return bool(self._autofill_receipt or self._pending_steps or self._pending_macros or self._force_ocr)
 
     @property
     def id(self) -> int | str:
@@ -1070,7 +1071,7 @@ class TabHandle:
     readMain = text
 
     def _can_fuse_into_value_eval(self) -> bool:
-        if self._pending_macros or self._force_ocr:
+        if self._autofill_receipt or self._pending_macros or self._force_ocr:
             return False
         for st in self._pending_steps:
             if not isinstance(st, dict):
@@ -1513,8 +1514,10 @@ class TabHandle:
         values: dict[str, Any] | None = None,
         options: dict[str, Any] | None = None,
         *,
-        otpCode: str | None = None,
-        otp_code: str | None = None,
+        otpCode: str | dict[str, Any] | None = None,
+        otp_code: str | dict[str, Any] | None = None,
+        targetOrigin: str | None = None,
+        chromeTabId: int | None = None,
         otpUid: str | None = None,
         otp_uid: str | None = None,
     ) -> TabHandle:
@@ -1537,11 +1540,52 @@ class TabHandle:
             otp_uid=eff_otp_uid,
             submit_uids=eff_submit_uids,
         )
-        if steps:
+        if steps and steps[0]["op"] == "autofill":
+            delivery = values or eff_otp
+            plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
+            target = plan.get("target_origin")
+            tab = plan.get("chromeTabId")
+            if not target or not tab or not plan.get("documentToken"):
+                raise ValueError("Use the live prepareAutofill plan for handle delivery")
+            for source in (plan, options or {}, delivery, dict(targetOrigin=targetOrigin, chromeTabId=chromeTabId)):
+                if any(source.get(k) not in (None, target) for k in ("targetOrigin", "target_origin")):
+                    raise ValueError("Autofill origin mismatch")
+                if any(source.get(k) not in (None, tab) for k in ("chromeTabId", "chrome_tab_id")):
+                    raise ValueError("Autofill tab mismatch")
+            if self.chromeTabId != tab or self._uninitialized:
+                raise ValueError("Autofill tab mismatch")
+            self._flush_pending_for_read()
+            self._fresh = False
+            self._autofill_receipt = self.runtime.browser.autofill(
+                self.tab_id, tab, target, plan["documentToken"], steps, delivery["handle"]
+            )
+        elif steps:
             self._fresh = False
             self._pending_steps.extend(steps)
         return self
 
+    def autofillLogin(
+        self, handle: dict[str, Any] | str, targetOrigin: str, *, chromeTabId: int | None = None,
+    ) -> TabHandle:
+        """Fill a saved login on this live Chrome tab without submitting."""
+        if isinstance(handle, str):
+            handle = {"handle": handle, "fields": ["username", "password"]}
+        if not handle.get("handle") or not set(handle.get("fields") or []) <= {"username", "password"}:
+            raise ValueError("Expected a saved login handle")
+        if not targetOrigin:
+            raise ValueError("An exact origin is required for a saved login")
+        expected = self.chromeTabId
+        if expected is None or (chromeTabId is not None and chromeTabId != expected):
+            raise ValueError("Autofill tab mismatch")
+        sess = self.runtime.browser._tabs.get(self.tab_id)
+        if not sess or not sess.is_extension or sess._raw_page.is_closed() or sess._raw_page.chrome_tab_id != expected:
+            raise ValueError("Autofill tab closed or replaced")
+        plan = self.prepareAutofill("login", targetOrigin=targetOrigin)
+        if plan["credential_handoff"]["mode"] == "signup_or_change":
+            raise ValueError("Refusing to use a saved login for a password change")
+        return self.applyAutofill(plan, handle, targetOrigin=targetOrigin, chromeTabId=expected)
+
+    autofill_login = autofillLogin
     apply_autofill = applyAutofill
     fillMatchedFields = applyAutofill
     fill_matched_fields = applyAutofill
@@ -1635,6 +1679,9 @@ class TabHandle:
         full_page: bool = False,
     ) -> str:
         self._fresh = False
+        receipt, self._autofill_receipt = self._autofill_receipt, ""
+        if receipt and diff and not self.has_pending() and not (full_table or query or full_page):
+            return receipt
         was_uninit = self._uninitialized
         self._uninitialized = False
         payload: dict[str, Any] = {
@@ -3239,6 +3286,8 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "autofill_plan",
         "extractFormMetadata",
         "extract_form_metadata",
+        "autofillLogin",
+        "autofill_login",
         "applyAutofill",
         "apply_autofill",
         "fillMatchedFields",
@@ -4867,7 +4916,8 @@ class FasterMacUseRuntime:
                 sess.defer_handle_init = False
                 reset_telemetry_context(prev_ctx)
 
-            result = "\n".join(outputs).strip()
+            from fmu.autofill_broker import HANDLE
+            result = HANDLE.sub("[redacted]", "\n".join(outputs).strip())
             sess.context_tracker.record_turn("repl", result)
             return result
 

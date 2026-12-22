@@ -4569,6 +4569,58 @@ class BrowserEngine:
             return _audit()
         return self._run_sync(_audit)
 
+    def autofill(
+        self, session: str, tab_id: int, origin: str, token: str,
+        targets: list[dict[str, str]], handle: str,
+    ) -> str:
+        """One attempt on an existing MV3 document, outside batch replay and recording."""
+        from fmu.autofill_broker import redeem
+        from fmu.autofill_extract import normalize_target_origin
+
+        sess = self._tabs.get(session)
+        if not sess or not sess.is_extension or not origin or normalize_target_origin(origin) != origin:
+            raise ValueError("Autofill requires a live Chrome tab and exact web origin")
+        with sess._exec_lock:
+            page = sess._raw_page
+
+            def check_tab() -> None:
+                if is_user_stopped():
+                    raise RuntimeError(USER_STOPPED_ERROR)
+                if (self._tabs.get(session) is not sess or page.is_closed()
+                        or page.chrome_tab_id != tab_id or not page.profile_id):
+                    raise RuntimeError("Autofill tab closed or replaced")
+
+            check_tab()
+            params = dict(tabId=tab_id, origin=origin, token=token, targets=targets, profile=page.profile_id)
+            try:
+                probe = page._rpc("autofill", params)
+            except (RuntimeError, OSError):
+                probe = None
+            if (not probe or probe.get("tabId") != tab_id or probe.get("origin") != origin
+                    or not probe.get("documentId") or not probe.get("clientId") or probe.get("filled") is not False):
+                raise RuntimeError("Autofill tab, document, origin or fields changed")
+            check_tab()
+            fields = redeem(handle, origin, probe["origin"])
+            check_tab()
+            names = [t["field"] for t in targets]
+            if set(fields) != set(names) or not all(fields.values()):
+                raise RuntimeError("Unexpected Agent Autofill fields")
+            split = names.count("code") > 1
+            if split and names.count("code") != len(fields["code"]):
+                raise RuntimeError("Verification code does not fit the selected inputs")
+            digits = iter(fields.get("code", ""))
+            values = [next(digits) if split and name == "code" else fields[name] for name in names]
+            try:
+                result = self._ext_bridge.call_rpc(
+                    "autofill", {**params, "documentId": probe["documentId"], "values": values},
+                    client_id=probe["clientId"],
+                )
+            except (RuntimeError, OSError):
+                result = None
+            if not result or result != {**probe, "filled": True}:
+                raise RuntimeError("Autofill not confirmed. Check the form before requesting a new handle.")
+            return f"# autofill filled={len(values)} [redacted]"
+
     def execute_batch(self, req: dict[str, Any]) -> str:
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}

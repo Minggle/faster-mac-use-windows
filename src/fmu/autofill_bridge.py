@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from fmu.autofill_broker import HANDLE
 from fmu.autofill_extract import (
     LIVE_DOM_EXTRACT_JS,
     _CONSENT_TERMS as _CONSENT_TERMS,
@@ -425,6 +426,8 @@ def prepare_autofill_plan(
 
     return JsonDict(
         {
+            **({"chromeTabId": source.chromeTabId, "documentToken": raw["documentToken"]}
+               if raw.get("documentToken") and getattr(source, "chromeTabId", None) is not None else {}),
             "target_origin": resolved_origin,
             "purpose": eff_purpose,
             "fields": fields,
@@ -460,13 +463,15 @@ def _unwrap_autofill_value(raw_val: Any) -> str | None:
     if raw_val is None:
         return None
     if isinstance(raw_val, dict):
-        if "value" in raw_val:
-            inner = raw_val["value"]
-            return None if inner is None else str(inner)
-        if "code" in raw_val:
-            inner_c = raw_val["code"]
-            return None if inner_c is None else str(inner_c)
-    return str(raw_val)
+        if "handle" in raw_val:
+            raise ValueError("Pass the Agent Autofill envelope as values or otpCode")
+        raw_val = raw_val.get("value", raw_val.get("code", raw_val))
+    if raw_val is None:
+        return None
+    value = str(raw_val)
+    if HANDLE.search(value):
+        raise ValueError("A handle cannot be used as a literal form value")
+    return value
 
 
 def build_autofill_steps(
@@ -478,6 +483,12 @@ def build_autofill_steps(
     submit_uids: set[str] | list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build batched fill/select steps from matched rows + values while refusing submit/consent clicks."""
+    # Compile a value-free field map. Never put even a one-use handle in a
+    # regular fill step (these can be recorded, replayed, or returned to a caller).
+    delivery = handle_delivery(values, otp_code)
+    if delivery:
+        return _handle_targets(rows_or_plan, delivery["fields"], otp_uid, submit_uids)
+
     raw_vals = dict(values or {})
     if (
         isinstance(raw_vals.get("fields"), dict)
@@ -615,3 +626,77 @@ def build_autofill_steps(
                     seen_uids.add(first_uid)
 
     return steps
+
+
+def handle_delivery(values: Any, otp: Any) -> dict[str, Any] | None:
+    for data, other in ((values, otp), (otp, values)):
+        if isinstance(data, dict) and "handle" in data:
+            fields = data.get("fields")
+            if (other or not isinstance(data["handle"], str) or not HANDLE.fullmatch(data["handle"])
+                    or not isinstance(fields, list) or not fields or not all(isinstance(f, str) and f for f in fields)
+                    or len(set(fields)) != len(fields)):
+                raise ValueError("Expected a single Agent Autofill handle and field names")
+            return data
+    return None
+
+
+_CARD_AUTOCOMPLETE = {
+    "card_number": "cc-number", "cardholder_name": "cc-name", "security_code": "cc-csc",
+    "expiration_month": "cc-exp-month", "expiration_year": "cc-exp-year",
+}
+
+
+def _handle_targets(
+    source: dict[str, Any] | list[dict[str, Any]], names: list[str],
+    otp_uid: str | None, submit_uids: set[str] | list[str] | None,
+) -> list[dict[str, str]]:
+    plan = source if isinstance(source, dict) else {"fields": source}
+    rows = plan.get("matched_rows") or plan.get("fields") or []
+    blocked = {str(uid).lower() for uid in (submit_uids or [])}
+    blocked.update(c["uid"].lower() for c in plan.get("submit_controls", []))
+    blocked.update(uid.lower() for uid in (plan.get("confirmation_gate") or {}).get("must_confirm_before_click", []))
+    candidates = []
+    for row in rows:
+        field = {**(row.get("locator_hints") or {}), **row}
+        uid = str(field.get("uid") or field.get("field_id") or "").lower()
+        if not _UID_TOKEN_RE.fullmatch(uid) or uid in blocked or field.get("consent"):
+            continue
+        if (field.get("role") in {"button", "checkbox", "radio"} or field.get("status") == "consent"
+                or field.get("type") in {"button", "submit", "checkbox", "radio", "hidden", "file"}):
+            continue
+        candidates.append({**field, "uid": uid})
+
+    targets = []
+    used = set()
+    for name in names:
+        if name == "password":
+            matches = [f for f in candidates if f.get("type") == "password"
+                       and "new-password" not in (f.get("autocomplete") or "")]
+        elif name == "username":
+            matches = [f for f in candidates if "username" in (f.get("autocomplete") or "").split()]
+            if not matches:
+                matches = [f for f in candidates if f.get("type") == "email" or
+                           (f.get("name") or f.get("field_id")) in {"email", "login", "username", "user"}]
+        elif name == "code":
+            inputs = [f for f in candidates if not _is_financial_descriptor(f)]
+            if otp_uid:
+                matches = [f for f in inputs if f["uid"] == otp_uid.lower()]
+            else:
+                matches = [f for f in inputs if _is_otp_descriptor(f)]
+                if not matches:
+                    matches = [f for f in inputs if f.get("status") == "transient"]
+                matches = _detect_split_otp_boxes(matches or inputs) or matches
+        else:
+            matches = [f for f in candidates if name in (f.get("matched_field_ids") or [])
+                       or name in (f.get("field_id"), f.get("name"), f.get("semantic"), f["uid"])
+                       or _CARD_AUTOCOMPLETE.get(name) in (f.get("autocomplete") or "").split()]
+        if len(matches) != 1 and not (name == "code" and 4 <= len(matches) <= 8
+                                     and all(f.get("maxlength") == 1 for f in matches)):
+            raise ValueError("Missing or ambiguous autofill target")
+        for field in matches:
+            uid = field["uid"]
+            if uid in used:
+                raise ValueError("Duplicate autofill target")
+            used.add(uid)
+            targets.append({"op": "autofill", "uid": uid, "field": name})
+    return targets

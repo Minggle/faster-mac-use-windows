@@ -21,6 +21,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from fmu.autofill_broker import Reflections
 from fmu.browser_cdp import (
     _BROWSER_OPS_ERRORS,
     _preview_enabled,
@@ -143,6 +144,8 @@ class _BridgeClient:
         self.sock = sock
         self.send_lock = threading.Lock()
         self.hello_info: dict[str, Any] = {}
+        self.extension_origin = False
+        self.autofills: dict[int, Reflections] = {}
         self.profile_id: str = ""
         self.sent_runtime_version: str = ""
         self.closed = False
@@ -834,6 +837,9 @@ class ExtensionWebSocketBridge:
                 client_id = f"c{self._next_client_seq}"
                 self._next_client_seq += 1
             client = _BridgeClient(client_id, conn)
+            client.extension_origin = bool(re.search(
+                r"^Origin:[ \t]*chrome-extension://[a-p]{32}\r?$", header_text, re.I | re.M
+            ))
 
             while not self._stopped:
                 opcode, data = self._read_ws_message(conn, send_lock=client.send_lock)
@@ -897,6 +903,11 @@ class ExtensionWebSocketBridge:
                             except OSError:
                                 pass
                         continue
+                    mask = client.autofills.get(msg.get("tabId"))
+                    if mask:
+                        msg = mask.mask(msg)
+                        if msg_type == "tabRemoved":
+                            client.autofills.pop(msg["tabId"], None)
                     if msg_type == "agentDownloadFailed":
                         rec = {
                             "filename": str(msg.get("filename") or ""),
@@ -959,12 +970,14 @@ class ExtensionWebSocketBridge:
                     req_id = msg.get("id")
                     if req_id is not None:
                         with self._pending_lock:
-                            waiter = self._pending.pop(int(req_id), None)
-                        if waiter is not None:
-                            ev, box, _target_cid = waiter
-                            box.append(msg.get("result"))
-                            box.append(msg.get("error"))
-                            ev.set()
+                            waiter = self._pending.get(int(req_id))
+                            if not waiter or waiter[2] != client.client_id:
+                                continue
+                            self._pending.pop(int(req_id))
+                        ev, box, _target_cid = waiter
+                        box.append(msg.get("result"))
+                        box.append(msg.get("error"))
+                        ev.set()
         except _BROWSER_OPS_ERRORS:
             pass
         finally:
@@ -1297,6 +1310,17 @@ class ExtensionWebSocketBridge:
         if client.closed:
             raise ConnectionError("Extension WebSocket disconnected")
         send_params = dict(params) if params else {}
+        tab_id = send_params.get("tabId")
+        if method == "autofill" and send_params.get("values"):
+            mask = client.autofills.setdefault(tab_id, Reflections())
+            values = send_params["values"]
+            mask.add(values)
+            digits = [v for v, t in zip(values, send_params["targets"]) if t["field"] == "code"]
+            if len(digits) > 1:
+                mask.add(["".join(digits)])
+        mask = client.autofills.get(tab_id)
+        if mask and method == "executeBatch":
+            send_params["skipPreview"] = True
         if "ledgerClaims" in send_params:
             send_params["ledgerClaims"] = [
                 row for row in send_params["ledgerClaims"] if (row.get("profileId") or "") == client.profile_id
@@ -1339,6 +1363,8 @@ class ExtensionWebSocketBridge:
                 raise TimeoutError(f"Extension bridge RPC '{method}' timed out after {timeout}s")
             if ev.wait(timeout=min(0.05, rem)):
                 break
+        if mask and method != "autofill":
+            box = mask.mask(box)
         if len(box) >= 2 and box[1]:
             err_str = str(box[1])
             if method == "createBrowserTab" and err_str == "Extension WebSocket disconnected":
@@ -1347,6 +1373,8 @@ class ExtensionWebSocketBridge:
                 client.sent_runtime_version = ""
             raise RuntimeError(err_str)
         res = box[0] if box else None
+        if method == "autofill" and isinstance(res, dict):
+            res["clientId"] = client.client_id
         if wants_rt:
             if method == "executeBatch":
                 client.sent_runtime_version = rt_ver
@@ -1647,6 +1675,12 @@ class ExtensionWebSocketBridge:
                 raise
         p = dict(params) if params else {}
         profile_sel = str(p.pop("profile", "") or "").strip()
+        if method == "autofill":
+            client = next((c for c in self._snapshot_clients() if c.profile_id == profile_sel), None)
+            if (not client or not client.extension_origin or not profile_sel
+                    or (client_id is not None and client_id != client.client_id)):
+                raise ConnectionError("Autofill needs the original Chrome extension connection")
+            return self._call_rpc_on_client(client, method, p, timeout, check_stopped=check_stopped)
         if method in ("reapAgentTabs", "restoreTabClaims"):
             # Route by the full persisted ID even on the single-client fast path:
             # the intended profile may still be offline after a reconnect.

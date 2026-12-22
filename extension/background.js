@@ -95,6 +95,7 @@ import {
   reconcileActiveAgentDownloads,
   registerDownloadListeners
 } from "./lib/downloads.js";
+import { handleAutofill } from "./lib/autofill.js";
 import { handleExecuteBatch } from "./lib/execute_batch.js";
 import {
   handleCreateBrowserTab,
@@ -915,6 +916,9 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
         if (trackDownloadAction) endAgentDownloadAction();
       }
     }
+    if (method === "autofill") {
+      return { id, result: await handleAutofill(params) };
+    }
     if (method === "executeBatch") {
       return await handleExecuteBatch(id, params);
     }
@@ -1132,7 +1136,7 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
 // Compute once per service worker from the installed sources, even for unpacked builds.
 async function extensionBuild() {
   const files = ["manifest.json", "background.js", ...[
-    "cdp_input", "debugger", "downloads", "eval_upload", "execute_batch",
+    "autofill", "cdp_input", "debugger", "downloads", "eval_upload", "execute_batch",
     "network", "rpc_tabs", "screencast", "state", "tab_claims"
   ].map(name => `lib/${name}.js`)];
   const sources = await Promise.all(files.map(async file => {

@@ -993,3 +993,33 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
     )
     assert matched_fin == []
 
+
+
+def test_handle_targets_keep_capabilities_and_values_out_of_steps():
+    plan = autofill_bridge.prepare_autofill_plan("""
+        <input name="email" autocomplete="username"><input type="password">
+        <input autocomplete="one-time-code"><input name="card_number" autocomplete="cc-number">
+        <button type="submit">Pay</button>""", target_origin="https://shop.test")
+    ref = {"handle": "afh_v1_" + "a" * 64, "fields": ["username", "password"], "expires_in": 60}
+    assert autofill_bridge.build_autofill_steps(plan, ref) == [
+        {"op": "autofill", "uid": "@u1", "field": "username"},
+        {"op": "autofill", "uid": "@u2", "field": "password"},
+    ]
+    otp = {**ref, "fields": ["code"]}
+    assert autofill_bridge.build_autofill_steps(plan, otp_code=otp) == [
+        {"op": "autofill", "uid": "@u3", "field": "code"}
+    ]
+    assert autofill_bridge.build_autofill_steps(plan, {**ref, "fields": ["card_number"]}) == [
+        {"op": "autofill", "uid": "@u4", "field": "card_number"}
+    ]
+    assert plan["confirmation_gate"]["financial_confirmation_mandatory"]
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, otp_code=otp, otp_uid=plan["submit_controls"][0]["uid"])
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, {"@u2": ref})
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, ref, otp_code=otp)
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, ref, submit_uids=["@u2"])
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps([*plan["fields"], {"type": "password", "uid": "@u5"}], ref)

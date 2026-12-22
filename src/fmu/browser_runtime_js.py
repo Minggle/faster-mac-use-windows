@@ -1039,6 +1039,7 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   function getValue(el) {
+    if (store.autofilled?.has(el)) return "[redacted]";
     if (isContentEditableEl(el)) {
       return cleanStr(el.innerText || el.textContent || "", 80);
     }
