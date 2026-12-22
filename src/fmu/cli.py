@@ -508,18 +508,38 @@ def execute_via_daemon(
             finally:
                 s.close()
         else:
-            if check_peer and getattr(ipc, "discovery_file", None) is not None:
+            shutdown_pid = 0
+            disc_path = getattr(ipc, "discovery_file", None)
+            if disc_path is not None and (check_peer or (sys.platform == "win32" and req.get("shutdown_daemon"))):
                 try:
-                    disc = json.loads(ipc.discovery_file.read_text(encoding="utf-8"))
+                    disc = json.loads(disc_path.read_text(encoding="utf-8"))
                     disc_pid = int(disc.get("pid") or 0) if isinstance(disc, dict) else 0
                 except (OSError, ValueError, TypeError):
                     disc_pid = 0
-                if disc_pid != pid:
+                if check_peer and disc_pid != pid:
                     return "Error: [WAIT_FAILED] Runtime changed before dispatch"
+                if req.get("shutdown_daemon"):
+                    shutdown_pid = disc_pid
             abort_fn = None if is_control else (lambda: is_user_stopped() and not is_standalone_stop_control_request(req))
             resp = ipc.request(req, timeout=timeout_budget_s, abort_check=abort_fn)
             if resp.get("aborted"):
                 return USER_STOPPED_ERROR
+            if sys.platform == "win32" and shutdown_pid > 0:
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+                kernel32.OpenProcess.restype = ctypes.c_void_p
+                kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_int
+                handle = kernel32.OpenProcess(0x00100000, 0, shutdown_pid)  # SYNCHRONIZE
+                if handle:
+                    try:
+                        kernel32.WaitForSingleObject(handle, 5000)
+                    finally:
+                        kernel32.CloseHandle(handle)
             return _normalize_wait_error(str(resp.get("text") or ""))
     except RuntimeNotConnectedError:
         from fmu.cua_runtime import FasterMacUseRuntime

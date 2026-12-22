@@ -141,6 +141,7 @@ def test_extension_setup_and_resync(tmp_path):
 
 def test_extension_waits_for_bridge(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     status = {
         "connected": True,
         "clients": [
@@ -173,6 +174,7 @@ def _run_doctor_isolated(
     bridge_status=None,
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     status = bridge_status or {"connected": False, "runtimeVersion": __version__}
     req_kwargs = (
         {"side_effect": request_side_effect}
@@ -440,7 +442,7 @@ def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch
         [sys.executable, str(binary), "mcp"],
         input=req,
         text=True,
-        env={**os.environ, "HOME": str(tmp_path / "mcp-home")},
+        env={**os.environ, "HOME": str(tmp_path / "mcp-home"), "USERPROFILE": str(tmp_path / "mcp-home")},
     )
     assert "Saved you a focus steal" not in res
     assert json.loads(res)["result"]["serverInfo"]["name"] == "faster-mac-use"

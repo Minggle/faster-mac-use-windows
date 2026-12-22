@@ -23,6 +23,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key in ("FMU_NO_UPDATE_CHECK", "NO_UPDATE_NOTIFIER", "CI", "UV_CACHE_DIR", "UV_TOOL_DIR"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("FMU_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("FMU_VERSION_CHECK_URL", (tmp_path / "release.json").as_uri())
 

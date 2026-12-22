@@ -2137,7 +2137,7 @@ class BrowserEngine:
                 return self._close_tab_inner(tid, force=force)
         if self._ext_bridge_inst is not None:
             if not self._ext_bridge.is_connected():
-                self._ext_bridge.wait_connected_if_cold(fallback_timeout=2.0)
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=2.0, max_wait=2.0)
             if self._ext_bridge.is_connected():
                 params: dict[str, Any] = {"tabId": int(chrome_tab_id)}
                 if force:
@@ -2218,7 +2218,7 @@ class BrowserEngine:
         closed_chrome = 0
         if self._ext_bridge_inst is not None:
             if not self._ext_bridge.is_connected():
-                self._ext_bridge.wait_connected_if_cold(fallback_timeout=2.0)
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=2.0, max_wait=2.0)
             if self._ext_bridge.is_connected():
                 client = self.clients.by_short(scope) if scope else None
                 params: dict[str, Any] = {}

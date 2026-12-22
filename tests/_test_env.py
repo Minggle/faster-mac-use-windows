@@ -14,7 +14,12 @@ import tempfile
 _scratch = tempfile.TemporaryDirectory(prefix="fmu-test-", dir="/tmp")
 home = Path(_scratch.name)
 ax_sock = home / "ax.sock"
-cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+if sys.platform == "darwin":
+    cache = Path.home() / "Library/Caches"
+elif sys.platform == "win32":
+    cache = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+else:
+    cache = Path.home() / ".cache"
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(cache / "ms-playwright"))
 for name in ("FMU_CDP_URL", "FMU_CHROME_CDP_URL", "FMU_TRACE", "FMU_MACROS_DIR", "FMU_SITES_DIR",
              "FMU_DOWNLOAD_DIR", "FMU_CACHE_DIR"):

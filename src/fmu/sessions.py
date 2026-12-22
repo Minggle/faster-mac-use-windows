@@ -11,7 +11,7 @@ import re
 import tempfile
 import threading
 import time
-from time import monotonic
+from time import perf_counter
 from typing import Callable, Iterable
 import zlib
 
@@ -239,7 +239,7 @@ class SessionRegistry:
     def finish_request(self, client: AgentClient) -> None:
         with self._lock:
             client.in_flight -= 1
-            client.last_finished = monotonic()
+            client.last_finished = perf_counter()
 
     def lookup(self, agent_id: str | None) -> tuple[AgentClient | None, str]:
         """Resolve a scoped agent id (`devin1` / `devin1.audit`) or tab id (`devin1.audit:t3`) to (client, sub-agent)."""

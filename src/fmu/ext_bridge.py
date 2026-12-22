@@ -404,7 +404,12 @@ class ExtensionWebSocketBridge:
         except ValueError:
             return _DEFAULT_COLD_WAIT_S
 
-    def cold_wait_budget(self, *, fallback_timeout: float = 0.35) -> tuple[float, bool]:
+    def cold_wait_budget(
+        self,
+        *,
+        fallback_timeout: float = 0.35,
+        max_wait: float | None = None,
+    ) -> tuple[float, bool]:
         """Return (timeout_s, is_cold_wait) for waiting on MV3 extension reconnection.
 
         During daemon cold start on the preferred port (e.g. 19222) while Chrome is
@@ -415,6 +420,7 @@ class ExtensionWebSocketBridge:
         """
         if self.is_connected():
             return 0.0, False
+        cap = None if max_wait is None else max(0.0, float(max_wait))
         cold_limit = self._cold_wait_limit_s()
         if (
             cold_limit > 0.0
@@ -426,21 +432,34 @@ class ExtensionWebSocketBridge:
             elapsed = max(0.0, time.monotonic() - self._started_mono)
             if elapsed < cold_limit + 5.0 and _is_chrome_process_running():
                 remaining = max(min(cold_limit, 3.0), cold_limit - elapsed)
+                if cap is not None:
+                    remaining = min(remaining, cap)
                 return remaining, True
-        return max(0.0, float(fallback_timeout)), False
+        timeout_s = max(0.0, float(fallback_timeout))
+        if cap is not None:
+            timeout_s = min(timeout_s, cap)
+        return timeout_s, False
 
-    def wait_connected_if_cold(self, *, fallback_timeout: float = 0.35) -> bool:
+    def wait_connected_if_cold(
+        self,
+        *,
+        fallback_timeout: float = 0.35,
+        max_wait: float | None = None,
+    ) -> bool:
         self.ensure_preferred_port()
         if self.is_connected():
             return True
-        timeout_s, is_cold = self.cold_wait_budget(fallback_timeout=fallback_timeout)
+        timeout_s, is_cold = self.cold_wait_budget(
+            fallback_timeout=fallback_timeout,
+            max_wait=max_wait,
+        )
         if timeout_s <= 0.0:
             return False
         t0 = time.monotonic()
         ok = self._ready_event.wait(timeout=timeout_s) and self.is_connected()
         if is_cold:
             self._last_cold_wait_s = round(time.monotonic() - t0, 2)
-            if not ok:
+            if not ok and max_wait is None:
                 self._cold_wait_exhausted = True
         return ok
 

@@ -5092,7 +5092,7 @@ class FasterMacUseRuntime:
         # Liveness probes can wait on the browser worker and re-enter the registry.
         # A request that finishes during the scan may have created a tab after
         # the snapshot. Keep its namespace until a fresh scan can see that tab.
-        scan_started = time.monotonic()
+        scan_started = time.perf_counter()
         busy = self.browser.active_session_short_ids()
         idle_clients = clients.take_idle(
             eff_idle,
