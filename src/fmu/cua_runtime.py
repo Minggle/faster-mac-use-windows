@@ -2100,8 +2100,9 @@ class CuaNamespace:
         if isinstance(tab_or_opts, dict):
             payload.update(tab_or_opts)
         elif isinstance(tab_or_opts, TabHandle):
-            if tab_or_opts._chrome_tab_id is not None:
-                payload.setdefault("chromeTabId", int(tab_or_opts._chrome_tab_id))
+            chrome_id = tab_or_opts.chromeTabId
+            if chrome_id is not None:
+                payload.setdefault("chromeTabId", chrome_id)
             try:
                 cur_url = tab_or_opts.url()
                 if cur_url:
@@ -3367,10 +3368,8 @@ def _rewrite_braces(expr: str) -> str:
                 k = p[:colon_idx].strip()
                 raw_v = p[colon_idx + 1 :].strip()
                 v = _rewrite_braces(raw_v)
-                is_dict_comp = bool(re.search(r"\bfor\b.+\bin\b", raw_v))
                 if (
-                    not is_dict_comp
-                    and re.fullmatch(r"[a-zA-Z_$][a-zA-Z0-9_$]*", k)
+                    re.fullmatch(r"[a-zA-Z_$][a-zA-Z0-9_$]*", k)
                     and not re.fullmatch(r"__STR_\d+__", k)
                     and k not in ("True", "False", "None")
                 ):
@@ -3412,8 +3411,7 @@ def _has_depth0_assign(stmt: str) -> bool:
 
 def _rewrite_value_evals(stmt: str) -> str:
     """Rewrite `.eval(...)` / `.text(...)` to `.evalValue(...)` / `.textValue(...)` when used as a value rather than a chained/standalone step."""
-    is_return = stmt.startswith("return ")
-    is_assign = (not is_return) and _has_depth0_assign(stmt)
+    expects_value = stmt.startswith(("return ", "assert ")) or _has_depth0_assign(stmt)
     eval_re = re.compile(r"\.(eval|evaluate|text|readText|readMain|screenshot|ocr)\s*\(")
     pos = 0
     while True:
@@ -3445,7 +3443,7 @@ def _rewrite_value_evals(stmt: str) -> str:
             pos = open_paren + 1
             continue
         has_trailing_op = bool(after.strip())
-        if is_return or is_assign or outer_depth > 0 or has_trailing_op:
+        if expects_value or outer_depth > 0 or has_trailing_op:
             if m_name in ("text", "readText", "readMain"):
                 repl = ".textValue("
             elif m_name == "screenshot":
@@ -4591,7 +4589,7 @@ class FasterMacUseRuntime:
         return "(" + " + ".join(parts) + ")"
 
     def _normalize_js_stmt(self, stmt: str) -> str:
-        strings: list[str] = []
+        literals: dict[str, str] = {}
 
         def _save_str_or_strip_comment(m: re.Match[str]) -> str:
             raw_s = m.group(0)
@@ -4604,8 +4602,9 @@ class FasterMacUseRuntime:
             elif not raw_s.startswith(('"""', "'''")) and ("\n" in raw_s or "\r" in raw_s):
                 raw_s = re.sub(r"\\\r?\n", "", raw_s)
                 raw_s = raw_s.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\r")
-            strings.append(raw_s)
-            return f"__STR_{len(strings) - 1}__"
+            key = f"__STR_{len(literals)}__"
+            literals[key] = raw_s
+            return key
 
         masked = re.sub(
             r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`|/\*[\s\S]*?\*/|//[^\n]*|#[^\n]*',
@@ -4637,9 +4636,7 @@ class FasterMacUseRuntime:
         masked = _rewrite_value_evals(masked)
         masked = _rewrite_js_methods(masked)
         masked = _rewrite_js_length(masked)
-        for idx, s in enumerate(strings):
-            masked = masked.replace(f"__STR_{idx}__", s)
-        return masked.strip()
+        return re.sub(r"__STR_\d+__", lambda m: literals.get(m[0], m[0]), masked).strip()
 
     def execute_repl_code(self, code: str, agent_id: str = "default") -> str:
         from fmu.telemetry import _telemetry_ctx, reset_telemetry_context, set_telemetry_context
@@ -4780,14 +4777,14 @@ class FasterMacUseRuntime:
                             for idx_n, nm in enumerate(names):
                                 sess.repl_env[nm] = val[idx_n] if idx_n < len(val) else None
                         elif assign_m and not stmt.startswith(("if ", "assert ", "return ")):
-                            var_name = assign_m.group(1).strip()
+                            var_name = assign_m.group(1)
                             rhs = assign_m.group(2).strip()
                             if last_handle is not None and last_handle.has_pending() and not _consumes_pending_re.search(rhs):
                                 outputs.append(last_handle.flush())
                                 if is_user_stopped():
                                     return USER_STOPPED_ERROR
-                            val = eval(rhs, sess.repl_env)
-                            sess.repl_env[var_name] = val
+                            exec(stmt, sess.repl_env)
+                            val = sess.repl_env[var_name]
                             if isinstance(val, (AppHandle, TabHandle)):
                                 last_handle = val
                                 if len(exec_items) == 1:
@@ -5633,12 +5630,9 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 break
             threading.Thread(target=_handle_client, args=(conn,), daemon=True).start()
     finally:
+        stop_ev.set()
         srv.close()
         sock_file.unlink(missing_ok=True)
         runtime.shutdown()
-        try:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
-        except (OSError, ValueError):
-            pass
+        # Waiting daemons already hold descriptors for this inode.
         lock_fp.close()
-        lock_path.unlink(missing_ok=True)

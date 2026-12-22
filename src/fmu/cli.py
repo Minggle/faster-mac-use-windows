@@ -226,16 +226,18 @@ def _daemon_handshake(socket_path: str, check_peer: bool) -> tuple[str | None, i
         conn.settimeout(5)
         try:
             conn.connect(socket_path)
-        except (FileNotFoundError, ConnectionRefusedError):
-            return None, None
-        pid = None
-        if check_peer:
-            from fmu.request import peer_pid
+            pid = None
+            if check_peer:
+                from fmu.request import peer_pid
 
-            pid = peer_pid(conn)
-        conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
-        with conn.makefile("r", encoding="utf-8") as response:
-            reply = response.readline()
+                pid = peer_pid(conn)
+            conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
+            with conn.makefile("r", encoding="utf-8") as response:
+                reply = response.readline()
+        except (FileNotFoundError, ConnectionError):
+            return None, None
+    if not reply.endswith("\n"):
+        return None, None
     if reply.startswith("# fmu-web bridge"):
         return "", None
     info = json.loads(reply)

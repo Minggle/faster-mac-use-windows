@@ -19,7 +19,6 @@ from fmu.browser_cdp import (
     _PREVIEW_FILE_LOCK,
     _is_navigation_error,
     _preview_enabled,
-    _same_origin_and_path,
     _write_web_preview_b64,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _UID_BOXES_JS
@@ -274,11 +273,11 @@ class BrowserTabSession:
         try:
             if frame == self._raw_page.main_frame:
                 new_u = str(getattr(self._raw_page, "url", "") or "")
-                if not _same_origin_and_path(self.last_url, new_u):
-                    self._runtime_ensured = False
-                    self._ocr_checked = False
-                    self._ocr_populated = False
-                    self._focus_emulated = False
+                # A reload replaces the document even when its URL is identical.
+                self._runtime_ensured = False
+                self._ocr_checked = False
+                self._ocr_populated = False
+                self._focus_emulated = False
                 if new_u:
                     self.last_url = new_u
                     self._engine._tab_last_urls[self.tab_id] = new_u
@@ -509,16 +508,14 @@ class BrowserTabSession:
                         while time.monotonic() < settle_deadline:
                             try:
                                 info = bridge.call_rpc("getTabInfo", {"tabId": chrome_tid}, timeout=1.5)
-                                if isinstance(info, dict):
-                                    if info.get("found") is False:
-                                        raise RuntimeError(
-                                            f"Tab {chrome_tid} was closed during navigation"
-                                        ) from exc
-                                    if info.get("url"):
-                                        self._raw_page.url = str(info["url"])
-                                    if info.get("status") == "complete" and not info.get("pendingUrl"):
-                                        break
                             except _BROWSER_OPS_ERRORS:
                                 break
+                            if isinstance(info, dict):
+                                if info.get("found") is False:
+                                    raise RuntimeError(f"Tab {chrome_tid} was closed during navigation") from exc
+                                if info.get("url"):
+                                    self._raw_page.url = str(info["url"])
+                                if info.get("status") == "complete" and not info.get("pendingUrl"):
+                                    break
                             time.sleep(0.08)
                     time.sleep(min(0.15 * (attempt + 1), 0.5))

@@ -132,7 +132,6 @@ class _BridgeClient:
         self.client_id = client_id
         self.sock = sock
         self.send_lock = threading.Lock()
-        self.hello_event = threading.Event()
         self.hello_info: dict[str, Any] = {}
         self.profile_id: str = ""
         self.sent_runtime_version: str = ""
@@ -314,11 +313,6 @@ class ExtensionWebSocketBridge:
             wids.sort()
         return by_cid
 
-    def _ensure_client_hellos(self, clients: list[_BridgeClient], timeout: float = 0.15) -> None:
-        for c in clients:
-            if not c.hello_info:
-                c.hello_event.wait(timeout=timeout)
-
     @staticmethod
     def _profile_matches(client: _BridgeClient, selector: str, labels: dict[str, str]) -> bool:
         sel = str(selector or "").strip().lower()
@@ -338,7 +332,6 @@ class ExtensionWebSocketBridge:
     ) -> tuple[list[_BridgeClient], _BridgeClient | None, dict[str, str]]:
         if not clients:
             return [], None, {}
-        self._ensure_client_hellos(clients)
         default_sel, labels = get_profile_prefs()
         wids_by_cid = self._window_ids_by_client()
 
@@ -375,7 +368,6 @@ class ExtensionWebSocketBridge:
     ) -> _BridgeClient:
         default_sel, labels = get_profile_prefs()
         if wait_for_configured_s > 0 and default_sel:
-            self._ensure_client_hellos(clients)
             if not any(self._profile_matches(c, default_sel, labels) for c in clients) and self._should_wait_for_reconnect(clients):
                 deadline = time.monotonic() + wait_for_configured_s
                 while time.monotonic() < deadline and not self._stopped:
@@ -384,14 +376,12 @@ class ExtensionWebSocketBridge:
                         break
                     with self._clients_cond:
                         self._clients_cond.wait(timeout=min(0.25, rem))
-                    cur = self._snapshot_clients()
-                    self._ensure_client_hellos(cur, timeout=0.1)
-                    if any(self._profile_matches(c, default_sel, labels) for c in cur):
-                        clients = cur
+                    clients = self._snapshot_clients()
+                    if any(self._profile_matches(c, default_sel, labels) for c in clients):
                         break
-                    clients = cur
-        ordered, default_client, _ = self._order_clients_default_first(clients)
-        assert default_client is not None
+        _, default_client, _ = self._order_clients_default_first(clients)
+        if default_client is None:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
         return default_client
 
     def _resolve_client_for_profile(
@@ -408,7 +398,6 @@ class ExtensionWebSocketBridge:
             return None
         if sel.lower() == "default":
             return self._pick_default_client(clients, wait_for_configured_s=wait_reconnect_s)
-        self._ensure_client_hellos(clients)
         _, labels = get_profile_prefs()
         for c in clients:
             if self._profile_matches(c, sel, labels):
@@ -422,7 +411,6 @@ class ExtensionWebSocketBridge:
                 with self._clients_cond:
                     self._clients_cond.wait(timeout=min(0.25, rem))
                 cur = self._snapshot_clients()
-                self._ensure_client_hellos(cur, timeout=0.1)
                 _, labels = get_profile_prefs()
                 for c in cur:
                     if self._profile_matches(c, sel, labels):
@@ -825,18 +813,11 @@ class ExtensionWebSocketBridge:
                 f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
             )
             conn.sendall(resp.encode("ascii"))
-            conn.settimeout(None)
 
             with self._client_lock:
-                was_empty = not self._clients
                 client_id = f"c{self._next_client_seq}"
                 self._next_client_seq += 1
-                client = _BridgeClient(client_id, conn)
-                self._clients[client_id] = client
-                if was_empty:
-                    self._first_connect_mono = time.monotonic()
-                self._ready_event.set()
-                self._clients_cond.notify_all()
+            client = _BridgeClient(client_id, conn)
 
             while not self._stopped:
                 opcode, data = self._read_ws_message(conn, send_lock=client.send_lock)
@@ -851,17 +832,9 @@ class ExtensionWebSocketBridge:
                         continue
                     msg_type = msg.get("type")
                     if msg_type == "hello":
+                        conn.settimeout(None)
                         client.hello_info = msg
-                        prof_id = str(msg.get("profileId") or "").strip()
-                        stale_dups: list[_BridgeClient] = []
-                        if prof_id:
-                            with self._client_lock:
-                                client.profile_id = prof_id
-                                self._seen_profile_ids.add(prof_id)
-                                for other_id, other in list(self._clients.items()):
-                                    if other is not client and other.profile_id == prof_id:
-                                        stale_dups.append(other)
-                                        self._clients.pop(other_id, None)
+                        client.profile_id = str(msg.get("profileId") or "").strip()
                         raw_wids = msg.get("windowIds")
                         if isinstance(raw_wids, list):
                             with self._route_lock:
@@ -871,16 +844,28 @@ class ExtensionWebSocketBridge:
                                             self._window_to_client[int(raw_w)] = client.client_id
                                         except (TypeError, ValueError):
                                             pass
+                        # Publish only after the profile and its routes are known.
+                        stale_dups: list[_BridgeClient] = []
+                        with self._client_lock:
+                            if self._stopped or client.closed:
+                                break
+                            if not self._clients:
+                                self._first_connect_mono = time.monotonic()
+                            if client.profile_id:
+                                self._seen_profile_ids.add(client.profile_id)
+                                for other_id, other in list(self._clients.items()):
+                                    if other is not client and other.profile_id == client.profile_id:
+                                        stale_dups.append(other)
+                                        self._clients.pop(other_id)
+                                        other.closed = True
+                            self._clients[client_id] = client
+                            self._ready_event.set()
+                            self._clients_cond.notify_all()
                         for dup in stale_dups:
-                            dup.closed = True
                             try:
                                 dup.sock.close()
                             except OSError:
                                 pass
-                        client.hello_event.set()
-                        with self._client_lock:
-                            self._ready_event.set()
-                            self._clients_cond.notify_all()
                         if msg.get("wantsBridgeConfig"):
                             cfg = {
                                 "type": "bridgeConfig",
@@ -1577,7 +1562,8 @@ class ExtensionWebSocketBridge:
             raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
 
         ordered, default_client, _ = self._order_clients_default_first(clients)
-        assert default_client is not None
+        if default_client is None:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
         wf = str(params.get("window") or "").strip().lower()
         reuse = bool(params.get("reuseExisting"))
         reattach = bool(params.get("reattach"))
@@ -1706,7 +1692,6 @@ class ExtensionWebSocketBridge:
                 "reopenTab",
                 "closeTabGroup",
             ):
-                self._ensure_client_hellos(clients, timeout=0.15)
                 known_wids = set(self._window_ids_by_client().get(c0.client_id, []))
                 if not known_wids and isinstance(c0.hello_info.get("windowIds"), list):
                     known_wids = {int(w) for w in c0.hello_info["windowIds"] if isinstance(w, int) and not isinstance(w, bool)}
@@ -1777,7 +1762,8 @@ class ExtensionWebSocketBridge:
             return res
 
         ordered_clients, default_client, profile_labels = self._order_clients_default_first(clients)
-        assert default_client is not None
+        if default_client is None:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
 
         if method == "listTabs":
             if profile_sel:

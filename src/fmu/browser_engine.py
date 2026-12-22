@@ -121,6 +121,12 @@ def headless_executable() -> str | None:
     return chrome_bin if Path(chrome_bin).is_file() else None
 
 
+def _batch_target(req: dict[str, Any]) -> tuple[str, str]:
+    agent = str(req.get("agent") or req.get("cursor") or "default").strip() or "default"
+    default_tab = "t1" if agent == "default" else f"{agent}:t1"
+    return agent, str(req.get("session") or req.get("tab") or default_tab)
+
+
 def _required_wait(step: dict[str, Any]) -> bool:
     return isinstance(step, dict) and bool(step.get("required")) and step.get("op") == "waitFor"
 
@@ -791,21 +797,14 @@ class BrowserEngine:
             if item is None:
                 break
             fn, ev, box = item
-            if ev is None or box is None:
-                if not self._cmd_q.empty():
-                    continue
-                try:
-                    fn()
-                except _BROWSER_OPS_ERRORS:
-                    pass
+            if ev is None and not self._cmd_q.empty():
                 continue
             try:
-                box.append(fn())
-                box.append(None)
+                result, error = fn(), None
             except Exception as exc:
-                box.append(None)
-                box.append(exc)
-            finally:
+                result, error = None, exc
+            if ev is not None and box is not None:
+                box.extend((result, error))
                 ev.set()
 
     def _run_sync(self, fn: Callable[[], Any]) -> Any:
@@ -913,7 +912,11 @@ class BrowserEngine:
         if self._worker_tid and threading.get_ident() != self._worker_tid:
             self._run_sync(self._evict_dead_browser)
             return
-        self._tabs = {k: v for k, v in self._tabs.items() if v.is_extension and self._is_session_alive(v)}
+        # Playwright teardown is independent of extension reconnects.
+        with self._state_lock:
+            for tid, sess in list(self._tabs.items()):
+                if not sess.is_extension:
+                    del self._tabs[tid]
         self._context = None
         try:
             if self._raw_browser:
@@ -2323,70 +2326,39 @@ class BrowserEngine:
                 )
             if not to_add:
                 return
-            log_path = self._closed_tabs_log_path()
-            existing: list[dict[str, Any]] = []
-            if log_path.is_file():
-                try:
-                    for line in log_path.read_text(encoding="utf-8").splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        obj = json.loads(line)
-                        if isinstance(obj, dict) and obj.get("url"):
-                            existing.append(obj)
-                except (OSError, ValueError):
-                    existing = []
-            merged = (existing + to_add)[-100:]
-            try:
-                log_path.write_text(
-                    "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in merged),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            self._write_closed_tabs((self._read_closed_tabs() + to_add)[-100:])
+
+    def _read_closed_tabs(self) -> list[dict[str, Any]]:
+        try:
+            lines = self._closed_tabs_log_path().read_text(encoding="utf-8").splitlines()
+            rows = (json.loads(line) for line in lines if line.strip())
+            return [r for r in rows if isinstance(r, dict) and r.get("url")]
+        except (OSError, ValueError):
+            return []
+
+    def _write_closed_tabs(self, items: list[dict[str, Any]]) -> None:
+        try:
+            self._closed_tabs_log_path().write_text(
+                "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
     def list_closed_tabs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._closed_tabs_lock:
-            log_path = self._closed_tabs_log_path()
-            if not log_path.is_file():
-                return []
-            items: list[dict[str, Any]] = []
-            try:
-                for line in log_path.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    obj = json.loads(line)
-                    if isinstance(obj, dict) and obj.get("url"):
-                        items.append(obj)
-            except (OSError, ValueError):
-                return []
-            items.reverse()
-            return items[: max(1, int(limit))]
+            items = self._read_closed_tabs()
+        return items[-max(1, int(limit)):][::-1]
 
     def reopen_last_closed_tab(self, index: int = 0, *, active: bool = True) -> dict[str, Any]:
         with self._closed_tabs_lock:
-            log_path = self._closed_tabs_log_path()
-            if not log_path.is_file():
-                return {"ok": False, "error": "No recently closed agent tabs recorded"}
-            items: list[dict[str, Any]] = []
-            try:
-                for line in log_path.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    obj = json.loads(line)
-                    if isinstance(obj, dict) and obj.get("url"):
-                        items.append(obj)
-            except (OSError, ValueError):
-                items = []
+            items = self._read_closed_tabs()
             if not items:
                 return {"ok": False, "error": "No recently closed agent tabs recorded"}
             idx = max(0, int(index))
             if idx >= len(items):
                 return {"ok": False, "error": f"Closed tab index {idx} out of range (have {len(items)})"}
-            target_pos = len(items) - 1 - idx
-            rec = items[target_pos]
+            rec = items[-1 - idx]
 
         bridge = self._require_ext_bridge()
         res = bridge.call_rpc(
@@ -2397,14 +2369,11 @@ class BrowserEngine:
             check_stopped=False,
         )
         with self._closed_tabs_lock:
-            remaining = items[:target_pos] + items[target_pos + 1 :]
-            try:
-                log_path.write_text(
-                    "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in remaining),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            # The bridge can report other closures while reopenTab is in flight.
+            current = self._read_closed_tabs()
+            if rec in current:
+                current.remove(rec)
+                self._write_closed_tabs(current)
         return {
             "ok": True,
             "tabId": res.get("tabId") if isinstance(res, dict) else None,
@@ -4576,9 +4545,7 @@ class BrowserEngine:
         if req.get("bridgeStatus") or is_self_reload_ext:
             return self._execute_batch_with_retry(req)
         if not req.get("reset") and not req.get("listTabs"):
-            agent_id = str(req.get("agent") or req.get("cursor") or "default").strip() or "default"
-            default_tab = "t1" if agent_id == "default" else f"{agent_id}:t1"
-            tab_id = str(req.get("session") or req.get("tab") or default_tab)
+            _, tab_id = _batch_target(req)
             mode = str(req.get("mode") or "chrome")
             if self._can_run_direct_mv3(mode=mode, tab_id=tab_id):
                 return self._execute_batch_with_retry(req)
@@ -4649,8 +4616,9 @@ class BrowserEngine:
             ) or pw_dead:
                 if recycled:
                     raise RuntimeError(f"Tab reuse interrupted: {msg}") from exc
-                tab_id = req.get("session") or req.get("tab") or "t1"
-                self._tabs.pop(tab_id, None)
+                _, tab_id = _batch_target(req)
+                with self._state_lock:
+                    self._tabs.pop(tab_id, None)
                 if pw_dead:
                     self._evict_dead_browser()
                 with _tab_request(self):
@@ -4910,9 +4878,7 @@ class BrowserEngine:
                 raise ValueError("Invalid saveMacro specification")
             return f'# fmu-web macro saved name="{entry["name"]}" domain="{entry["domain"]}" steps={len(entry["steps"])}'
 
-        agent_id = str(req.get("agent") or req.get("cursor") or "default").strip() or "default"
-        default_tab = "t1" if agent_id == "default" else f"{agent_id}:t1"
-        tab_id = str(req.get("session") or req.get("tab") or default_tab)
+        agent_id, tab_id = _batch_target(req)
         default_group = self.group_title(agent_id)
         group_name = str(req.get("sessionName") or req.get("group") or default_group)
         group_color = self._get_agent_color(agent_id)
