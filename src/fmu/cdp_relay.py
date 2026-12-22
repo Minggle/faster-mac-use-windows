@@ -170,7 +170,10 @@ class FmuCdpRelayServer:
             if self._tab_id is not None and self._subscribed:
                 return self._tab_id
             if not self._bridge.is_connected():
-                self._bridge.wait_connected(timeout=2.0)
+                if hasattr(self._bridge, "wait_connected_if_cold"):
+                    self._bridge.wait_connected_if_cold(fallback_timeout=2.0)
+                else:
+                    self._bridge.wait_connected(timeout=2.0)
             if not self._bridge.is_connected():
                 raise RuntimeError(
                     "FMU MV3 Chrome extension is not connected. Open Chrome with the FMU extension active."

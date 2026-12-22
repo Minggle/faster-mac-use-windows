@@ -1008,8 +1008,12 @@ class BrowserEngine:
                 f" (port {self._ext_bridge.preferred_port} already held by warm daemon: {reason}; "
                 f"this instance fell back to port {self._ext_bridge.port} — route calls through the warm daemon socket)"
             )
+        cold_note = ""
+        cold_waited = float(getattr(self._ext_bridge, "_last_cold_wait_s", 0.0) or 0.0)
+        if cold_waited > 0:
+            cold_note = f" (waited {cold_waited:.1f}s for cold-start reconnect)"
         return (
-            f"MV3 extension not connected on ws://127.0.0.1:{self._ext_bridge.preferred_port}/ext{port_note}; "
+            f"MV3 extension not connected on ws://127.0.0.1:{self._ext_bridge.preferred_port}/ext{port_note}{cold_note}; "
             f"load {ext_dir} in Chrome or pass mode='headless'"
         )
 
@@ -1045,11 +1049,7 @@ class BrowserEngine:
         )
         if must_use_ext:
             if not self._ext_bridge.is_connected():
-                cold_preferred = (
-                    self._ext_bridge.port == self._ext_bridge.preferred_port
-                    and (time.monotonic() - self._init_mono) < 5.0
-                )
-                self._ext_bridge.wait_connected(timeout=1.8 if cold_preferred else 0.35)
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=0.35)
             if not self._ext_bridge.is_connected():
                 raise RuntimeError(self._extension_diagnostic_error())
             return True
@@ -1059,9 +1059,8 @@ class BrowserEngine:
             and use_ext_env
             and self._ext_bridge_inst is not None
             and not self._ext_bridge.is_connected()
-            and (time.monotonic() - self._init_mono) < 5.0
         ):
-            self._ext_bridge.wait_connected(timeout=0.45)
+            self._ext_bridge.wait_connected_if_cold(fallback_timeout=0.45)
         if not use_ext_env or self._ext_bridge_inst is None or not self._ext_bridge.is_connected():
             return False
         return True
@@ -1416,10 +1415,8 @@ class BrowserEngine:
         if os.environ.get("FMU_USE_EXTENSION", "1") == "0":
             return None
         if not self._ext_bridge.is_connected():
-            if chrome_tab_id is not None or (
-                self._ext_bridge_inst is not None and (time.monotonic() - self._init_mono) < 3.0
-            ):
-                self._ext_bridge.wait_connected(timeout=0.25)
+            if chrome_tab_id is not None or self._ext_bridge_inst is not None:
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=0.25)
         if not self._ext_bridge.is_connected():
             if chrome_tab_id is not None:
                 raise RuntimeError(self._extension_diagnostic_error())
@@ -1669,8 +1666,8 @@ class BrowserEngine:
         lines: list[str] = []
         ext_used = False
         if mode != "headless" and os.environ.get("FMU_USE_EXTENSION", "1") != "0":
-            if not self._ext_bridge.is_connected() and self._ext_bridge_inst is not None and (time.monotonic() - self._init_mono) < 3.0:
-                self._ext_bridge.wait_connected(timeout=0.2)
+            if not self._ext_bridge.is_connected():
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=0.2)
             if self._ext_bridge.is_connected():
                 rpc_p: dict[str, Any] = {"includeInternal": bool(include_internal)}
                 if query:
@@ -1739,11 +1736,7 @@ class BrowserEngine:
             raise RuntimeError("MV3 extension bridge disabled (FMU_USE_EXTENSION=0)")
         bridge = self._ext_bridge
         if not bridge.is_connected():
-            cold_preferred = (
-                bridge.port == bridge.preferred_port
-                and (time.monotonic() - self._init_mono) < 5.0
-            )
-            bridge.wait_connected(timeout=1.8 if cold_preferred else 0.35)
+            bridge.wait_connected_if_cold(fallback_timeout=0.35)
         if not bridge.is_connected():
             raise RuntimeError(self._extension_diagnostic_error())
         return bridge
@@ -1993,7 +1986,7 @@ class BrowserEngine:
                 return self._close_tab_inner(tid, force=force)
         if self._ext_bridge_inst is not None:
             if not self._ext_bridge.is_connected():
-                self._ext_bridge.wait_connected(timeout=2.0)
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=2.0)
             if self._ext_bridge.is_connected():
                 params: dict[str, Any] = {"tabId": int(chrome_tab_id)}
                 if force:
@@ -2061,7 +2054,7 @@ class BrowserEngine:
         closed_chrome = 0
         if self._ext_bridge_inst is not None:
             if not self._ext_bridge.is_connected():
-                self._ext_bridge.wait_connected(timeout=2.0)
+                self._ext_bridge.wait_connected_if_cold(fallback_timeout=2.0)
             if self._ext_bridge.is_connected():
                 client = self.clients.by_short(scope) if scope else None
                 params: dict[str, Any] = {}
@@ -3957,7 +3950,7 @@ class BrowserEngine:
         """Tier 2 zero-tab authenticated fetch inside Chrome's MV3 service worker."""
         bridge = self._ext_bridge
         if not bridge.is_connected():
-            bridge.wait_connected(timeout=1.5)
+            bridge.wait_connected_if_cold(fallback_timeout=1.5)
         if not bridge.is_connected():
             return {"ok": False, "status": 0, "url": str(url), "error": "Chrome MV3 extension bridge is not connected"}
         spec = dict(opts or {})
@@ -4272,8 +4265,10 @@ class BrowserEngine:
             return "# fmu-web state reset"
 
         if req.get("bridgeStatus"):
+            self._ext_bridge.wait_connected_if_cold(fallback_timeout=0.0)
             st = self._ext_bridge.get_status()
             fb = f' fallbackReason="{st["portFallbackReason"]}"' if st.get("portFallbackReason") else ""
+            cw = f' coldWaited={float(st["coldWaitedS"]):.1f}s' if st.get("coldWaitedS") else ""
             cli_info = st.get("client") if isinstance(st.get("client"), dict) else {}
             ver = f' version="{cli_info.get("version")}"' if cli_info.get("version") else ""
             fa = (
@@ -4286,7 +4281,7 @@ class BrowserEngine:
             lines = [
                 f'# fmu-web bridge connected={str(st["connected"]).lower()} '
                 f'port={st["port"]} preferredPort={st["preferredPort"]} '
-                f'ws="{st["wsUrl"]}"{clients_str}{ver}{fa}{fb}'
+                f'ws="{st["wsUrl"]}"{clients_str}{ver}{fa}{fb}{cw}'
             ]
             if cc > 1:
                 for c_info in st.get("clients") or []:

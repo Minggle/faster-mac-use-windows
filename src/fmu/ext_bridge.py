@@ -65,6 +65,74 @@ def _build_inline_files_payload(
 
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_DEFAULT_COLD_WAIT_S = 20.0
+
+
+def _is_chrome_process_running() -> bool:
+    """Fast, zero-focus check whether a Chrome browser process is currently running."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes as wt
+
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wt.DWORD),
+                    ("cntUsage", wt.DWORD),
+                    ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD),
+                    ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", wt.LONG),
+                    ("dwFlags", wt.DWORD),
+                    ("szExeFile", wt.WCHAR * wt.MAX_PATH),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+            k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+            k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32FirstW.restype = wt.BOOL
+            k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            invalid = ctypes.c_void_p(-1).value
+            if not snap or snap == invalid:
+                return True
+            try:
+                entry = _PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                ok = bool(k32.Process32FirstW(snap, ctypes.byref(entry)))
+                while ok:
+                    name = str(entry.szExeFile or "").lower()
+                    if name in ("chrome.exe", "chromium.exe", "chrome-beta.exe"):
+                        return True
+                    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    ok = bool(k32.Process32NextW(snap, ctypes.byref(entry)))
+                return False
+            finally:
+                k32.CloseHandle(snap)
+        if sys.platform == "darwin":
+            import subprocess
+
+            for proc_name in ("Google Chrome", "Google Chrome Canary", "Chromium"):
+                res = subprocess.run(
+                    ["pgrep", "-x", proc_name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+            return False
+    except Exception:
+        return True
+    return True
 
 
 def _call_build_inline_files_payload(file_list: list[str]) -> tuple[list[dict[str, str]], str]:
@@ -143,7 +211,10 @@ class ExtensionWebSocketBridge:
         self._client_lock = threading.Lock()
         self._clients_cond = threading.Condition(self._client_lock)
         self._seen_profile_ids: set[str] = set()
+        self._started_mono: float = time.monotonic()
         self._first_connect_mono: float = 0.0
+        self._cold_wait_exhausted: bool = False
+        self._last_cold_wait_s: float = 0.0
         self._route_lock = threading.Lock()
         self._tab_to_client: dict[int, str] = {}
         self._window_to_client: dict[int, str] = {}
@@ -231,6 +302,55 @@ class ExtensionWebSocketBridge:
     def wait_connected(self, timeout: float = 2.0) -> bool:
         self.ensure_preferred_port()
         return self._ready_event.wait(timeout=timeout) and self.is_connected()
+
+    def _cold_wait_limit_s(self) -> float:
+        raw = os.environ.get("FMU_BRIDGE_COLD_WAIT_S", "").strip()
+        if not raw:
+            return _DEFAULT_COLD_WAIT_S
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return _DEFAULT_COLD_WAIT_S
+
+    def cold_wait_budget(self, *, fallback_timeout: float = 0.35) -> tuple[float, bool]:
+        """Return (timeout_s, is_cold_wait) for waiting on MV3 extension reconnection.
+
+        During daemon cold start on the preferred port (e.g. 19222) while Chrome is
+        running, an idle MV3 service worker may take up to one chrome.alarms cycle
+        (~15-20s) to wake and reconnect. Wait up to the cold-start budget once instead
+        of immediately failing as disconnected; wake instantaneously as soon as the
+        extension connects.
+        """
+        if self.is_connected():
+            return 0.0, False
+        cold_limit = self._cold_wait_limit_s()
+        if (
+            cold_limit > 0.0
+            and self.preferred_port > 0
+            and self.port == self.preferred_port
+            and self._first_connect_mono == 0.0
+            and not self._cold_wait_exhausted
+        ):
+            elapsed = max(0.0, time.monotonic() - self._started_mono)
+            if elapsed < cold_limit + 5.0 and _is_chrome_process_running():
+                remaining = max(min(cold_limit, 3.0), cold_limit - elapsed)
+                return remaining, True
+        return max(0.0, float(fallback_timeout)), False
+
+    def wait_connected_if_cold(self, *, fallback_timeout: float = 0.35) -> bool:
+        self.ensure_preferred_port()
+        if self.is_connected():
+            return True
+        timeout_s, is_cold = self.cold_wait_budget(fallback_timeout=fallback_timeout)
+        if timeout_s <= 0.0:
+            return False
+        t0 = time.monotonic()
+        ok = self._ready_event.wait(timeout=timeout_s) and self.is_connected()
+        if is_cold:
+            self._last_cold_wait_s = round(time.monotonic() - t0, 2)
+            if not ok:
+                self._cold_wait_exhausted = True
+        return ok
 
     def _window_ids_by_client(self) -> dict[str, list[int]]:
         by_cid: dict[str, list[int]] = {}
@@ -381,6 +501,7 @@ class ExtensionWebSocketBridge:
             "preferredPort": self.preferred_port,
             "wsUrl": f"ws://127.0.0.1:{self.preferred_port}/ext",
             "portFallbackReason": self.port_fallback_reason,
+            "coldWaitedS": self._last_cold_wait_s if (not connected and self._last_cold_wait_s > 0) else 0.0,
             "client": primary_hello,
             "clientCount": len(ordered),
             "clients": clients_info,

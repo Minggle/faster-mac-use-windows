@@ -92,6 +92,7 @@ class LiveView:
         self.size = (440, 350)
         self.buttons = []
         self.visible = False
+        self.pinned_visible = False
         self.moving = False
         self.menu_open = False
         self.menu_version = 0
@@ -151,7 +152,13 @@ class LiveView:
         if data.get('quit'):
             self.u.DestroyWindow(self.hwnd)
             return
-        show = bool(prefs.get('liveView', False)) or self.menu_open
+        live_enabled = bool(prefs.get('liveView', False))
+        state = str(data.get('state') or 'idle').lower()
+        updated = float(data.get('updated') or 0.0)
+        age = (time.time() - updated) if updated > 0 else 9999.0
+        active_run = (state in ('working', 'running', 'active') and age < 30.0) or (state == 'done' and age < 2.5)
+        always_visible = os.environ.get('FMU_LIVE_VIEW_ALWAYS_VISIBLE') == '1'
+        show = self.menu_open or (live_enabled and (active_run or self.pinned_visible or always_visible))
         width, height = (660, 500) if prefs.get('liveZoom') else (440, 350)
         work = w.RECT()
         self.u.SystemParametersInfoW(48, 0, c.byref(work), 0)
@@ -323,12 +330,18 @@ class LiveView:
                         else:
                             if action=='hide':
                                 self.menu_open=False
+                                self.pinned_visible=False
                                 self.menu_version+=1
                             self.notifier.status_action({'liveView':False} if action=='hide' else {action:True})
                         self.tick();break
                 return 0
             if msg==0x8001:
-                if lp==0x202:self.notifier.status_action({'togglePreview':True})
+                if lp==0x202:
+                    if load_prefs().get('liveView', False):
+                        self.pinned_visible = not self.pinned_visible
+                    else:
+                        self.pinned_visible = True
+                        self.notifier.status_action({'liveView':True})
                 elif lp==0x205:
                     self.menu_open=not self.menu_open
                     self.menu_version+=1
@@ -336,6 +349,7 @@ class LiveView:
                 self.tick();return 0
             if msg==0x10:
                 self.menu_open=False
+                self.pinned_visible=False
                 self.menu_version+=1
                 self.notifier.status_action({'liveView':False});self.u.ShowWindow(hwnd,0);self.visible=False;return 0
             if msg==2 and hwnd==getattr(self,'hwnd',None):
