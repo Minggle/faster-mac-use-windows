@@ -98,7 +98,9 @@ def _prepare_extension_batch(
     batch = dict(request)
     if not _preview_enabled():
         batch["skipPreview"] = True
-    wait_s = 0.0
+    from fmu.request import expect_wait_s
+
+    wait_s = expect_wait_s(batch)
     steps: list[Any] = []
     for raw in batch.get("steps") or []:
         if not isinstance(raw, dict):

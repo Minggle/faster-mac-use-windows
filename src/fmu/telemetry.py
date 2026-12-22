@@ -396,6 +396,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
             "log_dir": str(base),
             "total_calls": 0,
             "surfaces": {},
+            "speed_tiers": {},
             "entrypoints": {},
             "phases_avg_ms": {},
             "tokens": {"avg": 0, "p95": 0, "max": 0, "diff_or_unchanged_ratio": 0.0, "eval_truncations": 0},
@@ -407,6 +408,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
             "recommendations": ["No telemetry events recorded yet in the selected window."],
         }
 
+    by_tier: dict[str, list[float]] = defaultdict(list)
     by_surface: dict[str, list[float]] = defaultdict(list)
     entrypoint_counts: Counter[str] = Counter()
     phase_sums: dict[str, float] = defaultdict(float)
@@ -428,6 +430,8 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         timings = ev.get("timings_ms") if isinstance(ev.get("timings_ms"), dict) else {}
         tot = float(timings.get("total", ev.get("total_ms", 0.0)) or 0.0)
         by_surface[surf_key].append(tot)
+        if ev.get("speed_tier"):
+            by_tier[ev["speed_tier"]].append(tot)
 
         ep = str(ev.get("entrypoint") or ("steps" if surf in ("web", "app") else ""))
         if ep:
@@ -483,6 +487,9 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
             "p99_ms": _percentile(svals, 99),
             "max_ms": round(svals[-1], 2),
         }
+
+    for values in by_tier.values():
+        values.sort()
 
     phases_avg = {
         k: round(phase_sums[k] / phase_counts[k], 2)
@@ -600,6 +607,12 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         "cold_starts": cold_starts,
         "error_calls": error_calls,
         "surfaces": surfaces_summary,
+        "speed_tiers": {
+            tier: {"calls": len(ms), "p50_ms": _percentile(ms, 50), "p95_ms": _percentile(ms, 95)}
+            for tier, ms in by_tier.items()
+        },
+        "replan_aborts": sum(int(e.get("replan_aborts", 0)) for e in events),
+        "expect_verified": sum(int(e.get("expect_verified", 0)) for e in events),
         "entrypoints": dict(entrypoint_counts),
         "phases_avg_ms": phases_avg,
         "modes": dict(mode_counts),
@@ -645,6 +658,11 @@ def format_perf_report(summary: dict[str, Any], fmt: str = "markdown") -> str:
                 f"- {sk}: calls={st['calls']} p50={st['p50_ms']}ms p95={st['p95_ms']}ms "
                 f"p99={st['p99_ms']}ms max={st['max_ms']}ms (avg={st['avg_ms']}ms)"
             )
+    if summary.get("speed_tiers"):
+        lines.append("## Latency by Speed Tier (ms)")
+        for tier, st in summary["speed_tiers"].items():
+            lines.append(f"- {tier}: calls={st['calls']} p50={st['p50_ms']}ms p95={st['p95_ms']}ms")
+        lines.append(f"Replans {summary['replan_aborts']} · Verified {summary['expect_verified']}")
     if summary.get("phases_avg_ms"):
         phase_parts = [f"{k}={v}ms" for k, v in summary["phases_avg_ms"].items()]
         lines.append("## Phase Breakdown (avg): " + ", ".join(phase_parts))

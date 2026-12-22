@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any
 
+from fmu.request import expect_wait_s, validate_execution
 from fmu.telemetry import native_visual_metrics, record_perf_event, sanitize_error
 
 PKG_DIR = Path(__file__).resolve().parent
@@ -619,6 +620,7 @@ class MacNativeEngine:
                     return f"Error: step {idx + 1} must be a JSON object"
                 norm_steps_list.append(normalize_step_dict(st))
             req = {**req, "steps": norm_steps_list}
+        validate_execution(req, native=True)
         was_cold = not Path(self.socket_path).exists()
         t_boot0 = time.perf_counter()
         restarted = bool(self.ensure_daemon())
@@ -644,10 +646,11 @@ class MacNativeEngine:
                 pass
             chunks: list[bytes] = []
             s.settimeout(0.05)
-            extra_s = 0.0
+            extra_s = expect_wait_s(req)
             for st in req.get("steps") or []:
                 if not isinstance(st, dict):
                     continue
+                extra_s += expect_wait_s(st)
                 sop = str(st.get("op") or st.get("action") or "").lower()
                 rep = max(1, min(8, int(st.get("count") or 1)))
                 if sop in ("wait", "sleep", "delay"):
@@ -700,7 +703,8 @@ class MacNativeEngine:
             first_line = out.splitlines()[0] if out else ""
             ms_m = re.search(r"\bms=([\d.]+)", first_line)
             els_m = re.search(r"\bels=(\d+)", first_line)
-            native_ax_ms = float(ms_m.group(1)) if ms_m else 0.0
+            replan = re.match(r"# replan_needed .*?completed=(\d+)", first_line)
+            native_ax_ms = float(ms_m.group(1)) if ms_m and first_line.startswith("# app=") else 0.0
             els_count = int(els_m.group(1)) if els_m else 0
             ipc_overhead_ms = max(0.0, total_ms - daemon_boot_ms - native_ax_ms)
             steps_list = req.get("steps") or []
@@ -720,6 +724,9 @@ class MacNativeEngine:
             record_perf_event(
                 {
                     "surface": "app",
+                    "speed_tier": req.get("speed", "default"),
+                    "replan_aborts": int(replan is not None),
+                    "expect_verified": int(any(line.startswith("# verified ok=true ") for line in out.splitlines())),
                     "bridge": "ax",
                     "agent": str(req.get("agent") or "default"),
                     "target": str(req.get("app") or ""),
@@ -728,7 +735,7 @@ class MacNativeEngine:
                         for st in steps_list
                         if isinstance(st, dict) and (st.get("op") or st.get("action"))
                     ],
-                    "step_count": len(steps_list),
+                    "step_count": int(replan[1]) if replan else len(steps_list),
                     "els": els_count,
                     "mode_out": mode_out,
                     "out_chars": len(out),

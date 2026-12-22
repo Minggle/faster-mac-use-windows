@@ -519,6 +519,10 @@ class AppHandle:
 
     sleep = wait
 
+    def expect(self, conditions: dict[str, Any] | None = None, **fields: Any) -> AppHandle:
+        self._pending_steps.append({"op": "expect", "expect": {**(conditions or {}), **fields}})
+        return self
+
     def diff(self) -> str:
         return self.flush(diff=True)
 
@@ -528,7 +532,8 @@ class AppHandle:
             return self.initial_state
         return self.flush(diff=False, rootUid=rootUid)
 
-    def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None) -> str:
+    def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None,
+              speed: str = "default", observe: str | None = None, abortOnModal: bool = True) -> str:
         self._fresh = False
         if diff is None:
             diff = self._prefer_diff or not self._uninitialized
@@ -537,11 +542,28 @@ class AppHandle:
             req["rootUid"] = rootUid
         if self._pending_steps:
             req["steps"], self._pending_steps = self._pending_steps, []
+        _execution_options(req, speed, observe, abortOnModal)
         out = self.runtime.mac.execute(req)
         if self._uninitialized:
             self.initial_state = out
         self._prefer_diff = True
         return out
+
+
+def _execution_options(req: dict[str, Any], speed: str, observe: str | None, abort: bool) -> None:
+    steps = req.get("steps") or []
+    if steps and steps[-1].get("op") == "expect":
+        req["expect"] = steps.pop()["expect"]
+        observe = observe or "verify"
+    for i in reversed(range(len(steps))):
+        if steps[i].get("op") == "expect" and i and steps[i-1].get("op") != "expect":
+            steps[i-1]["expect"] = steps.pop(i)["expect"]
+    if speed != "default":
+        req["speed"] = speed
+    if observe:
+        req["observe"] = observe
+    if not abort:
+        req["abortOnModal"] = False
 
 
 class _CallableStr(str):
@@ -1671,12 +1693,17 @@ class TabHandle:
         use_smart_diff = bool(self.has_pending() and not force_full and not ft and not fp and not q)
         return self.flush(diff=use_smart_diff, full_table=ft, full_page=fp, query=q)
 
+    def expect(self, conditions: dict[str, Any] | None = None, **fields: Any) -> TabHandle:
+        self._pending_steps.append({"op": "expect", "expect": {**(conditions or {}), **fields}})
+        return self
+
     def flush(
         self,
         diff: bool = True,
         full_table: bool = False,
         query: str = "",
         full_page: bool = False,
+        *, speed: str = "default", observe: str | None = None, abortOnModal: bool = True,
     ) -> str:
         self._fresh = False
         receipt, self._autofill_receipt = self._autofill_receipt, ""
@@ -1731,6 +1758,7 @@ class TabHandle:
         if self._guarded_next:
             payload["_guarded"] = True
             self._guarded_next = False
+        _execution_options(payload, speed, observe, abortOnModal)
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
             self._initial_state = out
@@ -3232,6 +3260,7 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "waitFor",
         "waitForVisualChange",
         "waitForVisualQuiet",
+        "expect",
         "wait_for",
         "waitUntil",
         "requireWait",

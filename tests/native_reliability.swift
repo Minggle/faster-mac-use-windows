@@ -61,6 +61,16 @@ var pressCount = 0
 func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError {
     guard actions[CFHash(el)]?.contains(action as String) == true else { return .actionUnsupported }
     pressCount += 1
+    if scenario.hasPrefix("modal"), pressCount == 2 {
+        let sheet = node("sheet", "Session expired")
+        if scenario == "modalDialog" {
+            attrs[CFHash(sheet)]?.role = "window"
+            attrs[CFHash(sheet)]?.subrole = "AXSystemDialog"
+            children[CFHash(root)]?.removeLast()
+            windows?.append(sheet)
+        }
+        _ = node("button", "Sign in again", kAXPressAction, parent: sheet)
+    }
     return .success
 }
 func AXUIElementCopyElementAtPosition(_ el: AXUIElement, _ x: Float, _ y: Float, _ result: inout AXUIElement?) -> AXError {
@@ -213,6 +223,42 @@ func run(_ options: [String: Any] = [:]) -> String {
 
 let scenario = CommandLine.arguments[1]
 switch scenario {
+case "modal", "modalOff", "modalInside", "modalDialog":
+    _ = node("button", "Outside", kAXPressAction)
+    let click = ["op": "click", "name": "Outside"]
+    let last = scenario == "modalInside" ? ["op": "click", "name": "Sign in again"] : click
+    let output = run(["steps": [click, click, last], "abortOnModal": scenario != "modalOff"])
+    if scenario == "modalOff" || scenario == "modalInside" {
+        precondition(pressCount == 3 && !output.contains("replan_needed") && !output.contains("! errors:"), output)
+    } else {
+        precondition(pressCount == 2 && output.contains("# replan_needed at_step=3/3 completed=2"), output)
+        precondition(output.contains("+ @a") && output.contains("Sign in again"), output)
+    }
+case "verifyPixels":
+    _ = node("button", "Inside")
+    let clip = ["x": 20, "y": 10, "w": 100, "h": 40]
+    let read: [String: Any] = ["observe": "verify", "clip": clip, "expect": ["ocrText": "Save", "timeoutMs": 0]]
+    let receipt = run(read)
+    precondition(receipt.hasPrefix("# verified ok=true matched=ocrText"), receipt)
+    hitLevel = nil
+    let absent = run(["observe": "verify", "clip": clip, "expect": ["ocrText": "Inside", "timeoutMs": 0]])
+    precondition(absent.contains("ok=false missing=ocrText"), absent)
+    onWait = { color = 1 }
+    let changed = run(["observe": "verify", "steps": [["op": "wait", "ms": 5]],
+                       "expect": ["visualChange": true, "timeoutMs": 0]])
+    precondition(changed.hasPrefix("# verified ok=true matched=visualChange"), changed)
+case "tier":
+    _ = node("button", "Saved", kAXPressAction)
+    let click = ["op": "click", "name": "Saved"]
+    let spec = ["axLabel": "Saved", "timeoutMs": 0] as [String: Any]
+    for (tier, expected) in [("fastest", []), ("default", [10,15,15]), ("verified", [20,25,25,25])] {
+        waits.removeAll()
+        let output = run(["steps": [click], "expect": spec, "observe": "verify", "speed": tier, "settle": true])
+        precondition(output.hasPrefix("# verified ok=true matched=axLabel") && waits == expected, "\(output) \(waits)")
+    }
+    let bad = ["op": "click", "name": "Saved", "expect": ["axLabel": "Missing", "timeoutMs": 0]] as [String: Any]
+    let failure = run(["steps": [bad, click], "observe": "verify"])
+    precondition(failure.contains("ok=false missing=axLabel") && pressCount == 4, failure)
 case "coldWait", "retry", "fallback":
     if scenario == "retry" { SCStream.failures = [-3821, -3808] }
     if scenario == "fallback" { SCStream.failures = Array(repeating: -3821, count: 8) }

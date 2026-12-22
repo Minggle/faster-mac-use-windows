@@ -24,7 +24,7 @@ import {
   ensureResponsiveTabDebugger,
   evalInTab
 } from "./debugger.js";
-import { stopLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
+import { stopLiveScreencast, clearPendingPreview, captureViewportPreview, scheduleAsyncPreviewPush } from "./screencast.js";
 import { dispatchCdpInput, dispatchHumanizedClick } from "./cdp_input.js";
 import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
@@ -118,7 +118,8 @@ export async function handleExecuteBatch(id, params) {
           return acc;
         }, 0)
       : 0;
-    const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + 10000);
+    const expectMs = payloadObj.expect ? Number(payloadObj.expect.timeoutMs ?? 3000) : 0;
+    const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + expectMs + 10000);
     const batchExpr = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
     try {
       return await withTimeout(
@@ -172,7 +173,7 @@ export async function handleExecuteBatch(id, params) {
   const isPureEvalOnKnownCspHost = (
     tabHost
     && strictCspHosts.has(tabHost)
-    && origSteps.length > 0
+    && origSteps.length > 0 && !reqPayload.batchId
     && origSteps.every(stp => {
       const op = String((stp && (stp.op || stp.action)) || "").trim().toLowerCase();
       return op === "eval" || op === "evaluate";
@@ -254,6 +255,7 @@ export async function handleExecuteBatch(id, params) {
         cdpClick: canCdpClick
       };
       if (curDiff !== undefined) sliceReq.diff = curDiff;
+      if (tabHost && strictCspHosts.has(tabHost)) sliceReq.strictCsp = true;
 
       try {
         batchRes = await injectAndRunBatch(sliceReq, forceReinit);
@@ -360,7 +362,7 @@ export async function handleExecuteBatch(id, params) {
             if (timer && typeof timer.unref === "function") timer.unref();
           }
         }
-        await new Promise(r => setTimeout(r, 15));
+        await new Promise(r => setTimeout(r, reqPayload.speed === "fastest" ? 0 : 15));
         if (chrome.tabs && typeof chrome.tabs.get === "function") {
           try {
             const postTab = await chrome.tabs.get(tabId);
@@ -593,7 +595,11 @@ export async function handleExecuteBatch(id, params) {
     batchRes.navWaitMs = Math.round(navWaitMs * 100) / 100;
   }
   if (batchRes && typeof batchRes === "object" && (!reqPayload || reqPayload.skipPreview !== true)) {
-    scheduleAsyncPreviewPush(tabId);
+    if (reqPayload.speed === "verified") {
+      batchRes.preview = await captureViewportPreview(tabId);
+    } else if (reqPayload.speed !== "fastest" || !reqPayload.skipSnapshot) {
+      scheduleAsyncPreviewPush(tabId);
+    }
   }
   if (guarded && batchRes) {
     batchRes.guarded = true;

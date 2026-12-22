@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 from typing import Any, Callable, Iterator
 
 from fmu.prefs import get_tab_cleanup_policy
-from fmu.request import listener_deadline, step_wait_ms
+from fmu.request import listener_deadline, step_wait_ms, validate_execution
 from fmu.sessions import SessionRegistry
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.mac_engine import (
@@ -214,6 +214,10 @@ def _tab_request(engine: BrowserEngine) -> Iterator[dict]:
     for page in targets:
         if page.reuse_error:
             raise RuntimeError(page.reuse_error)
+
+
+class _BatchHalt(Exception):
+    """Stop all remaining host and page slices, including a trailing close."""
 
 
 class BrowserEngine:
@@ -3874,7 +3878,7 @@ class BrowserEngine:
                         acc_errors.append(f"step {step_offset} ({action_label}): {click_exc}")
                 try:
                     if not sess._raw_page.is_closed():
-                        sess._raw_page.wait_for_timeout(15)
+                        sess._raw_page.wait_for_timeout(0 if payload.get("speed") == "fastest" else 15)
                 except _BROWSER_OPS_ERRORS:
                     pass
                 if not sess._raw_page.is_closed():
@@ -4622,8 +4626,11 @@ class BrowserEngine:
             return f"# autofill filled={len(values)} [redacted]"
 
     def execute_batch(self, req: dict[str, Any]) -> str:
-        if req.get("agent") in self.bounds_agents:
+        validate_execution(req, native=False)
+        if req.get("agent") in self.bounds_agents or req.get("speed") == "verified":
             req = {**req, "bounds": True}
+        if req.get("observe") == "diff":
+            req = {**req, "diff": True}
         is_list_ext = bool(req.get("listExtensions")) or isinstance(req.get("listExtensions"), dict)
         is_set_ext = bool(req.get("setExtensionEnabled")) or isinstance(req.get("setExtensionEnabled"), dict)
         is_install_ext = bool(req.get("installExtension")) or isinstance(req.get("installExtension"), dict)
@@ -4685,8 +4692,8 @@ class BrowserEngine:
             if USER_STOPPED_ERROR in msg or is_user_stopped():
                 return USER_STOPPED_ERROR
             # A recycled navigation or a prefix before a required wait may already have run.
-            if msg.startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN)) or req.get("_guarded") or any(
-                _required_wait(normalize_step_dict(s)) for s in req.get("steps") or [] if isinstance(s, dict)
+            if msg.startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN)) or req.get("_guarded") or req.get("expect") or any(
+                s.get("expect") or _required_wait(normalize_step_dict(s)) for s in req.get("steps") or [] if isinstance(s, dict)
             ):
                 raise
             if "MV3 extension not connected on ws://" in msg:
@@ -5010,7 +5017,7 @@ class BrowserEngine:
                 return "Error: No open shell tab. Run fmu open URL first."
             mode = "extension" if self._tabs[tab_id].is_extension else "headless"
 
-        while steps and (steps[0].get("op") or steps[0].get("action")) in ("open", "goto", "navigate"):
+        while steps and not steps[0].get("expect") and (steps[0].get("op") or steps[0].get("action")) in ("open", "goto", "navigate"):
             step_url = str(steps[0].get("url") or steps[0].get("value") or "").strip()
             if step_url:
                 url = step_url
@@ -5108,6 +5115,9 @@ class BrowserEngine:
         done_payload: dict[str, Any],
     ) -> str:
         self._cancel_pending_preview()
+        options = {k: req[k] for k in ("speed", "observe", "abortOnModal") if k in req}
+        if len(steps) > 1 and req.get("abortOnModal", True):
+            options.update(batchId=str(time.monotonic_ns()), totalSteps=len(steps))
         needs_ext_for_req = (
             require_ext
             or chrome_tab_id is not None
@@ -5150,7 +5160,7 @@ class BrowserEngine:
             active_for_pipe = [s for s in steps if (s.get("op") or s.get("action")) != "close"]
             has_pipe_boundaries = req.get("_guarded") or any(
                 (
-                    s.get("files")
+                    s.get("files") or s.get("expect")
                     or _required_wait(s)
                     or str(s.get("op") or s.get("action") or "").lower()
                     in (
@@ -5176,6 +5186,8 @@ class BrowserEngine:
             pipe_req: dict[str, Any] | None = None
             if not has_pipe_boundaries and req.get("ocr") is not True:
                 pipe_req = {
+                    **options,
+                    **({"expect": req["expect"]} if req.get("expect") else {}),
                     "agent": agent_id,
                     "steps": active_for_pipe,
                     "virtualTools": self.get_macros_for_url(restore_url),
@@ -5253,14 +5265,38 @@ class BrowserEngine:
         guarded = bool(req.get("_guarded")) or any(_required_wait(step) for step in steps)
         guarded_tools = req.get("_guarded_tools") or ()
 
+        def _join_outputs(outputs: list[str]) -> str:
+            if req.get("observe") == "verify" and outputs[-1].startswith("# verified ok=true") and all(
+                "! errors:" not in out for out in outputs
+            ):
+                return outputs[-1]
+            return "\n".join(outputs)
+
         def _run_steps(chunk: list[dict[str, Any]], document: str | None) -> str:
             if guarded:
                 _check_guard_budget(chunk)
-            return self._execute_batch_session(
-                sess=sess, req=req, t0=t0, agent_id=agent_id, tab_id=tab_id, mode=mode,
-                require_ext=require_ext, steps=chunk, mb_op=mb_op, done_payload=done_payload,
-                guarded=guarded, macro_document=document,
-            )
+            # Verify before sending a dependent suffix, even across uploads,
+            # trusted input, navigation or a strict-CSP evaluation.
+            outputs = []
+            start = 0
+            for end in [i + 1 for i, s in enumerate(chunk[:-1]) if s.get("expect")] + [len(chunk)]:
+                part = chunk[start:end]
+                final = not part or part[-1] is steps[-1]
+                part_opts = dict(options)
+                if part and part_opts.get("batchId"):
+                    part_opts["watchOffset"] = next((i for i, st in enumerate(steps) if st is part[0]), 0)
+                if not final and req.get("speed") == "fastest":
+                    part_opts["skipPreview"] = True
+                checks = [part[-1]["expect"]] if part and part[-1].get("expect") else []
+                if final and req.get("expect"):
+                    checks.append(req["expect"])
+                outputs.append(self._execute_batch_session(
+                    sess=sess, req=req, t0=t0, agent_id=agent_id, tab_id=tab_id, mode=mode,
+                    require_ext=require_ext, steps=part, mb_op=mb_op, done_payload=done_payload,
+                    guarded=guarded, macro_document=document, options=part_opts, checks=checks,
+                ))
+                start = end
+            return _join_outputs(outputs)
 
         def _dispatch(batch: list[dict[str, Any]], document: str | None = None) -> str:
             if guarded:
@@ -5275,11 +5311,11 @@ class BrowserEngine:
             for i, step in enumerate(batch):
                 name = _tool_name(step) if guarded_tools else ""
                 if not _required_wait(step) and name not in guarded_tools:
-                    # A strict page can defer an entire run of evals to CDP. Finish
-                    # them in order before a later click or other page operation.
-                    if guarded:
+                    # On strict pages each deferred eval must complete before the
+                    # watcher can inspect the document for the next operation.
+                    if guarded or options.get("batchId"):
                         is_eval = str(step.get("op") or step.get("action")).strip().lower() in ("eval", "evaluate")
-                        if after_eval and not is_eval:
+                        if after_eval and (options.get("batchId") or not is_eval):
                             outputs.append(_run_steps(batch[start:i], document))
                             start = i
                         after_eval = is_eval
@@ -5309,14 +5345,19 @@ class BrowserEngine:
                 else:
                     self._require_condition(sess, step, agent_id, tab_id, document)
                     self._record_tab_steps(tab_id, [step])
+                    if step.get("expect"):
+                        outputs.append(_run_steps([{"op": "expect", "expect": step["expect"]}], document))
                 start = i + 1
             if start < len(batch) or not outputs or _required_wait(batch[-1]):
                 outputs.append(_run_steps(batch[start:], document))
-            return "\n".join(outputs)
+            return _join_outputs(outputs)
 
         def _run_batch_locked() -> str:
             with sess._exec_lock:
-                return _dispatch(steps)
+                try:
+                    return _dispatch(steps)
+                except _BatchHalt as halt:
+                    return str(halt)
 
         if not sess.is_extension and self._worker_tid and threading.get_ident() != self._worker_tid:
             return self._run_sync(_run_batch_locked)
@@ -5377,13 +5418,18 @@ class BrowserEngine:
         done_payload: dict[str, Any],
         guarded: bool = False,
         macro_document: str | None = None,
+        options: dict[str, Any] | None = None,
+        checks: list[dict[str, Any]] | None = None,
     ) -> str:
-        guard_options: dict[str, Any] = {"guarded": True} if guarded else {}
+        guard_options = dict(options or {})
+        if guarded:
+            guard_options["guarded"] = True
         if macro_document:
             guard_options["macroDocument"] = macro_document
         sess.touch()
         sess.enable_background_focus_emulation()
-        sess.start_playwright_screencast()
+        if req.get("speed") != "fastest":
+            sess.start_playwright_screencast()
         sess.ensure_runtime()
         tab_attach_ms = (time.perf_counter() - t0) * 1000.0
         in_page_wall_ms = 0.0
@@ -5401,6 +5447,17 @@ class BrowserEngine:
             nonlocal in_page_wall_ms, nav_wait_ms, in_page_exec_ms, in_page_settle_ms, in_page_snap_ms, in_page_total_js_ms
             in_page_wall_ms += dt_ms
             if isinstance(r, dict):
+                if replan := r.get("needs_replan"):
+                    line = (f'# replan_needed at_step={replan["at_step"]}/{replan["total"]} '
+                            f'completed={replan["completed"]} reason="{replan["reason"]}" ms={replan["ms"]}')
+                    record_perf_event({
+                        "surface": "web", "bridge": "mv3" if sess.is_extension else "playwright",
+                        "speed_tier": req.get("speed", "default"), "replan_aborts": 1, "expect_verified": 0,
+                        "step_count": replan["completed"], "target": sanitize_url_target(sess.last_url),
+                        "timings_ms": {"total": round((time.perf_counter() - t0) * 1000, 2),
+                                       "replan": replan["ms"]},
+                    })
+                    raise _BatchHalt("\n".join([line, *r.get("lines", [])]))
                 nav_wait_ms += float(r.get("navWaitMs") or 0.0)
                 tm = r.get("timings")
                 if isinstance(tm, dict):
@@ -5822,6 +5879,8 @@ class BrowserEngine:
                     escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                     had_pre_on_current_page = True
                 last_idx = b_idx + 1
+                if guard_options.get("batchId"):
+                    guard_options["watchOffset"] = (options or {}).get("watchOffset", 0) + last_idx
 
             if is_user_stopped():
                 return USER_STOPPED_ERROR
@@ -5846,6 +5905,7 @@ class BrowserEngine:
                     **guard_options,
                     "agent": agent_id,
                     "steps": post_steps,
+                    **({"expect": checks[0]} if checks else {}),
                     "virtualTools": self.get_macros_for_url(sess.last_url) if navigated_in_batch else virtual_tools,
                     "query": req.get("query") or "",
                     "diff": False if (navigated_in_batch or (viewport_changed_in_batch and req.get("diff") is None)) else req.get("diff"),
@@ -5961,6 +6021,7 @@ class BrowserEngine:
                         **guard_options,
                         "agent": agent_id,
                         "steps": active_steps,
+                        **({"expect": checks[0]} if checks else {}),
                         "virtualTools": virtual_tools,
                         "query": req.get("query") or "",
                         "diff": req.get("diff"),
@@ -6124,7 +6185,28 @@ class BrowserEngine:
                 "op": cur_info.get("op", ""),
             }
 
-        if any((s.get("op") or s.get("action")) == "close" for s in steps):
+        receipt = None
+        verified = 0
+        if checks and not res.get("errors") and not captcha_handoff_line:
+            for spec in checks:
+                js = spec.get("js", "").strip().rstrip(";")
+                predicate = f"async () => (\n{js}\n)" if js else "null"
+                verdict = res.pop("verdict", None)
+                if not verdict:
+                    verdict = sess._raw_page.evaluate(f"spec => window.__fmu.verify(spec, {predicate})", spec)
+                if not verdict["ok"]:
+                    receipt = f'# verified ok=false missing={verdict["missing"]} ms={verdict["ms"]}'
+                    res.setdefault("errors", []).append(f'expect mismatch: {verdict["missing"]}')
+                    if req.get("observe") in ("header", "verify") and not res.get("lines"):
+                        snap = sess._raw_page.evaluate("req => window.__fmu.executeBatch(req)", {
+                            "agent": agent_id, "steps": [], "diff": False, "skipPreview": True,
+                        })
+                        res.update({k: snap[k] for k in ("lines", "count", "crc", "seq") if k in snap})
+                    break
+                receipt = f'# verified ok=true matched={verdict["matched"]} ms={verdict["ms"]}'
+                verified += 1
+        failed = bool(checks and verified != len(checks))
+        if not failed and any((s.get("op") or s.get("action")) == "close" for s in steps):
             self._close_tab_inner(tab_id)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -6249,6 +6331,13 @@ class BrowserEngine:
         if req.get("bounds"):
             res_lines = _append_uid_boxes(sess, res_lines)
         out.extend(res_lines)
+        if receipt:
+            out.insert(0, receipt)
+        if not res.get("errors") and not captcha_handoff_line:
+            if req.get("observe") == "verify" and receipt:
+                out = [receipt]
+            elif req.get("observe") == "header":
+                out = [header.splitlines()[0]] + ([receipt] if receipt else [])
         final_out = "\n".join(out)
 
         if res.get("unchanged") or any(isinstance(line, str) and line.startswith("= unchanged") for line in res_lines):
@@ -6264,6 +6353,7 @@ class BrowserEngine:
         perf_payload: dict[str, Any] = {
             "surface": "web",
             "bridge": bridge_kind,
+            "speed_tier": req.get("speed", "default"), "replan_aborts": 0, "expect_verified": verified,
             "agent": agent_id,
             "session": sess.tab_id,
             "target": sanitize_url_target(sess.last_url),
@@ -6296,9 +6386,13 @@ class BrowserEngine:
         if any_eval_truncated:
             perf_payload["truncated_eval"] = True
         record_perf_event(perf_payload)
+        if failed:
+            raise _BatchHalt(final_out)
         is_headless_tab = not sess.is_extension and not self._is_cdp_chrome
         preview_file: str | None = sess.last_preview_path
         if _preview_enabled() and sess in self._tabs.values():
+            if not sess.is_extension and req.get("speed") == "verified":
+                preview_file = sess.capture_viewport_preview()
             if sess.is_extension and isinstance(res.get("preview"), dict):
                 preview_file = self._apply_inline_preview(
                     sess, res["preview"], url_hint=sess.last_url, push_frame=False
@@ -6334,7 +6428,8 @@ class BrowserEngine:
                 "is_headless": is_headless_tab,
             }
         )
-        if _preview_enabled() and not sess.is_extension and sess in self._tabs.values():
+        if (_preview_enabled() and not sess.is_extension and sess in self._tabs.values()
+                and req.get("speed") != "verified" and not guard_options.get("skipPreview")):
             self._schedule_async_preview(
                 sess,
                 target=target_short,

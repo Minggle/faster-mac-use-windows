@@ -104,7 +104,27 @@ struct WindowClip: Codable {
 
 enum OCRMode: String, Codable { case auto, delta, full }
 
+enum ExecutionSpeed: String, Codable {
+    case fastest, `default`, verified
+
+    var settle: (initial: Int, retries: Int, interval: Int) {
+        switch self {
+        case .fastest: return (0, 0, 0)
+        case .default: return (10, 2, 15)
+        case .verified: return (20, 3, 25)
+        }
+    }
+}
+
+struct NativeExpectation: Codable {
+    let axLabel: String?
+    let ocrText: String?
+    let visualChange: Bool?
+    let timeoutMs: Int?
+}
+
 struct StepSpec: Codable {
+    let expect: NativeExpectation?
     let timeoutMs, quietMs, minChangedPx: Int?
     let ocrMode: OCRMode?
     let button: String?
@@ -145,7 +165,7 @@ struct StepSpec: Codable {
     let optional: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case timeoutMs, quietMs, minChangedPx, ocrMode
+        case timeoutMs, quietMs, minChangedPx, ocrMode, expect
         case button, clicks, modifiers
         case clip, allowForegroundFallback
         case op, action, uid, ref, target, selector, index, role, name, label, text, key, value, path, menu, files, ms, durationMs, duration_ms, x, y, rx, ry, dx, dy, toX, toY, toRx, toRy, direction, distance, count, optional
@@ -235,6 +255,7 @@ struct StepSpec: Codable {
             }
         }
 
+        self.expect = try c.decodeIfPresent(NativeExpectation.self, forKey: .expect)
         self.timeoutMs = try c.decodeIfPresent(Int.self, forKey: .timeoutMs)
         self.quietMs = try c.decodeIfPresent(Int.self, forKey: .quietMs)
         self.minChangedPx = try c.decodeIfPresent(Int.self, forKey: .minChangedPx)
@@ -292,6 +313,7 @@ struct StepSpec: Codable {
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(expect, forKey: .expect)
         try c.encodeIfPresent(timeoutMs, forKey: .timeoutMs)
         try c.encodeIfPresent(quietMs, forKey: .quietMs)
         try c.encodeIfPresent(minChangedPx, forKey: .minChangedPx)
@@ -486,6 +508,10 @@ struct StatusUpdateSpec: Codable {
 }
 
 struct BatchRequest: Codable {
+    let speed: ExecutionSpeed?
+    let observe: String?
+    let abortOnModal: Bool?
+    let expect: NativeExpectation?
     let agent: String?
     let agentLabel: String?
     let cursor: String?
@@ -6758,19 +6784,68 @@ func clippedRow(from index: Int, count: Int, pane: FastAXAttrs, dy: Int, bounds:
 }
 
 func settleAndWalkAXTree(
-    prevCrc: String, shouldSettle: Bool, walk: () -> AXSnapshot
+    prevCrc: String, shouldSettle: Bool, speed: ExecutionSpeed = .default, walk: () -> AXSnapshot
 ) -> (snapshot: AXSnapshot, crc: String)? {
-    if shouldSettle && !interruptibleSleep(ms: 10) { return nil }
+    let delays = speed.settle
+    if shouldSettle && delays.initial > 0 && !interruptibleSleep(ms: delays.initial) { return nil }
     var snapshot = walk()
     var checksum = crc32(snapshot.nodes.map { $0.compactLine }.joined(separator: "\n"))
     if shouldSettle {
-        for _ in 0..<2 where checksum == prevCrc {
-            if !interruptibleSleep(ms: 15) { return nil }
+        for _ in 0..<delays.retries where checksum == prevCrc {
+            if !interruptibleSleep(ms: delays.interval) { return nil }
             snapshot = walk()
             checksum = crc32(snapshot.nodes.map { $0.compactLine }.joined(separator: "\n"))
         }
     }
     return (snapshot, checksum)
+}
+
+// AXSheets is available on some hosts. AppKit also exposes attached sheets
+// via AXChildren and standalone alerts as application windows.
+struct ModalWatch {
+    let root: AXUIElement
+    let application: AXUIElement
+    var known = Set<UInt>()
+
+    init(root: AXUIElement, pid: pid_t) {
+        self.root = root
+        application = AXUIElementCreateApplication(pid)
+        known = Set((axChildren(root) + sheets() + windows()).map { CFHash($0) })
+    }
+
+    private func sheets() -> [AXUIElement] { elements(root, "AXSheets") }
+    private func windows() -> [AXUIElement] { elements(application, kAXWindowsAttribute) }
+
+    private func elements(_ owner: AXUIElement, _ key: String) -> [AXUIElement] {
+        var ref: CFTypeRef?
+        AXUIElementCopyAttributeValue(owner, key as CFString, &ref)
+        return ref as? [AXUIElement] ?? []
+    }
+
+    private func newDialog(_ elements: [AXUIElement]) -> AXUIElement? {
+        for element in elements where !known.contains(CFHash(element)) {
+            let role = axString(element, kAXRoleAttribute)
+            if role == "AXSheet" || role == "AXDialog" { return element }
+            if ["AXDialog", "AXSystemDialog"].contains(axString(element, kAXSubroleAttribute)) {
+                let controls = axChildren(element)
+                if controls.count == 1 && axString(controls[0], kAXTitleAttribute) == "WindowSharingSessionButton" { continue }
+                return element
+            }
+        }
+        return nil
+    }
+
+    mutating func blockingModal() -> AXUIElement? {
+        // Check the common case first. An attached sheet only needs two AX reads.
+        let children = axChildren(root)
+        if let modal = newDialog(children) { return modal }
+        let attached = sheets()
+        if let sheet = attached.first(where: { !known.contains(CFHash($0)) }) { return sheet }
+        let standalone = windows()
+        if let modal = newDialog(standalone) { return modal }
+        known = Set((children + attached + standalone).map { CFHash($0) })
+        return nil
+    }
 }
 
 func handleControlRequest(_ req: BatchRequest) -> String? {
@@ -7023,6 +7098,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     }
     state.appPidByKey[appNameKey] = app.pid
     let hadBaseline = canPersistWindowState && (state.windowBaselines[baselineKey] != nil)
+    let speed = req.speed ?? .default
     let stepsList = req.steps ?? []
     let hasSteps = !stepsList.isEmpty
     let isPureScreenshotOnly = hasSteps
@@ -7034,7 +7110,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     // A visual wait needs its baseline before the first AX walk or lazy
     // accessibility retry. The post-wait walk supplies the returned snapshot.
     let visualWaitOnly = !hasQuery && !continuityMode && stepsList.count == 1 && startsWithWait
-    if hasSteps && !isPureScreenshotOnly && !visualWaitOnly {
+    if speed != .fastest && hasSteps && !isPureScreenshotOnly && !visualWaitOnly {
         let initAttrs = readBatchedAttrs(root)
         let initBounds = CGRect(
             x: initAttrs.x,
@@ -7292,6 +7368,57 @@ func executeRequest(_ req: BatchRequest) -> String {
             }
         }
     }
+    func visualDigest() -> Data? {
+        cachedCapture = nil
+        return captureWindow(exact: true, resolvedFrame: liveWindowFrame())?.pixels(nodes: ax.nodes, title: winTitle)?.content
+    }
+    let checkVisual = (speed == .verified && hasSteps) || req.expect?.visualChange == true || stepsList.contains {
+        ($0.effectiveOp == "expect" || $0.effectiveOp.isEmpty) && $0.expect?.visualChange == true
+    }
+    let initialPixels = checkVisual ? visualDigest() : nil
+    var verification: String?
+    var mismatch = false
+    func verify(_ expectation: NativeExpectation, before: Data?) {
+        let start = visualClock()
+        let deadline = start + Double(expectation.timeoutMs ?? 3000) / 1000
+        var missing = ""
+        repeat {
+            if MenuBarController.shared.checkStopped() { return }
+            var matched = [String]()
+            missing = ""
+            if let label = expectation.axLabel {
+                ax = walk()
+                if ax.nodes.contains(where: { $0.label.contains(label) || $0.value.contains(label) }) {
+                    matched.append("axLabel")
+                } else { missing = "axLabel" }
+            }
+            if missing.isEmpty, let text = expectation.ocrText {
+                cachedCapture = nil
+                let result = readOCR(clip: req.clip, mode: .full, resolvedFrame: liveWindowFrame())
+                if result.liveTexts.contains(where: { $0.contains(text) }) {
+                    matched.append("ocrText")
+                } else { missing = "ocrText" }
+            }
+            if missing.isEmpty && expectation.visualChange == true {
+                if let before, let now = visualDigest(), now != before {
+                    matched.append("visualChange")
+                } else { missing = "visualChange" }
+            }
+            let ms = Int((visualClock() - start) * 1000)
+            if missing.isEmpty && !matched.isEmpty {
+                verification = "# verified ok=true matched=\(matched.joined(separator: "+")) ms=\(ms)"
+                return
+            }
+            let remaining = Int((deadline - visualClock()) * 1000)
+            if remaining <= 0 || missing.isEmpty || !interruptibleSleep(ms: min(15, remaining)) {
+                mismatch = true
+                verification = "# verified ok=false missing=\(missing.isEmpty ? "condition" : missing) ms=\(ms)"
+                stepErrors.append("expect mismatch: \(missing)")
+                return
+            }
+        } while true
+    }
+
     if let reason = continuityDisconnectedReason {
         stepErrors.append("Continuity disconnected: \"\(reason)\" — lock the iPhone to reconnect")
     } else if let steps = req.steps, !steps.isEmpty {
@@ -7313,7 +7440,29 @@ func executeRequest(_ req: BatchRequest) -> String {
             return hid
         }
         defer { session?.restore() }
+        var watcher = steps.count > 1 && req.abortOnModal != false ? ModalWatch(root: root, pid: app.pid) : nil
         for (i, step) in steps.enumerated() {
+            if mismatch { break }
+            if (step.effectiveOp == "expect" || step.effectiveOp.isEmpty), let spec = step.expect {
+                verify(spec, before: initialPixels)
+                continue
+            }
+            let watchStart = watcher == nil ? 0 : visualClock()
+            if i > 0, let modal = watcher?.blockingModal() {
+                let checkMs = String(format: "%.3f", (visualClock() - watchStart) * 1000)
+                let sheet = walkAXTree(modal, winKey: winKey, token: ax.token)
+                let targetsSheet = sheet.nodes.contains { node in
+                    if let uid = step.effectiveUid { return node.uid == uid }
+                    return step.effectiveName?.lowercased() == node.label.lowercased()
+                }
+                guard targetsSheet && step.x == nil && step.rx == nil && step.index == nil else {
+                    snapshots.ax = nil
+                    snapshots.subtree = sheet
+                    let line = "# replan_needed at_step=\(i+1)/\(steps.count) completed=\(i) reason=\"unexpected_modal\" ms=\(checkMs)"
+                    return ([line] + sheet.nodes.map { "+ " + $0.compactLine }).joined(separator: "\n")
+                }
+                ax = sheet
+            }
             if MenuBarController.shared.checkStopped() {
                 return userStoppedErrorMessage
             }
@@ -7329,6 +7478,8 @@ func executeRequest(_ req: BatchRequest) -> String {
             }
             lastExecutedOp = op
             MenuBarController.shared.updateWorkOp(op)
+            let priorErrors = stepErrors.count
+            let before = step.expect?.visualChange == true ? visualDigest() : nil
             var stepDispatchedMutation = false
             defer {
                 if session != nil { HeldInputGuard.shared.releaseAll() }
@@ -7342,7 +7493,11 @@ func executeRequest(_ req: BatchRequest) -> String {
                     snapshots.pixels = nil
                     blindSpotFailed = false
                 }
-                if (stepDispatchedMutation || op == "move") && (op == "click" || op == "longPress" || op == "set" || op == "move" || op == "type" || op == "key" || op == "menu") {
+                if let expectation = step.expect {
+                    if stepErrors.count == priorErrors { verify(expectation, before: before) }
+                    else { mismatch = true }
+                }
+                if speed != .fastest && (stepDispatchedMutation || op == "move") && (op == "click" || op == "longPress" || op == "set" || op == "move" || op == "type" || op == "key" || op == "menu") {
                     MenuBarController.shared.updateAppCursorOnly(cursor: state.agentCursors[agentId], op: op)
                 }
             }
@@ -8290,11 +8445,27 @@ func executeRequest(_ req: BatchRequest) -> String {
     let hasMoveStep = (req.steps ?? []).contains { $0.effectiveOp == "move" }
     let hasSnapshotStep = (req.steps ?? []).contains { $0.effectiveOp == "snapshot" }
     let hasDiffStep = (req.steps ?? []).contains { $0.effectiveOp == "diff" }
-    let useDiff = !hasQuery && req.full != true && !hasSnapshotStep && (req.diff ?? (hasDiffStep || hadBaseline))
+    let useDiff = !hasQuery && req.full != true && !hasSnapshotStep && (req.observe == "diff" || (req.diff ?? (hasDiffStep || hadBaseline)))
 
+    if let expectation = req.expect, stepErrors.isEmpty {
+        verify(expectation, before: initialPixels)
+        if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
+    }
+    func refreshAfterInput() -> AXSnapshot {
+        guard speed == .fastest && canPersistWindowState && !hasQuery else { return walk() }
+        let dirty = state.consumeDirtyState(app.pid)
+        let token = SnapshotToken(windowId: app.windowID, frame: liveWindowFrame(), generation: generation)
+        guard !dirty.structural, token.boundsHash == ax.token.boundsHash,
+              let nodes = refreshDirtyLeavesInPlace(nodes: ax.nodes, elements: ax.elements,
+                                                     dirtyHashes: dirty.hashes, refreshValueBearers: dirty.hashes.isEmpty)
+        else { return walk() }
+        return AXSnapshot(token: token, nodes: nodes, elements: ax.elements, prunedWebArea: ax.prunedWebArea,
+                          visited: ax.visited, truncated: ax.truncated)
+    }
     var newCrc: String
     if didMutate {
-        guard let settled = settleAndWalkAXTree(prevCrc: prevCrc, shouldSettle: req.settle ?? true, walk: walk),
+        guard let settled = settleAndWalkAXTree(prevCrc: prevCrc, shouldSettle: req.settle ?? true,
+                                              speed: speed, walk: refreshAfterInput),
               !MenuBarController.shared.checkStopped() else { return userStoppedErrorMessage }
         ax = settled.snapshot
         newCrc = settled.crc
@@ -8399,6 +8570,9 @@ func executeRequest(_ req: BatchRequest) -> String {
         header += " cursor=\(cur.uid)@(\(cur.x),\(cur.y))"
     }
     header += " els=\(ax.nodes.count) crc=\(newCrc) obs=\(state.currentPidSeq(app.pid)) ms=\(String(format: "%.1f", elapsedMs))"
+    if speed == .verified, let initialPixels, let after = visualDigest() {
+        header += " visual_changed=\(initialPixels != after) visual_hash=\(after.prefix(6).map { String(format: "%02x", $0) }.joined())"
+    }
     header += captureMetrics
     if let cropRatio { header += " ocr_crop_ratio=\(String(format: "%.5f", cropRatio))" }
     if let visualWaitMs { header += " visual_wait_ms=\(String(format: "%.2f", visualWaitMs))" }
@@ -8406,9 +8580,14 @@ func executeRequest(_ req: BatchRequest) -> String {
     if !stepErrors.isEmpty { header += HeldInputGuard.shared.receipt }
     header += ax.traversalHeader
     if let uid = req.rootUid { header += " rootUid=\(uid)" }
-    if req.bounds == true || continuityMode || req.clip != nil || stepsList.contains(where: { $0.clip != nil }) {
+    if req.bounds == true || speed == .verified || continuityMode || req.clip != nil || stepsList.contains(where: { $0.clip != nil }) {
         header += " frame=\(Int(headerFrame.minX)),\(Int(headerFrame.minY)),\(Int(headerFrame.width)),\(Int(headerFrame.height))"
     }
+    if stepErrors.isEmpty && continuityDisconnectedReason == nil && !foregroundHID {
+        if req.observe == "verify", let verification { return verification }
+        if req.observe == "header" { return header + (verification.map { "\n" + $0 } ?? "") }
+    }
+    if let verification, !mismatch || verification.hasPrefix("# verified ok=false") { out.append(verification) }
     if isFirstDoc || (req.showDocs == true) {
         header += "\n# api: click(uid|name|x,y|rx=,ry=,button?,clicks?,modifiers?), longPress(uid|name|x,y|rx=,ry=,ms?), set(uid|name,value), move(uid|name|x,y|rx=,ry=), type(value), key(chord), scroll(dir|dy?,x=,y= or rx=,ry=,count?), snapshot(rootUid?) for full AX, diff() for changes, swipe(dir|x1,y1,x2,y2,count?), menu([path]), waitForVisualChange(timeoutMs?,clip?,minChangedPx?), waitForVisualQuiet(quietMs?,timeoutMs?,clip?), ocr(clip?,ocrMode?), screenshot(path?,clip?)"
     }
@@ -8471,7 +8650,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     } else {
         nodeLines = ax.nodes.map { $0.compactLine }
     }
-    if req.bounds == true {
+    if req.bounds == true || speed == .verified {
         nodeLines = appendNodeBoxes(nodeLines, nodes: ax.nodes + prevNodes)
     }
     out.append(contentsOf: nodeLines)

@@ -146,7 +146,9 @@ def _condition_wait_budget(code: str) -> float:
 
 
 def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
-    extra_s = 0.0
+    from fmu.request import expect_wait_s
+
+    extra_s = expect_wait_s(req)
     steps = req.get("steps")
     if isinstance(steps, list) and steps:
         from fmu.request import normalize_step_dict, step_wait_ms
@@ -156,7 +158,7 @@ def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = Tru
             if not isinstance(raw, dict):
                 continue
             step = normalize_step_dict(raw)
-            extra_s += step_wait_ms(step) / 1000.0
+            extra_s += step_wait_ms(step) / 1000.0 + expect_wait_s(step)
             # Keep the existing explicit-operation handoff allowance. Required
             # waits stop on failure and never enter that pipeline.
             if (

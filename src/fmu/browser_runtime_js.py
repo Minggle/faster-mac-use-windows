@@ -170,7 +170,7 @@ _FMU_RUNTIME_VERSION = "1.0.2"
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
   const FMU_RUNTIME_VERSION = "1.0.2";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.conditionWaits) return true;
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.verify) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -3415,6 +3415,51 @@ ${expr}
     return typeof out === "function" ? await out() : out;
   }
 
+  // A function supplied via CDP also works on pages with a strict CSP.
+  async function verify(spec, predicate) {
+    const start = performance.now();
+    const deadline = start + (spec.timeoutMs ?? 3000);
+    const elapsed = () => Math.round(performance.now() - start);
+    const fields = Object.keys(spec).filter(k => k !== "timeoutMs");
+    let missing;
+    do {
+      missing = fields.find(k =>
+        (k === "text" && !getVisiblePageText().includes(spec.text)) ||
+        (k === "selector" && !matchSingleSelectorOrUid(spec.selector, true)) ||
+        (k === "urlContains" && !location.href.includes(spec.urlContains)));
+      if (!missing && predicate) {
+        let timer;
+        try {
+          const ok = await Promise.race([
+            Promise.resolve(predicate()).then(v => typeof v === "function" ? v() : v),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now())); })
+          ]);
+          if (!ok) missing = "js";
+        } catch (err) {
+          if (err instanceof CspCompileError) return null;
+          missing = "js";
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!missing) return { ok: true, matched: fields.join("+"), ms: elapsed() };
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await new Promise(r => setTimeout(r, Math.min(15, remaining)));
+    } while (performance.now() < deadline);
+    return { ok: false, missing, ms: elapsed() };
+  }
+
+  function visibleModals() {
+    return Array.from(document.querySelectorAll('dialog[open],[role="alertdialog"],[aria-modal="true"]')).filter(isVisible);
+  }
+
+  function modalLines(modal) {
+    const controls = modal.querySelectorAll('button,input,select,textarea,a[href],[role="button"]');
+    return [modal, ...Array.from(controls).filter(isVisible).slice(0, 12)].map(el =>
+      `+ ${getUid(el)} ${el === modal ? "dialog" : getRole(el)} ${JSON.stringify(getLabel(el))}`);
+  }
+
   async function executeBatch(req) {
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
@@ -3433,14 +3478,22 @@ ${expr}
     const agentId = String(req.agent || "default");
     const st = getAgentState(agentId);
     const steps = req.steps || [];
+    const totalSteps = req.totalSteps ?? steps.length;
+    const watch = req.abortOnModal !== false && totalSteps > 1;
+    // A trusted click can return to the host and resume in another slice.
+    if (watch && (!req.batchId || st.watch?.id !== req.batchId)) {
+      st.watch = { id: req.batchId, known: new Set(visibleModals()), path: location.pathname, origin: location.origin };
+    }
+    const compact = req.observe === "header" || (req.observe === "verify" && !!req.expect);
     const query = String(req.query || "");
     const foldTables = req.fullTable !== true;
     const fullPage = req.fullPage === true;
     const viewChanged = (query !== st.lastQuery) || (foldTables !== st.lastFoldTables) || (fullPage !== st.lastFullPage);
-    const forceFull = req.diff === false || req.fullTable === true || req.fullPage === true || viewChanged;
+    const newDocument = !st.lastLinesByUid.size && (req.watchOffset > 0 || req.stepOffset > 0);
+    const forceFull = req.diff === false || req.fullTable === true || req.fullPage === true || viewChanged || newDocument;
     const hadBaseline = st.lastLinesByUid.size > 0 && !viewChanged;
 
-    if (steps.length === 0 && !req.hadPreSteps && req.diff === true && !forceFull && hadBaseline && store.mutationSeq === st.lastSnapSeq) {
+    if (steps.length === 0 && !req.expect && !req.hadPreSteps && req.diff === true && !forceFull && hadBaseline && store.mutationSeq === st.lastSnapSeq) {
       const fastMs = +(performance.now() - tBatchStart).toFixed(2);
       return {
         unchanged: true,
@@ -3455,7 +3508,7 @@ ${expr}
       };
     }
 
-    if (!hadBaseline && !forceFull && !query && steps.length > 0 && !req.skipSnapshot) {
+    if (!hadBaseline && !forceFull && !query && steps.length > 0 && !req.skipSnapshot && !compact) {
       const base = collectSnapshot("", 180, foldTables, fullPage);
       st.lastLinesByUid = base.currentMap;
       st.lastCrc = base.newCrc;
@@ -3636,7 +3689,42 @@ ${expr}
         targetRef = s.text;
       }
       const stepValue = s.value !== undefined ? s.value : s.text;
-        const stepNum = stepOffset + i + 1;
+      const stepNum = stepOffset + i + 1;
+      if ((!op || op === "expect") && s.expect) continue;
+      if (watch) {
+        const w = st.watch;
+        const checkStart = performance.now();
+        const reading = ["wait", "sleep", "delay", "settle", "waitfor", "wait_for", "waituntil", "text", "readtext", "snapshot", "diff"].includes(op);
+        let modal, reason;
+        const position = (req.watchOffset || 0) + stepNum;
+        if (position > 1 && !reading) {
+          const open = visibleModals();
+          for (const old of w.known) if (!open.includes(old)) w.known.delete(old);
+          modal = open.filter(el => !w.known.has(el)).pop();
+          if (modal) {
+            const target = s.x != null && s.y != null ? document.elementFromPoint(s.x, s.y) :
+              (targetRef ? resolveEl(targetRef) :
+               (["press", "key", "type"].includes(op) ? document.activeElement : null));
+            if (!target || !modal.contains(target)) reason = "unexpected_modal";
+          }
+          if (!reason && !w.navigation && (w.path !== location.pathname || w.origin !== location.origin)) {
+            reason = "unexpected_navigation";
+          }
+        }
+        if (reason) {
+          const lines = modal ? modalLines(modal) : [];
+          const ms = +(performance.now() - checkStart).toFixed(3);
+          return { ...makeNavigatedEarlyReturn(i), navigated: false, lines,
+            needs_replan: { reason, at_step: position, total: totalSteps, completed: position - 1, ms } };
+        }
+        if (!reading) {
+          w.path = location.pathname;
+          w.origin = location.origin;
+          w.navigation = ["goto", "open", "navigate", "submit"].includes(op) ||
+            (op === "click" && !!resolveEl(targetRef)?.closest('a[href],button[type="submit"],input[type="submit"],form button:not([type])')) ||
+            (["press", "key"].includes(op) && s.key === "Enter");
+        }
+      }
       if (!op) {
         if (!s.optional) {
           errors.push(`step ${stepNum}: missing 'op' (or 'action') field; valid ops: click, fill, set, type, select, upload, move, press, key, waitFor, wait, text, eval, callTool`);
@@ -4103,13 +4191,25 @@ ${expr}
     let settleMs = 0;
     if ((steps.length > 0 || req.hadPreSteps) && req.settle !== false) {
       const tSettle0 = performance.now();
-      await waitQuietDom(14, 100);
+      const delays = { fastest: [5, 30], default: [15, 110], verified: [30, 250] };
+      await waitQuietDom(...delays[req.speed || "default"]);
       settleMs = +(performance.now() - tSettle0).toFixed(2);
     }
     if (store.navigating) {
       return makeNavigatedEarlyReturn(steps.length);
     }
 
+    // Host-side uploads and deferred evaluations must finish before verification.
+    let verdict = null;
+    if (req.expect && !errors.length && !escalations.length && !(req.expect.js && store.strictCsp)) {
+      const predicate = req.expect.js ? () => runInPageEval(req.expect.js) : null;
+      verdict = await verify(req.expect, predicate);
+    }
+    if (compact && errors.length === 0 && verdict?.ok !== false) {
+      return { verdict, url: location.href, title: document.title, errors, evalOutputs, rawEvalValues, escalations,
+        cursor: st.cursor, lines: [], seq: store.mutationSeq, captcha: captchaHandoffPayload(),
+        timings: { execMs, settleMs, snapMs: 0, totalInPageMs: +(performance.now() - tBatchStart).toFixed(2) } };
+    }
     const tSnap0 = performance.now();
     const prevMap = st.lastLinesByUid;
     const prevCrc = st.lastCrc;
@@ -4127,7 +4227,7 @@ ${expr}
 
     const webMcpTools = listWebMcpTools().map(t => t.name);
 
-    let useDiff = !forceFull && !query && (hadBaseline || steps.length > 0 || req.hadPreSteps) && (req.diff === true || ((steps.length > 0 || req.hadPreSteps) && hadBaseline));
+    let useDiff = !(compact && verdict?.ok === false) && !forceFull && !query && (hadBaseline || steps.length > 0 || req.hadPreSteps) && (req.diff === true || ((steps.length > 0 || req.hadPreSteps) && hadBaseline));
     let outLines = [];
     if (useDiff) {
       if (prevCrc === snap.newCrc) {
@@ -4167,6 +4267,7 @@ ${expr}
       webMcpTools,
       canvases: snap.canvases || [],
       layoutIssues: snap.layoutIssues || [],
+      verdict,
       useDiff,
       errors,
       evalOutputs,
@@ -4379,6 +4480,7 @@ ${expr}
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
+    verify,
     executeBatch,
     inspectCaptchaChallenge,
     extractCaptchaSolveInfo,
