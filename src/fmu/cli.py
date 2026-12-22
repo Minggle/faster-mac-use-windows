@@ -19,7 +19,8 @@ if _SRC_DIR not in sys.path:
 
 from fmu import ATTRIBUTION, __version__  # noqa: E402
 
-DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock")
+SHARED_RUNTIME_SOCK = "/tmp/fmu-runtime.sock"
+DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", SHARED_RUNTIME_SOCK)
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )
@@ -145,7 +146,9 @@ def _condition_wait_budget(code: str) -> float:
 
 
 def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
-    extra_s = 0.0
+    from fmu.request import expect_wait_s
+
+    extra_s = expect_wait_s(req)
     steps = req.get("steps")
     if isinstance(steps, list) and steps:
         from fmu.request import normalize_step_dict, step_wait_ms
@@ -155,7 +158,7 @@ def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = Tru
             if not isinstance(raw, dict):
                 continue
             step = normalize_step_dict(raw)
-            extra_s += step_wait_ms(step) / 1000.0
+            extra_s += step_wait_ms(step) / 1000.0 + expect_wait_s(step)
             # Keep the existing explicit-operation handoff allowance. Required
             # waits stop on failure and never enter that pipeline.
             if (
@@ -226,16 +229,18 @@ def _daemon_handshake(socket_path: str, capability: str | None) -> tuple[str | N
         conn.settimeout(5)
         try:
             conn.connect(socket_path)
-        except (FileNotFoundError, ConnectionRefusedError):
-            return None, None
-        pid = None
-        if capability:
-            from fmu.request import peer_pid
+            pid = None
+            if capability:
+                from fmu.request import peer_pid
 
-            pid = peer_pid(conn)
-        conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
-        with conn.makefile("r", encoding="utf-8") as response:
-            reply = response.readline()
+                pid = peer_pid(conn)
+            conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
+            with conn.makefile("r", encoding="utf-8") as response:
+                reply = response.readline()
+        except (FileNotFoundError, ConnectionError):
+            return None, None
+    if not reply.endswith("\n"):
+        return None, None
     if reply.startswith("# fmu-web bridge"):
         return "", None
     info = json.loads(reply)

@@ -287,7 +287,7 @@ def test_fmu_t4_swift_screen_recording_copy_unified_and_exposes_preflight():
     assert "verify the app macOS identifies and allow it only if trusted" in fb_body
     assert "fmu --reset" in fb_body
 
-    lv_idx = swift_src.index('if surface == "app" && !CGPreflightScreenCaptureAccess()')
+    lv_idx = swift_src.index('if surface == "app" && !screenCaptureGranted')
     lv_body = swift_src[lv_idx : lv_idx + 400]
     assert "verify the app macOS identifies and allow it only if trusted" in lv_body
     assert "fmu --reset" in lv_body
@@ -517,6 +517,46 @@ def test_onboard_cli_task_first_and_json(capsys, tmp_path, monkeypatch):
     payload = json.loads(capsys.readouterr().out)
     assert [t["id"] for t in payload["tasks"]] == ["web", "chrome", "native", "capture"]
     assert any("Apple Events" in g["title"] for g in payload["scope_guarantees"])
+
+
+@pytest.mark.parametrize("during_fetch", ["ready", "stop", "restart"])
+def test_setup_web_pending_probe(during_fetch):
+    html = setup_web.render_setup_html({}, "fixture")
+    refresh = html[html.index("  function showNotice"):html.index("  async function postAction")]
+    script = """
+    const assert = require("node:assert/strict");
+    const elements = {}, timers = new Set();
+    const document = {getElementById(id) {
+      return elements[id] ??= {classList: {add(){}, remove(){}}};
+    }};
+    let state = {}, refreshTimer = null, refreshState = null, resolveStatus;
+    function setTimeout(fn) { timers.add(fn); return fn; }
+    function clearTimeout(fn) { timers.delete(fn); }
+    function render() {}
+    async function fetch() {
+      return {ok: true, json: () => new Promise(resolve => { resolveStatus = resolve; })};
+    }
+    """ + refresh + """
+    (async () => {
+      startBoundedRefresh("accessibility");
+      const [probe] = timers;
+      timers.delete(probe);
+      const pending = probe();
+      await Promise.resolve();
+      const action = process.argv[1];
+      if (action === "stop") stopBoundedRefresh();
+      if (action === "restart") startBoundedRefresh("screen_capture");
+      resolveStatus({permissions: {accessibility: {state: "ready"}}});
+      await pending;
+      if (action === "ready") {
+        assert.equal(elements["notice-bar"].textContent, "accessibility is now ready.");
+      } else {
+        assert.deepEqual(state, {});
+      }
+      assert.equal(timers.size, action === "restart" ? 1 : 0);
+    })();
+    """
+    subprocess.run(["node", "-e", script, during_fetch], check=True, timeout=5)
 
 
 def test_setup_web_rejects_non_loopback_hosts():

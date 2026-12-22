@@ -2,14 +2,68 @@
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """REPL command-line inputs and daemon requests."""
 
+import fcntl
 import io
 import json
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from fmu import cli
+from fmu import cli, cua_runtime
+
+
+@pytest.fixture
+def runtime():
+    rt = cua_runtime.FasterMacUseRuntime()
+    yield rt
+    rt.shutdown()
+    rt.browser._cmd_q.put(None)
+
+
+@pytest.mark.parametrize("method", ["eval", "text"])
+def test_repl_assert_uses_returned_page_value(runtime, method):
+    tab = Mock()
+    getattr(tab, method + "Value").return_value = False
+    runtime._repl_env["tab"] = tab
+    with pytest.raises(AssertionError):
+        runtime.execute_repl_code(f'assert tab.{method}("false")')
+
+
+def test_repl_keeps_object_key_around_nested_comprehension(runtime):
+    code = "obj = {values: [i for i in range(3)]}; return obj['values']"
+    assert runtime.execute_repl_code(code) == "[0, 1, 2]"
+
+
+def test_repl_chained_assignment_evaluates_once(runtime):
+    make = Mock(return_value=42)
+    runtime._repl_env["make"] = make
+    assert runtime.execute_repl_code("a = b = make(); return a + b") == "84"
+    make.assert_called_once_with()
+
+
+def test_repl_string_literals_are_not_rewritten_twice(runtime):
+    assert runtime.execute_repl_code('return "__STR_1__" + "!"') == "__STR_1__!"
+
+
+@pytest.mark.parametrize("partial", ["", '{"runtimeVersion":', ConnectionResetError()])
+def test_daemon_exit_during_handshake(partial):
+    with patch.object(cli.socket, "socket") as sock:
+        conn = sock.return_value.__enter__.return_value
+        conn.makefile.return_value.__enter__.return_value.readline.side_effect = [partial]
+        assert cli._daemon_handshake("fixture.sock", False) == (None, None)
+
+
+def test_daemon_lock_still_excludes_newcomers_after_shutdown(tmp_path):
+    path = tmp_path / "daemon.sock"
+    lock = tmp_path / "daemon.sock.lock"
+    with lock.open("a") as waiter:
+        with patch.object(cua_runtime, "FasterMacUseRuntime"), patch.object(cua_runtime.socket, "socket") as sock:
+            sock.return_value.accept.side_effect = OSError("server closed")
+            cua_runtime.serve_runtime_daemon(str(path))
+        fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with lock.open("a") as newcomer, pytest.raises(BlockingIOError):
+            fcntl.flock(newcomer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.fixture

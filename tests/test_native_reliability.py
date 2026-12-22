@@ -76,7 +76,8 @@ def native_fixture(tmp_path_factory):
         ("func handleControlRequest(", "func executeRequest("),
     ]:
         swift = swift[:swift.index(start)] + swift[swift.index(end, swift.index(start)):]
-    swift = swift.replace("CGEvent(mouseEventSource:", "FixtureMouseEvent(mouseEventSource:")
+    swift = swift.replace("event.postToPid(pid)", "fixturePost(event, to: pid)")
+    swift = swift.replace("event.post(tap: .cghidEventTap)", 'fatalError("unexpected foreground event")')
     probe = directory / "probe.swift"
     binary = directory / "probe"
     probe.write_text(swift + Path(__file__).with_name("native_reliability.swift").read_text())
@@ -84,6 +85,9 @@ def native_fixture(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize("scenario", ["coverage", "order", "limits", "lazy", "policy", "click", "cache", "vision", "spaces", "diff"])
+@pytest.mark.parametrize("scenario", [
+    "streams", "coldWait", "retry", "fallback", "recheck", "ring", "published",
+    "coverage", "order", "limits", "lazy", "policy", "click", "cache", "vision", "spaces", "diff",
+])
 def test_native_request(native_fixture, scenario):
     subprocess.run([str(native_fixture), scenario], cwd=native_fixture.parent, check=True, timeout=10)

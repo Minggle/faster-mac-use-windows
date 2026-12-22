@@ -42,6 +42,8 @@ import {
   releaseTabClaims,
   maybeAutoMuteTab,
   mergeCleanupPolicy,
+  mapTabs,
+  skipSummary,
   getProtectedCloseReason,
   normalizeClaimRecord,
   keepExpiryFor,
@@ -1032,7 +1034,7 @@ export async function handleCloseTab(id, params) {
       }
     };
   }
-  const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj, force ? null : item.current);
+  const closed = await closeChromeTabIgnoringBeforeUnload(targetId, tabObj, force ? null : item.current, force);
   if (closed) {
     attachedDebuggers.delete(targetId);
     debuggerLastUsedAt.delete(targetId);
@@ -1067,122 +1069,66 @@ export async function handleCloseAgentTabs(id, params) {
   );
   const claims = new Map(agentTabClaims);
   const watched = new Map();
-  const targetIds = new Set(
-    [...claims]
-      .filter(([, c]) => {
-        if (!c.opened) return false;
-        if (agent) {
-          if (!matchesAgent(c.agent)) return false;
-          return !owner || !c.owner || c.owner === owner;
-        }
-        return !owner || c.owner === owner;
-      })
-      .map(([tabId]) => tabId)
-  );
-  if (!force) {
-    for (const [tid, claim] of claims) {
-      if (targetIds.has(tid) || !claim.opened) watched.set(tid, watchClaim(tid, claim));
-    }
-  }
-  const ungroupIds = [];
-  let liveTabIds = null;
-  const liveTabById = new Map();
+  for (const [tid, claim] of claims) watched.set(tid, watchClaim(tid, claim));
+  const allTabs = await chrome.tabs.query({});
+  const liveTabById = new Map(allTabs.map(t => [t.id, t]));
   const groupTitleById = new Map();
-  if (chrome.tabs && typeof chrome.tabs.query === "function") {
-    try {
-      const allTabs = (await chrome.tabs.query({})) || [];
-      liveTabIds = new Set(allTabs.filter(t => t && t.id !== undefined).map(t => t.id));
-      for (const t of allTabs) {
-        if (t && t.id !== undefined) liveTabById.set(t.id, { ...t });
-      }
-      if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
-        const allGroups = (await chrome.tabGroups.query({})) || [];
-        for (const g of allGroups) {
-          if (g && g.id !== undefined) groupTitleById.set(g.id, String(g.title || "").trim());
-        }
-        if (!agent) {
-          const allowSubgroups = Boolean(groupTitle && groupTitle.includes(" · "));
-          const matchingGroupIds = new Set();
-          for (const g of allGroups) {
-            const title = String((g && g.title) || "").trim();
-            if (!title) continue;
-            const matches = owner
-              ? Boolean(groupTitle && (title === groupTitle || (allowSubgroups && title.startsWith(`${groupTitle} · `))))
-              : isAgentGroupTitle(title);
-            if (matches) matchingGroupIds.add(g.id);
-          }
-          if (matchingGroupIds.size > 0) {
-            // Group membership alone never makes a tab closable: unclaimed tabs (human tabs dragged into an agent
-            // group, or lost claims the ledger could not prove) stay put; attached human tabs are only ungrouped.
-            for (const t of allTabs) {
-              if (!t || t.id === undefined || !matchingGroupIds.has(t.groupId)) continue;
-              const claim = agentTabClaims.get(t.id);
-              if (!claim || claim.opened) continue;
-              if (claim.userTouched || claim.keep) {
-                if (!owner || !claim.owner || claim.owner === owner) ungroupIds.push(t.id);
-              } else if (!owner || claim.owner === owner) {
-                ungroupIds.push(t.id);
-              }
-            }
-          }
-        }
-      }
-      if (agent) {
-        for (const t of allTabs) {
-          if (!t || t.id === undefined) continue;
-          const claim = agentTabClaims.get(t.id);
-          if (claim && !claim.opened && matchesAgent(claim.agent) && (!owner || !claim.owner || claim.owner === owner)) {
-            if (await isAgentGroupId(t.groupId)) ungroupIds.push(t.id);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[fmu] closeAgentTabs tab query skipped:", err && err.message ? err.message : err);
+  if (chrome.tabGroups?.query) {
+    for (const group of await chrome.tabGroups.query({}).catch(() => [])) {
+      groupTitleById.set(group.id, String(group.title || "").trim());
     }
   }
-  if (explicitSet !== null) {
-    for (const tid of Array.from(targetIds)) {
-      if (!explicitSet.has(tid)) targetIds.delete(tid);
-    }
-  }
-  let keptCount = 0;
-  for (const tid of keepSet) {
-    if (targetIds.delete(tid)) keptCount += 1;
-  }
+  const skipped = [];
   const protectedTabs = [];
-  if (!force) {
-    for (const tid of Array.from(targetIds)) {
-      let liveTab = liveTabById.get(tid) || null;
-      if (chrome.tabs && typeof chrome.tabs.get === "function") {
-        try { liveTab = await chrome.tabs.get(tid); } catch (_) { liveTab = liveTabById.get(tid) || null; }
-      }
-      if (liveTab) liveTabById.set(tid, liveTab);
-      const freshClaim = agentTabClaims.get(tid) || null;
-      const protectedReason = await getProtectedCloseReason(tid, liveTab, freshClaim)
-        || (!watched.get(tid).current() ? "claim-changed" : "");
-      if (protectedReason) {
-        targetIds.delete(tid);
-        keptCount += 1;
-        protectedTabs.push({ tabId: tid, reason: protectedReason });
-      }
+  const attached = [];
+  const tabIds = [];
+  const includePinned = force && params.includePinned === true;
+  for (const [tid, tab] of liveTabById) {
+    if (explicitSet && !explicitSet.has(tid)) continue;
+    const claim = claims.get(tid);
+    if (agent && !matchesAgent(claim?.agent)) continue;
+    if (owner && claim?.owner !== owner && !(agent && !claim?.owner)) continue;
+    if (!claim?.opened) {
+      skipped.push({ tabId: tid, reason: "unowned" });
+      // Only undo an existing attachment. Never move personal tabs on force close.
+      if (force || !claim || keepSet.has(tid) || tab.pinned) continue;
+      const title = groupTitleById.get(tab.groupId);
+      const matches = owner && !agent
+        ? groupTitle && (title === groupTitle || (groupTitle.includes(" · ") && title?.startsWith(groupTitle + " · ")))
+        : isAgentGroupTitle(title);
+      if (matches) attached.push({ item: watched.get(tid), groupId: tab.groupId, windowId: tab.windowId });
+      continue;
     }
+    if (keepSet.has(tid)) {
+      protectedTabs.push({ tabId: tid, reason: "keep" });
+      continue;
+    }
+    tabIds.push(tid);
   }
-  const filteredUngroupIds = ungroupIds.filter(tid => !keepSet.has(tid) && (explicitSet === null || explicitSet.has(tid)));
-  const tabIds = [...targetIds];
   const closedAt = Date.now();
-  const removals = await Promise.allSettled(tabIds.map(tid =>
-    closeChromeTabIgnoringBeforeUnload(tid, liveTabById.get(tid) || null, force ? null : watched.get(tid).current)
-  ));
+  const removals = await mapTabs(tabIds, async tid => {
+    const item = watched.get(tid);
+    const tab = await chrome.tabs.get(tid).catch(() => null);
+    if (!tab) return "missing";
+    if (tab.pinned && !includePinned) return "pinned";
+    if (!force) {
+      const reason = await getProtectedCloseReason(tid, tab, item.claim);
+      if (reason) return reason;
+    }
+    const current = force
+      ? () => agentTabClaims.get(tid) === item.claim && item.claim.opened && !removedTabIds.has(tid)
+      : item.current;
+    if (!current()) return "claim-changed";
+    const closed = await closeChromeTabIgnoringBeforeUnload(tid, tab, current, force);
+    return closed ? "" : (current() ? "close-failed" : "claim-changed");
+  });
   const closedIds = [];
   const closedTabs = [];
   for (let i = 0; i < tabIds.length; i++) {
     const tid = tabIds[i];
-    const ok = removals[i] && removals[i].status === "fulfilled" && Boolean(removals[i].value);
-    if (!ok && !force && !watched.get(tid).current()) {
-      keptCount += 1;
-      protectedTabs.push({ tabId: tid, reason: "claim-changed" });
-    }
-    if (ok) {
+    if (removals[i]) {
+      protectedTabs.push({ tabId: tid, reason: removals[i] });
+    } else {
       closedIds.push(tid);
       const snap = liveTabById.get(tid);
       if (snap) {
@@ -1205,30 +1151,13 @@ export async function handleCloseAgentTabs(id, params) {
   if (closedTabs.length > 0) {
     pushBridgeEvent({ type: "tabsReaped", tabs: closedTabs });
   }
-  let ungroupedCount = 0;
-  if (filteredUngroupIds.length && !force) {
-    const attached = [];
-    for (const tid of filteredUngroupIds) {
-      const item = watched.get(tid);
-      if (!item || item.claim.opened) continue;
-      const { groupId, windowId } = liveTabById.get(tid);
-      attached.push({ item, groupId, windowId });
-    }
-    ungroupedCount = (await ungroupAttached(attached)).length;
-  } else if (filteredUngroupIds.length && typeof chrome.tabs.ungroup === "function") {
-    try {
-      markFmuGroupingTabs(filteredUngroupIds);
-      await chrome.tabs.ungroup(filteredUngroupIds);
-      ungroupedCount = filteredUngroupIds.length;
-    } catch (err) {
-      console.warn("[fmu] closeAgentTabs ungroup skipped:", err && err.message ? err.message : err);
-    }
-  }
+  const ungroupedCount = (await ungroupAttached(attached)).length;
   const closedIdSet = new Set(closedIds);
   const pruneIds = [...closedIds];
-  if (liveTabIds) {
-    for (const tid of claims.keys()) {
-      if (!liveTabIds.has(tid) && !pendingGroupChecks.has(tid)) pruneIds.push(tid);
+  for (const tid of claims.keys()) {
+    if (!liveTabById.has(tid) && !pendingGroupChecks.has(tid)) {
+      pruneIds.push(tid);
+      if ((!explicitSet || explicitSet.has(tid)) && claims.get(tid).opened) skipped.push({ tabId: tid, reason: "missing" });
     }
   }
   await releaseTabClaims(pruneIds, claims);
@@ -1241,7 +1170,8 @@ export async function handleCloseAgentTabs(id, params) {
     result: {
       tabIds: closedIds,
       closedCount: closedIds.length,
-      keptCount,
+      keptCount: protectedTabs.length,
+      ...skipSummary([...protectedTabs, ...skipped]),
       ungroupedCount,
       protectedTabs,
       closedTabs

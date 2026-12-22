@@ -7,6 +7,7 @@ import ast
 from contextvars import copy_context
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -17,6 +18,7 @@ from typing import Any
 
 from .autofill_extract import normalize_target_origin
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+from .ext_bridge import _skip_summary
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
 from .request import FORM_ORIGIN_KEYS, _normalize_nav_url
@@ -224,22 +226,40 @@ class AppHandle:
         *,
         rx: float | None = None,
         ry: float | None = None,
+        button: str = "left",
+        clicks: int = 1,
+        modifiers: list[str] | None = None,
     ) -> AppHandle:
-        self._fresh = False
+        """Click once by default. Right, middle, repeated and modified clicks use window events."""
+        if button not in ("left", "right", "middle"):
+            raise ValueError("button must be left, right or middle")
+        if type(clicks) is not int or not 1 <= clicks <= 3:
+            raise ValueError("clicks must be 1, 2 or 3")
+        if isinstance(modifiers, str):
+            raise TypeError("modifiers must be a list of key names")
+        step: dict[str, Any] = {"op": "click"}
+        if button != "left":
+            step["button"] = button
+        if clicks != 1:
+            step["clicks"] = clicks
+        if modifiers is not None:
+            step["modifiers"] = list(modifiers)
         if rx is not None and ry is not None:
-            self._pending_steps.append({"op": "click", "rx": float(rx), "ry": float(ry)})
+            step.update(rx=float(rx), ry=float(ry))
         elif isinstance(target, dict) and "rx" in target and "ry" in target:
-            self._pending_steps.append({"op": "click", "rx": float(target["rx"]), "ry": float(target["ry"])})
+            step.update(rx=float(target["rx"]), ry=float(target["ry"]))
         elif y is not None and isinstance(target, (int, float)):
-            self._pending_steps.append({"op": "click", "x": int(target), "y": int(y)})
+            step.update(x=int(target), y=int(y))
         elif isinstance(target, dict) and "x" in target and "y" in target:
-            self._pending_steps.append({"op": "click", "x": int(target["x"]), "y": int(target["y"])})
+            step.update(x=int(target["x"]), y=int(target["y"]))
         elif isinstance(target, int):
-            self._pending_steps.append({"op": "click", "index": target})
+            step["index"] = target
         elif str(target).startswith(("@a", "@u", "@e", "@o")):
-            self._pending_steps.append({"op": "click", "uid": str(target)})
+            step["uid"] = str(target)
         else:
-            self._pending_steps.append({"op": "click", "name": str(target)})
+            step["name"] = str(target)
+        self._fresh = False
+        self._pending_steps.append(step)
         return self
 
     tap = click
@@ -470,20 +490,24 @@ class AppHandle:
         self._pending_steps.append({"op": "menu", "path": list(path)})
         return self
 
-    def ocr(self, clip: dict[str, float] | None = None) -> AppHandle:
+    def ocr(self, clip: dict[str, float] | None = None, *, ocrMode: str = "auto") -> AppHandle:
+        if ocrMode not in ("auto", "delta", "full"):
+            raise ValueError("ocrMode must be auto, delta or full")
         self._fresh = False
         step: dict[str, Any] = {"op": "ocr"}
+        if ocrMode != "auto":
+            step["ocrMode"] = ocrMode
         if clip is not None:
             step["clip"] = clip
         self._pending_steps.append(step)
         return self
 
-    def ocrValue(self, clip: dict[str, float] | None = None) -> str:
-        out = self.ocr(clip).flush(diff=True)
+    def ocrValue(self, clip: dict[str, float] | None = None, *, ocrMode: str = "auto") -> str:
+        out = self.ocr(clip, ocrMode=ocrMode).flush(diff=True)
         ocr_lines = [
             line
             for line in out.splitlines()
-            if line.startswith(("[ocr:", "@ocr", "@ax-text ", "# continuity_status=", "# ax_blind ", "# ocr_recovery ", "! errors:"))
+            if line.startswith(("[ocr:", "@ocr", "+ @ocr ", "~ @ocr ", "- @ocr ", "@ax-text ", "# continuity_status=", "# ax_blind ", "# ocr_recovery ", "! errors:"))
         ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
@@ -516,12 +540,35 @@ class AppHandle:
             raise RuntimeError(err_m.group(1).strip())
         raise RuntimeError(f"Screenshot failed on app {self.app_name}: {out}")
 
+    def waitForVisualChange(self, timeoutMs: int = 5000, clip: dict[str, float] | None = None,
+                            minChangedPx: int = 1) -> AppHandle:
+        self._fresh = False
+        step: dict[str, Any] = {"op": "waitForVisualChange", "timeoutMs": int(timeoutMs),
+                                "minChangedPx": int(minChangedPx)}
+        if clip is not None:
+            step["clip"] = clip
+        self._pending_steps.append(step)
+        return self
+
+    def waitForVisualQuiet(self, quietMs: int = 180, timeoutMs: int = 3000,
+                           clip: dict[str, float] | None = None) -> AppHandle:
+        self._fresh = False
+        step: dict[str, Any] = {"op": "waitForVisualQuiet", "timeoutMs": int(timeoutMs), "quietMs": int(quietMs)}
+        if clip is not None:
+            step["clip"] = clip
+        self._pending_steps.append(step)
+        return self
+
     def wait(self, ms: int | float = 250) -> AppHandle:
         self._fresh = False
         self._pending_steps.append({"op": "wait", "ms": max(0, int(round(float(ms))))})
         return self
 
     sleep = wait
+
+    def expect(self, conditions: dict[str, Any] | None = None, **fields: Any) -> AppHandle:
+        self._pending_steps.append({"op": "expect", "expect": {**(conditions or {}), **fields}})
+        return self
 
     def diff(self) -> str:
         return self.flush(diff=True)
@@ -532,7 +579,8 @@ class AppHandle:
             return self.initial_state
         return self.flush(diff=False, rootUid=rootUid)
 
-    def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None) -> str:
+    def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None,
+              observe: str | None = None, abortOnModal: bool = True) -> str:
         self._fresh = False
         if diff is None:
             diff = self._prefer_diff or not self._uninitialized
@@ -541,11 +589,26 @@ class AppHandle:
             req["rootUid"] = rootUid
         if self._pending_steps:
             req["steps"], self._pending_steps = self._pending_steps, []
+        _execution_options(req, observe, abortOnModal)
         out = self.runtime.mac.execute(req)
         if self._uninitialized:
             self.initial_state = out
         self._prefer_diff = True
         return out
+
+
+def _execution_options(req: dict[str, Any], observe: str | None, abort: bool) -> None:
+    steps = req.get("steps") or []
+    if steps and steps[-1].get("op") == "expect":
+        req["expect"] = steps.pop()["expect"]
+        observe = observe or "verify"
+    for i in reversed(range(len(steps))):
+        if steps[i].get("op") == "expect" and i and steps[i-1].get("op") != "expect":
+            steps[i-1]["expect"] = steps.pop(i)["expect"]
+    if observe:
+        req["observe"] = observe
+    if not abort:
+        req["abortOnModal"] = False
 
 
 class _CallableStr(str):
@@ -600,6 +663,7 @@ class TabHandle:
         self.recycle = recycle
         self.allow_audio = allow_audio
         self.profile = profile
+        self._autofill_receipt = ""
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
         self._guarded_next = False
@@ -659,7 +723,7 @@ class TabHandle:
         self._initial_state = val
 
     def has_pending(self) -> bool:
-        return bool(self._pending_steps or self._pending_macros or self._force_ocr)
+        return bool(self._autofill_receipt or self._pending_steps or self._pending_macros or self._force_ocr)
 
     @property
     def id(self) -> int | str:
@@ -1101,7 +1165,7 @@ class TabHandle:
     readMain = text
 
     def _can_fuse_into_value_eval(self) -> bool:
-        if self._pending_macros or self._force_ocr:
+        if self._autofill_receipt or self._pending_macros or self._force_ocr:
             return False
         for st in self._pending_steps:
             if not isinstance(st, dict):
@@ -1559,8 +1623,9 @@ class TabHandle:
         values: dict[str, Any] | None = None,
         options: dict[str, Any] | None = None,
         *,
-        otpCode: str | None = None,
-        otp_code: str | None = None,
+        otpCode: str | dict[str, Any] | None = None,
+        otp_code: str | dict[str, Any] | None = None,
+        chromeTabId: int | None = None,
         otpUid: str | None = None,
         otp_uid: str | None = None,
         targetOrigin: str | None = None,
@@ -1590,12 +1655,54 @@ class TabHandle:
             target_origin=origin or self._autofill_origin,
             field_bindings=self._field_bindings,
         )
+        if steps and steps[0]["op"] == "autofill":
+            delivery = values or eff_otp
+            plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
+            target = plan.get("target_origin")
+            tab = plan.get("chromeTabId")
+            if not target or not tab or not plan.get("documentToken"):
+                raise ValueError("Use the live prepareAutofill plan for handle delivery")
+            for source in (plan, options or {}, delivery, dict(targetOrigin=targetOrigin, chromeTabId=chromeTabId)):
+                if any(source.get(k) not in (None, target) for k in ("targetOrigin", "target_origin")):
+                    raise ValueError("Autofill origin mismatch")
+                if any(source.get(k) not in (None, tab) for k in ("chromeTabId", "chrome_tab_id")):
+                    raise ValueError("Autofill tab mismatch")
+            if self.chromeTabId != tab or self._uninitialized:
+                raise ValueError("Autofill tab mismatch")
+            self._flush_pending_for_read()
+            self._fresh = False
+            self._autofill_receipt = self.runtime.browser.autofill(
+                self.tab_id, tab, target, plan["documentToken"], steps, delivery["handle"]
+            )
+            return self
         if self._autofill_document and not (isinstance(rows_or_plan, dict) and rows_or_plan.get("formDocument")):
             for step in steps:
                 if step.setdefault("formDocument", self._autofill_document) != self._autofill_document:
                     raise ValueError("Autofill document changed. Prepare the form again.")
         return self._queue_form_steps(steps) if steps else self
 
+    def autofillLogin(
+        self, handle: dict[str, Any] | str, targetOrigin: str, *, chromeTabId: int | None = None,
+    ) -> TabHandle:
+        """Fill a saved login on this live Chrome tab without submitting."""
+        if isinstance(handle, str):
+            handle = {"handle": handle, "fields": ["username", "password"]}
+        if not handle.get("handle") or not set(handle.get("fields") or []) <= {"username", "password"}:
+            raise ValueError("Expected a saved login handle")
+        if not targetOrigin:
+            raise ValueError("An exact origin is required for a saved login")
+        expected = self.chromeTabId
+        if expected is None or (chromeTabId is not None and chromeTabId != expected):
+            raise ValueError("Autofill tab mismatch")
+        sess = self.runtime.browser._tabs.get(self.tab_id)
+        if not sess or not sess.is_extension or sess._raw_page.is_closed() or sess._raw_page.chrome_tab_id != expected:
+            raise ValueError("Autofill tab closed or replaced")
+        plan = self.prepareAutofill("login", targetOrigin=targetOrigin)
+        if plan["credential_handoff"]["mode"] == "signup_or_change":
+            raise ValueError("Refusing to use a saved login for a password change")
+        return self.applyAutofill(plan, handle, targetOrigin=targetOrigin, chromeTabId=expected)
+
+    autofill_login = autofillLogin
     apply_autofill = applyAutofill
     fillMatchedFields = applyAutofill
     fill_matched_fields = applyAutofill
@@ -1679,14 +1786,22 @@ class TabHandle:
         use_smart_diff = bool(self.has_pending() and not force_full and not ft and not fp and not q)
         return self.flush(diff=use_smart_diff, full_table=ft, full_page=fp, query=q)
 
+    def expect(self, conditions: dict[str, Any] | None = None, **fields: Any) -> TabHandle:
+        self._pending_steps.append({"op": "expect", "expect": {**(conditions or {}), **fields}})
+        return self
+
     def flush(
         self,
         diff: bool = True,
         full_table: bool = False,
         query: str = "",
         full_page: bool = False,
+        *, observe: str | None = None, abortOnModal: bool = True,
     ) -> str:
         self._fresh = False
+        receipt, self._autofill_receipt = self._autofill_receipt, ""
+        if receipt and diff and not self.has_pending() and not (full_table or query or full_page):
+            return receipt
         was_uninit = self._uninitialized
         self._uninitialized = False
         payload: dict[str, Any] = {
@@ -1736,6 +1851,7 @@ class TabHandle:
         if self._guarded_next:
             payload["_guarded"] = True
             self._guarded_next = False
+        _execution_options(payload, observe, abortOnModal)
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
             self._initial_state = out
@@ -2022,6 +2138,8 @@ class CuaNamespace:
         if kwargs:
             opts.update(kwargs)
         res = self.runtime.run_maintenance_sweep(
+            prune_clients=False,
+            keep_chrome_ids={int(tid) for tid in opts.get("keepTabIds") or []},
             dry_run=bool(opts.get("dryRun") or opts.get("dry_run")),
             force_safe_reap=bool(opts.get("forceSafeReap") or opts.get("force_safe_reap")),
             mode=str(opts["mode"]) if opts.get("mode") else None,
@@ -2136,8 +2254,9 @@ class CuaNamespace:
         if isinstance(tab_or_opts, dict):
             payload.update(tab_or_opts)
         elif isinstance(tab_or_opts, TabHandle):
-            if tab_or_opts._chrome_tab_id is not None:
-                payload.setdefault("chromeTabId", int(tab_or_opts._chrome_tab_id))
+            chrome_id = tab_or_opts.chromeTabId
+            if chrome_id is not None:
+                payload.setdefault("chromeTabId", chrome_id)
             try:
                 cur_url = tab_or_opts.url()
                 if cur_url:
@@ -2778,6 +2897,7 @@ class CuaNamespace:
         if kwargs:
             opts.update(kwargs)
         keep_chrome, keep_tabs = self._resolve_tab_refs(opts.get("keep"))
+        keep_chrome.update(int(tid) for tid in opts.get("keepTabIds") or [])
         only_chrome: set[int] | None = None
         only_tabs: set[str] | None = None
         if opts.get("tabs") is not None:
@@ -2804,6 +2924,8 @@ class CuaNamespace:
             only_chrome_ids=only_chrome,
             only_tab_ids=only_tabs,
             force=bool(opts.get("force")),
+            include_pinned=opts.get("includePinned") is True,
+            as_json=opts.get("format") == "json",
         )
         self.runtime._prune_closed_tab_handles()
         return out
@@ -3219,6 +3341,9 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "wait",
         "sleep",
         "waitFor",
+        "waitForVisualChange",
+        "waitForVisualQuiet",
+        "expect",
         "wait_for",
         "waitUntil",
         "requireWait",
@@ -3273,6 +3398,8 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "autofill_plan",
         "extractFormMetadata",
         "extract_form_metadata",
+        "autofillLogin",
+        "autofill_login",
         "applyAutofill",
         "apply_autofill",
         "fillMatchedFields",
@@ -3409,10 +3536,8 @@ def _rewrite_braces(expr: str) -> str:
                 k = p[:colon_idx].strip()
                 raw_v = p[colon_idx + 1 :].strip()
                 v = _rewrite_braces(raw_v)
-                is_dict_comp = bool(re.search(r"\bfor\b.+\bin\b", raw_v))
                 if (
-                    not is_dict_comp
-                    and re.fullmatch(r"[a-zA-Z_$][a-zA-Z0-9_$]*", k)
+                    re.fullmatch(r"[a-zA-Z_$][a-zA-Z0-9_$]*", k)
                     and not re.fullmatch(r"__STR_\d+__", k)
                     and k not in ("True", "False", "None")
                 ):
@@ -3454,8 +3579,7 @@ def _has_depth0_assign(stmt: str) -> bool:
 
 def _rewrite_value_evals(stmt: str) -> str:
     """Rewrite `.eval(...)` / `.text(...)` to `.evalValue(...)` / `.textValue(...)` when used as a value rather than a chained/standalone step."""
-    is_return = stmt.startswith("return ")
-    is_assign = (not is_return) and _has_depth0_assign(stmt)
+    expects_value = stmt.startswith(("return ", "assert ")) or _has_depth0_assign(stmt)
     eval_re = re.compile(r"\.(eval|evaluate|text|readText|readMain|screenshot|ocr)\s*\(")
     pos = 0
     while True:
@@ -3487,7 +3611,7 @@ def _rewrite_value_evals(stmt: str) -> str:
             pos = open_paren + 1
             continue
         has_trailing_op = bool(after.strip())
-        if is_return or is_assign or outer_depth > 0 or has_trailing_op:
+        if expects_value or outer_depth > 0 or has_trailing_op:
             if m_name in ("text", "readText", "readMain"):
                 repl = ".textValue("
             elif m_name == "screenshot":
@@ -4633,7 +4757,7 @@ class FasterMacUseRuntime:
         return "(" + " + ".join(parts) + ")"
 
     def _normalize_js_stmt(self, stmt: str) -> str:
-        strings: list[str] = []
+        literals: dict[str, str] = {}
 
         def _save_str_or_strip_comment(m: re.Match[str]) -> str:
             raw_s = m.group(0)
@@ -4646,8 +4770,9 @@ class FasterMacUseRuntime:
             elif not raw_s.startswith(('"""', "'''")) and ("\n" in raw_s or "\r" in raw_s):
                 raw_s = re.sub(r"\\\r?\n", "", raw_s)
                 raw_s = raw_s.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\r")
-            strings.append(raw_s)
-            return f"__STR_{len(strings) - 1}__"
+            key = f"__STR_{len(literals)}__"
+            literals[key] = raw_s
+            return key
 
         masked = re.sub(
             r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`|/\*[\s\S]*?\*/|//[^\n]*|#[^\n]*',
@@ -4679,9 +4804,7 @@ class FasterMacUseRuntime:
         masked = _rewrite_value_evals(masked)
         masked = _rewrite_js_methods(masked)
         masked = _rewrite_js_length(masked)
-        for idx, s in enumerate(strings):
-            masked = masked.replace(f"__STR_{idx}__", s)
-        return masked.strip()
+        return re.sub(r"__STR_\d+__", lambda m: literals.get(m[0], m[0]), masked).strip()
 
     def execute_repl_code(self, code: str, agent_id: str = "default") -> str:
         from fmu.telemetry import _telemetry_ctx, reset_telemetry_context, set_telemetry_context
@@ -4822,14 +4945,14 @@ class FasterMacUseRuntime:
                             for idx_n, nm in enumerate(names):
                                 sess.repl_env[nm] = val[idx_n] if idx_n < len(val) else None
                         elif assign_m and not stmt.startswith(("if ", "assert ", "return ")):
-                            var_name = assign_m.group(1).strip()
+                            var_name = assign_m.group(1)
                             rhs = assign_m.group(2).strip()
                             if last_handle is not None and last_handle.has_pending() and not _consumes_pending_re.search(rhs):
                                 outputs.append(last_handle.flush())
                                 if is_user_stopped():
                                     return USER_STOPPED_ERROR
-                            val = eval(rhs, sess.repl_env)
-                            sess.repl_env[var_name] = val
+                            exec(stmt, sess.repl_env)
+                            val = sess.repl_env[var_name]
                             if isinstance(val, (AppHandle, TabHandle)):
                                 last_handle = val
                                 if len(exec_items) == 1:
@@ -4905,7 +5028,8 @@ class FasterMacUseRuntime:
                 sess.defer_handle_init = False
                 reset_telemetry_context(prev_ctx)
 
-            result = "\n".join(outputs).strip()
+            from fmu.autofill_broker import HANDLE
+            result = HANDLE.sub("[redacted]", "\n".join(outputs).strip())
             sess.context_tracker.record_turn("repl", result)
             return result
 
@@ -5066,11 +5190,14 @@ class FasterMacUseRuntime:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
         from fmu.tab_ledger import TabLedger
 
+        control = ("bridgeStatus", "listTabs", "agentTabs", "agentSessions", "closeAgentTabs", "closeMyTabs",
+                   "cleanupTabs", "sweepTabs", "closedTabs", "sessionEnd", "_bridgeRpc", "stop", "resume")
         for dead in self.browser.clients.take_dead():
             self._pool.submit(self._retire_client, dead)
-        for idle in self._prune_idle_clients():
-            if ident is None or idle.owner != ident.owner:
-                self._pool.submit(self.browser.retire_client, idle, idle=True)
+        if not any(key in req for key in control):
+            for idle in self._prune_idle_clients():
+                if ident is None or idle.owner != ident.owner:
+                    self._pool.submit(self.browser.retire_client, idle, idle=True)
         if req.get("sessionEnd"):
             if ident is None:
                 return "# fmu session end ignored (unknown caller)"
@@ -5122,24 +5249,8 @@ class FasterMacUseRuntime:
     ) -> list[AgentClient]:
         from fmu.prefs import get_tab_cleanup_policy
 
-        clients = self.browser.clients
-        if min_interval_s > 0 and not clients.idle_prune_due(min_interval_s, now):
-            return []
         eff_idle = float(get_tab_cleanup_policy().get("sessionIdleSec", 1800)) if idle_sec is None else float(idle_sec)
-        if eff_idle <= 0:
-            return []
-        # Liveness probes can wait on the browser worker and re-enter the registry.
-        # A request that finishes during the scan may have created a tab after
-        # the snapshot. Keep its namespace until a fresh scan can see that tab.
-        scan_started = time.monotonic()
-        busy = self.browser.active_session_short_ids()
-        idle_clients = clients.take_idle(
-            eff_idle,
-            busy_short_ids=busy,
-            scan_started=scan_started,
-            min_interval_s=min_interval_s,
-            now=now,
-        )
+        idle_clients = self.browser.clients.prune_idle(eff_idle, self.browser.active_session_short_ids, min_interval_s, now)
         if idle_clients:
             with self._global_lock:
                 for client in idle_clients:
@@ -5155,9 +5266,11 @@ class FasterMacUseRuntime:
         mode: str | None = None,
         now_ms: int | None = None,
         policy_override: dict[str, Any] | None = None,
+        prune_clients: bool = True,
+        keep_chrome_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        for dead in self.browser.clients.take_dead(min_interval_s=0.0):
-            if not dry_run:
+        if prune_clients and not dry_run:
+            for dead in self.browser.clients.take_dead(min_interval_s=0.0):
                 self._retire_client(dead)
         live: list[dict[str, Any]] = []
         sweep_res = self.browser.sweep_tabs(
@@ -5167,6 +5280,7 @@ class FasterMacUseRuntime:
             now_ms=now_ms,
             policy_override=policy_override,
             live_tabs=live if not dry_run else None,
+            keep_chrome_ids=keep_chrome_ids,
         )
         retired_idle: list[str] = []
         if not dry_run:
@@ -5176,13 +5290,22 @@ class FasterMacUseRuntime:
                 idle_sec=float(pol.get("sessionIdleSec", 1800)),
                 min_interval_s=0.0,
                 now=now_s,
-            )
+            ) if prune_clients else []
             for client in idle_clients:
                 self.browser.retire_client(client, idle=True)
             retired_idle = [c.short_id for c in idle_clients]
             if isinstance(sweep_res.get("chrome"), dict):
-                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(live_tabs=live, policy=pol or None, now=now_s)
+                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(
+                    live_tabs=live, policy=pol or None, now=now_s, keep_chrome_ids=keep_chrome_ids,
+                )
             self._prune_closed_tab_handles()
+        chrome = sweep_res.get("chrome") or {}
+        orphans = sweep_res.get("orphanReap") or {}
+        # An orphan can be kept in the idle pass and closed moments later.
+        outcomes = {(t.get("profileId"), t["tabId"]) for t in orphans.get("reapedTabs", [])}
+        skipped = {(t.get("profileId"), t["tabId"]): t for t in chrome.get("skipped", []) + orphans.get("skipped", [])}
+        sweep_res.update(_skip_summary([t for key, t in skipped.items() if key not in outcomes]
+                                       + sweep_res["headless"].get("skipped", [])))
         sweep_res["retiredIdleSessions"] = retired_idle
         return sweep_res
 
@@ -5300,6 +5423,7 @@ class FasterMacUseRuntime:
             caller_agent = str(req.get("agent") or "default").strip() or "default"
             helper_cua = self._get_agent_session(caller_agent).cua
             keep_chrome, keep_tabs = helper_cua._resolve_tab_refs(eff_keep)
+            keep_chrome.update(int(tid) for tid in spec.get("keepTabIds") or req.get("keepTabIds") or [])
             only_chrome: set[int] | None = None
             only_tabs: set[str] | None = None
             if eff_tabs is not None:
@@ -5334,6 +5458,8 @@ class FasterMacUseRuntime:
                 only_chrome_ids=only_chrome,
                 only_tab_ids=only_tabs,
                 force=eff_force,
+                include_pinned=req.get("includePinned") is True or spec.get("includePinned") is True,
+                as_json=(spec.get("format") or req.get("format")) == "json",
             )
             self._prune_closed_tab_handles()
             return out
@@ -5345,6 +5471,8 @@ class FasterMacUseRuntime:
             raw_spec = req.get("cleanupTabs") if req.get("cleanupTabs") not in (None, False) else req.get("sweepTabs")
             spec = raw_spec if isinstance(raw_spec, dict) else {}
             res = self.run_maintenance_sweep(
+                prune_clients=False,
+                keep_chrome_ids={int(tid) for tid in spec.get("keepTabIds") or req.get("keepTabIds") or []},
                 dry_run=bool(spec.get("dryRun") or spec.get("dry_run") or req.get("dryRun")),
                 force_safe_reap=bool(spec.get("forceSafeReap") or spec.get("force_safe_reap") or req.get("forceSafeReap")),
                 mode=str(spec.get("mode") or req.get("mode")) if (spec.get("mode") or req.get("mode")) else None,
@@ -5568,6 +5696,7 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     import fcntl
     import threading
 
+    os.environ["FMU_RUNTIME_SOCK"] = socket_path
     lock_path = Path(f"{socket_path}.lock")
     lock_fp = open(lock_path, "a+", encoding="utf-8")
     locked = False
@@ -5595,13 +5724,22 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     stop_ev = threading.Event()
 
     def _maintenance_sweeper() -> None:
+        from fmu.telemetry import record_perf_event, sanitize_error
+
         while not stop_ev.wait(30.0):
             if is_user_stopped():
                 continue
             try:
-                runtime.run_maintenance_sweep()
-            except (ConnectionError, TimeoutError, RuntimeError):
-                pass
+                result = runtime.run_maintenance_sweep()
+                skips = result.get("orphanReap", {}).get("skippedCounts")
+                if skips:
+                    record_perf_event({"surface": "maintenance", "op": "orphanReap",
+                                       "skippedCount": sum(skips.values()), "skippedCounts": skips})
+                error = (result.get("chrome") or {}).get("error")
+            except (ConnectionError, TimeoutError, RuntimeError) as exc:
+                error = str(exc)
+            if error:
+                record_perf_event({"surface": "maintenance", "op": "sweepTabs", "errors": [sanitize_error(error)]})
 
     threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
 
@@ -5666,12 +5804,9 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 break
             threading.Thread(target=_handle_client, args=(conn,), daemon=True).start()
     finally:
+        stop_ev.set()
         srv.close()
         sock_file.unlink(missing_ok=True)
         runtime.shutdown()
-        try:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
-        except (OSError, ValueError):
-            pass
+        # Waiting daemons already hold descriptors for this inode.
         lock_fp.close()
-        lock_path.unlink(missing_ok=True)

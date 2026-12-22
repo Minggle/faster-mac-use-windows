@@ -300,6 +300,51 @@ class _MockMv3ProfileClient:
 
 
 class TestBridgePortConflict(unittest.TestCase):
+    def test_isolated_socket_defaults_to_ephemeral_bridge(self) -> None:
+        with mock.patch.dict(os.environ, {"FMU_RUNTIME_SOCK": "/tmp/fmu-ephemeral-test.sock"}):
+            os.environ.pop("FMU_BRIDGE_PORT", None)
+            bridge = ExtensionWebSocketBridge()
+            self.addCleanup(bridge.shutdown)
+            self.assertEqual(bridge.preferred_port, 0)
+            self.assertNotIn(bridge.port, (0, 19222))
+            self.assertIsNone(bridge.port_fallback_reason)
+
+    def test_isolated_socket_honors_explicit_bridge_port(self) -> None:
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        with mock.patch.dict(os.environ, {"FMU_RUNTIME_SOCK": "/tmp/other.sock", "FMU_BRIDGE_PORT": str(port)}):
+            bridge = ExtensionWebSocketBridge()
+            self.addCleanup(bridge.shutdown)
+            self.assertEqual(bridge.port, port)
+
+    def test_shared_bridge_reclaims_port_only_after_last_client_disconnects(self) -> None:
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            reserved.listen()
+            port = reserved.getsockname()[1]
+            with mock.patch.dict(os.environ, {"FMU_RUNTIME_SOCK": "/tmp/fmu-runtime.sock"}), \
+                    mock.patch("fmu.ext_bridge.SHARED_BRIDGE_PORT", port):
+                os.environ.pop("FMU_BRIDGE_PORT", None)
+                bridge = ExtensionWebSocketBridge()
+                self.addCleanup(bridge.shutdown)
+            self.assertNotEqual(bridge.port, port)
+            self.assertIsNotNone(bridge.port_fallback_reason)
+            client = _MockMv3ProfileClient(bridge.port, name="Test", profile_id="fixture", window_id=2, tabs=[])
+            client.connect()
+            self.addCleanup(client.close)
+            self.assertTrue(bridge.wait_connected(timeout=2))
+        bridge.ensure_preferred_port()
+        self.assertNotEqual(bridge.port, port)
+        client.close()
+        deadline = time.monotonic() + 4
+        while bridge.port != port and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(bridge.port, port)
+        self.assertIsNone(bridge.port_fallback_reason)
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+
     def test_unidentified_listener_is_not_reported_as_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

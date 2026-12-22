@@ -35,6 +35,8 @@ _MARK_COLORS = {"+": "#3ecf8e", "~": "#f7c873", "-": "#f0714a", "": "#7c93a6"}
 
 
 def record_trace_step(trace_path: str | Path, req: dict[str, Any], out: str, wall_ms: float) -> None:
+    from fmu.autofill_broker import HANDLE
+
     rec = {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         "req": req,
@@ -44,7 +46,7 @@ def record_trace_step(trace_path: str | Path, req: dict[str, Any], out: str, wal
     path = Path(trace_path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fp:
-        fp.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        fp.write(HANDLE.sub("[redacted]", json.dumps(rec, ensure_ascii=False, separators=(",", ":"))) + "\n")
 
 
 def with_trace_bounds(req: dict[str, Any]) -> dict[str, Any]:

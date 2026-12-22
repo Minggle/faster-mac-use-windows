@@ -26,7 +26,8 @@ func node(_ role: String, _ label: String, _ action: String? = nil, parent: AXUI
 }
 
 func AXIsProcessTrusted() -> Bool { true }
-func CGPreflightScreenCaptureAccess() -> Bool { true }
+var preflights = 0
+func CGPreflightScreenCaptureAccess() -> Bool { preflights += 1; return true }
 func findApp(nameOrBundle: String) -> TargetApp? { TargetApp(pid: pid, name: nameOrBundle) }
 func isProcessAndAXAlive(_ pid: pid_t) -> Bool { true }
 func isWindowMain(_ pid: pid_t, _ window: AXUIElement) -> Bool { true }
@@ -39,10 +40,23 @@ func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>
 }
 func axString(_ el: AXUIElement, _ name: String) -> String {
     if name == kAXRoleAttribute { return "AX" + readBatchedAttrs(el).role.capitalized }
+    if name == kAXSubroleAttribute { return readBatchedAttrs(el).subrole }
     return name == kAXTitleAttribute ? readBatchedAttrs(el).title : ""
 }
 func axChildren(_ el: AXUIElement) -> [AXUIElement] { children[CFHash(el)] ?? [] }
-func readBatchedAttrs(_ el: AXUIElement) -> FastAXAttrs { attrs[CFHash(el)] ?? FastAXAttrs() }
+var attachedSheets: [AXUIElement] = []
+func modalChildren(_ root: AXUIElement) -> (children: [AXUIElement], sheets: [AXUIElement]) {
+    (axChildren(root), attachedSheets)
+}
+var treeReads = 0
+func readBatchedAttrs(_ el: AXUIElement, children: Bool = false, click: Bool = false) -> FastAXAttrs {
+    var out = attrs[CFHash(el)] ?? FastAXAttrs()
+    if children {
+        if CFEqual(el, root) { treeReads += 1 }
+        out.children = axChildren(el)
+    }
+    return out
+}
 func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ key: CFString, _ value: inout CFTypeRef?) -> AXError {
     guard key as String == kAXWindowsAttribute, let windows else { return .attributeUnsupported }
     value = windows as CFArray
@@ -55,7 +69,25 @@ func AXUIElementCopyActionNames(_ el: AXUIElement, _ result: inout CFArray?) -> 
     result = actions[CFHash(el)] as CFArray?
     return .success
 }
-func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError { .actionUnsupported }
+var pressCount = 0
+func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError {
+    guard actions[CFHash(el)]?.contains(action as String) == true else { return .actionUnsupported }
+    pressCount += 1
+    if scenario.hasPrefix("modal"), pressCount == 2 {
+        let sheet = node("sheet", "Session expired")
+        if scenario == "modalAttached" {
+            children[CFHash(root)]?.removeLast()
+            attachedSheets.append(sheet)
+        } else if scenario == "modalDialog" {
+            attrs[CFHash(sheet)]?.role = "window"
+            attrs[CFHash(sheet)]?.subrole = "AXSystemDialog"
+            children[CFHash(root)]?.removeLast()
+            windows?.append(sheet)
+        }
+        _ = node("button", "Sign in again", kAXPressAction, parent: sheet)
+    }
+    return .success
+}
 func AXUIElementCopyElementAtPosition(_ el: AXUIElement, _ x: Float, _ y: Float, _ result: inout AXUIElement?) -> AXError {
     .noValue
 }
@@ -71,9 +103,14 @@ struct MenuBarController {
     func updateWorkOp(_ op: String) {}
     func updateAppCursorOnly(cursor: VirtualCursorState?, op: String) {}
 }
-struct FixtureMouseEvent {
-    init?(mouseEventSource: CGEventSource?, mouseType: CGEventType, mouseCursorPosition: CGPoint, mouseButton: CGMouseButton) {}
-    func postToPid(_ pid: pid_t) { posted += 1 }
+var captured: [CGEvent] = []
+func fixturePost(_ event: CGEvent, to destination: pid_t) {
+    precondition(destination == pid)
+    precondition(event.getIntegerValueField(.eventSourceUserData) == FMU_EVENT_TAG)
+    precondition(event.getIntegerValueField(CGEventField(rawValue: 91)!) == Int64(windowID))
+    precondition(event.getIntegerValueField(CGEventField(rawValue: 92)!) == Int64(windowID))
+    captured.append(event)
+    posted += 1
 }
 struct ContinuityHIDSession {
     init(app: TargetApp, rootWin: AXUIElement, reportedOrigin: (x: Int, y: Int)) { hid.append("init") }
@@ -92,7 +129,11 @@ var failCapture = false
 var color: CGFloat = 0
 var passes: [Bool] = []
 var hitLevel: Bool? = true
-func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) { (true, frame) }
+var windowQueries = 0
+func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) {
+    windowQueries += 1
+    return (true, frame)
+}
 struct SCWindow {
     struct Owner { let processID: pid_t }
     let owningApplication: Owner? = Owner(processID: pid)
@@ -101,6 +142,10 @@ struct SCWindow {
     let isOnScreen = true
 }
 struct SCShareableContent {
+    static func getExcludingDesktopWindows(_ exclude: Bool, onScreenWindowsOnly: Bool,
+                                           completion: (Self?, Error?) -> Void) {
+        completion(Self(windows: [SCWindow(windowID: windowID, frame: frame)]), nil)
+    }
     let windows: [SCWindow]
     static func excludingDesktopWindows(_ exclude: Bool, onScreenWindowsOnly: Bool) async throws -> Self {
         enumerations += 1
@@ -111,9 +156,57 @@ struct SCContentFilter {
     let desktopIndependentWindow: SCWindow
     let pointPixelScale = 2
 }
+protocol SCStreamOutput {}
+protocol SCStreamDelegate {}
+final class SCStream {
+    static var fps: [CGWindowID: Int32] = [:]
+    static var failures: [Int] = []
+    static var starts: [Double] = []
+    let id: CGWindowID
+    init(filter: SCContentFilter, configuration: SCStreamConfiguration, delegate: SCStreamDelegate) {
+        id = filter.desktopIndependentWindow.windowID
+        Self.fps[id] = configuration.minimumFrameInterval.timescale
+    }
+    func addStreamOutput(_ output: SCStreamOutput, type: SCStreamOutputType, sampleHandlerQueue: DispatchQueue) throws {}
+    func startCapture(completionHandler: (Error?) -> Void) {
+        Self.starts.append(visualClock())
+        let error = Self.failures.isEmpty ? nil : NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain", code: Self.failures.removeFirst())
+        completionHandler(error)
+    }
+    func stopCapture(completionHandler: ((Error?) -> Void)?) {
+        Self.fps[id] = nil
+        completionHandler?(nil)
+    }
+    func updateConfiguration(_ configuration: SCStreamConfiguration, completionHandler: (Error?) -> Void) {
+        Self.fps[id] = configuration.minimumFrameInterval.timescale
+        completionHandler(nil)
+    }
+}
 enum SCScreenshotManager {
+    struct Shot { let imageBuffer: CVPixelBuffer? }
+    static var polls = 0
+    static var changeAt = Int.max
+    static func buffer(_ fill: Int32) -> CVPixelBuffer {
+        var result: CVPixelBuffer?
+        precondition(CVPixelBufferCreate(nil, 800, 480, kCVPixelFormatType_32BGRA, nil, &result) == 0)
+        let buffer = result!
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), fill, CVPixelBufferGetBytesPerRow(buffer) * 480)
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        return buffer
+    }
+    static func captureSampleBuffer(contentFilter: SCContentFilter, configuration: SCStreamConfiguration,
+                                    completionHandler: (Shot?, Error?) -> Void) {
+        if polls == 0 && scenario == "coldWait" { precondition(SCStream.starts.isEmpty) }
+        polls += 1
+        completionHandler(Shot(imageBuffer: buffer(polls >= changeAt ? 255 : 0)), nil)
+    }
     static func captureImage(contentFilter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
         captures += 1
+        if scenario == "published" && captures == 2 {
+            EngineState.shared.pidMutationSeq[pid, default: 0] += 1
+        }
         if failCapture { failCapture = false; throw CocoaError(.fileReadUnknown) }
         let ctx = CGContext(data: nil, width: configuration.width, height: configuration.height,
                             bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -125,6 +218,14 @@ enum SCScreenshotManager {
 }
 func recognizeText(_ image: CGImage, accurate: Bool) -> [(text: String, box: CGRect)] {
     passes.append(accurate)
+    if scenario == "recheck" {
+        EngineState.shared.pidMutationSeq[pid, default: 0] += 1
+        if passes.count == 2 { color = 1 }
+        return [("Save As", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.2))]
+    }
+    if ["ring", "published"].contains(scenario) {
+        return [("Label", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.2))]
+    }
     precondition(image.width == 200 && image.height == 80)
     return accurate == hitLevel ? [("Save", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.5))] : []
 }
@@ -137,6 +238,119 @@ func run(_ options: [String: Any] = [:]) -> String {
 
 let scenario = CommandLine.arguments[1]
 switch scenario {
+case "restart":
+    _ = node("button", "Press", kAXPressAction)
+    EngineState.shared.appPidByKey["fixture"] = pid - 1
+    let output = run(["steps": [["op":"click", "uid":"@a77"], ["op":"click", "name":"Press"]]])
+    precondition(output.contains("reason=\"stale_target\"") && pressCount == 0, output)
+    precondition(!run(["steps": [["op":"click", "name":"Press"]]]).contains("! errors") && pressCount == 1)
+case "modal", "modalOff", "modalInside", "modalDialog", "modalAttached":
+    _ = node("button", "Outside", kAXPressAction)
+    let click = ["op": "click", "name": "Outside"]
+    let last = scenario == "modalInside" ? ["op": "click", "name": "Sign in again"] : click
+    let output = run(["steps": [click, click, last], "abortOnModal": scenario != "modalOff"])
+    if scenario == "modalOff" || scenario == "modalInside" {
+        precondition(pressCount == 3 && !output.contains("replan_needed") && !output.contains("! errors:"), output)
+    } else {
+        precondition(pressCount == 2 && output.contains("# replan_needed at_step=3/3 completed=2"), output)
+        precondition(output.contains("+ @a") && output.contains("Sign in again"), output)
+    }
+case "verifyPixels":
+    _ = node("button", "Inside")
+    let clip = ["x": 20, "y": 10, "w": 100, "h": 40]
+    let read: [String: Any] = ["observe": "verify", "clip": clip, "expect": ["ocrText": "Save", "timeoutMs": 0]]
+    let receipt = run(read)
+    precondition(receipt.hasPrefix("# verified ok=true matched=ocrText"), receipt)
+    hitLevel = nil
+    let absent = run(["observe": "verify", "clip": clip, "expect": ["ocrText": "Inside", "timeoutMs": 0]])
+    precondition(absent.contains("ok=false missing=ocrText"), absent)
+    onWait = { color = 1 }
+    let changed = run(["observe": "verify", "steps": [["op": "wait", "ms": 5]],
+                       "expect": ["visualChange": true, "timeoutMs": 0]])
+    precondition(changed.hasPrefix("# verified ok=true matched=visualChange"), changed)
+case "verifyOnce":
+    _ = node("button", "Saved", kAXPressAction)
+    let click = ["op": "click", "name": "Saved"]
+    let spec = ["axLabel": "Saved", "timeoutMs": 0] as [String: Any]
+    let output = run(["steps": [click], "expect": spec, "observe": "verify"])
+    precondition(output.hasPrefix("# verified ok=true matched=axLabel") && waits.isEmpty, output)
+    precondition(treeReads == 2, "initial and expect only: \(treeReads)")
+    let bad = ["op": "click", "name": "Saved", "expect": ["axLabel": "Missing", "timeoutMs": 0]] as [String: Any]
+    let failure = run(["steps": [bad, click], "observe": "verify"])
+    precondition(failure.contains("ok=false missing=axLabel") && pressCount == 2, failure)
+case "coldWait", "retry", "fallback":
+    if scenario == "retry" { SCStream.failures = [-3821, -3808] }
+    if scenario == "fallback" { SCStream.failures = Array(repeating: -3821, count: 8) }
+    SCScreenshotManager.changeAt = scenario == "coldWait" ? 2 : (scenario == "retry" ? 9 : 23)
+    let output = run(["steps": [["op": "waitForVisualChange", "timeoutMs": 5000]]])
+    precondition(output.contains("# visual_change seq=2") && !output.contains("! errors:"), output)
+    let starts = SCStream.starts
+    precondition(starts.count == (scenario == "coldWait" ? 1 : (scenario == "retry" ? 3 : 4)))
+    for (i, delay) in [0.05, 0.15, 0.45].prefix(starts.count - 1).enumerated() {
+        precondition(starts[i+1] - starts[i] >= delay * 0.95)
+    }
+case "recheck":
+    func click(_ name: String) -> String {
+        let request = ["app": "Fixture", "steps": [["op": "click", "name": name]]] as [String: Any]
+        return executeRequest(try! JSONDecoder().decode(BatchRequest.self, from: JSONSerialization.data(withJSONObject: request)))
+    }
+    let rejected = click("Save")
+    precondition(rejected.contains("no exact normalized match") && !rejected.contains("mutated_since_ocr"), rejected)
+    let changed = click("Save As")
+    precondition(changed.contains("mutated_since_ocr") && posted == 0, changed)
+    precondition(captures == 4 && SCStream.starts.isEmpty)
+case "ring":
+    EngineState.shared.appCache["fixture"] = TargetApp(pid: pid, name: "Fixture")
+    let frames = WindowStreamPool.shared.start(SCWindow(windowID: windowID, frame: frame))!
+    frames.receive(SCScreenshotManager.buffer(255), at: visualClock())
+    let first = frames.latestFrame(generation: 1, windowID: windowID, maxAgeMs: 250)!
+    let output = run(["ocr": true])
+    precondition(output.contains("capture_source=scstream_ring"), output)
+    precondition(captures == 0 && enumerations == 0 && windowQueries == 0 && preflights == 1)
+    let next = frames.latestFrame(generation: 2, windowID: windowID, maxAgeMs: 250)!
+    precondition(first.image === next.image && first.history!.stamp == next.history!.stamp)
+case "published":
+    let read = run(["ocr": true])
+    precondition(read.contains("[@o1]"), read)
+    let click = ["steps": [["op": "click", "uid": "@o1"]]]
+    EngineState.shared.pidMutationSeq[pid, default: 0] += 1
+    onWait = { color = 1 }
+    let accepted = run(click)
+    precondition(!accepted.contains("! errors:") && posted == 2, accepted)
+    let stale = run(click)
+    precondition(stale.contains("mutated_since_ocr") && posted == 2, stale)
+    _ = run(["ocr": true])
+    color = 0
+    let redrawn = run(click)
+    precondition(redrawn.contains("mutated_since_ocr") && posted == 2, redrawn)
+case "streams":
+    let pool = WindowStreamPool.shared
+    let first = SCWindow(windowID: 1, frame: frame)
+    let original = pool.start(first)!
+    for id in 2...4 { pool.start(SCWindow(windowID: CGWindowID(id), frame: frame)) }
+    precondition(pool.start(first) === original && SCStream.fps[1] == 2)
+    pool.start(SCWindow(windowID: 5, frame: frame))
+    precondition(SCStream.fps.count == 4 && SCStream.fps[2] == nil && SCStream.fps[1] == 2)
+    pool.didMutate(pid: pid, windowID: 1)
+    precondition(SCStream.fps[1] == 10)
+    let wait = run(["steps": [["op": "waitForVisualChange", "timeoutMs": 50]]])
+    precondition(wait.contains("visual wait timed out") && wait.contains("visual_wait_ms="), wait)
+    precondition(SCStream.fps[windowID] == 2)
+    Thread.sleep(forTimeInterval: 1.6)
+    precondition(pool.start(first) === original && SCStream.fps[1] == 2)
+    pool.start(SCWindow(windowID: 1, frame: frame.offsetBy(dx: 10, dy: 20)))
+    precondition(!original.isAvailable)
+    pool.shutdown()
+    precondition(SCStream.fps.isEmpty)
+    let sharing = node("window", "Window")
+    let sheet = node("window", "Confirm")
+    for w in [sharing, sheet] { attrs[CFHash(w)]!.subrole = "AXDialog" }
+    let share = node("button", "", parent: sharing)
+    attrs[CFHash(share)]!.title = "WindowSharingSessionButton"
+    _ = node("button", "OK", parent: sheet)
+    windows = [sharing, root, sheet]
+    let ordered = collectAppWindows(pid, includeOffSpace: false)
+    precondition(ordered.map { CFHash($0) } == [root, sheet, sharing].map { CFHash($0) })
 case "coverage":
     for i in 0..<100 { _ = node("button", "Button \(i)") }
     for i in 0..<150 {
@@ -202,7 +416,7 @@ case "click":
     let target = node("button", "Toggle")
     let click = ["steps": [["op": "click", "name": "Toggle"]]]
     let noop = run(click)
-    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [40, 40], noop)
+    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [2, 8, 30, 40], noop)
     onWait = { attrs[CFHash(target)]?.value = "Changed" }
     let changed = run(click)
     precondition(!changed.contains("! errors") && changed.contains("Changed") && posted == 4, changed)
@@ -211,6 +425,18 @@ case "click":
     precondition(run(point).contains("bg_click_noop"))
     onWait = { color = 1 }
     precondition(!run(point).contains("! errors") && posted == 8)
+    actions[CFHash(target)] = [kAXPressAction]
+    precondition(!run(click).contains("! errors") && pressCount == 1 && posted == 8)
+    captured.removeAll()
+    onWait = { attrs[CFHash(target)]?.value = "Again" }
+    let modified = run(["steps": [["click": "Toggle", "button": "right", "clicks": 2, "modifiers": ["cmd", "shift"]]]])
+    precondition(!modified.contains("! errors") && pressCount == 1, modified)
+    precondition(captured.map { $0.type } == [.rightMouseDown, .rightMouseUp, .rightMouseDown, .rightMouseUp])
+    precondition(captured.map { $0.getIntegerValueField(.mouseEventClickState) } == [1, 1, 2, 2])
+    precondition(captured.allSatisfy { $0.flags.contains([.maskCommand, .maskShift]) })
+    let invalid = run(["steps": [["click": "Toggle", "clicks": 4]]])
+    precondition(invalid.contains("! errors") && invalid.contains("released=[]") && captured.count == 4, invalid)
+    precondition(pressCount == 1)
 case "cache":
     let shot = ["steps": [["op": "screenshot", "value": "cache.png"]]]
     _ = run(shot)
@@ -268,5 +494,25 @@ case "diff":
     precondition(run(["full": true, "diff": true]).contains("Button 1"))
     precondition(run(["steps": [["op": "snapshot"]], "diff": true]).contains("Button 1"))
     precondition(run(["agent": "other"]).contains("Button 1"))
+case "settleValueBearer":
+    let btn = node("button", "Equals", kAXPressAction)
+    let display = node("statictext", "Result")
+    attrs[CFHash(display)]?.value = "0"
+    _ = run()
+    // 1. Async value update after click settles automatically when settle is omitted.
+    onWait = {
+        attrs[CFHash(display)]?.value = "42"
+        EngineState.shared.observerLock.lock()
+        EngineState.shared.pidMutationSeq[pid, default: 0] &+= 1
+        EngineState.shared.dirtyElementHashes[pid, default: []].insert(CFHash(btn))
+        EngineState.shared.observerLock.unlock()
+    }
+    let clickPayload: [String: Any] = ["app": "Fixture", "ocr": false, "steps": [["op": "click", "name": "Equals"]]]
+    let afterClick = executeRequest(try! JSONDecoder().decode(BatchRequest.self, from: JSONSerialization.data(withJSONObject: clickPayload)))
+    precondition(afterClick.contains("42") && !afterClick.contains("= unchanged"), afterClick)
+    // 2. Subsequent diff must report unchanged (value-bearer already refreshed).
+    onWait = {}
+    let unchanged = run(["diff": true])
+    precondition(unchanged.contains("= unchanged"), unchanged)
 default: fatalError(scenario)
 }

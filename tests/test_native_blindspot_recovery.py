@@ -172,24 +172,17 @@ let trackedWindows: [(String, NSWindow)] = [
 ]
 
 NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { ev in
-    let pt = ev.locationInWindow
-    var matchedTag = "other"
-    var relX = pt.x
-    var relY = pt.y
-    for (tag, w) in trackedWindows where w.isVisible {
-        let cr = w.contentRect(forFrameRect: w.frame)
-        if cr.contains(pt) {
-            matchedTag = tag
-            relX = pt.x - cr.origin.x
-            relY = (cr.origin.y + cr.height) - pt.y
-            if let canvas = w.contentView as? CanvasView {
-                canvas.selection = NSPoint(x: relX, y: relY)
-                canvas.needsDisplay = true
-            }
-            break
-        }
+    // A window-targeted NSEvent already carries local coordinates. Require the actual
+    // destination instead of guessing the window from a screen-space hit test.
+    guard let (tag, window) = trackedWindows.first(where: { $0.1 === ev.window && $0.1.isVisible }),
+          let canvas = window.contentView as? CanvasView else {
+        appendLog("click other\n")
+        return ev
     }
-    appendLog(String(format: "click %@ %.1f %.1f\n", matchedTag, relX, relY))
+    let point = canvas.convert(ev.locationInWindow, from: nil)
+    canvas.selection = point
+    canvas.needsDisplay = true
+    appendLog(String(format: "click %@ %.1f %.1f\n", tag, point.x, point.y))
     return ev
 }
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
@@ -923,7 +916,8 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
                     "steps": [{"op": "longPress", "name": "Export Canvas"}],
                 },
             )
-            self.assertIn("refused auto-longPress", ref_lp)
+            self.assertIn("(longPress): code=E_BG_POLICY_VIOLATION", ref_lp)
+            self.assertEqual(events(), [])
             ref_off = _send_ax_json(
                 sock_path,
                 {
@@ -1184,11 +1178,12 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             )
             self.assertIn("refused on non-main window", refused_key_then_click)
             self.assertNotIn("mutated_since_ocr", refused_key_then_click)
+            self.assertNotIn("snapshot_generation_changed", refused_key_then_click)
             self.assertNotIn("E_BG_CLICK_NOOP", refused_key_then_click)
             time.sleep(0.1)
             expected_clicks += 1
             evs = events()
-            self.assertEqual(len(evs), expected_clicks)
+            self.assertEqual(len(evs), expected_clicks, refused_key_then_click)
             self.assertTrue(evs[-1].startswith("click decoy "), f"Expected decoy click, got: {evs[-1]}")
 
             # 6. B1: Mixed healthy / AX-blind same-title windows ("FmuMixedTitle") click isolation

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from contextvars import ContextVar
 import hashlib
 import json
@@ -20,6 +21,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from fmu.autofill_broker import Reflections
 from fmu.browser_cdp import (
     _BROWSER_OPS_ERRORS,
     _preview_enabled,
@@ -27,12 +29,13 @@ from fmu.browser_cdp import (
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
-from fmu.cli import DEFAULT_RUNTIME_SOCK
+from fmu.cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK
 from fmu.prefs import get_profile_prefs
 from fmu.request import has_form_steps, upload_paths
 from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
+SHARED_BRIDGE_PORT = 19222
 MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
 
 MAX_CHUNKED_UPLOAD_BYTES: int | None = None
@@ -97,7 +100,9 @@ def _prepare_extension_batch(
     batch = dict(request)
     if not _preview_enabled():
         batch["skipPreview"] = True
-    wait_s = 0.0
+    from fmu.request import expect_wait_s
+
+    wait_s = expect_wait_s(batch)
     steps: list[Any] = []
     for raw in batch.get("steps") or []:
         if not isinstance(raw, dict):
@@ -127,6 +132,14 @@ def _prepare_extension_batch(
     return batch, wait_s
 
 
+def _skip_summary(skipped: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "skipped": skipped,
+        "skippedCount": len(skipped),
+        "skippedCounts": dict(Counter(row["reason"] for row in skipped)),
+    }
+
+
 class _BridgeClient:
     """One connected MV3 Chrome extension WebSocket client (one Chrome profile)."""
 
@@ -134,8 +147,9 @@ class _BridgeClient:
         self.client_id = client_id
         self.sock = sock
         self.send_lock = threading.Lock()
-        self.hello_event = threading.Event()
         self.hello_info: dict[str, Any] = {}
+        self.extension_origin = False
+        self.autofills: dict[int, Reflections] = {}
         self.profile_id: str = ""
         self.sent_runtime_version: str = ""
         self.closed = False
@@ -176,7 +190,8 @@ class ExtensionWebSocketBridge:
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         if preferred_port is None:
-            preferred_port = int(os.environ.get("FMU_BRIDGE_PORT", "19222"))
+            shared = os.environ.get("FMU_RUNTIME_SOCK", SHARED_RUNTIME_SOCK) == SHARED_RUNTIME_SOCK
+            preferred_port = int(os.environ.get("FMU_BRIDGE_PORT", SHARED_BRIDGE_PORT if shared else 0))
         self.preferred_port = preferred_port
         self.port: int = 0
         self.port_fallback_reason: str | None = None
@@ -225,6 +240,7 @@ class ExtensionWebSocketBridge:
         if not bound:
             self.port_fallback_reason = str(last_err) if last_err else "address in use"
             srv.bind(("127.0.0.1", 0))
+            srv.settimeout(1.0)
         srv.listen(8)
         self.port = int(srv.getsockname()[1])
         self._srv_sock = srv
@@ -232,27 +248,26 @@ class ExtensionWebSocketBridge:
         t.start()
 
     def ensure_preferred_port(self) -> None:
-        if self._stopped or self.preferred_port == 0 or self.port == self.preferred_port or self._ready_event.is_set():
+        if not self.port_fallback_reason:
             return
-        test_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            test_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            test_srv.bind(("127.0.0.1", self.preferred_port))
-        except OSError:
-            test_srv.close()
-            return
-        old_srv = self._srv_sock
-        test_srv.listen(8)
-        self._srv_sock = test_srv
-        self.port = int(test_srv.getsockname()[1])
-        self.port_fallback_reason = None
-        if old_srv is not None:
+        with self._client_lock:
+            if self._stopped or self._clients or not self.port_fallback_reason:
+                return
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                old_srv.close()
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", self.preferred_port))
+                srv.listen(8)
             except OSError:
-                pass
-        t = threading.Thread(target=self._accept_loop, name="fmu-ext-ws-bridge", daemon=True)
-        t.start()
+                srv.close()
+                return
+            old_srv = self._srv_sock
+            self._srv_sock = srv
+            self.port = self.preferred_port
+            self.port_fallback_reason = None
+            if old_srv is not None:
+                old_srv.close()
+            threading.Thread(target=self._accept_loop, name="fmu-ext-ws-bridge", daemon=True).start()
 
     def _daemon_request(self, request: dict[str, Any], timeout: float) -> str:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -316,11 +331,6 @@ class ExtensionWebSocketBridge:
             wids.sort()
         return by_cid
 
-    def _ensure_client_hellos(self, clients: list[_BridgeClient], timeout: float = 0.15) -> None:
-        for c in clients:
-            if not c.hello_info:
-                c.hello_event.wait(timeout=timeout)
-
     @staticmethod
     def _profile_matches(client: _BridgeClient, selector: str, labels: dict[str, str]) -> bool:
         sel = str(selector or "").strip().lower()
@@ -340,7 +350,6 @@ class ExtensionWebSocketBridge:
     ) -> tuple[list[_BridgeClient], _BridgeClient | None, dict[str, str]]:
         if not clients:
             return [], None, {}
-        self._ensure_client_hellos(clients)
         default_sel, labels = get_profile_prefs()
         wids_by_cid = self._window_ids_by_client()
 
@@ -377,7 +386,6 @@ class ExtensionWebSocketBridge:
     ) -> _BridgeClient:
         default_sel, labels = get_profile_prefs()
         if wait_for_configured_s > 0 and default_sel:
-            self._ensure_client_hellos(clients)
             if not any(self._profile_matches(c, default_sel, labels) for c in clients) and self._should_wait_for_reconnect(clients):
                 deadline = time.monotonic() + wait_for_configured_s
                 while time.monotonic() < deadline and not self._stopped:
@@ -386,14 +394,12 @@ class ExtensionWebSocketBridge:
                         break
                     with self._clients_cond:
                         self._clients_cond.wait(timeout=min(0.25, rem))
-                    cur = self._snapshot_clients()
-                    self._ensure_client_hellos(cur, timeout=0.1)
-                    if any(self._profile_matches(c, default_sel, labels) for c in cur):
-                        clients = cur
+                    clients = self._snapshot_clients()
+                    if any(self._profile_matches(c, default_sel, labels) for c in clients):
                         break
-                    clients = cur
-        ordered, default_client, _ = self._order_clients_default_first(clients)
-        assert default_client is not None
+        _, default_client, _ = self._order_clients_default_first(clients)
+        if default_client is None:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
         return default_client
 
     def _resolve_client_for_profile(
@@ -410,7 +416,6 @@ class ExtensionWebSocketBridge:
             return None
         if sel.lower() == "default":
             return self._pick_default_client(clients, wait_for_configured_s=wait_reconnect_s)
-        self._ensure_client_hellos(clients)
         _, labels = get_profile_prefs()
         for c in clients:
             if self._profile_matches(c, sel, labels):
@@ -424,7 +429,6 @@ class ExtensionWebSocketBridge:
                 with self._clients_cond:
                     self._clients_cond.wait(timeout=min(0.25, rem))
                 cur = self._snapshot_clients()
-                self._ensure_client_hellos(cur, timeout=0.1)
                 _, labels = get_profile_prefs()
                 for c in cur:
                     if self._profile_matches(c, sel, labels):
@@ -454,17 +458,22 @@ class ExtensionWebSocketBridge:
             "connected": connected,
             "port": self.port,
             "preferredPort": self.preferred_port,
-            "wsUrl": f"ws://127.0.0.1:{self.preferred_port}/ext",
+            "wsUrl": f"ws://127.0.0.1:{self.preferred_port or self.port}/ext",
             "portFallbackReason": self.port_fallback_reason,
             "client": primary_hello,
+            "extensionBuild": primary_hello.get("extensionBuild", ""),
             "clientCount": len(ordered),
             "clients": clients_info,
         }
 
     def _accept_loop(self) -> None:
-        while not self._stopped and self._srv_sock is not None:
+        listener = self._srv_sock
+        while listener is not None and not self._stopped and listener is self._srv_sock:
             try:
-                conn, _ = self._srv_sock.accept()
+                conn, _ = listener.accept()
+            except TimeoutError:
+                self.ensure_preferred_port()
+                continue
             except OSError:
                 break
             threading.Thread(
@@ -827,18 +836,14 @@ class ExtensionWebSocketBridge:
                 f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
             )
             conn.sendall(resp.encode("ascii"))
-            conn.settimeout(None)
 
             with self._client_lock:
-                was_empty = not self._clients
                 client_id = f"c{self._next_client_seq}"
                 self._next_client_seq += 1
-                client = _BridgeClient(client_id, conn)
-                self._clients[client_id] = client
-                if was_empty:
-                    self._first_connect_mono = time.monotonic()
-                self._ready_event.set()
-                self._clients_cond.notify_all()
+            client = _BridgeClient(client_id, conn)
+            client.extension_origin = bool(re.search(
+                r"^Origin:[ \t]*chrome-extension://[a-p]{32}\r?$", header_text, re.I | re.M
+            ))
 
             while not self._stopped:
                 opcode, data = self._read_ws_message(conn, send_lock=client.send_lock)
@@ -853,17 +858,9 @@ class ExtensionWebSocketBridge:
                         continue
                     msg_type = msg.get("type")
                     if msg_type == "hello":
+                        conn.settimeout(None)
                         client.hello_info = msg
-                        prof_id = str(msg.get("profileId") or "").strip()
-                        stale_dups: list[_BridgeClient] = []
-                        if prof_id:
-                            with self._client_lock:
-                                client.profile_id = prof_id
-                                self._seen_profile_ids.add(prof_id)
-                                for other_id, other in list(self._clients.items()):
-                                    if other is not client and other.profile_id == prof_id:
-                                        stale_dups.append(other)
-                                        self._clients.pop(other_id, None)
+                        client.profile_id = str(msg.get("profileId") or "").strip()
                         raw_wids = msg.get("windowIds")
                         if isinstance(raw_wids, list):
                             with self._route_lock:
@@ -873,16 +870,28 @@ class ExtensionWebSocketBridge:
                                             self._window_to_client[int(raw_w)] = client.client_id
                                         except (TypeError, ValueError):
                                             pass
+                        # Publish only after the profile and its routes are known.
+                        stale_dups: list[_BridgeClient] = []
+                        with self._client_lock:
+                            if self._stopped or client.closed:
+                                break
+                            if not self._clients:
+                                self._first_connect_mono = time.monotonic()
+                            if client.profile_id:
+                                self._seen_profile_ids.add(client.profile_id)
+                                for other_id, other in list(self._clients.items()):
+                                    if other is not client and other.profile_id == client.profile_id:
+                                        stale_dups.append(other)
+                                        self._clients.pop(other_id)
+                                        other.closed = True
+                            self._clients[client_id] = client
+                            self._ready_event.set()
+                            self._clients_cond.notify_all()
                         for dup in stale_dups:
-                            dup.closed = True
                             try:
                                 dup.sock.close()
                             except OSError:
                                 pass
-                        client.hello_event.set()
-                        with self._client_lock:
-                            self._ready_event.set()
-                            self._clients_cond.notify_all()
                         if msg.get("wantsBridgeConfig"):
                             cfg = {
                                 "type": "bridgeConfig",
@@ -898,6 +907,11 @@ class ExtensionWebSocketBridge:
                             except OSError:
                                 pass
                         continue
+                    mask = client.autofills.get(msg.get("tabId"))
+                    if mask:
+                        msg = mask.mask(msg)
+                        if msg_type == "tabRemoved":
+                            client.autofills.pop(msg["tabId"], None)
                     if msg_type == "agentDownloadFailed":
                         rec = {
                             "filename": str(msg.get("filename") or ""),
@@ -938,6 +952,14 @@ class ExtensionWebSocketBridge:
                         continue
                     if msg_type == "tabRemoved":
                         self._drop_tab_route(msg.get("tabId"), only_client_id=client.client_id)
+                    elif msg_type == "tabReplaced":
+                        old_id, new_id = msg["oldTabId"], msg["newTabId"]
+                        with self._route_lock:
+                            if self._tab_to_client.get(old_id) == client.client_id:
+                                del self._tab_to_client[old_id]
+                            self._tab_to_client[new_id] = client.client_id
+                    elif msg_type == "tabClaimed":
+                        self._record_routes(client.client_id, tab_id=msg["tabId"], window_id=msg.get("windowId"))
                     elif msg_type == "tabsReaped" and isinstance(msg.get("tabs"), list):
                         for t_rec in msg["tabs"]:
                             if isinstance(t_rec, dict):
@@ -952,12 +974,14 @@ class ExtensionWebSocketBridge:
                     req_id = msg.get("id")
                     if req_id is not None:
                         with self._pending_lock:
-                            waiter = self._pending.pop(int(req_id), None)
-                        if waiter is not None:
-                            ev, box, _target_cid = waiter
-                            box.append(msg.get("result"))
-                            box.append(msg.get("error"))
-                            ev.set()
+                            waiter = self._pending.get(int(req_id))
+                            if not waiter or waiter[2] != client.client_id:
+                                continue
+                            self._pending.pop(int(req_id))
+                        ev, box, _target_cid = waiter
+                        box.append(msg.get("result"))
+                        box.append(msg.get("error"))
+                        ev.set()
         except _BROWSER_OPS_ERRORS:
             pass
         finally:
@@ -1290,6 +1314,17 @@ class ExtensionWebSocketBridge:
         if client.closed:
             raise ConnectionError("Extension WebSocket disconnected")
         send_params = dict(params) if params else {}
+        tab_id = send_params.get("tabId")
+        if method == "autofill" and send_params.get("values"):
+            mask = client.autofills.setdefault(tab_id, Reflections())
+            values = send_params["values"]
+            mask.add(values)
+            digits = [v for v, t in zip(values, send_params["targets"]) if t["field"] == "code"]
+            if len(digits) > 1:
+                mask.add(["".join(digits)])
+        mask = client.autofills.get(tab_id)
+        if mask and method == "executeBatch":
+            send_params["skipPreview"] = True
         if "ledgerClaims" in send_params:
             send_params["ledgerClaims"] = [
                 row for row in send_params["ledgerClaims"] if (row.get("profileId") or "") == client.profile_id
@@ -1337,6 +1372,8 @@ class ExtensionWebSocketBridge:
                 raise TimeoutError(f"Extension bridge RPC '{method}' timed out after {timeout}s")
             if ev.wait(timeout=min(0.05, rem)):
                 break
+        if mask and method != "autofill":
+            box = mask.mask(box)
         if len(box) >= 2 and box[1]:
             err_str = str(box[1])
             if method == "createBrowserTab" and err_str == "Extension WebSocket disconnected":
@@ -1345,6 +1382,8 @@ class ExtensionWebSocketBridge:
                 client.sent_runtime_version = ""
             raise RuntimeError(err_str)
         res = box[0] if box else None
+        if method == "autofill" and isinstance(res, dict):
+            res["clientId"] = client.client_id
         if wants_rt:
             if method == "executeBatch":
                 client.sent_runtime_version = rt_ver
@@ -1368,7 +1407,7 @@ class ExtensionWebSocketBridge:
             if method in ("createBrowserTab", "getTab", "getTabInfo", "reopenTab"):
                 res["profileId"] = client.profile_id
             if method in ("sweepTabs", "reapAgentTabs", "restoreTabClaims", "listTabs", "closeAgentTabs"):
-                for field in ("tabs", "reapedTabs", "closedTabs", "skipped"):
+                for field in ("tabs", "reapedTabs", "closedTabs", "skipped", "protectedTabs"):
                     for row in res.get(field) or []:
                         row["profileId"] = client.profile_id
         return res
@@ -1564,7 +1603,8 @@ class ExtensionWebSocketBridge:
             raise RuntimeError(f"No Chrome tab found with tabId={explicit_tid}")
 
         ordered, default_client, _ = self._order_clients_default_first(clients)
-        assert default_client is not None
+        if default_client is None:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
         wf = str(params.get("window") or "").strip().lower()
         reuse = bool(params.get("reuseExisting"))
         reattach = bool(params.get("reattach"))
@@ -1616,6 +1656,12 @@ class ExtensionWebSocketBridge:
                 raise
         p = dict(params) if params else {}
         profile_sel = str(p.pop("profile", "") or "").strip()
+        if method == "autofill":
+            client = next((c for c in self._snapshot_clients() if c.profile_id == profile_sel), None)
+            if (not client or not client.extension_origin or not profile_sel
+                    or (client_id is not None and client_id != client.client_id)):
+                raise ConnectionError("Autofill needs the original Chrome extension connection")
+            return self._call_rpc_on_client(client, method, p, timeout, check_stopped=check_stopped)
         if method in ("reapAgentTabs", "restoreTabClaims"):
             # Route by the full persisted ID even on the single-client fast path:
             # the intended profile may still be offline after a reconnect.
@@ -1639,16 +1685,17 @@ class ExtensionWebSocketBridge:
                     result = self._call_rpc_on_client(
                         target, method, {**p, field: batch}, timeout, check_stopped=check_stopped
                     )
-                except (ConnectionError, TimeoutError):
+                except (ConnectionError, TimeoutError) as exc:
+                    reason = "rpc-timeout" if isinstance(exc, TimeoutError) else "profile-offline"
                     merged["skipped"].extend(
-                        {"profileId": pid, "tabId": row["tabId"], "reason": "profile-offline"} for row in batch
+                        {"profileId": pid, "tabId": row["tabId"], "reason": reason} for row in batch
                     )
                     continue
                 self._record_result_routes(target.client_id, method, result)
                 for key, values in result.items():
                     if isinstance(values, list):
                         merged.setdefault(key, []).extend(values)
-            return merged
+            return {**merged, **_skip_summary(merged["skipped"])}
 
         # Tab IDs can collide across profiles. A page adapter keeps its exact
         # profile even when another client's listTabs refresh changes the cache.
@@ -1698,7 +1745,6 @@ class ExtensionWebSocketBridge:
                 "reopenTab",
                 "closeTabGroup",
             ):
-                self._ensure_client_hellos(clients, timeout=0.15)
                 known_wids = set(self._window_ids_by_client().get(c0.client_id, []))
                 if not known_wids and isinstance(c0.hello_info.get("windowIds"), list):
                     known_wids = {int(w) for w in c0.hello_info["windowIds"] if isinstance(w, int) and not isinstance(w, bool)}
@@ -1769,7 +1815,8 @@ class ExtensionWebSocketBridge:
             return res
 
         ordered_clients, default_client, profile_labels = self._order_clients_default_first(clients)
-        assert default_client is not None
+        if default_client is None:
+            raise ConnectionError("No MV3 extension connected to WebSocket bridge")
 
         if method == "listTabs":
             if profile_sel:
@@ -2031,6 +2078,7 @@ class ExtensionWebSocketBridge:
             kept_count = 0
             ungrouped_count = 0
             protected_tabs: list[Any] = []
+            skipped: list[dict[str, Any]] = []
             closed_tabs: list[Any] = []
             first_err = None
             any_ok = False
@@ -2047,6 +2095,7 @@ class ExtensionWebSocketBridge:
                     kept_count += int(res.get("keptCount") or 0)
                     ungrouped_count += int(res.get("ungroupedCount") or 0)
                     protected_tabs.extend(res.get("protectedTabs") or [])
+                    skipped.extend(res.get("skipped") or res.get("protectedTabs") or [])
                     closed_tabs.extend(res.get("closedTabs") or [])
             if not any_ok and first_err is not None:
                 raise first_err
@@ -2056,6 +2105,7 @@ class ExtensionWebSocketBridge:
                 "keptCount": kept_count,
                 "ungroupedCount": ungrouped_count,
                 "protectedTabs": protected_tabs,
+                **_skip_summary(skipped),
                 "closedTabs": closed_tabs,
             }
 
@@ -2079,6 +2129,7 @@ class ExtensionWebSocketBridge:
 
         if method == "sweepTabs":
             merged_counts: dict[str, int] = {}
+            skipped = []
             swept_profiles: list[str] = []
             parked_ids: list[Any] = []
             collapsed_ids: list[Any] = []
@@ -2105,6 +2156,7 @@ class ExtensionWebSocketBridge:
                         for k, v in res["counts"].items():
                             if isinstance(v, (int, float)) and not isinstance(v, bool):
                                 merged_counts[k] = merged_counts.get(k, 0) + int(v)
+                    skipped.extend(res.get("skipped") or [])
                     parked_ids.extend(res.get("parkedTabIds") or [])
                     collapsed_ids.extend(res.get("collapsedGroupIds") or [])
                     reaped_tabs.extend(res.get("reapedTabs") or [])
@@ -2115,6 +2167,7 @@ class ExtensionWebSocketBridge:
             return {
                 **base_meta,
                 "counts": merged_counts,
+                **_skip_summary(skipped),
                 "parkedTabIds": parked_ids,
                 "collapsedGroupIds": collapsed_ids,
                 "reapedTabs": reaped_tabs,

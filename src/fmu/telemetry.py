@@ -44,6 +44,7 @@ _SENSITIVE_KV_RE = re.compile(
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 _SECRET_TOKEN_RE = re.compile(
     r"(?:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|afh_v1_[A-Za-z0-9_-]+"
     r"|\bgh[pousr]_[A-Za-z0-9_]{36,}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{22,}\b"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
@@ -265,6 +266,17 @@ def _ensure_writer() -> None:
             _writer_started = True
 
 
+def native_visual_metrics(header: str) -> dict[str, str | float]:
+    metrics: dict[str, str | float] = {}
+    for key, value in re.findall(r"\b(capture_source|capture_ms|ocr_crop_ratio|visual_wait_ms)=(\S+)", header):
+        if key == "capture_source":
+            if value in ("scstream_ring", "scscreenshot"):
+                metrics[key] = value
+        elif re.fullmatch(r"\d+(?:\.\d+)?", value):
+            metrics[key] = float(value)
+    return metrics
+
+
 def record_perf_event(event: dict[str, Any], *, sync: bool = False) -> None:
     """Record a single structured performance event without blocking the hot path.
 
@@ -395,6 +407,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
             "recommendations": ["No telemetry events recorded yet in the selected window."],
         }
 
+    replan_aborts = expect_verified = 0
     by_surface: dict[str, list[float]] = defaultdict(list)
     entrypoint_counts: Counter[str] = Counter()
     phase_sums: dict[str, float] = defaultdict(float)
@@ -416,6 +429,8 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         timings = ev.get("timings_ms") if isinstance(ev.get("timings_ms"), dict) else {}
         tot = float(timings.get("total", ev.get("total_ms", 0.0)) or 0.0)
         by_surface[surf_key].append(tot)
+        replan_aborts += ev.get("replan_aborts", 0)
+        expect_verified += ev.get("expect_verified", 0)
 
         ep = str(ev.get("entrypoint") or ("steps" if surf in ("web", "app") else ""))
         if ep:
@@ -424,7 +439,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
             eval_truncations += 1
 
         for pk, pv in timings.items():
-            if pk == "total":
+            if pk in ("total", "capture_source", "ocr_crop_ratio"):
                 continue
             try:
                 fval = float(pv)
@@ -588,6 +603,8 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
         "cold_starts": cold_starts,
         "error_calls": error_calls,
         "surfaces": surfaces_summary,
+        "replan_aborts": replan_aborts,
+        "expect_verified": expect_verified,
         "entrypoints": dict(entrypoint_counts),
         "phases_avg_ms": phases_avg,
         "modes": dict(mode_counts),
@@ -633,6 +650,8 @@ def format_perf_report(summary: dict[str, Any], fmt: str = "markdown") -> str:
                 f"- {sk}: calls={st['calls']} p50={st['p50_ms']}ms p95={st['p95_ms']}ms "
                 f"p99={st['p99_ms']}ms max={st['max_ms']}ms (avg={st['avg_ms']}ms)"
             )
+    if summary.get("replan_aborts") or summary.get("expect_verified"):
+        lines.append(f"Replans {summary['replan_aborts']} · Verified {summary['expect_verified']}")
     if summary.get("phases_avg_ms"):
         phase_parts = [f"{k}={v}ms" for k, v in summary["phases_avg_ms"].items()]
         lines.append("## Phase Breakdown (avg): " + ", ".join(phase_parts))

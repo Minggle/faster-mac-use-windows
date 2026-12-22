@@ -5,6 +5,7 @@ project-aware skill suggestions/scaffolding, shareable export/import, and MV3 bg
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,6 +18,8 @@ import time
 import unittest
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
@@ -26,6 +29,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from _bg_harness import spawn_bg_node  # noqa: E402
 
+from fmu import headlessify  # noqa: E402
 from fmu.browser_engine import ExtensionWebSocketBridge  # noqa: E402
 from fmu.headlessify import (  # noqa: E402
     AutoHeadlessifier,
@@ -47,6 +51,38 @@ from fmu.headlessify import (  # noqa: E402
     synthesize_actions_from_trace,
 )
 from fmu.telemetry import flush_telemetry, record_perf_event  # noqa: E402
+
+
+def test_adapter_failed_write_preserves_previous_file(tmp_path):
+    path = save_adapter({"domain": "a.example", "actions": {"first": {}}}, sites_dir=tmp_path)
+    original = path.read_bytes()
+    with pytest.raises(UnicodeEncodeError):
+        headlessify._write_private_text(path, "\ud800")
+    assert path.read_bytes() == original
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_concurrent_adapter_saves_keep_both_actions(tmp_path, monkeypatch):
+    write = headlessify._write_private_text
+    first_ready = threading.Event()
+    second_written = threading.Event()
+
+    def paused_write(path, text):
+        if not first_ready.is_set():
+            first_ready.set()
+            second_written.wait(timeout=0.3)
+            write(path, text)
+        else:
+            write(path, text)
+            second_written.set()
+
+    monkeypatch.setattr(headlessify, "_write_private_text", paused_write)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(save_adapter, {"domain": "a.example", "actions": {"a": {}}}, sites_dir=tmp_path)
+        assert first_ready.wait(timeout=2)
+        save_adapter({"domain": "a.example", "actions": {"b": {}}}, sites_dir=tmp_path)
+        first.result(timeout=2)
+    assert set(load_adapter("a.example", sites_dir=tmp_path)["actions"]) == {"a", "b"}
 
 
 class _MockApiHandler(BaseHTTPRequestHandler):

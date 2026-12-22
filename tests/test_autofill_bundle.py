@@ -324,6 +324,34 @@ def test_routine_login_vs_signup_gate_and_split_otp_digits() -> None:
     ]
 
 
+@pytest.mark.parametrize("control", [
+    {"role": "button"}, {"type": "submit"}, {"consent": True}, {"status": "consent"}, {"uid": "@u9"},
+])
+def test_otp_fallback_selects_input_instead_of_form_control(control):
+    rows = [{"uid": "@u1", "label": "Verification code", **control}, {"uid": "@u2", "status": "transient"}]
+    assert autofill_bridge.build_autofill_steps(rows, otp_code="1234", submit_uids=["@u9"]) == [
+        {"op": "fill", "uid": "@u2", "value": "1234"},
+    ]
+
+
+@pytest.mark.parametrize("field", [{"field_id": "@u7"}, {"uid": None, "locator_hints": {"uid": "@u7"}}])
+def test_otp_fallback_resolves_uid_like_regular_fields(field):
+    steps = autofill_bridge.build_autofill_steps([{"status": "transient", **field}], otp_code="1234")
+    assert steps == [{"op": "fill", "uid": "@u7", "value": "1234"}]
+
+
+def test_otp_fallback_handles_nullable_hints():
+    rows = [
+        {"field_id": "@u1", "maxlength": 1, "type": None},
+        {"uid": None, "locator_hints": {"uid": "@u2"}, "maxlength": 1, "inputmode": None},
+        {"uid": "@u3", "maxlength": 1},
+        {"uid": "@u4", "maxlength": 1},
+    ]
+    assert autofill_bridge.build_autofill_steps(rows, otp_code="1234") == [
+        {"op": "fill", "uid": f"@u{n}", "value": str(n)} for n in range(1, 5)
+    ]
+
+
 def test_build_autofill_steps_maps_matched_rows_and_blocks_submit_and_consent() -> None:
     matched_rows = [
         {
@@ -1987,11 +2015,10 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
     assert set(cred_router) == {"tool", "operations", "list", "describe", "note"}
     assert "call" not in cred_router
     assert cred_router["tool"] == "autofill_tools"
-    assert cred_router["operations"] == ["generate_and_store_password", "write_records"]
+    assert cred_router["operations"] == ["generate_and_store_password"]
     assert cred_router["list"] == {"action": "list"}
     assert cred_router["describe"] == [
         {"action": "describe", "name": "generate_and_store_password"},
-        {"action": "describe", "name": "write_records"},
     ]
     assert "Core" in cred_router["note"]
     assert "full" in cred_router["note"]
@@ -2170,21 +2197,22 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
             handoff = plan[key]
             rec = handoff["recommended_tools"]
             assert all(op in af_catalog.TOOLS_BY_NAME for op in rec)
-            if "tool_router" in handoff:
+            expected_routed = [op for op in rec if op not in core_direct_names]
+            if expected_routed:
                 router = handoff["tool_router"]
                 assert "call" not in router
                 assert router["tool"] == af_catalog.ROUTER
-                # The router can also describe operations promoted to Core, such as write_records.
-                assert router["operations"] == rec
+                assert router["operations"] == expected_routed
+                assert all(op in af_catalog.TOOLS_BY_NAME and op not in core_direct_names for op in router["operations"])
                 assert router["list"] == {"action": "list"}
                 assert set(router["list"]) <= router_props
-                assert router["describe"] == [{"action": "describe", "name": op} for op in rec]
+                assert router["describe"] == [{"action": "describe", "name": op} for op in expected_routed]
                 for desc_req in router["describe"]:
                     assert set(desc_req) == {"action", "name"}
                     assert set(desc_req) <= router_props
                     assert desc_req["name"] in af_catalog.TOOLS_BY_NAME
             else:
-                assert set(rec) <= core_direct_names
+                assert "tool_router" not in handoff
 
     # Every agent-autofill MCP operation named in generated templates must exist in Core/full catalog.
     op_re = re.compile(
@@ -2260,3 +2288,33 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
     )
     assert matched_fin == []
 
+
+
+def test_handle_targets_keep_capabilities_and_values_out_of_steps():
+    plan = autofill_bridge.prepare_autofill_plan("""
+        <input name="email" autocomplete="username"><input type="password">
+        <input autocomplete="one-time-code"><input name="card_number" autocomplete="cc-number">
+        <button type="submit">Pay</button>""", target_origin="https://shop.test")
+    ref = {"handle": "afh_v1_" + "a" * 64, "fields": ["username", "password"], "expires_in": 60}
+    assert autofill_bridge.build_autofill_steps(plan, ref) == [
+        {"op": "autofill", "uid": "@u1", "field": "username"},
+        {"op": "autofill", "uid": "@u2", "field": "password"},
+    ]
+    otp = {**ref, "fields": ["code"]}
+    assert autofill_bridge.build_autofill_steps(plan, otp_code=otp) == [
+        {"op": "autofill", "uid": "@u3", "field": "code"}
+    ]
+    assert autofill_bridge.build_autofill_steps(plan, {**ref, "fields": ["card_number"]}) == [
+        {"op": "autofill", "uid": "@u4", "field": "card_number"}
+    ]
+    assert plan["confirmation_gate"]["financial_confirmation_mandatory"]
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, otp_code=otp, otp_uid=plan["submit_controls"][0]["uid"])
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, {"@u2": ref})
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, ref, otp_code=otp)
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps(plan, ref, submit_uids=["@u2"])
+    with pytest.raises(ValueError):
+        autofill_bridge.build_autofill_steps([*plan["fields"], {"type": "password", "uid": "@u5"}], ref)

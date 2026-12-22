@@ -542,6 +542,37 @@ class TestAuditFixes169MacEngine(unittest.TestCase):
                 self.assertTrue(mac_engine.MacNativeEngine(sock).ensure_daemon())
                 self.assertEqual(spawn.call_count, 3)
 
+    def test_ax_fast_path_waits_for_in_progress_restart(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from fmu import mac_engine
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+            engine = mac_engine.MacNativeEngine(str(Path(tmp) / "test.sock"))
+            replacing = threading.Event()
+            release = threading.Event()
+
+            def stop_previous(*args, **kwargs):
+                replacing.set()
+                release.wait(2)
+
+            with (
+                mock.patch.object(mac_engine, "_resolve_ax_binary", return_value=Path(__file__)),
+                mock.patch.object(engine, "_can_connect", return_value=True),
+                mock.patch.object(mac_engine.subprocess, "run", stop_previous),
+                mock.patch.object(mac_engine.subprocess, "Popen"),
+                mock.patch.object(mac_engine, "reap_process_in_background"),
+            ):
+                restart = pool.submit(engine.ensure_daemon, force_restart=True)
+                self.assertTrue(replacing.wait(2))
+                caller = pool.submit(engine.ensure_daemon)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        caller.result(0.1)
+                finally:
+                    release.set()
+                self.assertTrue(restart.result(2))
+                self.assertFalse(caller.result(2))
+
     def test_169_ensure_daemon_uses_flock_lock_file(self) -> None:
         from fmu import mac_engine
 

@@ -209,6 +209,7 @@ class SessionRegistry:
         self._counters: dict[str, int] = {}
         self._last_prune = 0.0
         self._last_idle_prune = 0.0
+        self._idle_scan = threading.Lock()
 
     def client_for(
         self, ident: CallerIdentity, reserved: Callable[[], Iterable[str]] | None = None, *, begin_request: bool = False
@@ -271,9 +272,21 @@ class SessionRegistry:
                 self._by_short.pop(c.short_id, None)
             return dead
 
-    def idle_prune_due(self, min_interval_s: float, now: float | None = None) -> bool:
-        with self._lock:
-            return (time.time() if now is None else now) - self._last_idle_prune >= min_interval_s
+    def prune_idle(
+        self, idle_sec: float, active: Callable[[], set[str]], min_interval_s: float, now: float | None
+    ) -> list[AgentClient]:
+        # Claim the scan before inspecting tabs. Leave the registry accessible
+        # to returning sessions and only advance the clock on success.
+        if idle_sec <= 0 or not self._idle_scan.acquire(blocking=False):
+            return []
+        try:
+            with self._lock:
+                if (time.time() if now is None else now) - self._last_idle_prune < min_interval_s:
+                    return []
+            started = monotonic()
+            return self.take_idle(idle_sec, active(), scan_started=started, min_interval_s=min_interval_s, now=now)
+        finally:
+            self._idle_scan.release()
 
     def take_idle(
         self,

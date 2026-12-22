@@ -563,6 +563,7 @@ LIVE_DOM_EXTRACT_JS = r"""
   return {
     url: String(location.href || ""),
     formDocument: store?.waitDocument,
+    documentToken: store?.waitDocument,
     formFields,
     title: clean(document.title || "", 120),
     fields,

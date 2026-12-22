@@ -147,7 +147,8 @@ export async function handleExecuteBatch(id, params) {
           return acc;
         }, 0)
       : 0;
-    const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + 10000);
+    const expectMs = payloadObj.expect ? Number(payloadObj.expect.timeoutMs ?? 3000) : 0;
+    const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + expectMs + 10000);
     // Check the executing document before passing values to any page function.
     const call = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
     const reqUrlTarget = formTarget?.url ? new URL(formTarget.url) : null;
@@ -215,7 +216,7 @@ export async function handleExecuteBatch(id, params) {
   const isPureEvalOnKnownCspHost = (
     tabHost
     && strictCspHosts.has(tabHost)
-    && origSteps.length > 0
+    && origSteps.length > 0 && !reqPayload.batchId
     && origSteps.every(stp => {
       const op = String((stp && (stp.op || stp.action)) || "").trim().toLowerCase();
       return op === "eval" || op === "evaluate";
@@ -297,6 +298,7 @@ export async function handleExecuteBatch(id, params) {
         cdpClick: canCdpClick
       };
       if (curDiff !== undefined) sliceReq.diff = curDiff;
+      if (tabHost && strictCspHosts.has(tabHost)) sliceReq.strictCsp = true;
 
       try {
         batchRes = await injectAndRunBatch(sliceReq, forceReinit);
@@ -410,7 +412,6 @@ export async function handleExecuteBatch(id, params) {
             if (timer && typeof timer.unref === "function") timer.unref();
           }
         }
-        await new Promise(r => setTimeout(r, 15));
         if (chrome.tabs && typeof chrome.tabs.get === "function") {
           try {
             const postTab = await chrome.tabs.get(tabId);
@@ -640,7 +641,7 @@ export async function handleExecuteBatch(id, params) {
   if (batchRes && typeof batchRes === "object" && navWaitMs > 0) {
     batchRes.navWaitMs = Math.round(navWaitMs * 100) / 100;
   }
-  if (batchRes && typeof batchRes === "object" && (!reqPayload || reqPayload.skipPreview !== true)) {
+  if (batchRes && !reqPayload.skipPreview && !reqPayload.skipSnapshot && !batchRes.needs_replan) {
     scheduleAsyncPreviewPush(tabId);
   }
   if (guarded && batchRes) {
