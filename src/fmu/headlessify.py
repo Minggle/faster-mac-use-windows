@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import copy
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import html
 import json
@@ -22,6 +23,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -53,7 +55,7 @@ _CURL_CFFI_STATUS: int = 0  # 0=unloaded, 1=available, -1=unavailable
 _CURL_CFFI_MOD: Any = None
 _CURL_LOCAL = threading.local()
 _CURL_IMPORT_LOCK = threading.Lock()
-_ADAPTER_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+_ADAPTER_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 _ADAPTER_CACHE_LOCK = threading.Lock()
 
 
@@ -379,11 +381,14 @@ def site_slug(domain: str) -> str:
 
 def _write_private_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        os.write(fd, text.encode("utf-8"))
-    finally:
-        os.close(fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _dump_adapter_text(adapter: dict[str, Any], fmt: str = "yaml") -> str:
@@ -407,10 +412,11 @@ def _parse_adapter_text(raw: str, *, suffix: str = "") -> dict[str, Any]:
 
 def _read_adapter_cached(path: Path) -> dict[str, Any]:
     key = str(path)
-    mtime_ns = path.stat().st_mtime_ns
+    st = path.stat()
+    version = (st.st_ino, st.st_mtime_ns)
     with _ADAPTER_CACHE_LOCK:
         hit = _ADAPTER_CACHE.get(key)
-        if hit is not None and hit[0] == mtime_ns:
+        if hit is not None and hit[0] == version:
             out = copy.deepcopy(hit[1])
             out["_path"] = key
             return out
@@ -418,7 +424,7 @@ def _read_adapter_cached(path: Path) -> dict[str, Any]:
     with _ADAPTER_CACHE_LOCK:
         if len(_ADAPTER_CACHE) > 128:
             _ADAPTER_CACHE.clear()
-        _ADAPTER_CACHE[key] = (mtime_ns, copy.deepcopy(parsed))
+        _ADAPTER_CACHE[key] = (version, copy.deepcopy(parsed))
     parsed["_path"] = key
     return parsed
 
@@ -1358,19 +1364,22 @@ def save_adapter(
         raise ValueError("Adapter failed secret audit: " + "; ".join(violations[:5]))
 
     sdir = get_sites_dir(sites_dir)
-    if merge:
-        existing = load_adapter(dom, sites_dir=sdir)
-        if existing:
-            merged_actions = dict(existing.get("actions") or {})
-            merged_actions.update(clean.get("actions") or {})
-            clean["actions"] = merged_actions
-            if existing.get("auto_learned") is False:
-                clean["auto_learned"] = False
-
     dest = sdir / f"{dom}.yaml"
-    _write_private_text(dest, _dump_adapter_text(clean))
-    with _ADAPTER_CACHE_LOCK:
-        _ADAPTER_CACHE.pop(str(dest), None)
+    # Hold a stable lock across the merge, including CLI and daemon writers.
+    with (sdir / f".{dom}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if merge:
+            existing = load_adapter(dom, sites_dir=sdir)
+            if existing:
+                merged_actions = dict(existing.get("actions") or {})
+                merged_actions.update(clean.get("actions") or {})
+                clean["actions"] = merged_actions
+                if existing.get("auto_learned") is False:
+                    clean["auto_learned"] = False
+
+        _write_private_text(dest, _dump_adapter_text(clean))
+        with _ADAPTER_CACHE_LOCK:
+            _ADAPTER_CACHE.pop(str(dest), None)
     return dest
 
 
