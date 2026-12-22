@@ -80,7 +80,9 @@ def frame_probe(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize("scenario", ["grid", "history", "ocr", "wait", "quiet", "stop", "denied", "decode"])
+@pytest.mark.parametrize("scenario", [
+    "grid", "history", "ocr", "wait", "handoff", "screenshots", "quiet", "stop", "denied", "decode",
+])
 def test_native_frames(frame_probe, scenario, tmp_path):
     subprocess.run([frame_probe, scenario], check=True, timeout=20,
                    env={**os.environ, "FMU_STOP_FILE": str(tmp_path / "stop.json"), "FMU_PREVIEW": "0"})

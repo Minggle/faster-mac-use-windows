@@ -4,6 +4,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -1514,6 +1515,7 @@ func collectAppWindows(_ pid: pid_t, includeOffSpace: Bool) -> [AXUIElement] {
     wakeLazyAXIfNeeded(pid, appElement: appEl)
     var seen: Set<UInt> = []
     var wins: [AXUIElement] = []
+    var sharingControls: [AXUIElement] = []
     var fallbackUnknownWins: [AXUIElement] = []
     func addWin(_ w: AXUIElement, fromOffSpaceProbe: Bool = false) {
         guard axString(w, kAXRoleAttribute) == "AXWindow" else { return }
@@ -1534,6 +1536,15 @@ func collectAppWindows(_ pid: pid_t, includeOffSpace: Bool) -> [AXUIElement] {
         let h = CFHash(w)
         if !seen.contains(h) {
             seen.insert(h)
+            // ScreenCaptureKit inserts a separate AXDialog for each sharing
+            // button. Keep it accessible without renumbering app windows.
+            if subrole == "AXDialog" {
+                let children = axChildren(w)
+                if children.count == 1, axString(children[0], kAXTitleAttribute) == "WindowSharingSessionButton" {
+                    sharingControls.append(w)
+                    return
+                }
+            }
             wins.append(w)
         }
     }
@@ -1562,7 +1573,7 @@ func collectAppWindows(_ pid: pid_t, includeOffSpace: Bool) -> [AXUIElement] {
             }
         }
     }
-    return wins
+    return wins + sharingControls
 }
 
 func describeAvailableWindows(_ pid: pid_t, _ wins: [AXUIElement]) -> String {
@@ -1820,6 +1831,7 @@ final class HeldInputGuard {
             let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInteractive))
             source.setEventHandler {
                 HeldInputGuard.shared.releaseAll(terminating: true)
+                if #available(macOS 14.0, *) { WindowStreamPool.shared.shutdown() }
                 _exit(128 + number)
             }
             signals.append(source)
@@ -2768,6 +2780,7 @@ final class VisualFrames {
     private var capturedAt = 0.0
     private var invalidatedAt = 0.0
     private var failed = false
+    private var receiving = false
     private var waitClip: CGRect?
     private var minPixels: CGFloat = 1
     private var lastChange = 0.0
@@ -2803,12 +2816,23 @@ final class VisualFrames {
         return WindowCapture(history: history, image: image, token: token)
     }
 
-    func receive(_ buffer: CVPixelBuffer, at time: Double) {
+    func interrupted() {
+        condition.lock()
+        receiving = false
+        capturedAt = 0
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func receive(_ buffer: CVPixelBuffer, at time: Double, fromStream: Bool = true) {
         let sx = CGFloat(CVPixelBufferGetWidth(buffer)) / frame.width
         let sy = CGFloat(CVPixelBufferGetHeight(buffer)) / frame.height
         let toPoints = CGAffineTransform(scaleX: 1 / sx, y: 1 / sy)
         condition.lock()
         defer { condition.unlock() }
+        // A late screenshot must never roll the gate back after stream delivery.
+        guard !failed, fromStream || !receiving else { return }
+        receiving = fromStream
         let clip = waitClip?.applying(CGAffineTransform(scaleX: sx, y: sy))
         guard let change = gate.sample(buffer, clip: clip) else {
             capturedAt = time
@@ -2832,20 +2856,22 @@ final class VisualFrames {
         condition.broadcast()
     }
 
-    func wait(clip: CGRect?, minChangedPx: Int, quietMs: Int?, until deadline: Double) -> String {
+    func wait(clip: CGRect?, minChangedPx: Int, quietMs: Int?, until deadline: Double,
+              poll: (() -> Void)? = nil) -> String {
         condition.lock()
         defer { waitClip = nil; condition.unlock() }
         waitClip = clip
         match = nil
         minPixels = CGFloat(max(1, minChangedPx))
         lastChange = visualClock()
+        var nextPoll = 0.0
         while !failed {
             if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
             let now = visualClock()
             var wake = min(deadline, now + 0.02)
             if let quietMs {
                 let settled = lastChange + Double(quietMs) / 1000
-                if image != nil {
+                if image != nil && (receiving || capturedAt >= settled) {
                     if now >= settled && settled <= deadline { return "# visual_quiet seq=\(history.stamp.seq)" }
                     wake = min(wake, settled)
                 }
@@ -2854,6 +2880,13 @@ final class VisualFrames {
                 return "# visual_change seq=\(seq) rect=\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"
             }
             if now >= deadline { return "visual wait timed out" }
+            if !receiving, let poll, now >= nextPoll {
+                nextPoll = now + 0.04
+                condition.unlock()
+                poll()
+                condition.lock()
+                continue
+            }
             _ = condition.wait(until: Date(timeIntervalSinceNow: wake - now))
         }
         return "window stream unavailable"
@@ -2864,14 +2897,18 @@ final class VisualFrames {
 private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     let frames: VisualFrames
     let filter: SCContentFilter
-    var stream: SCStream?
+    private var stream: SCStream?
     var lastUse = visualClock()
     var burstUntil = 0.0
     var waiting = false
     private var fps: Int
-    private let output = DispatchQueue(label: "fmu.window.frames", qos: .userInitiated)
+    private let queue: DispatchQueue
+    private var polling = false
+    private var retries = 0
+    private(set) var exhausted = false
 
-    init(_ window: SCWindow, waiting: Bool, burstUntil: Double) {
+    init(_ window: SCWindow, waiting: Bool, burstUntil: Double, queue: DispatchQueue) {
+        self.queue = queue
         self.waiting = waiting
         self.burstUntil = burstUntil
         fps = waiting ? 60 : (visualClock() < burstUntil ? 10 : 2)
@@ -2891,16 +2928,53 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         return cfg
     }
 
+    // Seed the same BGRA gate used by SCStream. Only one snapshot can be in
+    // flight, including while a replacement stream is starting.
+    func poll(prime: Bool = false) {
+        guard waiting, !polling else { return }
+        polling = true
+        let cfg = Self.configuration(filter, frame: frames.frame, fps: fps)
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] sample, _ in
+            self?.queue.async { [weak self] in
+                guard let self, self.frames.isAvailable else { return }
+                self.polling = false
+                if self.waiting, let buffer = sample?.imageBuffer {
+                    self.frames.receive(buffer, at: visualClock(), fromStream: false)
+                }
+                if prime { self.start() }
+            }
+        }
+    }
+
     func start() {
         let cfg = Self.configuration(filter, frame: frames.frame, fps: fps)
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         self.stream = stream
         do {
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: output)
-            stream.startCapture { [weak self] error in
-                if error != nil { self?.frames.stop() }
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            stream.startCapture { [weak self, weak stream] error in
+                if let error, let stream { self?.stream(stream, didStopWithError: error) }
             }
-        } catch { frames.stop() }
+        } catch { recover(stream, error: error) }
+    }
+
+    private func recover(_ stopped: SCStream, error: Error? = nil) {
+        guard stream === stopped else { return }
+        stream = nil
+        if let error = error as NSError?,
+           !error.domain.hasSuffix("SCStreamErrorDomain") || ![-3821, -3808].contains(error.code) {
+            frames.stop()
+            return
+        }
+        frames.interrupted()
+        let delays = [0.05, 0.15, 0.45]
+        guard retries < delays.count else { exhausted = true; return }
+        let delay = delays[retries]
+        retries += 1
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.frames.isAvailable else { return }
+            self.start()
+        }
     }
 
     func updateCadence() {
@@ -2908,31 +2982,47 @@ private final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         let desired = waiting ? 60 : (visualClock() < burstUntil ? 10 : 2)
         guard fps != desired else { return }
         fps = desired
-        stream?.updateConfiguration(Self.configuration(filter, frame: frames.frame, fps: fps)) { [weak self] error in
-            if error != nil { self?.frames.stop() }
+        guard let stream else { return }
+        stream.updateConfiguration(Self.configuration(filter, frame: frames.frame, fps: fps)) { [weak self, weak stream] error in
+            if let error, let stream {
+                self?.queue.async { [weak self] in
+                    guard let self, self.stream === stream else { return }
+                    stream.stopCapture(completionHandler: nil)
+                    self.recover(stream, error: error)
+                }
+            }
         }
     }
 
-    func close() {
+    func close(stopping: DispatchGroup? = nil) {
         frames.stop()
-        stream?.stopCapture(completionHandler: nil)
-        stream = nil
+        if let stream {
+            self.stream = nil
+            stopping?.enter()
+            stream.stopCapture { _ in stopping?.leave() }
+        }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) { frames.stop() }
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        queue.async { [weak self] in self?.recover(stream, error: error) }
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+        guard self.stream === stream,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int,
               let status = SCFrameStatus(rawValue: raw) else { return }
         switch status {
         case .complete, .started:
             if let buffer = sample.imageBuffer {
+                retries = 0
                 frames.receive(buffer, at: visualClock())
             }
         case .idle: break
-        default: frames.stop()
+        case .blank, .suspended: frames.interrupted()
+        case .stopped: recover(stream)
+        @unknown default: frames.stop()
         }
     }
 }
@@ -2944,10 +3034,19 @@ final class WindowStreamPool {
         let pid: pid_t
         let id: CGWindowID
     }
-    private let queue = DispatchQueue(label: "fmu.window.streams")
+    private let queue = DispatchQueue(label: "fmu.window.streams", qos: .userInitiated)
     private var entries: [Key: WindowStream] = [:]
 
     private var bursts: [Key: Double] = [:]
+
+    func shutdown() {
+        let stopping = DispatchGroup()
+        queue.sync {
+            for entry in entries.values { entry.close(stopping: stopping) }
+            entries.removeAll()
+        }
+        _ = stopping.wait(timeout: .now() + 0.25)
+    }
 
     private func expire(_ key: Key, _ entry: WindowStream, after delay: Double = 30) {
         queue.asyncAfter(deadline: .now() + delay) { [weak self, weak entry] in
@@ -2963,7 +3062,7 @@ final class WindowStreamPool {
 
     private func existing(_ key: Key, frame: CGRect) -> WindowStream? {
         guard let entry = entries[key] else { return nil }
-        guard entry.frames.frame == frame, entry.frames.isAvailable else {
+        guard entry.frames.frame == frame, entry.frames.isAvailable, !entry.exhausted || entry.waiting else {
             entries.removeValue(forKey: key)?.close()
             return nil
         }
@@ -2984,9 +3083,9 @@ final class WindowStreamPool {
                let oldest = entries.filter({ !$0.value.waiting }).min(by: { $0.value.lastUse < $1.value.lastUse }) {
                 entries.removeValue(forKey: oldest.key)?.close()
             }
-            let entry = WindowStream(window, waiting: waiting, burstUntil: bursts[key] ?? 0)
+            let entry = WindowStream(window, waiting: waiting, burstUntil: bursts[key] ?? 0, queue: queue)
             entries[key] = entry
-            entry.start()
+            if waiting { entry.poll(prime: true) } else { entry.start() }
             expire(key, entry)
             return entry.frames
         }
@@ -3019,7 +3118,7 @@ final class WindowStreamPool {
     }
 
     func wait(pid: pid_t, windowID: CGWindowID, frame: CGRect, step: StepSpec, clip: WindowClip?,
-              deadline: Double) -> String {
+              deadline: Double, discovery: Task<SCShareableContent?, Never>? = nil) -> String {
         let key = Key(pid: pid, id: windowID)
         let region = clip?.rect(in: CGRect(origin: .zero, size: frame.size))
         if region?.isEmpty == true { return "invalid or empty window clip" }
@@ -3034,7 +3133,8 @@ final class WindowStreamPool {
         if frames == nil {
             let ready = DispatchSemaphore(value: 0)
             var selected: SCWindow?
-            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, _ in
+            Task {
+                let content = await (discovery ?? discoverWindows()).value
                 selected = content?.windows.first { $0.windowID == windowID && $0.owningApplication?.processID == pid }
                 ready.signal()
             }
@@ -3055,7 +3155,9 @@ final class WindowStreamPool {
             }
         }
         let quiet = step.effectiveOp == "waitForVisualQuiet" ? (step.quietMs ?? 180) : nil
-        return frames.wait(clip: region, minChangedPx: step.minChangedPx ?? 1, quietMs: quiet, until: deadline)
+        return frames.wait(clip: region, minChangedPx: step.minChangedPx ?? 1, quietMs: quiet, until: deadline) {
+            self.queue.async { self.entries[key]?.poll() }
+        }
     }
 }
 
@@ -3063,22 +3165,30 @@ final class WindowStreamPool {
 @available(macOS 14.0, *)
 private var cachedWindow: (window: SCWindow, expires: DispatchTime)?
 
+@available(macOS 14.0, *)
+private func discoverWindows() -> Task<SCShareableContent?, Never> {
+    Task(priority: .userInitiated) {
+        try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    }
+}
+
 func captureAppWindowCGImage(
     app: TargetApp,
     generation: UInt64,
     requireExactWindow: Bool = false,
-    useStream: Bool = true
+    useStream: Bool = true,
+    resolvedFrame: CGRect? = nil,
+    permitted: Bool = CGPreflightScreenCaptureAccess(),
+    discovery: Task<SCShareableContent?, Never>? = nil
 ) -> WindowCapture? {
-    _ = CGMainDisplayID()
     if MenuBarController.shared.checkStopped() {
         return nil
     }
     if requireExactWindow && app.windowID == kCGNullWindowID {
         return nil
     }
-    if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() {
-        let info = quartzWindowInfo(pid: app.pid, windowID: app.windowID)
-        if useStream, info.onscreen, let frame = info.bounds,
+    if #available(macOS 14.0, *), permitted {
+        if useStream, let frame = resolvedFrame,
            let capture = WindowStreamPool.shared.latestFrame(pid: app.pid, windowID: app.windowID,
                                                               frame: frame, generation: generation) {
             return capture
@@ -3086,7 +3196,7 @@ func captureAppWindowCGImage(
         var cached: SCWindow?
         if let entry = cachedWindow, DispatchTime.now() < entry.expires,
            entry.window.windowID == app.windowID, entry.window.owningApplication?.processID == app.pid,
-           entry.window.frame == info.bounds {
+           entry.window.frame == (resolvedFrame ?? quartzWindowInfo(pid: app.pid, windowID: app.windowID).bounds) {
             cached = entry.window
         } else {
             cachedWindow = nil
@@ -3106,7 +3216,8 @@ func captureAppWindowCGImage(
                 if let reuse {
                     chosenWin = reuse
                 } else {
-                    guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+                    let lookup = attempt == 0 ? discovery : nil
+                    guard let content = await (lookup ?? discoverWindows()).value else { return }
                     let candidates = content.windows.compactMap { w -> CaptureWindowCandidate? in
                         guard let pid = w.owningApplication?.processID, pid == app.pid else { return nil }
                         return CaptureWindowCandidate(windowID: w.windowID, pid: pid, frame: w.frame, isOnScreen: w.isOnScreen)
@@ -3119,7 +3230,6 @@ func captureAppWindowCGImage(
                 }
                 guard !Task.isCancelled else { return }
                 selectedWindow = chosenWin
-                WindowStreamPool.shared.start(chosenWin)
                 let filter = SCContentFilter(desktopIndependentWindow: chosenWin)
                 let cfg = WindowStream.configuration(filter, frame: chosenWin.frame, fps: 2)
                 cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
@@ -3129,10 +3239,12 @@ func captureAppWindowCGImage(
             if MenuBarController.shared.checkStopped() { return nil }
             if completed, let img = cgImage, let window = selectedWindow {
                 if reuse == nil { cachedWindow = (window, .now() + .milliseconds(1500)) }
-                if useStream, window.isOnScreen,
-                   let hit = WindowStreamPool.shared.latestFrame(pid: app.pid, windowID: window.windowID,
-                                                                frame: window.frame, generation: generation) {
-                    return hit
+                // Never replace the first screenshot with a later stream frame.
+                // Exact click probes don't need a stream at all.
+                if useStream, window.isOnScreen {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        WindowStreamPool.shared.start(window)
+                    }
                 }
                 let token = SnapshotToken(windowId: window.windowID, frame: window.frame, generation: generation)
                 return WindowCapture(image: img, token: token)
@@ -3280,6 +3392,48 @@ private func ocrDelta(from old: OCRSnapshot, to current: OCRSnapshot) -> [String
         }
     }
     return lines
+}
+
+// Both sources use the same tightly packed sRGB pixels. AppKit repaints
+// inactive title bars independently of the underlying window content.
+private func windowPixelDigest(_ image: CGImage, frame: CGRect, titled: Bool) -> WindowPixels? {
+    let stride = image.width * 4
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let context = CGContext(data: nil, width: image.width, height: image.height,
+                                  bitsPerComponent: 8, bytesPerRow: stride, space: space,
+                                  bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue |
+                                      CGImageAlphaInfo.premultipliedFirst.rawValue),
+          let pixels = context.data else { return nil }
+    context.setBlendMode(.copy)
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    let top = titled ? frame.height - NSWindow.contentRect(forFrameRect: frame, styleMask: .titled).height : 0
+    let rows = Int((top * CGFloat(image.height) / frame.height).rounded())
+    guard rows >= 0 && rows < image.height else { return nil }
+    func digest(_ start: Int, _ count: Int) -> Data {
+        let bytes = Data(bytesNoCopy: pixels + start * stride, count: count * stride, deallocator: .none)
+        return Data(SHA256.hash(data: bytes))
+    }
+    return withExtendedLifetime(context) {
+        WindowPixels(content: digest(rows, image.height - rows), title: digest(0, rows), top: top)
+    }
+}
+
+extension WindowCapture {
+    func pixels(nodes: [NodeRecord], title: String) -> WindowPixels? {
+        let titled = nodes.contains { isWindowChromeNode($0, winFrame: token.frame, winTitle: title) }
+        return windowPixelDigest(image, frame: token.frame, titled: titled)
+    }
+
+    func revalidated(_ snapshot: OCRSnapshot, generation: UInt64) -> OCRSnapshot? {
+        guard history == nil, token.windowId == snapshot.token.windowId,
+              token.boundsHash == snapshot.token.boundsHash, let digest = snapshot.pixelDigest,
+              let current = windowPixelDigest(image, frame: token.frame, titled: digest.top > 0),
+              current.content == digest.content else { return nil }
+        let verified = SnapshotToken(windowId: token.windowId, frame: token.frame, generation: generation)
+        var checked = OCRSnapshot(token: verified, records: snapshot.records)
+        checked.pixelDigest = current
+        return checked
+    }
 }
 
 func axTextFallback(nodes: [NodeRecord], captured: Bool, permitted: Bool) -> [String] {
@@ -3469,7 +3623,14 @@ struct AXSnapshot {
     }
 }
 
+struct WindowPixels {
+    let content, title: Data
+    let top: CGFloat
+}
+
 struct OCRSnapshot {
+    var pixelDigest: WindowPixels?
+    var windowGeneration: UInt64?
     var stamp: FrameStamp?
     var baselineKey: String?
     var cropRatio: Double = 1
@@ -6769,12 +6930,21 @@ func executeRequest(_ req: BatchRequest) -> String {
     if !AXIsProcessTrusted() {
         return "Error: macOS Accessibility permission not granted (AXIsProcessTrusted=false) for fmu-ax (pid=\(getpid())); run `fmu doctor --fix` or check System Settings > Privacy & Security > Accessibility (or System & App Protection Overrides if macOS routes there) and allow the app macOS identifies (possibly your terminal or IDE) only if trusted"
     }
+    // On a cold request, enumerate shareable windows in parallel with AX
+    // discovery. Only the resolved PID and window ID can select pixels.
+    let firstOp = req.steps?.first?.effectiveOp ?? (req.diff == true ? "diff" : "snap")
+    let startsWithWait = firstOp == "waitForVisualChange" || firstOp == "waitForVisualQuiet"
+    var discovery: Task<SCShareableContent?, Never>?
+    if #available(macOS 14.0, *), state.appCache[appName.lowercased()] == nil,
+       startsWithWait || firstOp == "ocr" || (req.steps?.isEmpty != false && req.ocr == true),
+       CGPreflightScreenCaptureAccess() {
+        discovery = discoverWindows()
+    }
     guard var app = findApp(nameOrBundle: appName) else {
         return "Error: app not found (\(appName))"
     }
 
     let agentId = req.effectiveAgent
-    let firstOp = req.steps?.first?.effectiveOp ?? (req.diff == true ? "diff" : "snap")
     var lastExecutedOp = firstOp
     let totalSteps = req.steps?.count ?? 0
     MenuBarController.shared.beginWork(
@@ -6837,7 +7007,10 @@ func executeRequest(_ req: BatchRequest) -> String {
         && req.diff != false && req.full != true
         && stepsList.contains(where: { $0.effectiveOp == "screenshot" })
         && stepsList.allSatisfy({ let op = $0.effectiveOp; return op == "screenshot" || op == "wait" || op == "sleep" || op == "settle" })
-    if hasSteps && !isPureScreenshotOnly {
+    // A visual wait needs its baseline before the first AX walk or lazy
+    // accessibility retry. The post-wait walk supplies the returned snapshot.
+    let visualWaitOnly = !hasQuery && !continuityMode && stepsList.count == 1 && startsWithWait
+    if hasSteps && !isPureScreenshotOnly && !visualWaitOnly {
         let initAttrs = readBatchedAttrs(root)
         let initBounds = CGRect(
             x: initAttrs.x,
@@ -6907,7 +7080,7 @@ func executeRequest(_ req: BatchRequest) -> String {
 
     let fullRead = !hasSteps && (req.full == true || req.diff == false)
     var ax: AXSnapshot
-    if isPureScreenshotOnly {
+    if isPureScreenshotOnly || visualWaitOnly {
         ax = AXSnapshot(token: SnapshotToken(windowId: app.windowID, frame: .zero, generation: generation),
                         nodes: [], elements: [], prunedWebArea: false)
     } else if !hasQuery && !fullRead, let cached = snapshots.ax, !cached.nodes.isEmpty {
@@ -6936,14 +7109,14 @@ func executeRequest(_ req: BatchRequest) -> String {
                             visited: ax.visited, truncated: ax.truncated)
         }
     }
-    if req.rootUid == nil && !isPureScreenshotOnly && state.pendingLazyWalk.remove(app.pid) != nil {
+    if req.rootUid == nil && !isPureScreenshotOnly && !visualWaitOnly && state.pendingLazyWalk.remove(app.pid) != nil {
         let coverage = classifyAXSurface(nodes: ax.nodes, winFrame: ax.token.frame, winTitle: winTitle,
                                          axTrusted: true, prunedBrowserWebArea: skipWebArea && ax.prunedWebArea,
                                          continuityMode: continuityMode)
         if ax.nodes.isEmpty {
             guard interruptibleSleep(ms: 120) else { return userStoppedErrorMessage }
             ax = walk()
-        } else if case .axBlind = coverage {
+        } else if case .axBlind = coverage, hasSteps || req.ocr != true {
             guard interruptibleSleep(ms: 40) else { return userStoppedErrorMessage }
             ax = walk()
         }
@@ -6972,7 +7145,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     var captureMetrics = ""
     var cropRatio: Double?
     var visualWaitMs: Double?
-    func captureWindow(exact: Bool, fresh: Bool = false) -> WindowCapture? {
+    func captureWindow(exact: Bool, fresh: Bool = false, resolvedFrame: CGRect? = nil) -> WindowCapture? {
         if let cachedCapture, (!fresh || cachedCapture.history == nil),
            cachedCapture.token.rejection(at: liveWindowIdentity(), expectedTitle: windowTitle) == nil {
             return cachedCapture
@@ -6981,9 +7154,13 @@ func executeRequest(_ req: BatchRequest) -> String {
         if continuityMode && !hasKnownWindowID && !hasExplicitWindowSelector {
             target.windowID = liveWindowIdentity().token.windowId
         }
+        let allowed = discovery != nil || CGPreflightScreenCaptureAccess()
+        probedScreenRecording = allowed
         let started = visualClock()
         cachedCapture = captureAppWindowCGImage(app: target, generation: generation, requireExactWindow: exact,
-                                               useStream: !fresh)
+                                               useStream: !fresh, resolvedFrame: resolvedFrame, permitted: allowed,
+                                               discovery: discovery)
+        discovery = nil
         if let cachedCapture {
             let source = cachedCapture.history == nil ? "scscreenshot" : "scstream_ring"
             captureMetrics = " capture_source=\(source) capture_ms=\(String(format: "%.3f", (visualClock() - started) * 1000))"
@@ -6991,8 +7168,9 @@ func executeRequest(_ req: BatchRequest) -> String {
         return cachedCapture
     }
 
-    func readOCR(clip: WindowClip? = nil, mode: OCRMode? = nil, emitDiff: Bool = false) -> (lines: [String], liveTexts: [String], disconnectReason: String?) {
-        let raw = captureWindow(exact: requireExactCapture || clip != nil)
+    func readOCR(clip: WindowClip? = nil, mode: OCRMode? = nil, emitDiff: Bool = false,
+                 resolvedFrame: CGRect? = nil) -> (lines: [String], liveTexts: [String], disconnectReason: String?) {
+        let raw = captureWindow(exact: requireExactCapture || clip != nil, resolvedFrame: resolvedFrame)
         let capture = raw?.cropped(to: clip)
         let region = clip?.rect(in: raw?.token.frame ?? ax.token.frame)
         if region?.isEmpty == true || (raw != nil && capture == nil) {
@@ -7008,7 +7186,12 @@ func executeRequest(_ req: BatchRequest) -> String {
         )
         if !MenuBarController.shared.checkStopped() {
             cropRatio = result.snapshot?.cropRatio
-            snapshots.ocr = result.snapshot
+            var published = result.snapshot
+            if let raw, published?.records.isEmpty == false {
+                published?.pixelDigest = raw.pixels(nodes: ax.nodes, title: winTitle)
+                published?.windowGeneration = snapshots.generation
+            }
+            snapshots.ocr = published
             snapshots.pixels = result.snapshot?.token
         }
         return (result.lines, result.liveTexts, result.disconnectReason)
@@ -7156,16 +7339,17 @@ func executeRequest(_ req: BatchRequest) -> String {
                 let timeout = step.timeoutMs ?? (op == "waitForVisualQuiet" ? 3000 : 5000)
                 let live = liveWindowIdentity()
                 let result: String
-                if !CGPreflightScreenCaptureAccess() {
+                if discovery == nil && !CGPreflightScreenCaptureAccess() {
                     probedScreenRecording = false
                     result = "Screen Recording denied"
                 } else if #available(macOS 14.0, *), live.alive, live.token.windowId != kCGNullWindowID {
                     result = WindowStreamPool.shared.wait(pid: app.pid, windowID: live.token.windowId,
                                                          frame: live.token.frame, step: step, clip: step.clip ?? req.clip,
-                                                         deadline: started + Double(timeout) / 1000)
+                                                         deadline: started + Double(timeout) / 1000, discovery: discovery)
                 } else {
                     result = "window stream unavailable"
                 }
+                discovery = nil
                 let elapsed = (visualClock() - started) * 1000
                 visualWaitMs = (visualWaitMs ?? 0) + elapsed
                 if result == userStoppedErrorMessage { return result }
@@ -7190,8 +7374,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                 if MenuBarController.shared.checkStopped() {
                     return userStoppedErrorMessage
                 }
-                probedScreenRecording = CGPreflightScreenCaptureAccess()
-                let ocrStepRes = readOCR(clip: step.clip ?? req.clip, mode: step.ocrMode)
+                let ocrStepRes = readOCR(clip: step.clip ?? req.clip, mode: step.ocrMode, resolvedFrame: liveWindowFrame())
                 if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
                 ocrOutput.append(contentsOf: ocrStepRes.lines)
                 latestLiveOCRTexts = ocrStepRes.liveTexts
@@ -7291,7 +7474,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                 }
                 let rawShotPath = step.value ?? step.target ?? step.files?.first
                 let clip = step.clip ?? req.clip
-                let raw = captureWindow(exact: requireExactCapture || clip != nil)
+                let raw = captureWindow(exact: requireExactCapture || clip != nil, resolvedFrame: liveWindowFrame())
                 let shot = raw?.cropped(to: clip)
                 if raw != nil && shot == nil {
                     stepErrors.append("step \(i+1) (screenshot): invalid or empty window clip")
@@ -7701,13 +7884,37 @@ func executeRequest(_ req: BatchRequest) -> String {
                         }
                         // Only fresh pixels from the selected window can authorize a blind click.
                         blind = (reason, chrome)
-                        ocr = nil
-                        result = resolve {
-                            let capture = captureAppWindowCGImage(app: app, generation: generation, requireExactWindow: true, useStream: false)
-                            cachedCapture = capture
-                            ocr = performWindowOCRDetailed(app: app, capture: capture, preferAccurate: containsNonASCII(name)).snapshot
-                            return ocr
+                        let baseline = captureAppWindowCGImage(app: app, generation: generation, requireExactWindow: true,
+                                                               useStream: false, permitted: true)
+                        cachedCapture = baseline
+                        ocr = performWindowOCRDetailed(app: app, capture: baseline, preferAccurate: containsNonASCII(name)).snapshot
+                        ocr?.pixelDigest = baseline?.pixels(nodes: ax.nodes, title: winTitle)
+                        ocr?.windowGeneration = snapshots.generation
+                        result = resolve { ocr }
+                    }
+
+                    // A process-wide AX notification can arrive during Vision or
+                    // capture. Recheck the exact window before dispatch, but
+                    // never revive references invalidated by a local mutation.
+                    switch result {
+                    case .matched where !continuityMode && op == "click",
+                         .stale("mutated_since_ocr") where !continuityMode && op == "click":
+                        if let recognized = ocr, recognized.windowGeneration == snapshots.generation,
+                           let current = captureAppWindowCGImage(app: app, generation: generation,
+                                                                 requireExactWindow: true, useStream: false),
+                           let checked = current.revalidated(recognized, generation: generation) {
+                            cachedCapture = WindowCapture(image: current.image, token: checked.token)
+                            ocr = checked
+                            result = resolve { ocr }
+                            if case .matched(let node) = result, let pixels = checked.pixelDigest,
+                               CGFloat(node.y) < checked.token.frame.minY + pixels.top,
+                               recognized.pixelDigest?.title != pixels.title {
+                                result = .stale("mutated_since_ocr")
+                            }
+                        } else {
+                            result = .stale("mutated_since_ocr")
                         }
+                    default: break
                     }
 
                     func executeMatchedOCR(_ rec: NodeRecord) -> Bool {
@@ -8073,6 +8280,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         }
     } else {
         if didWait && !isPureScreenshotOnly {
+            if visualWaitOnly { state.pendingLazyWalk.remove(app.pid) }
             ax = walk()
             if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
         }
@@ -8086,6 +8294,7 @@ func executeRequest(_ req: BatchRequest) -> String {
         && req.ocr != false
         && !blindSpotAttempted
         && !blindSpotFailed
+    let rootAttrs = readBatchedAttrs(root)
     if req.ocr == true || shouldAutoEmptyOCR {
         if didMutate && continuityMode {
             if !interruptibleSleep(ms: 220) {
@@ -8095,8 +8304,8 @@ func executeRequest(_ req: BatchRequest) -> String {
         if MenuBarController.shared.checkStopped() {
             return userStoppedErrorMessage
         }
-        probedScreenRecording = CGPreflightScreenCaptureAccess()
-        let ocrRes = readOCR(clip: req.clip, emitDiff: req.ocr != true && useDiff)
+        let ocrRes = readOCR(clip: req.clip, emitDiff: req.ocr != true && useDiff,
+                             resolvedFrame: windowFrame(rootAttrs, app.windowID))
         if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
         ocrOutput.append(contentsOf: ocrRes.lines)
         if !ocrRes.liveTexts.isEmpty {
@@ -8130,7 +8339,6 @@ func executeRequest(_ req: BatchRequest) -> String {
         state.windowCrc[baselineKey] = newCrc
     }
 
-    let rootAttrs = readBatchedAttrs(root)
     let winBounds = CGRect(
         x: rootAttrs.x,
         y: rootAttrs.y,

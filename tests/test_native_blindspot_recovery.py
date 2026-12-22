@@ -1178,11 +1178,12 @@ class TestNativeBlindSpotIsolatedMacOSFixtures(unittest.TestCase):
             )
             self.assertIn("refused on non-main window", refused_key_then_click)
             self.assertNotIn("mutated_since_ocr", refused_key_then_click)
+            self.assertNotIn("snapshot_generation_changed", refused_key_then_click)
             self.assertNotIn("E_BG_CLICK_NOOP", refused_key_then_click)
             time.sleep(0.1)
             expected_clicks += 1
             evs = events()
-            self.assertEqual(len(evs), expected_clicks)
+            self.assertEqual(len(evs), expected_clicks, refused_key_then_click)
             self.assertTrue(evs[-1].startswith("click decoy "), f"Expected decoy click, got: {evs[-1]}")
 
             # 6. B1: Mixed healthy / AX-blind same-title windows ("FmuMixedTitle") click isolation

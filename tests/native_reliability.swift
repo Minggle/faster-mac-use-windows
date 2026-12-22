@@ -26,7 +26,8 @@ func node(_ role: String, _ label: String, _ action: String? = nil, parent: AXUI
 }
 
 func AXIsProcessTrusted() -> Bool { true }
-func CGPreflightScreenCaptureAccess() -> Bool { true }
+var preflights = 0
+func CGPreflightScreenCaptureAccess() -> Bool { preflights += 1; return true }
 func findApp(nameOrBundle: String) -> TargetApp? { TargetApp(pid: pid, name: nameOrBundle) }
 func isProcessAndAXAlive(_ pid: pid_t) -> Bool { true }
 func isWindowMain(_ pid: pid_t, _ window: AXUIElement) -> Bool { true }
@@ -39,6 +40,7 @@ func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>
 }
 func axString(_ el: AXUIElement, _ name: String) -> String {
     if name == kAXRoleAttribute { return "AX" + readBatchedAttrs(el).role.capitalized }
+    if name == kAXSubroleAttribute { return readBatchedAttrs(el).subrole }
     return name == kAXTitleAttribute ? readBatchedAttrs(el).title : ""
 }
 func axChildren(_ el: AXUIElement) -> [AXUIElement] { children[CFHash(el)] ?? [] }
@@ -102,7 +104,11 @@ var failCapture = false
 var color: CGFloat = 0
 var passes: [Bool] = []
 var hitLevel: Bool? = true
-func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) { (true, frame) }
+var windowQueries = 0
+func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) {
+    windowQueries += 1
+    return (true, frame)
+}
 struct SCWindow {
     struct Owner { let processID: pid_t }
     let owningApplication: Owner? = Owner(processID: pid)
@@ -129,22 +135,53 @@ protocol SCStreamOutput {}
 protocol SCStreamDelegate {}
 final class SCStream {
     static var fps: [CGWindowID: Int32] = [:]
+    static var failures: [Int] = []
+    static var starts: [Double] = []
     let id: CGWindowID
     init(filter: SCContentFilter, configuration: SCStreamConfiguration, delegate: SCStreamDelegate) {
         id = filter.desktopIndependentWindow.windowID
         Self.fps[id] = configuration.minimumFrameInterval.timescale
     }
     func addStreamOutput(_ output: SCStreamOutput, type: SCStreamOutputType, sampleHandlerQueue: DispatchQueue) throws {}
-    func startCapture(completionHandler: (Error?) -> Void) { completionHandler(nil) }
-    func stopCapture(completionHandler: ((Error?) -> Void)?) { Self.fps[id] = nil }
+    func startCapture(completionHandler: (Error?) -> Void) {
+        Self.starts.append(visualClock())
+        let error = Self.failures.isEmpty ? nil : NSError(
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain", code: Self.failures.removeFirst())
+        completionHandler(error)
+    }
+    func stopCapture(completionHandler: ((Error?) -> Void)?) {
+        Self.fps[id] = nil
+        completionHandler?(nil)
+    }
     func updateConfiguration(_ configuration: SCStreamConfiguration, completionHandler: (Error?) -> Void) {
         Self.fps[id] = configuration.minimumFrameInterval.timescale
         completionHandler(nil)
     }
 }
 enum SCScreenshotManager {
+    struct Shot { let imageBuffer: CVPixelBuffer? }
+    static var polls = 0
+    static var changeAt = Int.max
+    static func buffer(_ fill: Int32) -> CVPixelBuffer {
+        var result: CVPixelBuffer?
+        precondition(CVPixelBufferCreate(nil, 800, 480, kCVPixelFormatType_32BGRA, nil, &result) == 0)
+        let buffer = result!
+        CVPixelBufferLockBaseAddress(buffer, [])
+        memset(CVPixelBufferGetBaseAddress(buffer), fill, CVPixelBufferGetBytesPerRow(buffer) * 480)
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        return buffer
+    }
+    static func captureSampleBuffer(contentFilter: SCContentFilter, configuration: SCStreamConfiguration,
+                                    completionHandler: (Shot?, Error?) -> Void) {
+        if polls == 0 && scenario == "coldWait" { precondition(SCStream.starts.isEmpty) }
+        polls += 1
+        completionHandler(Shot(imageBuffer: buffer(polls >= changeAt ? 255 : 0)), nil)
+    }
     static func captureImage(contentFilter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
         captures += 1
+        if scenario == "published" && captures == 2 {
+            EngineState.shared.pidMutationSeq[pid, default: 0] += 1
+        }
         if failCapture { failCapture = false; throw CocoaError(.fileReadUnknown) }
         let ctx = CGContext(data: nil, width: configuration.width, height: configuration.height,
                             bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -156,6 +193,14 @@ enum SCScreenshotManager {
 }
 func recognizeText(_ image: CGImage, accurate: Bool) -> [(text: String, box: CGRect)] {
     passes.append(accurate)
+    if scenario == "recheck" {
+        EngineState.shared.pidMutationSeq[pid, default: 0] += 1
+        if passes.count == 2 { color = 1 }
+        return [("Save As", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.2))]
+    }
+    if ["ring", "published"].contains(scenario) {
+        return [("Label", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.2))]
+    }
     precondition(image.width == 200 && image.height == 80)
     return accurate == hitLevel ? [("Save", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.5))] : []
 }
@@ -168,6 +213,51 @@ func run(_ options: [String: Any] = [:]) -> String {
 
 let scenario = CommandLine.arguments[1]
 switch scenario {
+case "coldWait", "retry", "fallback":
+    if scenario == "retry" { SCStream.failures = [-3821, -3808] }
+    if scenario == "fallback" { SCStream.failures = Array(repeating: -3821, count: 8) }
+    SCScreenshotManager.changeAt = scenario == "coldWait" ? 2 : (scenario == "retry" ? 9 : 23)
+    let output = run(["steps": [["op": "waitForVisualChange", "timeoutMs": 2500]]])
+    precondition(output.contains("# visual_change seq=2") && !output.contains("! errors:"), output)
+    let starts = SCStream.starts
+    precondition(starts.count == (scenario == "coldWait" ? 1 : (scenario == "retry" ? 3 : 4)))
+    for (i, delay) in [0.05, 0.15, 0.45].prefix(starts.count - 1).enumerated() {
+        precondition(starts[i+1] - starts[i] >= delay * 0.95)
+    }
+case "recheck":
+    func click(_ name: String) -> String {
+        let request = ["app": "Fixture", "steps": [["op": "click", "name": name]]] as [String: Any]
+        return executeRequest(try! JSONDecoder().decode(BatchRequest.self, from: JSONSerialization.data(withJSONObject: request)))
+    }
+    let rejected = click("Save")
+    precondition(rejected.contains("no exact normalized match") && !rejected.contains("mutated_since_ocr"), rejected)
+    let changed = click("Save As")
+    precondition(changed.contains("mutated_since_ocr") && posted == 0, changed)
+    precondition(captures == 4 && SCStream.starts.isEmpty)
+case "ring":
+    EngineState.shared.appCache["fixture"] = TargetApp(pid: pid, name: "Fixture")
+    let frames = WindowStreamPool.shared.start(SCWindow(windowID: windowID, frame: frame))!
+    frames.receive(SCScreenshotManager.buffer(255), at: visualClock())
+    let first = frames.latestFrame(generation: 1, windowID: windowID, maxAgeMs: 250)!
+    let output = run(["ocr": true])
+    precondition(output.contains("capture_source=scstream_ring"), output)
+    precondition(captures == 0 && enumerations == 0 && windowQueries == 0 && preflights == 1)
+    let next = frames.latestFrame(generation: 2, windowID: windowID, maxAgeMs: 250)!
+    precondition(first.image === next.image && first.history!.stamp == next.history!.stamp)
+case "published":
+    let read = run(["ocr": true])
+    precondition(read.contains("[@o1]"), read)
+    let click = ["steps": [["op": "click", "uid": "@o1"]]]
+    EngineState.shared.pidMutationSeq[pid, default: 0] += 1
+    onWait = { color = 1 }
+    let accepted = run(click)
+    precondition(!accepted.contains("! errors:") && posted == 2, accepted)
+    let stale = run(click)
+    precondition(stale.contains("mutated_since_ocr") && posted == 2, stale)
+    _ = run(["ocr": true])
+    color = 0
+    let redrawn = run(click)
+    precondition(redrawn.contains("mutated_since_ocr") && posted == 2, redrawn)
 case "streams":
     let pool = WindowStreamPool.shared
     let first = SCWindow(windowID: 1, frame: frame)
@@ -185,6 +275,17 @@ case "streams":
     precondition(pool.start(first) === original && SCStream.fps[1] == 2)
     pool.start(SCWindow(windowID: 1, frame: frame.offsetBy(dx: 10, dy: 20)))
     precondition(!original.isAvailable)
+    pool.shutdown()
+    precondition(SCStream.fps.isEmpty)
+    let sharing = node("window", "Window")
+    let sheet = node("window", "Confirm")
+    for w in [sharing, sheet] { attrs[CFHash(w)]!.subrole = "AXDialog" }
+    let share = node("button", "", parent: sharing)
+    attrs[CFHash(share)]!.title = "WindowSharingSessionButton"
+    _ = node("button", "OK", parent: sheet)
+    windows = [sharing, root, sheet]
+    let ordered = collectAppWindows(pid, includeOffSpace: false)
+    precondition(ordered.map { CFHash($0) } == [root, sheet, sharing].map { CFHash($0) })
 case "coverage":
     for i in 0..<100 { _ = node("button", "Button \(i)") }
     for i in 0..<150 {

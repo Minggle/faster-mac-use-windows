@@ -130,6 +130,50 @@ case "wait":
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { submit(pixels([otherEdit])) }
     let timeout = frames.wait(clip: clip, minChangedPx: 120, quietMs: nil, until: visualClock() + 0.15)
     precondition(timeout.contains("timed out"))
+case "handoff":
+    let baseline = pixels()
+    let edit = pixels([smallEdit])
+    var polls = 0
+    let result = frames.wait(clip: nil, minChangedPx: 64, quietMs: nil, until: visualClock() + 1) {
+        polls += 1
+        frames.receive(baseline, at: visualClock(), fromStream: false)
+        submit(edit)
+        frames.receive(baseline, at: visualClock(), fromStream: false)
+    }
+    precondition(polls == 1 && result.hasPrefix("# visual_change seq=2"), result)
+    let published = latest()
+    submit(edit)
+    precondition(latest().image === published.image && latest().history!.stamp.seq == 2)
+    frames.interrupted()
+    precondition(frames.latestFrame(generation: 3, windowID: 41, maxAgeMs: 250) == nil)
+    let recovered = frames.wait(clip: nil, minChangedPx: 64, quietMs: nil, until: visualClock() + 1) {
+        frames.receive(baseline, at: visualClock(), fromStream: false)
+    }
+    precondition(recovered.hasPrefix("# visual_change seq=3"), recovered)
+case "screenshots":
+    submit(pixels())
+    let first = latest()
+    var ocr = OCRSnapshot(token: first.token, records: [])
+    ocr.pixelDigest = first.pixels(nodes: [], title: "")
+    let fresh = WindowCapture(image: first.image, token: first.token)
+    precondition(fresh.revalidated(ocr, generation: 7)?.token.generation == 7)
+    precondition(first.revalidated(ocr, generation: 7) == nil)
+    submit(pixels([smallEdit]))
+    let changed = WindowCapture(image: latest().image, token: first.token)
+    precondition(changed.revalidated(ocr, generation: 7) == nil)
+    for token in [SnapshotToken(windowId: 42, frame: screen, generation: 7),
+                  SnapshotToken(windowId: 41, frame: screen.offsetBy(dx: 1, dy: 0), generation: 7)] {
+        precondition(WindowCapture(image: first.image, token: token).revalidated(ocr, generation: 7) == nil)
+    }
+    let title = NodeRecord(uid: "@a1", structKey: "title", role: "statictext", label: "Canvas",
+                           value: "", enabled: true, x: -700, y: 51, w: 60, h: 20)
+    ocr.pixelDigest = first.pixels(nodes: [title], title: "Canvas")
+    submit(pixels([CGRect(x: 20, y: 16, width: 52, height: 16)]))
+    let repaint = WindowCapture(image: latest().image, token: first.token)
+    let verified = repaint.revalidated(ocr, generation: 7)!
+    precondition(verified.pixelDigest!.content == ocr.pixelDigest!.content)
+    precondition(verified.pixelDigest!.title != ocr.pixelDigest!.title)
+    precondition(changed.revalidated(ocr, generation: 7) == nil)
 case "stop":
     submit(pixels())
     let start = visualClock()
