@@ -354,7 +354,14 @@ def prepare_autofill_plan(
         eff_purpose = None
 
     # Agent Autofill requires target_origin and purpose to be supplied together
-    match_args: dict[str, Any] = {"fields": list(fields)}
+    # The broker echoes field_id and uid, but drops other locator metadata.
+    # Scope the broker's field IDs to the document while keeping the DOM IDs
+    # and browser UIDs in the public plan unchanged.
+    document = raw.get("formDocument")
+    match_args: dict[str, Any] = {"fields": [
+        {**field, "field_id": f"fmu:{document}:{field['field_id']}"} if document else field
+        for field in fields
+    ]}
     if resolved_origin and eff_purpose:
         match_args["target_origin"] = resolved_origin
         match_args["purpose"] = eff_purpose
@@ -482,6 +489,7 @@ def build_autofill_steps(
     otp_uid: str | None = None,
     submit_uids: set[str] | list[str] | None = None,
     target_origin: str | None = None,
+    field_documents: dict[tuple[str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build batched fill/select steps from matched rows + values while refusing submit/consent clicks."""
     raw_vals = dict(values or {})
@@ -543,7 +551,19 @@ def build_autofill_steps(
             row.get("field_id") if _UID_TOKEN_RE.fullmatch(str(row.get("field_id") or "")) else ""
         )
         uid = str(raw_uid or "").strip().lower()
-        if not uid or not _UID_TOKEN_RE.fullmatch(uid) or uid in seen_uids:
+        if not uid or not _UID_TOKEN_RE.fullmatch(uid):
+            continue
+        field_id = str(row.get("field_id") or "")
+        document = row.get("formDocument")
+        if field_id.startswith("fmu:") and row.get("status"):
+            _, document, field_id = field_id.split(":", 2)
+        elif not document and field_documents is not None and not plan.get("formDocument"):
+            document = field_documents.get((uid, field_id))
+            if not document:
+                raise ValueError("Unrecognized autofill field. Prepare the form again.")
+        if document and target.setdefault("formDocument", document) != document:
+            raise ValueError("Conflicting autofill documents")
+        if uid in seen_uids:
             continue
         role_low = str(row.get("role") or hints.get("role") or "").lower()
         type_low = str(row.get("type") or hints.get("type") or "").lower()
@@ -555,6 +575,7 @@ def build_autofill_steps(
             uid,
             *(str(fid) for fid in matched_ids if fid),
             str(row.get("field_id") or ""),
+            field_id,
             str(row.get("semantic") or ""),
             str(row.get("name") or hints.get("name") or ""),
         ):

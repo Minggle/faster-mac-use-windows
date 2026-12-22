@@ -559,6 +559,16 @@ class TestMultiProfileBridge(unittest.TestCase):
                 cua.getTab(tab.tab_id, **conflict)
 
         same = {"profile": first.profile_id, "windowId": first.window_id}
+        for criteria, kwargs in (
+            (101, {"chromeTabId": 201}),
+            ({"profile": first.profile_id, "url": url}, {"profile": second.profile_id}),
+            ({"chromeTabId": 101, "chrome_tab_id": 201}, {}),
+            ({"chromeTabId": 101, **same}, {"window_id": second.window_id}),
+        ):
+            with self.assertRaisesRegex(ValueError, "Conflicting"):
+                cua.getTab(criteria, **kwargs)
+        self.assertIs(cua.getTab(101, chromeTabId=101, **same), tab)
+        self.assertIs(cua.getTab({"chromeTabId": 101, **same}, chrome_tab_id=101, window_id=first.window_id), tab)
         self.assertIs(cua.getTab({"tabId": 101, **same}), tab)
         self.assertIs(cua.createBrowserTab({**reuse, "chromeTabId": 101, **same}), tab)
         other = cua.getTab({"url": url, "profile": second.profile_id})

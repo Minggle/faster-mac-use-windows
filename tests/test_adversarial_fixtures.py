@@ -303,7 +303,7 @@ class TestAdversarialRedirectsAndStrictCsp(unittest.TestCase):
             tab.saveMacro("apply", [{"waitFor": {"required": True, "js": "true"}}, {"eval": "window.n=(window.n||0)+1"}])
             for target in ("data:text/html,<p>Other</p>", origin + "/redirect"):
                 tab.goto(origin + "/").diff()
-                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                with self.assertRaisesRegex(RuntimeError, "origin mismatch"):
                     tab.goto(target).callTool("apply").eval("window.suffix=1").diff()
                 self.assertEqual(tab.evalValue("[window.n,window.suffix]"), [None, None])
             tab.goto(origin + "/local").callTool("apply").diff()

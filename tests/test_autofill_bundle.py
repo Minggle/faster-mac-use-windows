@@ -688,6 +688,7 @@ def test_implicit_upload_cannot_skip_a_split_wait(checkout_origin: str, tmp_path
     try:
         tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
         tab.evalValue("""() => {
+          document.querySelector('#fn').value = 'Ada';
           document.querySelector('form').insertAdjacentHTML('beforeend', '<input id="file" type="file">');
           window.fileCounts = [];
           document.querySelector('#pay-btn').onclick = e => {
@@ -828,6 +829,7 @@ def test_editor_and_input_listeners_must_accept_the_value_before_click(checkout_
     try:
         tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
         tab.evalValue("""() => {
+          document.querySelector('#fn').value = 'Ada';
           window.clicks = 0;
           document.querySelector('#pay-btn').onclick = e => { e.preventDefault(); clicks++; };
           document.querySelector('form').insertAdjacentHTML('beforeend', `
@@ -849,6 +851,139 @@ def test_editor_and_input_listeners_must_accept_the_value_before_click(checkout_
         tab.fill("#valid", "blue\nred").click("#pay-btn").diff()
         assert tab.evalValue("document.querySelector('#valid').innerText") == "blue\nred"
         assert tab.evalValue("clicks") == 1
+    finally:
+        rt.shutdown()
+
+
+def test_plain_form_rechecks_earlier_writes_and_native_submission(checkout_origin: str) -> None:
+    from playwright.sync_api import Error as PlaywrightError
+
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          const form = document.querySelector('form');
+          window.submits = window.invalid = window.after = 0;
+          form.onsubmit = e => { e.preventDefault(); submits++; };
+          form.addEventListener('invalid', () => invalid++, true);
+          document.body.insertAdjacentHTML('beforeend', '<button id="after" onclick="window.after++">Next</button>');
+        }""")
+        plan = tab.prepareAutofill()
+        values = {"fn": "blue", "st": "NY"}
+        for change in ("value = ''", "disabled = true", "name = 'other'"):
+            tab.evalValue(f"""() => {{
+              const field = document.querySelector('#fn');
+              field.disabled = false;
+              field.name = 'first_name';
+              document.querySelector('#st').onchange = () => field.{change};
+            }}""")
+            with pytest.raises(RuntimeError, match="rejected|changed"):
+                tab.applyAutofill(plan, values).click("#pay-btn").click("#after").diff()
+        tab.evalValue("""() => {
+          const field = document.querySelector('#fn');
+          field.name = 'first_name';
+          document.querySelector('#st').onchange = () => field.value = '';
+        }""")
+        with pytest.raises(RuntimeError, match="rejected"):
+            tab.applyAutofill(plan, values).diff()
+        with pytest.raises(RuntimeError, match="rejected"):
+            tab.fill("#fn", "blue").wait(100).select("#st", "NY").click("#pay-btn").diff()
+        tab.evalValue("""() => {
+          document.querySelector('#fn').oninput = e => setTimeout(() => e.target.value = '', 30);
+        }""")
+        with pytest.raises(RuntimeError, match="rejected"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [
+                {"op": "fill", "selector": "#fn", "value": "blue"}, {"wait": 100},
+                {"click": "#pay-btn"}, {"click": "#after"},
+            ]})
+        tab.evalValue("document.querySelector('#fn').oninput = null")
+        first, second = rt.cua.buildAutofillSteps(plan, values)
+        with pytest.raises(RuntimeError, match="rejected"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [
+                first, {"waitFor": {"selector": "#st", "required": True}}, second, {"click": "#pay-btn"},
+            ]})
+        tab.evalValue("""() => {
+          document.querySelector('#st').onchange = null;
+          document.querySelector('#fn').pattern = '[0-9]+';
+        }""")
+        for enter in (True, False):
+            tab.applyAutofill(plan, values)
+            with pytest.raises(RuntimeError, match="validation"):
+                (tab.press("Enter") if enter else tab.click("#pay-btn")).click("#after").diff()
+        assert tab.evalValue("[submits, after, invalid]") == [0, 0, 2]
+        with pytest.raises(PlaywrightError, match="Form failed native validation"):
+            tab.click("#pay-btn").click("#after").diff()
+        tab.fill("#fn", "123").press("Enter").click("#after").diff()
+        tab.evalValue("document.querySelector('#pay-btn').formNoValidate = true")
+        tab.fill("#fn", "blue").click("#pay-btn").click("#after").diff()
+        assert tab.evalValue("[submits, after, invalid]") == [2, 2, 3]
+    finally:
+        rt.shutdown()
+
+
+def test_matched_rows_keep_their_source_document(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        tab = rt.cua.createBrowserTab("headless", url)
+        plan = tab.prepareAutofill()
+
+        def matches(source):
+            field = source["match_form_fields_args"]["fields"][0]
+            return [{"uid": field["uid"], "field_id": field["field_id"], "status": "matched",
+                     "matched_field_ids": ["contact"], "locator_hints": {"uid": field["uid"]}}]
+
+        values = {"contact": "Ada"}
+        old = matches(plan)
+        raw = [{**old[0], "field_id": "fn"}]
+        exported = rt.cua.buildAutofillSteps(old, values)
+        assert exported[0]["formDocument"] == plan["formDocument"]
+        tab.goto(url + "?same-form").diff()
+        fresh = tab.prepareAutofill()
+        for rows in (old, raw):
+            with pytest.raises(ValueError, match="document changed"):
+                tab.applyAutofill(rows, values).diff()
+        with pytest.raises(RuntimeError, match="document changed"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": exported})
+        assert tab.evalValue("document.querySelector('#fn').value") == ""
+        tab.applyAutofill(matches(fresh), values).diff()
+        assert tab.evalValue("document.querySelector('#fn').value") == "Ada"
+        other = checkout_origin.replace("127.0.0.1", "localhost")
+        tab.goto(other + "/checkout.html").diff()
+        tab.evalValue("document.querySelector('#fn').id='city'")
+        tab.prepareAutofill(targetOrigin=other)
+        with pytest.raises(ValueError, match="document changed"):
+            tab.applyAutofill(raw, values).diff()
+        tab.applyAutofill([{**raw[0], "field_id": "city"}], {"contact": "Boston"}).diff()
+        assert tab.evalValue("document.querySelector('#city').value") == "Boston"
+    finally:
+        rt.shutdown()
+
+
+def test_queued_tool_keeps_origin_after_lookup_or_prepare(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        tab = rt.cua.createBrowserTab("headless", url)
+        with pytest.raises(RuntimeError, match="No matching"):
+            rt.execute({"url": checkout_origin, "mode": "extension", "prepareAutofill": True})
+        with pytest.raises(ValueError, match="mode"):
+            rt.execute({"session": tab.tab_id, "mode": "extension", "prepareAutofill": True})
+        headless = rt.execute({"url": checkout_origin, "mode": "headless", "prepareAutofill": True})
+        assert json.loads(headless)["target_origin"] == checkout_origin
+        other = url.replace("127.0.0.1", "localhost")
+        for prepare in (False, True):
+            tab.goto(url).diff()
+            if prepare:
+                tab.prepareAutofill(targetOrigin=checkout_origin)
+            else:
+                assert rt.cua.getTab(url) is tab
+            tab.callTool("choose", {"first_name": "blue"})
+            rt.execute({"session": tab.tab_id, "mode": "headless", "url": other,
+                        "steps": [{"eval": "document.querySelector('form').setAttribute('toolname', 'choose')"}]})
+            with pytest.raises(RuntimeError, match="origin mismatch"):
+                tab.diff()
+            assert tab.evalValue("[document.querySelector('#fn').value, !!window.__submitted]") == ["", False]
     finally:
         rt.shutdown()
 

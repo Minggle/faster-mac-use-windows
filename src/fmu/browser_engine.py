@@ -3742,7 +3742,7 @@ class BrowserEngine:
         guarded = payload.get("guarded", False) or bool(form_target)
         prev_url = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
         orig_steps = list(payload.get("steps") or [])
-        form_batch = bool(form_target) or has_form_steps(orig_steps)
+        form_batch = bool(payload.get("formBatchId") or form_target) or has_form_steps(orig_steps)
         can_cdp_click = (not sess.is_extension) and (sess._raw_cdp is not None)
         post_nav_safe_ops = {
             "wait",
@@ -5394,13 +5394,13 @@ class BrowserEngine:
         guarded = bool(req.get("_guarded")) or any(_required_wait(step) for step in steps)
         guarded_tools = req.get("_guarded_tools") or ()
 
-        def _run_steps(chunk: list[dict[str, Any]], document: str | None) -> str:
+        def _run_steps(chunk: list[dict[str, Any]], document: str | None, *, more: bool = False) -> str:
             if guarded:
                 _check_guard_budget(chunk)
             return self._execute_batch_session(
                 sess=sess, req=req, t0=t0, agent_id=agent_id, tab_id=tab_id, mode=mode,
                 require_ext=require_ext, steps=chunk, mb_op=mb_op, done_payload=done_payload,
-                guarded=guarded, macro_document=document, form_target=form_target,
+                guarded=guarded, macro_document=document, form_target=form_target, more_form_steps=more,
             )
 
         def _dispatch(batch: list[dict[str, Any]], document: str | None = None) -> str:
@@ -5421,13 +5421,13 @@ class BrowserEngine:
                     if guarded:
                         is_eval = str(step.get("op") or step.get("action")).strip().lower() in ("eval", "evaluate")
                         if after_eval and not is_eval:
-                            outputs.append(_run_steps(batch[start:i], document))
+                            outputs.append(_run_steps(batch[start:i], document, more=True))
                             start = i
                         after_eval = is_eval
                     continue
                 after_eval = False
                 if i > start:
-                    outputs.append(_run_steps(batch[start:i], document))
+                    outputs.append(_run_steps(batch[start:i], document, more=True))
                 if is_user_stopped():
                     raise RuntimeError(USER_STOPPED_ERROR)
                 if name:
@@ -5519,8 +5519,12 @@ class BrowserEngine:
         guarded: bool = False,
         macro_document: str | None = None,
         form_target: dict[str, Any] | None = None,
+        more_form_steps: bool = False,
     ) -> str:
         guard_options: dict[str, Any] = {"guarded": True} if guarded else {}
+        if form_target or has_form_steps(req.get("steps") or []):
+            guard_options["formBatchId"] = t0
+            guard_options["moreFormSteps"] = more_form_steps
         if form_target:
             guard_options["formTarget"] = form_target
         if macro_document:

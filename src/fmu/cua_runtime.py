@@ -557,6 +557,7 @@ class TabHandle:
         self.chrome_tab_id = chrome_tab_id
         self._autofill_origin: str | None = None
         self._autofill_document: str | None = None
+        self._field_documents: dict[tuple[str, str], str] = {}
         self.reuse_existing = reuse_existing
         self.require_extension = require_extension
         self.ephemeral = ephemeral
@@ -1229,11 +1230,7 @@ class TabHandle:
 
     def callTool(self, name: str, args: dict[str, Any] | None = None) -> TabHandle:
         step = {"op": "webmcp", "name": str(name), "args": args or {}}
-        if self.reuse_existing and self._requested_origin:
-            return self._queue_form_steps([step])
-        self._fresh = False
-        self._pending_steps.append(step)
-        return self
+        return self._queue_form_steps([step])
 
     def saveMacro(
         self,
@@ -1483,6 +1480,10 @@ class TabHandle:
         self._requested_origin = plan["target_origin"]
         self._autofill_origin = plan["target_origin"]
         self._autofill_document = plan["formDocument"]
+        # A bare row cannot distinguish two documents with identical locators.
+        # Never transfer such a locator to a later document on this handle.
+        for field in plan["fields"]:
+            self._field_documents.setdefault((field["uid"], field["field_id"]), plan["formDocument"])
         self.chrome_tab_id = self.chromeTabId
         if self.chrome_tab_id is not None:
             plan["chromeTabId"] = self.chrome_tab_id
@@ -1549,10 +1550,12 @@ class TabHandle:
             otp_uid=eff_otp_uid,
             submit_uids=eff_submit_uids,
             target_origin=origin or self._autofill_origin,
+            field_documents=self._field_documents,
         )
-        if self._autofill_document:
+        if self._autofill_document and not (isinstance(rows_or_plan, dict) and rows_or_plan.get("formDocument")):
             for step in steps:
-                step.setdefault("formDocument", self._autofill_document)
+                if step.setdefault("formDocument", self._autofill_document) != self._autofill_document:
+                    raise ValueError("Autofill document changed. Prepare the form again.")
         return self._queue_form_steps(steps) if steps else self
 
     apply_autofill = applyAutofill
@@ -1769,6 +1772,7 @@ class CuaNamespace:
             reuse_existing=True,
             require_extension=bool(sess.is_extension),
         )
+        h._requested_origin = normalize_target_origin(sess.last_url)
         self.handles[tid] = h
         return h
 
@@ -2173,8 +2177,9 @@ class CuaNamespace:
                     merged["url"] = criteria
                 else:
                     merged["window"] = criteria
-            if "url" in merged and "url" in kwargs and merged["url"] != kwargs["url"]:
-                raise ValueError("Conflicting tab URLs")
+            for key in merged.keys() & kwargs.keys():
+                if str(merged[key]) != str(kwargs[key]):
+                    raise ValueError(f"Conflicting tab {key}")
             merged.update(kwargs)
             criteria = merged
 
@@ -2242,12 +2247,19 @@ class CuaNamespace:
             )
 
         if isinstance(criteria, dict):
+            criteria = dict(criteria)
+            for alias, key in (("chrome_tab_id", "chromeTabId"), ("window_id", "windowId"),
+                               ("browser", "mode"), ("session_label", "sessionLabel"),
+                               ("sessionName", "sessionLabel"), ("session_name", "sessionLabel"),
+                               ("group", "sessionLabel")):
+                if criteria.get(alias) is not None:
+                    if criteria.get(key) is not None and str(criteria[key]) != str(criteria[alias]):
+                        raise ValueError(f"Conflicting tab {key}")
+                    criteria[key] = criteria.pop(alias)
             want_url = criteria.get("url")
             id_keys = ("tabId", "tab_id", "session", "sessionId", "tab")
             tid = next((str(criteria[k]).strip() for k in id_keys if criteria.get(k) is not None), None)
             raw_ctid = criteria.get("chromeTabId")
-            if raw_ctid is None:
-                raw_ctid = criteria.get("chrome_tab_id")
             if raw_ctid is None and tid and tid.isdigit():
                 raw_ctid = int(tid)
             origin = None
@@ -2257,7 +2269,18 @@ class CuaNamespace:
                 if not origin and re.match(r"^https?://", url, re.I):
                     raise ValueError("Invalid requested tab origin")
 
+            want_mode = criteria.get("mode")
+            if want_mode in ("chrome-extension", "live"):
+                want_mode = "extension"
+            want_session = criteria.get("sessionLabel")
+
             def selected(handle: TabHandle, live_url: str | None = None) -> TabHandle:
+                if want_mode in ("headless", "extension"):
+                    sess = self.runtime.browser._tabs[handle.tab_id]
+                    if sess.is_extension != (want_mode == "extension"):
+                        raise ValueError("Requested tab has a different mode")
+                if want_session and handle.session_name != str(want_session):
+                    raise ValueError("Requested tab has a different session label")
                 if origin:
                     if normalize_target_origin(live_url or handle._live_url()) != origin:
                         raise ValueError("Requested tab has a different origin")
@@ -2265,7 +2288,7 @@ class CuaNamespace:
                 return handle
 
             profile = criteria.get("profile")
-            raw_win_id = criteria.get("windowId", criteria.get("window_id"))
+            raw_win_id = criteria.get("windowId")
             win_id = int(raw_win_id) if raw_win_id is not None else None
             if raw_ctid is not None:
                 sess = self.runtime.browser.attach_existing_tab(
@@ -2300,30 +2323,9 @@ class CuaNamespace:
                         raise ValueError(f"Conflicting {key} for session={tid}")
                 return selected(found_h)
 
-            filter_keys = (
-                "profile",
-                "url",
-                "window",
-                "windowId",
-                "window_id",
-                "reuseExisting",
-                "reuse_existing",
-                "mode",
-                "browser",
-                "sessionName",
-                "session_name",
-                "sessionLabel",
-                "session_label",
-                "group",
-            )
+            filter_keys = ("profile", "url", "window", "windowId", "reuseExisting",
+                           "reuse_existing", "mode", "sessionLabel")
             if any(k in criteria for k in filter_keys):
-                want_session = (
-                    criteria.get("sessionName")
-                    or criteria.get("session_name")
-                    or criteria.get("sessionLabel")
-                    or criteria.get("session_label")
-                    or criteria.get("group")
-                )
                 want_win = criteria.get("window")
 
                 def matches_url(live_url: str) -> bool:
@@ -2332,17 +2334,6 @@ class CuaNamespace:
                     if "://" in str(want_url):
                         return _url_matches_target(live_url, str(want_url))
                     return str(want_url).lower().rstrip("/") in live_url.lower()
-
-                want_mode_raw = criteria.get("mode") or criteria.get("browser")
-                want_mode: str | None = None
-                if want_mode_raw:
-                    bm = str(want_mode_raw)
-                    if bm in ("extension", "chrome-extension", "live"):
-                        want_mode = "extension"
-                    elif bm == "chrome":
-                        want_mode = "chrome"
-                    else:
-                        want_mode = "headless"
 
                 matched_handles: list[TabHandle] = []
                 for h in reversed(list(self.handles.values())):
@@ -2862,7 +2853,7 @@ class CuaNamespace:
                 return str(source["html"])
             if source.get("snapshot"):
                 return str(source["snapshot"])
-            if any(k in source for k in ("profile", "windowId", "window_id")):
+            if any(k in source for k in ("profile", "windowId", "window_id", "mode", "browser", "sessionLabel", "sessionName", "group")):
                 return self.getTab(source)
             return source
         return source
@@ -5488,23 +5479,23 @@ class FasterMacUseRuntime:
             explicit_agent_af = req.get("agent") or req.get("cursor")
             af_agent_id = str(explicit_agent_af or "default").strip() or "default"
             af_sess = self._get_agent_session(af_agent_id)
-            target_keys = ("chromeTabId", "profile", "window", "windowId", "session", "sessionId", "tab", "tabId")
+            target_keys = ("chromeTabId", "chrome_tab_id", "profile", "window", "windowId", "window_id",
+                           "session", "sessionId", "tab", "tabId", "tab_id", "mode", "browser", "url", "sessionLabel")
             origin = _autofill_target_origin(req, raw_spec)
             with af_sess.lock:
                 raw_spec = af_sess.cua._autofill_reference(raw_spec)
-                if raw_spec is True:
-                    source = {k: req[k] for k in target_keys if k in req} or None
-                    if req.get("url"):
-                        source = {**(source or {}), "url": req["url"], "reuseExisting": True}
-                elif isinstance(raw_spec, dict):
-                    source = dict(raw_spec)
-                    for key in (*target_keys, "mode", "url", "sessionLabel"):
+                source = raw_spec
+                if raw_spec is True or isinstance(raw_spec, dict):
+                    source = {} if raw_spec is True else dict(raw_spec)
+                    for key in target_keys:
                         if key in req:
-                            if key in (*target_keys, "url") and key in source and req[key] != source[key]:
+                            if key in source and str(req[key]) != str(source[key]):
                                 raise ValueError(f"Conflicting autofill {key}")
-                            source.setdefault(key, req[key])
-                else:
-                    source = raw_spec
+                            source[key] = req[key]
+                    if raw_spec is True:
+                        if source.get("url"):
+                            source["reuseExisting"] = True
+                        source = source or None
                 af_plan = af_sess.cua.prepareAutofill(
                     source,
                     purpose=str(req["purpose"]) if req.get("purpose") else None,

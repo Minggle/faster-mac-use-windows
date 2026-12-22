@@ -1642,7 +1642,7 @@ IN_PAGE_RUNTIME_JS = r"""
     return delta;
   }
 
-  async function setNativeValue(el, value, append = false) {
+  async function setNativeValue(el, value, append = false, writes = null) {
     let target = el;
     if (tagOf(target) === "label" && target.control) {
       target = target.control;
@@ -1656,6 +1656,7 @@ IN_PAGE_RUNTIME_JS = r"""
       if (inner) target = inner;
     }
 
+    const { form, name, type } = target;
     const disabled = () => target.disabled || target.readOnly || target.matches?.(":disabled");
     if (disabled()) throw new Error("Field is disabled or read-only");
     const verify = async (accepted, message = "Field rejected the value") => {
@@ -1663,9 +1664,13 @@ IN_PAGE_RUNTIME_JS = r"""
       // the next step, even when that step is in the same in-page batch.
       await new Promise(resolve => setTimeout(resolve, 0));
       const check = () => {
+        if (target.form !== form || target.name !== name || target.type !== type) {
+          throw new Error("Form field changed");
+        }
         if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
       };
       check();
+      writes?.set(target, check);
       store.mutationSeq++;
       return check;
     };
@@ -3033,6 +3038,14 @@ ${expr}
     return out;
   }
 
+  class FormValidationError extends Error {}
+
+  function validateSubmission(form, submitter) {
+    if (!form.noValidate && !submitter?.formNoValidate && !form.checkValidity()) {
+      throw new FormValidationError("Form failed native validation");
+    }
+  }
+
   async function invokeDeclarativeWebMcpForm(decl, args) {
     const form = decl.form;
     const payload = (args && typeof args === "object") ? args : {};
@@ -3081,7 +3094,7 @@ ${expr}
     const shouldSubmit = payload.__submit !== false;
     let submitted = false;
     if (shouldSubmit) {
-      if (!form.noValidate && !form.checkValidity()) throw new Error("Form failed native validation");
+      validateSubmission(form);
       if (typeof form.requestSubmit === "function") {
         form.requestSubmit();
         submitted = true;
@@ -3441,6 +3454,10 @@ ${expr}
     return typeof out === "function" ? await out() : out;
   }
 
+  // A host wait can split one form into several in-page calls. Keep checks
+  // private to this runtime and consume them only in the same agent's batch.
+  const pendingWrites = new WeakMap();
+
   async function executeBatch(req) {
     if (req.formTarget && location.origin !== req.formTarget.origin) {
       throw new Error("Form target origin mismatch");
@@ -3465,7 +3482,7 @@ ${expr}
     const agentId = String(req.agent || "default");
     const st = getAgentState(agentId);
     const steps = req.steps || [];
-    const formBatch = req.formTarget || steps.some(s => /^(fill|set|type|select|upload|webmcp|calltool)$/i.test(s.op || s.action));
+    const formBatch = req.formBatchId || req.formTarget || steps.some(s => /^(fill|set|type|select|upload|webmcp|calltool)$/i.test(s.op || s.action));
     const query = String(req.query || "");
     const foldTables = req.fullTable !== true;
     const fullPage = req.fullPage === true;
@@ -3675,6 +3692,19 @@ ${expr}
       }
     }
 
+    const pending = req.formBatchId && pendingWrites.get(st);
+    const writes = pending && pending.id === req.formBatchId ? pending.writes : new Map();
+    if (req.formBatchId) pendingWrites.delete(st);
+    const checkWrites = () => {
+      for (const check of writes.values()) check();
+    };
+    const checkClick = el => {
+      const button = el?.closest?.("button,input") || el;
+      if (button?.form && ["submit", "image"].includes(button.type)) {
+        validateSubmission(button.form, button);
+        writes.clear();
+      }
+    };
     let pendingFile = false;
     for (let i = 0; i < steps.length; i++) {
       if (formBatch && errors.length) break;
@@ -3709,6 +3739,7 @@ ${expr}
         continue;
       }
       try {
+        checkWrites();
         // Implicit file fills can collect several input IDs for the host.
         // A dependent action must wait for host confirmation of each upload.
         const nextFile = pendingFile && targetRef && resolveEl(targetRef);
@@ -3878,7 +3909,11 @@ ${expr}
           active.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
           active.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
           if (key === "Enter" && active && active.form) {
-            active.form.requestSubmit ? active.form.requestSubmit() : active.form.submit();
+            checkWrites();
+            const submitter = ["submit", "image"].includes(active.type) ? active : undefined;
+            validateSubmission(active.form, submitter);
+            writes.clear();
+            active.form.requestSubmit ? active.form.requestSubmit(submitter) : active.form.submit();
             if (!store.navigating) await new Promise(r => setTimeout(r, 0));
           }
           if (store.navigating) return makeNavigatedEarlyReturn(i + 1);
@@ -3889,6 +3924,7 @@ ${expr}
           const hitEl = document.elementFromPoint(s.x, s.y);
           updateAgentCursor(st, hitEl, op, s.x, s.y);
           if (op === "click") {
+            checkClick(hitEl);
             const vw = window.innerWidth || document.documentElement.clientWidth || 0;
             const vh = window.innerHeight || document.documentElement.clientHeight || 0;
             if (req.cdpClick && s.x >= 0 && s.y >= 0 && s.x < vw && s.y < vh) {
@@ -4048,6 +4084,7 @@ ${expr}
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
+          if (op === "click") checkClick(el);
           if (req.cdpClick) {
             const pt = resolveTrustedClickPoint(el);
             if (pt) {
@@ -4071,7 +4108,7 @@ ${expr}
               const innerTarget = innerDoc.querySelector(innerSel);
               if (innerTarget) {
                 try { innerTarget.focus({ preventScroll: true }); } catch (_) {}
-                await setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append));
+                await setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append), writes);
                 continue;
               }
             }
@@ -4116,18 +4153,26 @@ ${expr}
             continue;
           }
           el.focus({ preventScroll: true });
-          await setNativeValue(el, stepValue ?? "", Boolean(s.append));
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes);
         } else if (op === "select") {
           if (!el.options) throw new Error("Target is not a select field");
           el.focus({ preventScroll: true });
-          await setNativeValue(el, stepValue ?? "");
+          await setNativeValue(el, stepValue ?? "", false, writes);
         }
       } catch (err) {
+        // A submit-only batch may have no preceding fill to mark it as a form.
+        if (err instanceof FormValidationError && !formBatch) throw err;
         if (req.guarded && (op === "eval" || op === "evaluate")) throw err;
         errors.push(`step ${stepNum} (${op}): ${err.message || err}`);
       }
     }
 
+    if (!errors.length && writes.size) {
+      checkWrites();
+      if (req.formBatchId && (req.skipSnapshot || req.moreFormSteps)) {
+        pendingWrites.set(st, { id: req.formBatchId, writes });
+      }
+    }
     const execMs = +(performance.now() - tExecStart).toFixed(2);
     if (store.navigating) {
       return makeNavigatedEarlyReturn(steps.length);
@@ -4152,6 +4197,7 @@ ${expr}
     if ((steps.length > 0 || req.hadPreSteps) && req.settle !== false) {
       const tSettle0 = performance.now();
       await waitQuietDom(14, 100);
+      if (!errors.length) checkWrites();
       settleMs = +(performance.now() - tSettle0).toFixed(2);
     }
     if (store.navigating) {
