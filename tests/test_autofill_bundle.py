@@ -1074,6 +1074,141 @@ def test_declarative_webmcp_enforces_form_owner(checkout_origin: str) -> None:
         rt.shutdown()
 
 
+def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          document.querySelector('#fn').outerHTML =
+            '<label id=caption for=entry>Notes <span id=count>0/100</span></label>'
+            + '<textarea id=entry maxlength=100 aria-labelledby=caption></textarea>'
+            + '<button type=button id=after onclick="window.nextClicks++">Next</button>';
+          window.nextClicks = 0;
+          const e = document.querySelector('#entry');
+          e.addEventListener('input', () => { document.querySelector('#count').textContent = e.value.length + '/100'; });
+        }""")
+        plan = tab.prepareAutofill()
+        steps = rt.cua.buildAutofillSteps(plan, {"entry": "hello"})
+        tab.fill("#entry", "hello").click("#after").diff()
+        assert tab.evalValue("[document.querySelector('#entry').value, document.querySelector('#count').textContent, nextClicks]") == ["hello", "5/100", 1]
+        tab.evalValue("document.querySelector('#entry').value = ''; document.querySelector('#count').textContent = '0/100';")
+        tab.applyAutofill(plan, {"entry": "hello"}).click("#after").diff()
+        assert tab.evalValue("[document.querySelector('#entry').value, document.querySelector('#count').textContent, nextClicks]") == ["hello", "5/100", 2]
+        tab.evalValue("document.querySelector('#entry').value = ''; document.querySelector('#count').textContent = '0/100';")
+        rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [*steps, {"op": "click", "selector": "#after"}]})
+        assert tab.evalValue("[document.querySelector('#entry').value, document.querySelector('#count').textContent, nextClicks]") == ["hello", "5/100", 3]
+
+        for html, mutate in (
+            ('<label for="ret">Email address</label><input id="ret">', "document.querySelector('label[for=ret]').textContent = 'City'"),
+            ('<label><span>Email address</span><input id="ret"></label>', "document.querySelector('label span').textContent = 'City'"),
+            ('<input id="ret" placeholder="Email address">', "document.querySelector('#ret').placeholder = 'City'"),
+            ('<input id="ret" aria-label="Email address">', "document.querySelector('#ret').setAttribute('aria-label', 'City')"),
+            ('<span id="tag">Email address</span><input id="ret" aria-labelledby="tag">', "document.querySelector('#tag').textContent = 'City'"),
+        ):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = {html!r};
+              window.retWrites = 0;
+              document.querySelector('#ret').addEventListener('input', () => window.retWrites++);
+            }}""")
+            p = tab.prepareAutofill()
+            row = p["match_form_fields_args"]["fields"][0]
+            rows = [{"uid": row["uid"], "field_id": row["field_id"], "status": "matched", "matched_field_ids": ["h_email"]}]
+            exported = rt.cua.buildAutofillSteps(rows, {"h_email": "ada@example.test"})
+            tab.evalValue(mutate)
+            for source, vals in ((p, {row["uid"]: "ada@example.test"}), (rows, {"h_email": "ada@example.test"})):
+                with pytest.raises(RuntimeError, match="field changed"):
+                    tab.applyAutofill(source, vals).diff()
+            with pytest.raises(RuntimeError, match="field changed"):
+                rt.execute({"session": tab.tab_id, "mode": "headless", "steps": exported})
+            assert tab.evalValue("[document.querySelector('#ret').value, retWrites]") == ["", 0]
+            fresh = tab.prepareAutofill()
+            tab.applyAutofill(fresh, {fresh["fields"][0]["uid"]: "Boston"}).diff()
+            assert tab.evalValue("document.querySelector('#ret').value") == "Boston"
+    finally:
+        rt.shutdown()
+
+
+def test_native_validation_survives_clobbered_novalidate_input(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          const f = document.querySelector('#checkout-form');
+          f.setAttribute('toolname', 'checkout');
+          f.setAttribute('toolautosubmit', '');
+          f.insertAdjacentHTML('beforeend', '<input type=hidden name=noValidate><input type=hidden name=checkValidity>');
+          document.querySelector('#fn').pattern = '[0-9]+';
+          window.nextClicks = 0;
+          document.body.insertAdjacentHTML('beforeend', '<button type=button id=after onclick="nextClicks++">Next</button>');
+        }""")
+        for action in (
+            lambda: tab.callTool("checkout", {"first_name": "blue"}).click("#after").diff(),
+            lambda: tab.fill("#fn", "blue").click("#pay-btn").click("#after").diff(),
+            lambda: tab.fill("#fn", "blue").press("Enter").click("#after").diff(),
+        ):
+            with pytest.raises(RuntimeError, match="validation"):
+                action()
+        assert tab.evalValue("[!!window.__submitted, nextClicks]") == [False, 0]
+        tab.evalValue("document.querySelector('#checkout-form').setAttribute('novalidate', '')")
+        for idx, action in enumerate((
+            lambda: tab.callTool("checkout", {"first_name": "blue"}).click("#after").diff(),
+            lambda: tab.fill("#fn", "blue").click("#pay-btn").click("#after").diff(),
+            lambda: tab.fill("#fn", "blue").press("Enter").click("#after").diff(),
+        ), start=1):
+            tab.evalValue("window.__submitted = false")
+            action()
+            assert tab.evalValue("[!!window.__submitted, nextClicks]") == [True, idx]
+    finally:
+        rt.shutdown()
+
+
+def test_form_target_url_path_rechecked_after_focus_and_between_writes(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        tab = rt.cua.createBrowserTab("headless", url)
+        for mode in ("change", "focus", "webmcp"):
+            tab.evalValue(f"""() => {{
+              history.replaceState({{}}, '', '/checkout.html');
+              const f = document.querySelector('#checkout-form');
+              f.setAttribute('toolname', 'checkout');
+              const fn = document.querySelector('#fn');
+              fn.value = '';
+              fn.removeAttribute('required');
+              let zip = document.querySelector('#zip');
+              if (!zip) {{
+                fn.insertAdjacentHTML('beforebegin', '<input id=zip name=zip>');
+                zip = document.querySelector('#zip');
+              }}
+              zip.value = '';
+              window.fnWrites = 0;
+              fn.oninput = () => window.fnWrites++;
+              fn.onfocus = () => {{ if ({mode!r} === 'focus') history.replaceState({{}}, '', '/address'); }};
+              zip.onchange = () => {{ if ({mode!r} !== 'focus') history.replaceState({{}}, '', '/address'); }};
+            }}""")
+            steps = (
+                [{"op": "webmcp", "tool": "checkout", "args": {"zip": "12345", "first_name": "Ada", "__submit": False}}]
+                if mode == "webmcp"
+                else (
+                    [{"op": "fill", "selector": "#fn", "value": "Ada"}]
+                    if mode == "focus"
+                    else [{"op": "fill", "selector": "#zip", "value": "12345"}, {"op": "fill", "selector": "#fn", "value": "Ada"}]
+                )
+            )
+            payload = {
+                "agent": "default",
+                "formTarget": {"tabId": None, "origin": checkout_origin, "url": url},
+                "steps": steps,
+                "skipSnapshot": True,
+                "settle": False,
+            }
+            res = tab.evalValue(f"window.__fmu.executeBatch({json.dumps(payload)})")
+            assert any("URL path mismatch" in e for e in res.get("errors", [])), (mode, res)
+            assert tab.evalValue("[location.pathname, document.querySelector('#fn').value, fnWrites]") == ["/address", "", 0]
+    finally:
+        rt.shutdown()
+
+
 def test_plain_submit_checks_blur_disabled_and_trusted_clicks(checkout_origin: str) -> None:
     rt = FasterMacUseRuntime()
     try:
