@@ -1120,6 +1120,10 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             ('<label for="ret">Email address</label><input id="ret">', "document.querySelector('label[for=ret]').textContent = 'City'"),
             ('<label><span>Email address</span><input id="ret"></label>', "document.querySelector('label span').textContent = 'City'"),
             ('<label for="ret"><span id="m">Email address</span><span id="c" hidden>City</span></label><input id="ret">', "(() => { document.querySelector('#m').hidden = true; document.querySelector('#c').hidden = false; })()"),
+            ('<span id="hl" hidden>Email address</span><input id="ret" aria-labelledby="hl">', "document.querySelector('#hl').textContent = 'City'"),
+            ('<span id="hl" style="display:none">Email address</span><input id="ret" aria-labelledby="hl">', "document.querySelector('#hl').textContent = 'City'"),
+            ('<span id="hl" hidden>Email address</span><span id="hd" hidden>City</span><input id="ret" aria-labelledby="hl">', "document.querySelector('#ret').setAttribute('aria-labelledby', 'hd')"),
+            ('<label id="hl" for="ret" hidden>Email address</label><input id="ret">', "document.querySelector('#hl').textContent = 'City'"),
             ('<input id="ret" placeholder="Email address">', "document.querySelector('#ret').placeholder = 'City'"),
             ('<input id="ret" aria-label="Email address">', "document.querySelector('#ret').setAttribute('aria-label', 'City')"),
             ('<span id="tag">Email address</span><input id="ret" aria-labelledby="tag">', "document.querySelector('#tag').textContent = 'City'"),
@@ -1161,6 +1165,38 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             tab.evalValue("const el = document.querySelector('#ph'); el.value = ''; el.placeholder = 'name@example.test';")
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
             assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
+        # Focus-time label retargeting must fail before writing for prepared fields.
+        for html, on_focus in (
+            ('<label id="fl" for="ret">Email address</label><input id="ret">', "document.querySelector('#fl').textContent = 'City'"),
+            ('<input id="ret" aria-label="Email address">', "e.setAttribute('aria-label', 'City')"),
+            ('<input id="ret" placeholder="Email address">', "e.placeholder = 'City'"),
+            ('<span id="fl">Email address</span><input id="ret" aria-labelledby="fl">', "document.querySelector('#fl').textContent = 'City'"),
+        ):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = {html!r};
+              window.retWrites = 0;
+              const e = document.querySelector('#ret');
+              e.addEventListener('input', () => window.retWrites++);
+              e.onfocus = () => {{ {on_focus}; }};
+            }}""")
+            p = tab.prepareAutofill()
+            uid = p["fields"][0]["uid"]
+            with pytest.raises(RuntimeError, match="field changed"):
+                tab.applyAutofill(p, {uid: "ada@example.test"}).diff()
+            assert tab.evalValue("[document.querySelector('#ret').value, retWrites]") == ["", 0]
+        # Plain (unprepared) fill/select must still allow harmless onfocus attribute updates.
+        for html, on_focus, op_fn, expected in (
+            ('<input id="pf" type="email" name="email">', "e.autocomplete = 'off'", lambda: tab.fill("#pf", "ada@example.test").diff(), "ada@example.test"),
+            ('<input id="pf" name="arrival">', "e.type = 'date'", lambda: tab.fill("#pf", "2026-12-24").diff(), "2026-12-24"),
+            ('<select id="pf" name="city"><option value=""></option><option value="Boston">Boston</option></select>', "e.autocomplete = 'off'", lambda: tab.select("#pf", "Boston").diff(), "Boston"),
+        ):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = {html!r};
+              const e = document.querySelector('#pf');
+              e.onfocus = () => {{ {on_focus}; }};
+            }}""")
+            op_fn()
+            assert tab.evalValue("document.querySelector('#pf').value") == expected
     finally:
         rt.shutdown()
 

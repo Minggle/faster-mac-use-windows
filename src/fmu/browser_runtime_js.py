@@ -1660,30 +1660,35 @@ IN_PAGE_RUNTIME_JS = r"""
 
   function visibleTextOf(rootEl, skipControls = false) {
     if (!rootEl) return "";
-    const parts = [];
-    const walk = (node, visHidden) => {
-      if (node.nodeType === 3) {
-        if (visHidden) return;
-        const t = String(node.nodeValue || "").replace(/\s+/g, " ").trim();
-        if (t) parts.push(t);
-        return;
-      }
-      if (node.nodeType !== 1) return;
-      if (skipControls && ["input", "select", "textarea", "button"].includes(tagOf(node))) return;
-      if (node.hidden) return;
-      let nextHidden = visHidden;
-      try {
-        const cs = window.getComputedStyle(node);
-        if (cs) {
-          if (cs.display === "none") return;
-          if (cs.visibility === "hidden" || cs.visibility === "collapse") nextHidden = true;
-          else if (cs.visibility === "visible") nextHidden = false;
+    const collect = (checkSelf, checkChildren) => {
+      const parts = [];
+      const walk = (node, visHidden, isRoot) => {
+        if (node.nodeType === 3) {
+          if (visHidden) return;
+          const t = String(node.nodeValue || "").replace(/\s+/g, " ").trim();
+          if (t) parts.push(t);
+          return;
         }
-      } catch (_) {}
-      for (const child of node.childNodes) walk(child, nextHidden);
+        if (node.nodeType !== 1) return;
+        if (skipControls && ["input", "select", "textarea", "button"].includes(tagOf(node))) return;
+        let nextHidden = visHidden;
+        if (isRoot ? checkSelf : checkChildren) {
+          if (node.hidden) return;
+          try {
+            const cs = window.getComputedStyle(node);
+            if (cs) {
+              if (cs.display === "none") return;
+              if (cs.visibility === "hidden" || cs.visibility === "collapse") nextHidden = true;
+              else if (cs.visibility === "visible") nextHidden = false;
+            }
+          } catch (_) {}
+        }
+        for (const child of node.childNodes) walk(child, nextHidden, false);
+      };
+      walk(rootEl, false, true);
+      return parts.join(" ").replace(/\s+/g, " ").trim();
     };
-    walk(rootEl, false);
-    return parts.join(" ").replace(/\s+/g, " ").trim();
+    return collect(true, true) || collect(false, true) || collect(false, false);
   }
 
   function resolveNativeLabelText(node) {
@@ -1790,14 +1795,17 @@ IN_PAGE_RUNTIME_JS = r"""
 
     if (expectedField && fieldIdentity(el) !== expectedField) throw new Error("Autofill field changed");
     const initialForm = target.form;
-    const initialControlSig = controlSignature(target);
     if (focusFirst) {
       el.focus({ preventScroll: true });
       checkFormTarget(formTarget);
-      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm || controlSignature(target) !== initialControlSig) {
+      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm) {
+        throw new Error("Autofill field changed");
+      }
+      if (expectedField && fieldIdentity(el) !== expectedField) {
         throw new Error("Autofill field changed");
       }
     }
+    const initialControlSig = controlSignature(target);
     const choice = tagOf(target) === "input" && ["checkbox", "radio"].includes(target.type);
     const disabled = () => target.disabled || target.readOnly || target.matches?.(':disabled,[aria-disabled="true"]');
     if (disabled() || !target.isConnected) {
