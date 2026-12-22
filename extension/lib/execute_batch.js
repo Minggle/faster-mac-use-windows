@@ -24,7 +24,7 @@ import {
   ensureResponsiveTabDebugger,
   evalInTab
 } from "./debugger.js";
-import { stopLiveScreencast, clearPendingPreview, captureViewportPreview, scheduleAsyncPreviewPush } from "./screencast.js";
+import { stopLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
 import { dispatchCdpInput, dispatchHumanizedClick } from "./cdp_input.js";
 import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
@@ -362,7 +362,6 @@ export async function handleExecuteBatch(id, params) {
             if (timer && typeof timer.unref === "function") timer.unref();
           }
         }
-        await new Promise(r => setTimeout(r, reqPayload.speed === "fastest" ? 0 : 15));
         if (chrome.tabs && typeof chrome.tabs.get === "function") {
           try {
             const postTab = await chrome.tabs.get(tabId);
@@ -594,12 +593,8 @@ export async function handleExecuteBatch(id, params) {
   if (batchRes && typeof batchRes === "object" && navWaitMs > 0) {
     batchRes.navWaitMs = Math.round(navWaitMs * 100) / 100;
   }
-  if (batchRes && typeof batchRes === "object" && (!reqPayload || reqPayload.skipPreview !== true)) {
-    if (reqPayload.speed === "verified") {
-      batchRes.preview = await captureViewportPreview(tabId);
-    } else if (reqPayload.speed !== "fastest" || !reqPayload.skipSnapshot) {
-      scheduleAsyncPreviewPush(tabId);
-    }
+  if (batchRes && !reqPayload.skipPreview && !reqPayload.skipSnapshot && !batchRes.needs_replan) {
+    scheduleAsyncPreviewPush(tabId);
   }
   if (guarded && batchRes) {
     batchRes.guarded = true;

@@ -104,18 +104,6 @@ struct WindowClip: Codable {
 
 enum OCRMode: String, Codable { case auto, delta, full }
 
-enum ExecutionSpeed: String, Codable {
-    case fastest, `default`, verified
-
-    var settle: (initial: Int, retries: Int, interval: Int) {
-        switch self {
-        case .fastest: return (0, 0, 0)
-        case .default: return (10, 2, 15)
-        case .verified: return (20, 3, 25)
-        }
-    }
-}
-
 struct NativeExpectation: Codable {
     let axLabel: String?
     let ocrText: String?
@@ -508,7 +496,6 @@ struct StatusUpdateSpec: Codable {
 }
 
 struct BatchRequest: Codable {
-    let speed: ExecutionSpeed?
     let observe: String?
     let abortOnModal: Bool?
     let expect: NativeExpectation?
@@ -747,8 +734,13 @@ let batchAttrNames: [String] = [
     kAXSubroleAttribute as String
 ]
 let batchAttrsCF = batchAttrNames as CFArray
+let treeAttrsCF = (batchAttrNames + [kAXChildrenAttribute as String]) as CFArray
+let clickAttrsCF = (batchAttrNames + [kAXFocusedAttribute as String, kAXSelectedAttribute as String]) as CFArray
 
 struct FastAXAttrs {
+    var children: [AXUIElement] = []
+    var focused = ""
+    var selected = ""
     var role: String = ""
     var subrole: String = ""
     var title: String = ""
@@ -794,11 +786,25 @@ func axChildren(_ el: AXUIElement) -> [AXUIElement] {
     return arr
 }
 
-func readBatchedAttrs(_ el: AXUIElement) -> FastAXAttrs {
+private let modalAttrs = [kAXChildrenAttribute as String, "AXSheets"] as CFArray
+
+func modalChildren(_ root: AXUIElement) -> (children: [AXUIElement], sheets: [AXUIElement]) {
+    var values: CFArray?
+    if AXUIElementCopyMultipleAttributeValues(root, modalAttrs, [], &values) == .success,
+       let pair = values as? [AnyObject], pair.count == 2 {
+        return (pair[0] as? [AXUIElement] ?? [], pair[1] as? [AXUIElement] ?? [])
+    }
+    var sheets: CFTypeRef?
+    AXUIElementCopyAttributeValue(root, "AXSheets" as CFString, &sheets)
+    return (axChildren(root), sheets as? [AXUIElement] ?? [])
+}
+
+func readBatchedAttrs(_ el: AXUIElement, children: Bool = false, click: Bool = false) -> FastAXAttrs {
     var out = FastAXAttrs()
     var valuesRef: CFArray?
-    let err = AXUIElementCopyMultipleAttributeValues(el, batchAttrsCF, [], &valuesRef)
-    if err == .success, let cfArr = valuesRef, CFArrayGetCount(cfArr) == batchAttrNames.count {
+    let names = children ? treeAttrsCF : click ? clickAttrsCF : batchAttrsCF
+    let err = AXUIElementCopyMultipleAttributeValues(el, names, [], &valuesRef)
+    if err == .success, let cfArr = valuesRef, CFArrayGetCount(cfArr) == CFArrayGetCount(names) {
         func item(_ idx: Int) -> AnyObject? {
             guard let ptr = CFArrayGetValueAtIndex(cfArr, idx) else { return nil }
             let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
@@ -831,6 +837,11 @@ func readBatchedAttrs(_ el: AXUIElement) -> FastAXAttrs {
             }
         }
         out.subrole = cleanText(item(7))
+        if children { out.children = item(8) as? [AXUIElement] ?? [] }
+        if click {
+            out.focused = cleanText(item(8))
+            out.selected = cleanText(item(9))
+        }
         return out
     }
     let rawRole = axString(el, kAXRoleAttribute)
@@ -839,6 +850,11 @@ func readBatchedAttrs(_ el: AXUIElement) -> FastAXAttrs {
     out.title = axString(el, kAXTitleAttribute)
     out.desc = axString(el, kAXDescriptionAttribute)
     out.value = axString(el, kAXValueAttribute)
+    if children { out.children = axChildren(el) }
+    if click {
+        out.focused = axString(el, kAXFocusedAttribute)
+        out.selected = axString(el, kAXSelectedAttribute)
+    }
     return out
 }
 
@@ -1183,7 +1199,7 @@ func walkAXTree(
     var didPruneWebArea = false
     let q = query?.lowercased()
     let hasQueryFilter = (q != nil && !q!.isEmpty)
-    let rootAttrs = readBatchedAttrs(root)
+    let rootAttrs = readBatchedAttrs(root, children: true)
     let hasRootBounds = rootAttrs.w > 40 && rootAttrs.h > 40
     let visibleClipRect = CGRect(
         x: Double(rootAttrs.x) - 40.0,
@@ -1201,7 +1217,7 @@ func walkAXTree(
             continue
         }
         visited += 1
-        let attrs = readBatchedAttrs(el)
+        let attrs = visited == 1 ? rootAttrs : readBatchedAttrs(el, children: true)
         let role = attrs.role
         if role == "menubar" || role == "menubaritem" {
             continue
@@ -1218,7 +1234,7 @@ func walkAXTree(
             let sub = !attrs.subrole.isEmpty ? attrs.subrole : axString(el, kAXSubroleAttribute)
             label = !sub.isEmpty ? sub : role
         }
-        let children = axChildren(el)
+        let children = attrs.children
         var val = attrs.value
         if role == "textarea" && !children.isEmpty {
             let desc = collectDescendantStaticText(el, initialChildren: children)
@@ -1410,8 +1426,8 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
     let state = EngineState.shared
     if let cached = state.appCache[lower] {
         if isProcessAndAXAlive(cached.pid) {
-            if let cachedWin = state.cachedAppWindows["\(cached.pid)|"],
-               axString(cachedWin, kAXRoleAttribute) == "AXWindow" {
+            if state.cachedAppWindows.keys.contains(where: { $0.hasPrefix("\(cached.pid)|") }) {
+                // resolveTargetWindow checks the selected window and its live title.
                 return cached
             }
             if hasReadyAXWindow(cached.pid) {
@@ -1422,6 +1438,17 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
         state.invalidateAppWindows(forPid: cached.pid)
     }
 
+    let matches = NSWorkspace.shared.runningApplications.filter {
+        !$0.isTerminated && ($0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower)
+    }
+    if let match = matches.first, matches.count == 1 || match.bundleIdentifier?.lowercased() == lower {
+        let pid = match.processIdentifier
+        if isProcessAndAXAlive(pid) && (hasReadyAXWindow(pid) || !launchIfNeeded) {
+            let found = TargetApp(pid: pid, name: match.localizedName ?? nameOrBundle)
+            if launchIfNeeded { state.appCache[lower] = found }
+            return found
+        }
+    }
     if let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
         for entry in infoList {
             if let ownerName = entry[kCGWindowOwnerName as String] as? String,
@@ -1437,20 +1464,6 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
                     }
                 }
             }
-        }
-    }
-    let ws = NSWorkspace.shared
-    if let match = ws.runningApplications.first(where: {
-        (($0.localizedName?.lowercased() == lower) || ($0.bundleIdentifier?.lowercased() == lower))
-            && !$0.isTerminated
-    }) {
-        let pid = match.processIdentifier
-        if isProcessAndAXAlive(pid) && (hasReadyAXWindow(pid) || !launchIfNeeded) {
-            let found = TargetApp(pid: pid, name: match.localizedName ?? nameOrBundle)
-            if hasReadyAXWindow(pid) {
-                state.appCache[lower] = found
-            }
-            return found
         }
     }
     if launchIfNeeded {
@@ -1653,8 +1666,8 @@ func resolveTargetWindow(
         cacheKey = "\(app.pid)|"
     }
 
-    func windowMatches(_ win: AXUIElement, allowHostFallback: Bool) -> Bool {
-        let titleLower = axString(win, kAXTitleAttribute).lowercased()
+    func windowMatches(_ win: AXUIElement, allowHostFallback: Bool, title: String? = nil) -> Bool {
+        let titleLower = (title ?? axString(win, kAXTitleAttribute)).lowercased()
         var metaLower: String?
         func getMeta() -> String {
             if let m = metaLower { return m }
@@ -1683,7 +1696,7 @@ func resolveTargetWindow(
         if axString(cached, kAXRoleAttribute) == "AXWindow" {
             let liveTitle = axString(cached, kAXTitleAttribute)
             let filterStillMatches = !hasStringFilter
-                || windowMatches(cached, allowHostFallback: true)
+                || windowMatches(cached, allowHostFallback: true, title: liveTitle)
             if filterStillMatches && (!state.isStructurallyDirty(app.pid) || !axChildren(cached).isEmpty) {
                 return .matched(cached, liveTitle)
             }
@@ -2081,7 +2094,7 @@ func postBackgroundClickToPid(_ pid: pid_t, window: SnapshotToken, x: Int, y: In
         HeldInputGuard.shared.lift()
     }
     // Check responsive controls early, retaining the 80 ms window for delayed changes.
-    for delay in [10, 30, 40] {
+    for delay in [2, 8, 30, 40] {
         guard interruptibleSleep(ms: delay) else { return .stopped }
         if changed() { return .success }
     }
@@ -2089,10 +2102,10 @@ func postBackgroundClickToPid(_ pid: pid_t, window: SnapshotToken, x: Int, y: In
 }
 
 func clickAXDigest(_ element: AXUIElement) -> String? {
-    let a = readBatchedAttrs(element)
+    let a = readBatchedAttrs(element, click: true)
     guard !a.role.isEmpty else { return nil }
     return crc32([a.role, a.title, a.desc, a.value, String(a.enabled),
-                  axString(element, kAXFocusedAttribute), axString(element, kAXSelectedAttribute)]
+                  a.focused, a.selected]
                   .joined(separator: "\n"))
 }
 
@@ -3194,7 +3207,10 @@ private var cachedWindow: (window: SCWindow, expires: DispatchTime)?
 @available(macOS 14.0, *)
 private func discoverWindows() -> Task<SCShareableContent?, Never> {
     Task(priority: .userInitiated) {
-        try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        // AX-only app discovery skips Quartz. Initialize the display connection
+        // before ScreenCaptureKit constructs a desktop-independent filter.
+        _ = CGMainDisplayID()
+        return try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
     }
 }
 
@@ -5687,7 +5703,7 @@ final class MenuBarController: NSObject {
                         captured = hit.image
                         return
                     }
-                    guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+                    guard let content = await discoverWindows().value else { return }
                     var targetWin = content.windows.first(where: { resolvedWid != 0 && $0.windowID == resolvedWid && $0.frame.width > 80 && $0.frame.height > 60 })
                     if targetWin == nil && pid > 0 {
                         let pidWins = content.windows.filter { $0.owningApplication?.processID == pid && $0.frame.width > 80 && $0.frame.height > 60 }
@@ -6784,18 +6800,15 @@ func clippedRow(from index: Int, count: Int, pane: FastAXAttrs, dy: Int, bounds:
 }
 
 func settleAndWalkAXTree(
-    prevCrc: String, shouldSettle: Bool, speed: ExecutionSpeed = .default, walk: () -> AXSnapshot
+    prevCrc: String, shouldSettle: Bool, walk: () -> AXSnapshot
 ) -> (snapshot: AXSnapshot, crc: String)? {
-    let delays = speed.settle
-    if shouldSettle && delays.initial > 0 && !interruptibleSleep(ms: delays.initial) { return nil }
     var snapshot = walk()
     var checksum = crc32(snapshot.nodes.map { $0.compactLine }.joined(separator: "\n"))
-    if shouldSettle {
-        for _ in 0..<delays.retries where checksum == prevCrc {
-            if !interruptibleSleep(ms: delays.interval) { return nil }
-            snapshot = walk()
-            checksum = crc32(snapshot.nodes.map { $0.compactLine }.joined(separator: "\n"))
-        }
+    // Callers can still request a settling read when an app updates asynchronously.
+    if shouldSettle && checksum == prevCrc {
+        guard interruptibleSleep(ms: 15) else { return nil }
+        snapshot = walk()
+        checksum = crc32(snapshot.nodes.map { $0.compactLine }.joined(separator: "\n"))
     }
     return (snapshot, checksum)
 }
@@ -6810,15 +6823,13 @@ struct ModalWatch {
     init(root: AXUIElement, pid: pid_t) {
         self.root = root
         application = AXUIElementCreateApplication(pid)
-        known = Set((axChildren(root) + sheets() + windows()).map { CFHash($0) })
+        let (children, sheets) = modalChildren(root)
+        known = Set((children + sheets + windows()).map { CFHash($0) })
     }
 
-    private func sheets() -> [AXUIElement] { elements(root, "AXSheets") }
-    private func windows() -> [AXUIElement] { elements(application, kAXWindowsAttribute) }
-
-    private func elements(_ owner: AXUIElement, _ key: String) -> [AXUIElement] {
+    private func windows() -> [AXUIElement] {
         var ref: CFTypeRef?
-        AXUIElementCopyAttributeValue(owner, key as CFString, &ref)
+        AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &ref)
         return ref as? [AXUIElement] ?? []
     }
 
@@ -6836,11 +6847,9 @@ struct ModalWatch {
     }
 
     mutating func blockingModal() -> AXUIElement? {
-        // Check the common case first. An attached sheet only needs two AX reads.
-        let children = axChildren(root)
-        if let modal = newDialog(children) { return modal }
-        let attached = sheets()
+        let (children, attached) = modalChildren(root)
         if let sheet = attached.first(where: { !known.contains(CFHash($0)) }) { return sheet }
+        if let modal = newDialog(children) { return modal }
         let standalone = windows()
         if let modal = newDialog(standalone) { return modal }
         known = Set((children + attached + standalone).map { CFHash($0) })
@@ -7098,7 +7107,6 @@ func executeRequest(_ req: BatchRequest) -> String {
     }
     state.appPidByKey[appNameKey] = app.pid
     let hadBaseline = canPersistWindowState && (state.windowBaselines[baselineKey] != nil)
-    let speed = req.speed ?? .default
     let stepsList = req.steps ?? []
     let hasSteps = !stepsList.isEmpty
     let isPureScreenshotOnly = hasSteps
@@ -7110,26 +7118,6 @@ func executeRequest(_ req: BatchRequest) -> String {
     // A visual wait needs its baseline before the first AX walk or lazy
     // accessibility retry. The post-wait walk supplies the returned snapshot.
     let visualWaitOnly = !hasQuery && !continuityMode && stepsList.count == 1 && startsWithWait
-    if speed != .fastest && hasSteps && !isPureScreenshotOnly && !visualWaitOnly {
-        let initAttrs = readBatchedAttrs(root)
-        let initBounds = CGRect(
-            x: initAttrs.x,
-            y: initAttrs.y,
-            width: max(200, initAttrs.w),
-            height: max(140, initAttrs.h)
-        )
-        MenuBarController.shared.updateAppWindowPreview(
-            pid: app.pid,
-            windowID: app.windowID,
-            appName: app.name,
-            winTitle: winTitle,
-            winRect: initBounds,
-            nodes: [],
-            cursor: state.agentCursors[agentId],
-            forceCapture: true
-        )
-    }
-
     var snapshots = state.snapshots[winKey] ?? WindowSnapshots()
     defer {
         if canPersistWindowState { state.snapshots[winKey] = snapshots }
@@ -7372,12 +7360,13 @@ func executeRequest(_ req: BatchRequest) -> String {
         cachedCapture = nil
         return captureWindow(exact: true, resolvedFrame: liveWindowFrame())?.pixels(nodes: ax.nodes, title: winTitle)?.content
     }
-    let checkVisual = (speed == .verified && hasSteps) || req.expect?.visualChange == true || stepsList.contains {
+    let checkVisual = req.expect?.visualChange == true || stepsList.contains {
         ($0.effectiveOp == "expect" || $0.effectiveOp.isEmpty) && $0.expect?.visualChange == true
     }
     let initialPixels = checkVisual ? visualDigest() : nil
     var verification: String?
     var mismatch = false
+    var verifiedAX = false
     func verify(_ expectation: NativeExpectation, before: Data?) {
         let start = visualClock()
         let deadline = start + Double(expectation.timeoutMs ?? 3000) / 1000
@@ -7388,6 +7377,7 @@ func executeRequest(_ req: BatchRequest) -> String {
             missing = ""
             if let label = expectation.axLabel {
                 ax = walk()
+                verifiedAX = true
                 if ax.nodes.contains(where: { $0.label.contains(label) || $0.value.contains(label) }) {
                     matched.append("axLabel")
                 } else { missing = "axLabel" }
@@ -7440,17 +7430,25 @@ func executeRequest(_ req: BatchRequest) -> String {
             return hid
         }
         defer { session?.restore() }
-        var watcher = steps.count > 1 && req.abortOnModal != false ? ModalWatch(root: root, pid: app.pid) : nil
+        let firstAction = steps.firstIndex { $0.effectiveOp != "diff" } ?? steps.count
+        var watcher = req.abortOnModal != false && firstAction + 1 < steps.count
+            ? ModalWatch(root: root, pid: app.pid) : nil
         for (i, step) in steps.enumerated() {
             if mismatch { break }
             if (step.effectiveOp == "expect" || step.effectiveOp.isEmpty), let spec = step.expect {
                 verify(spec, before: initialPixels)
                 continue
             }
+            // A restarted process owns a new UID namespace. Never run a
+            // dependent suffix against that process using the old references.
+            if pidChanged && step.explicitUidTarget != nil && step.optional != true {
+                let line = "# replan_needed at_step=\(i+1)/\(steps.count) completed=\(i) reason=\"stale_target\""
+                return ([line] + ax.nodes.map { "+ " + $0.compactLine }).joined(separator: "\n")
+            }
             let watchStart = watcher == nil ? 0 : visualClock()
-            if i > 0, let modal = watcher?.blockingModal() {
+            if i > firstAction, step.effectiveOp != "diff", let modal = watcher?.blockingModal() {
                 let checkMs = String(format: "%.3f", (visualClock() - watchStart) * 1000)
-                let sheet = walkAXTree(modal, winKey: winKey, token: ax.token)
+                let sheet = walkAXTree(modal, winKey: winKey, token: ax.token, maxElements: 16)
                 let targetsSheet = sheet.nodes.contains { node in
                     if let uid = step.effectiveUid { return node.uid == uid }
                     return step.effectiveName?.lowercased() == node.label.lowercased()
@@ -7488,6 +7486,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                         WindowStreamPool.shared.didMutate(pid: app.pid, windowID: app.windowID)
                     }
                     didMutate = true
+                    verifiedAX = false
                     cachedCapture = nil
                     snapshots.generation &+= 1
                     snapshots.pixels = nil
@@ -7496,9 +7495,6 @@ func executeRequest(_ req: BatchRequest) -> String {
                 if let expectation = step.expect {
                     if stepErrors.count == priorErrors { verify(expectation, before: before) }
                     else { mismatch = true }
-                }
-                if speed != .fastest && (stepDispatchedMutation || op == "move") && (op == "click" || op == "longPress" || op == "set" || op == "move" || op == "type" || op == "key" || op == "menu") {
-                    MenuBarController.shared.updateAppCursorOnly(cursor: state.agentCursors[agentId], op: op)
                 }
             }
             if op == "upload" {
@@ -8452,20 +8448,22 @@ func executeRequest(_ req: BatchRequest) -> String {
         if MenuBarController.shared.checkStopped() { return userStoppedErrorMessage }
     }
     func refreshAfterInput() -> AXSnapshot {
-        guard speed == .fastest && canPersistWindowState && !hasQuery else { return walk() }
+        if verifiedAX && ax.token.generation == generation { return ax }
+        guard canPersistWindowState && !hasQuery else { return walk() }
         let dirty = state.consumeDirtyState(app.pid)
-        let token = SnapshotToken(windowId: app.windowID, frame: liveWindowFrame(), generation: generation)
-        guard !dirty.structural, token.boundsHash == ax.token.boundsHash,
+        guard !dirty.structural, !dirty.hashes.isEmpty else { return walk() }
+        let token = SnapshotToken(windowId: app.windowID, frame: liveWindowFrame(), generation: snapshots.generation &+ dirty.seq)
+        guard token.boundsHash == ax.token.boundsHash,
               let nodes = refreshDirtyLeavesInPlace(nodes: ax.nodes, elements: ax.elements,
-                                                     dirtyHashes: dirty.hashes, refreshValueBearers: dirty.hashes.isEmpty)
+                                                     dirtyHashes: dirty.hashes, refreshValueBearers: false)
         else { return walk() }
         return AXSnapshot(token: token, nodes: nodes, elements: ax.elements, prunedWebArea: ax.prunedWebArea,
                           visited: ax.visited, truncated: ax.truncated)
     }
     var newCrc: String
     if didMutate {
-        guard let settled = settleAndWalkAXTree(prevCrc: prevCrc, shouldSettle: req.settle ?? true,
-                                              speed: speed, walk: refreshAfterInput),
+        guard let settled = settleAndWalkAXTree(prevCrc: prevCrc, shouldSettle: req.settle == true && !verifiedAX,
+                                              walk: refreshAfterInput),
               !MenuBarController.shared.checkStopped() else { return userStoppedErrorMessage }
         ax = settled.snapshot
         newCrc = settled.crc
@@ -8570,9 +8568,6 @@ func executeRequest(_ req: BatchRequest) -> String {
         header += " cursor=\(cur.uid)@(\(cur.x),\(cur.y))"
     }
     header += " els=\(ax.nodes.count) crc=\(newCrc) obs=\(state.currentPidSeq(app.pid)) ms=\(String(format: "%.1f", elapsedMs))"
-    if speed == .verified, let initialPixels, let after = visualDigest() {
-        header += " visual_changed=\(initialPixels != after) visual_hash=\(after.prefix(6).map { String(format: "%02x", $0) }.joined())"
-    }
     header += captureMetrics
     if let cropRatio { header += " ocr_crop_ratio=\(String(format: "%.5f", cropRatio))" }
     if let visualWaitMs { header += " visual_wait_ms=\(String(format: "%.2f", visualWaitMs))" }
@@ -8580,7 +8575,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     if !stepErrors.isEmpty { header += HeldInputGuard.shared.receipt }
     header += ax.traversalHeader
     if let uid = req.rootUid { header += " rootUid=\(uid)" }
-    if req.bounds == true || speed == .verified || continuityMode || req.clip != nil || stepsList.contains(where: { $0.clip != nil }) {
+    if req.bounds == true || continuityMode || req.clip != nil || stepsList.contains(where: { $0.clip != nil }) {
         header += " frame=\(Int(headerFrame.minX)),\(Int(headerFrame.minY)),\(Int(headerFrame.width)),\(Int(headerFrame.height))"
     }
     if stepErrors.isEmpty && continuityDisconnectedReason == nil && !foregroundHID {
@@ -8650,7 +8645,7 @@ func executeRequest(_ req: BatchRequest) -> String {
     } else {
         nodeLines = ax.nodes.map { $0.compactLine }
     }
-    if req.bounds == true || speed == .verified {
+    if req.bounds == true {
         nodeLines = appendNodeBoxes(nodeLines, nodes: ax.nodes + prevNodes)
     }
     out.append(contentsOf: nodeLines)

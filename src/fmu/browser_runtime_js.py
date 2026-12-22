@@ -1838,7 +1838,7 @@ IN_PAGE_RUNTIME_JS = r"""
     store.mutationSeq++;
   }
 
-  async function waitQuietDom(quietMs = 15, maxWaitMs = 110) {
+  async function waitQuietDom(quietMs = 5, maxWaitMs = 30) {
     const start = performance.now();
     let lastSeenSeq = store.mutationSeq;
     let lastChangeTime = start;
@@ -3524,6 +3524,7 @@ ${expr}
     const escalations = [];
     const stepOffset = Number(req.stepOffset || 0);
     const tExecStart = performance.now();
+    let ranMacro = false;
 
     const makeNavigatedEarlyReturn = (nextIdx) => ({
       navigated: true,
@@ -3894,6 +3895,7 @@ ${expr}
         if (op === "webmcp" || op === "calltool") {
           const tName = s.tool || s.name || s.target;
           const res = await invokeWebMcp(tName, s.args || stepValue || {});
+          if (res?.macro) ranMacro = true;
           store.mutationSeq++;
           if (res !== undefined) {
             evalOutputs.push(`webmcp(${tName}): ${safeStringifyEval(res)}`);
@@ -4082,6 +4084,9 @@ ${expr}
           if (req.cdpClick) {
             const pt = resolveTrustedClickPoint(el);
             if (pt) {
+              // The next key is routed by document.activeElement. Transfer focus
+              // before the trusted click crosses into a different renderer.
+              if (isCrossOriginIframeEl(el)) el.focus({ preventScroll: true });
               return makeCdpClickReturn(i + 1, pt.x, pt.y);
             }
           }
@@ -4189,10 +4194,19 @@ ${expr}
     }
 
     let settleMs = 0;
-    if ((steps.length > 0 || req.hadPreSteps) && req.settle !== false) {
+    // Explicit predicates already wait for their result. Only settle a DOM snapshot.
+    if ((!compact || errors.length) && (steps.length || req.hadPreSteps) && req.settle !== false) {
       const tSettle0 = performance.now();
-      const delays = { fastest: [5, 30], default: [15, 110], verified: [30, 250] };
-      await waitQuietDom(...delays[req.speed || "default"]);
+      if (ranMacro) {
+        // A virtual macro runs entirely in-page. Let its queued frame callbacks
+        // publish their changes, bounding the wait on throttled background tabs.
+        await new Promise(resolve => {
+          const frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+          const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 60);
+        });
+      } else {
+        await waitQuietDom();
+      }
       settleMs = +(performance.now() - tSettle0).toFixed(2);
     }
     if (store.navigating) {

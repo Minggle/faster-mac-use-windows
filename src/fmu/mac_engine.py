@@ -724,7 +724,6 @@ class MacNativeEngine:
             record_perf_event(
                 {
                     "surface": "app",
-                    "speed_tier": req.get("speed", "default"),
                     "replan_aborts": int(replan is not None),
                     "expect_verified": int(any(line.startswith("# verified ok=true ") for line in out.splitlines())),
                     "bridge": "ax",

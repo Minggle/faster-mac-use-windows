@@ -159,8 +159,6 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_execution(req: dict[str, Any], *, native: bool) -> None:
-    if req.get("speed", "default") not in ("fastest", "default", "verified"):
-        raise ValueError("speed must be fastest, default or verified")
     if req.get("observe", "diff") not in ("header", "verify", "diff"):
         raise ValueError("observe must be header, verify or diff")
     if "abortOnModal" in req and not isinstance(req["abortOnModal"], bool):

@@ -75,7 +75,6 @@ MCP_TOOL_SCHEMA = {
             "diff": {"type": "boolean"},
             "fullTable": {"type": "boolean"},
             "fullPage": {"type": "boolean"},
-            "speed": {"type": "string", "enum": ["fastest", "default", "verified"], "default": "default"},
             "observe": {"type": "string", "enum": ["header", "verify", "diff"],
                         "description": "Use verify with expect for a one-line receipt, or header for a compact result."},
             "abortOnModal": {"type": "boolean", "default": True,

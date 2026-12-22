@@ -237,6 +237,7 @@ class BrowserEngine:
         self._agent_colors: dict[str, str] = {}
         self.clients = SessionRegistry()
         self._strict_csp_hosts: set[str] = set()
+        self._last_adapter_miss: tuple[str, Path, int] | None = None
         self._mac_engine_inst: Any = None
         self._state_lock = threading.RLock()
         self._sweep_lock = threading.Lock()
@@ -3240,7 +3241,11 @@ class BrowserEngine:
             sess.ensure_runtime()
 
     def _dispatch_cdp_mouse_click(self, sess: BrowserTabSession, x: float, y: float) -> None:
-        dispatch_cdp_mouse_click(sess, x, y)
+        if not sess.is_extension and not self._is_cdp_chrome:
+            # Playwright sends move, press and release as one trusted mouse action.
+            sess._raw_page.mouse.click(x, y)
+        else:
+            dispatch_cdp_mouse_click(sess, x, y)
 
     def _dispatch_captcha_click(self, sess: BrowserTabSession, x: float, y: float, *, warmth: bool = True) -> None:
         if sess.is_extension:
@@ -3876,11 +3881,6 @@ class BrowserEngine:
                 except Exception as click_exc:
                     if guarded or not _is_navigation_error(click_exc):
                         acc_errors.append(f"step {step_offset} ({action_label}): {click_exc}")
-                try:
-                    if not sess._raw_page.is_closed():
-                        sess._raw_page.wait_for_timeout(0 if payload.get("speed") == "fastest" else 15)
-                except _BROWSER_OPS_ERRORS:
-                    pass
                 if not sess._raw_page.is_closed():
                     post_click_url = str(getattr(sess._raw_page, "url", "") or "")
                     if click_url and post_click_url and post_click_url != click_url:
@@ -4627,7 +4627,7 @@ class BrowserEngine:
 
     def execute_batch(self, req: dict[str, Any]) -> str:
         validate_execution(req, native=False)
-        if req.get("agent") in self.bounds_agents or req.get("speed") == "verified":
+        if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         if req.get("observe") == "diff":
             req = {**req, "diff": True}
@@ -5115,7 +5115,7 @@ class BrowserEngine:
         done_payload: dict[str, Any],
     ) -> str:
         self._cancel_pending_preview()
-        options = {k: req[k] for k in ("speed", "observe", "abortOnModal") if k in req}
+        options = {k: req[k] for k in ("observe", "abortOnModal") if k in req}
         if len(steps) > 1 and req.get("abortOnModal", True):
             options.update(batchId=str(time.monotonic_ns()), totalSteps=len(steps))
         needs_ext_for_req = (
@@ -5285,7 +5285,7 @@ class BrowserEngine:
                 part_opts = dict(options)
                 if part and part_opts.get("batchId"):
                     part_opts["watchOffset"] = next((i for i, st in enumerate(steps) if st is part[0]), 0)
-                if not final and req.get("speed") == "fastest":
+                if not final:
                     part_opts["skipPreview"] = True
                 checks = [part[-1]["expect"]] if part and part[-1].get("expect") else []
                 if final and req.get("expect"):
@@ -5428,8 +5428,6 @@ class BrowserEngine:
             guard_options["macroDocument"] = macro_document
         sess.touch()
         sess.enable_background_focus_emulation()
-        if req.get("speed") != "fastest":
-            sess.start_playwright_screencast()
         sess.ensure_runtime()
         tab_attach_ms = (time.perf_counter() - t0) * 1000.0
         in_page_wall_ms = 0.0
@@ -5452,7 +5450,7 @@ class BrowserEngine:
                             f'completed={replan["completed"]} reason="{replan["reason"]}" ms={replan["ms"]}')
                     record_perf_event({
                         "surface": "web", "bridge": "mv3" if sess.is_extension else "playwright",
-                        "speed_tier": req.get("speed", "default"), "replan_aborts": 1, "expect_verified": 0,
+                        "replan_aborts": 1, "expect_verified": 0,
                         "step_count": replan["completed"], "target": sanitize_url_target(sess.last_url),
                         "timings_ms": {"total": round((time.perf_counter() - t0) * 1000, 2),
                                        "replan": replan["ms"]},
@@ -6229,11 +6227,19 @@ class BrowserEngine:
         if res.get("webMcpTools"):
             header += f' webmcp={json.dumps(res["webMcpTools"])}'
         skill_suggest_line: str | None = None
-        if sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
+        compact_receipt = req.get("observe") == "verify" and receipt and not failed
+        if not compact_receipt and sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
             try:
-                from fmu.headlessify import load_adapter, maybe_skill_suggestion_notice
+                from fmu.headlessify import get_sites_dir, load_adapter, maybe_skill_suggestion_notice, normalize_domain
 
-                h_adapter = load_adapter(sess.last_url)
+                # A miss scans every site file. Reuse it until another host or
+                # a newly published adapter changes the directory.
+                sites = get_sites_dir()
+                key = (normalize_domain(sess.last_url), sites, sites.stat().st_mtime_ns)
+                h_adapter = None
+                if key != self._last_adapter_miss:
+                    h_adapter = load_adapter(sess.last_url, sites_dir=sites)
+                    self._last_adapter_miss = key if h_adapter is None else None
                 if h_adapter and isinstance(h_adapter.get("actions"), dict):
                     verified_acts = [
                         k for k, v in sorted(h_adapter["actions"].items())
@@ -6246,7 +6252,7 @@ class BrowserEngine:
                 skill_suggest_line = maybe_skill_suggestion_notice(sess.last_url, project_path=caller_proj_path)
             except OSError:
                 pass
-        if (agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs"):
+        if not compact_receipt and ((agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs")):
             header += "\n# api: click(uid|text), fill(uid,val), select(uid,val), move(uid|text), press(key), waitFor(text|sel), waitForCaptchaClear(), captchaStatus(), wait(ms), text(sel?), eval(code), fetch(url,opts?), screenshot(path?,fullPage?), setViewport(w,h), layoutAudit(widths?), errors(), callTool(name,args), saveMacro(name,steps), diff(), snapshot(full=True)"
             sess.documented = True
             sess._documented_agents.add(agent_id)
@@ -6353,7 +6359,7 @@ class BrowserEngine:
         perf_payload: dict[str, Any] = {
             "surface": "web",
             "bridge": bridge_kind,
-            "speed_tier": req.get("speed", "default"), "replan_aborts": 0, "expect_verified": verified,
+            "replan_aborts": 0, "expect_verified": verified,
             "agent": agent_id,
             "session": sess.tab_id,
             "target": sanitize_url_target(sess.last_url),
@@ -6391,8 +6397,6 @@ class BrowserEngine:
         is_headless_tab = not sess.is_extension and not self._is_cdp_chrome
         preview_file: str | None = sess.last_preview_path
         if _preview_enabled() and sess in self._tabs.values():
-            if not sess.is_extension and req.get("speed") == "verified":
-                preview_file = sess.capture_viewport_preview()
             if sess.is_extension and isinstance(res.get("preview"), dict):
                 preview_file = self._apply_inline_preview(
                     sess, res["preview"], url_hint=sess.last_url, push_frame=False
@@ -6429,7 +6433,7 @@ class BrowserEngine:
             }
         )
         if (_preview_enabled() and not sess.is_extension and sess in self._tabs.values()
-                and req.get("speed") != "verified" and not guard_options.get("skipPreview")):
+                and not guard_options.get("skipPreview")):
             self._schedule_async_preview(
                 sess,
                 target=target_short,

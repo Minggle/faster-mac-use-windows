@@ -44,7 +44,19 @@ func axString(_ el: AXUIElement, _ name: String) -> String {
     return name == kAXTitleAttribute ? readBatchedAttrs(el).title : ""
 }
 func axChildren(_ el: AXUIElement) -> [AXUIElement] { children[CFHash(el)] ?? [] }
-func readBatchedAttrs(_ el: AXUIElement) -> FastAXAttrs { attrs[CFHash(el)] ?? FastAXAttrs() }
+var attachedSheets: [AXUIElement] = []
+func modalChildren(_ root: AXUIElement) -> (children: [AXUIElement], sheets: [AXUIElement]) {
+    (axChildren(root), attachedSheets)
+}
+var treeReads = 0
+func readBatchedAttrs(_ el: AXUIElement, children: Bool = false, click: Bool = false) -> FastAXAttrs {
+    var out = attrs[CFHash(el)] ?? FastAXAttrs()
+    if children {
+        if CFEqual(el, root) { treeReads += 1 }
+        out.children = axChildren(el)
+    }
+    return out
+}
 func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ key: CFString, _ value: inout CFTypeRef?) -> AXError {
     guard key as String == kAXWindowsAttribute, let windows else { return .attributeUnsupported }
     value = windows as CFArray
@@ -63,7 +75,10 @@ func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError 
     pressCount += 1
     if scenario.hasPrefix("modal"), pressCount == 2 {
         let sheet = node("sheet", "Session expired")
-        if scenario == "modalDialog" {
+        if scenario == "modalAttached" {
+            children[CFHash(root)]?.removeLast()
+            attachedSheets.append(sheet)
+        } else if scenario == "modalDialog" {
             attrs[CFHash(sheet)]?.role = "window"
             attrs[CFHash(sheet)]?.subrole = "AXSystemDialog"
             children[CFHash(root)]?.removeLast()
@@ -223,7 +238,13 @@ func run(_ options: [String: Any] = [:]) -> String {
 
 let scenario = CommandLine.arguments[1]
 switch scenario {
-case "modal", "modalOff", "modalInside", "modalDialog":
+case "restart":
+    _ = node("button", "Press", kAXPressAction)
+    EngineState.shared.appPidByKey["fixture"] = pid - 1
+    let output = run(["steps": [["op":"click", "uid":"@a77"], ["op":"click", "name":"Press"]]])
+    precondition(output.contains("reason=\"stale_target\"") && pressCount == 0, output)
+    precondition(!run(["steps": [["op":"click", "name":"Press"]]]).contains("! errors") && pressCount == 1)
+case "modal", "modalOff", "modalInside", "modalDialog", "modalAttached":
     _ = node("button", "Outside", kAXPressAction)
     let click = ["op": "click", "name": "Outside"]
     let last = scenario == "modalInside" ? ["op": "click", "name": "Sign in again"] : click
@@ -247,18 +268,16 @@ case "verifyPixels":
     let changed = run(["observe": "verify", "steps": [["op": "wait", "ms": 5]],
                        "expect": ["visualChange": true, "timeoutMs": 0]])
     precondition(changed.hasPrefix("# verified ok=true matched=visualChange"), changed)
-case "tier":
+case "verifyOnce":
     _ = node("button", "Saved", kAXPressAction)
     let click = ["op": "click", "name": "Saved"]
     let spec = ["axLabel": "Saved", "timeoutMs": 0] as [String: Any]
-    for (tier, expected) in [("fastest", []), ("default", [10,15,15]), ("verified", [20,25,25,25])] {
-        waits.removeAll()
-        let output = run(["steps": [click], "expect": spec, "observe": "verify", "speed": tier, "settle": true])
-        precondition(output.hasPrefix("# verified ok=true matched=axLabel") && waits == expected, "\(output) \(waits)")
-    }
+    let output = run(["steps": [click], "expect": spec, "observe": "verify"])
+    precondition(output.hasPrefix("# verified ok=true matched=axLabel") && waits.isEmpty, output)
+    precondition(treeReads == 2, "initial and expect only: \(treeReads)")
     let bad = ["op": "click", "name": "Saved", "expect": ["axLabel": "Missing", "timeoutMs": 0]] as [String: Any]
     let failure = run(["steps": [bad, click], "observe": "verify"])
-    precondition(failure.contains("ok=false missing=axLabel") && pressCount == 4, failure)
+    precondition(failure.contains("ok=false missing=axLabel") && pressCount == 2, failure)
 case "coldWait", "retry", "fallback":
     if scenario == "retry" { SCStream.failures = [-3821, -3808] }
     if scenario == "fallback" { SCStream.failures = Array(repeating: -3821, count: 8) }
@@ -397,7 +416,7 @@ case "click":
     let target = node("button", "Toggle")
     let click = ["steps": [["op": "click", "name": "Toggle"]]]
     let noop = run(click)
-    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [10, 30, 40], noop)
+    precondition(noop.contains("code=E_BG_CLICK_NOOP error=bg_click_noop") && posted == 2 && waits == [2, 8, 30, 40], noop)
     onWait = { attrs[CFHash(target)]?.value = "Changed" }
     let changed = run(click)
     precondition(!changed.contains("! errors") && changed.contains("Changed") && posted == 4, changed)

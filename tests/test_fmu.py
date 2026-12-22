@@ -282,7 +282,7 @@ class TestFasterMacUse(unittest.TestCase):
     def test_09_calculator_crash_recovery(self) -> None:
         if self._calculator_was_running:
             self.skipTest("Never force-quit a Calculator session that predates the suite")
-        # Force-kill the suite's Calculator to check @a UID persistence.
+        # A process restart invalidates its UIDs. Recover using the new controls.
         self.rt.execute({"reset": True})
         self.rt.execute({"surface": "app", "app": "Calculator", "steps": [{"action": "key", "key": "escape"}]})
         c_snap = self.rt.execute({"surface": "app", "app": "Calculator", "diff": False})
@@ -291,20 +291,33 @@ class TestFasterMacUse(unittest.TestCase):
             "",
         )
         self.assertTrue(seven_uid.startswith("@a"), f"Missing button 7 UID in: {c_snap}")
-        subprocess.run(["killall", "-9", "Calculator"], capture_output=True)
-        # Immediately click seven_uid (from the killed process) on Turn 2
-        c_after_kill = self.rt.execute({
-            "surface": "app",
-            "app": "Calculator",
-            "steps": [
-                {"op": "click", "uid": seven_uid},
-                {"op": "click", "name": "Multiply"},
-                {"op": "click", "name": "6"},
-                {"op": "click", "name": "Equals"},
-            ],
-        })
-        self.assertNotIn("! errors:", c_after_kill)
-        self.assertIn("42", c_after_kill)
+        pid = int(c_snap.split(" pid=", 1)[1].split()[0])
+        os.kill(pid, 9)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("Calculator did not exit")
+        steps = [
+            {"op": "click", "uid": seven_uid},
+            {"op": "click", "name": "Multiply"},
+            {"op": "click", "name": "6"},
+            {"op": "click", "name": "Equals"},
+        ]
+        stopped = self.rt.execute({"surface": "app", "app": "Calculator", "steps": steps})
+        self.assertIn('# replan_needed at_step=1/4 completed=0 reason="stale_target"', stopped)
+        fresh = next((line.split()[1] for line in stopped.splitlines() if 'button "7"' in line), "")
+        self.assertTrue(fresh.startswith("@a"), stopped)
+        self.assertNotEqual(fresh, seven_uid)
+        steps[0] = {"op": "click", "uid": fresh}
+        recovered = self.rt.execute({"surface": "app", "app": "Calculator", "steps": steps,
+                                     "expect": {"axLabel": "42", "timeoutMs": 1500}})
+        self.assertNotIn("! errors:", recovered)
+        self.assertIn("42", recovered)
 
     def test_10_multi_handle_repl_comments_and_cli_flags(self) -> None:
         url = f"{self.server.base_url}/pricing"

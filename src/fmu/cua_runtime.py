@@ -533,7 +533,7 @@ class AppHandle:
         return self.flush(diff=False, rootUid=rootUid)
 
     def flush(self, diff: bool | None = None, *, full: bool = False, rootUid: str | None = None,
-              speed: str = "default", observe: str | None = None, abortOnModal: bool = True) -> str:
+              observe: str | None = None, abortOnModal: bool = True) -> str:
         self._fresh = False
         if diff is None:
             diff = self._prefer_diff or not self._uninitialized
@@ -542,7 +542,7 @@ class AppHandle:
             req["rootUid"] = rootUid
         if self._pending_steps:
             req["steps"], self._pending_steps = self._pending_steps, []
-        _execution_options(req, speed, observe, abortOnModal)
+        _execution_options(req, observe, abortOnModal)
         out = self.runtime.mac.execute(req)
         if self._uninitialized:
             self.initial_state = out
@@ -550,7 +550,7 @@ class AppHandle:
         return out
 
 
-def _execution_options(req: dict[str, Any], speed: str, observe: str | None, abort: bool) -> None:
+def _execution_options(req: dict[str, Any], observe: str | None, abort: bool) -> None:
     steps = req.get("steps") or []
     if steps and steps[-1].get("op") == "expect":
         req["expect"] = steps.pop()["expect"]
@@ -558,8 +558,6 @@ def _execution_options(req: dict[str, Any], speed: str, observe: str | None, abo
     for i in reversed(range(len(steps))):
         if steps[i].get("op") == "expect" and i and steps[i-1].get("op") != "expect":
             steps[i-1]["expect"] = steps.pop(i)["expect"]
-    if speed != "default":
-        req["speed"] = speed
     if observe:
         req["observe"] = observe
     if not abort:
@@ -1703,7 +1701,7 @@ class TabHandle:
         full_table: bool = False,
         query: str = "",
         full_page: bool = False,
-        *, speed: str = "default", observe: str | None = None, abortOnModal: bool = True,
+        *, observe: str | None = None, abortOnModal: bool = True,
     ) -> str:
         self._fresh = False
         receipt, self._autofill_receipt = self._autofill_receipt, ""
@@ -1758,7 +1756,7 @@ class TabHandle:
         if self._guarded_next:
             payload["_guarded"] = True
             self._guarded_next = False
-        _execution_options(payload, speed, observe, abortOnModal)
+        _execution_options(payload, observe, abortOnModal)
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
             self._initial_state = out
