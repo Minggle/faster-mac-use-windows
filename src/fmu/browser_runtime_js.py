@@ -1782,7 +1782,6 @@ IN_PAGE_RUNTIME_JS = r"""
       node.getAttribute?.("autocomplete") || "",
       node.getAttribute?.("role") || "",
       effectiveLabel,
-      legend,
       section
     ];
   }
@@ -1821,7 +1820,7 @@ IN_PAGE_RUNTIME_JS = r"""
     }
   }
 
-  async function setNativeValue(el, value, append, writes, expectedField, formTarget, focusFirst = false) {
+  async function setNativeValue(el, value, append, writes, expectedField, formTarget, focusFirst = false, targetRef = null) {
     checkFormTarget(formTarget);
     const target = editableTarget(el);
 
@@ -1830,13 +1829,42 @@ IN_PAGE_RUNTIME_JS = r"""
     const preFocusTag = tagOf(target);
     const preFocusId = target.id || "";
     const preFocusName = target.name || "";
+    const preFocusSection = resolveLegendAndSection(target).section;
+    let preFocusCssMatch = false;
+    let preFocusPwMatch = false;
+    if (focusFirst && !expectedField && typeof targetRef === "string" && targetRef.trim()) {
+      try {
+        preFocusCssMatch = Boolean(el.matches?.(targetRef) && queryOneDeep(targetRef) === el);
+      } catch (_) {}
+      if (!preFocusCssMatch) {
+        try {
+          preFocusPwMatch = Boolean(resolvePlaywrightSelector(targetRef) === el);
+        } catch (_) {}
+      }
+    }
     if (focusFirst) {
       el.focus({ preventScroll: true });
       checkFormTarget(formTarget);
+      let postFocusTargetOk = true;
+      if (preFocusCssMatch) {
+        try {
+          postFocusTargetOk = Boolean(el.matches?.(targetRef) && queryOneDeep(targetRef) === el);
+        } catch (_) {
+          postFocusTargetOk = false;
+        }
+      } else if (preFocusPwMatch) {
+        try {
+          postFocusTargetOk = Boolean(resolvePlaywrightSelector(targetRef) === el);
+        } catch (_) {
+          postFocusTargetOk = false;
+        }
+      }
       if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm
           || tagOf(target) !== preFocusTag
           || (preFocusId && (target.id || "") !== preFocusId)
-          || (target.name || "") !== preFocusName) {
+          || (target.name || "") !== preFocusName
+          || resolveLegendAndSection(target).section !== preFocusSection
+          || !postFocusTargetOk) {
         throw new Error("Autofill field changed");
       }
       if (expectedField && fieldIdentity(el) !== expectedField) {
@@ -4404,10 +4432,10 @@ ${expr}
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
-          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget, true);
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget, true, targetRef);
         } else if (op === "select") {
           if (!el.options) throw new Error("Target is not a select field");
-          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget, true);
+          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget, true, targetRef);
         }
       } catch (err) {
         // A submit-only batch may have no preceding fill to mark it as a form.

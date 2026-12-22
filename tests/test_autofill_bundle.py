@@ -1167,6 +1167,33 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             tab.evalValue(f"const el = document.querySelector('#ph'); el.value = ''; el.placeholder = {orig_ph!r};")
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
             assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
+        # Live progress counter inside a fieldset legend must not invalidate sibling prepared fields,
+        # while swapping the legend section (Billing -> Shipping) still must fail before writing.
+        for kind, expect_ok in (("counter", True), ("section", False)):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = `
+                <fieldset id="address">
+                  <legend id="caption">Billing contact <span id="count" aria-live="polite">0/2</span></legend>
+                  <label for="firstName">First name</label><input id="firstName" name="first_name" autocomplete="given-name">
+                  <label for="entry">Email address</label><input id="entry" type="email" name="email" autocomplete="email">
+                </fieldset>`;
+              window.lpWrites = 0;
+              const refs = [...document.querySelectorAll('#address input')];
+              for (const el of refs) el.oninput = () => {{
+                window.lpWrites++;
+                if ({kind!r} === 'section') document.querySelector('#caption').textContent = 'Shipping contact';
+                if ({kind!r} === 'counter') document.querySelector('#count').textContent = refs.filter(i => i.value).length + '/2';
+              }};
+            }}""")
+            p = tab.prepareAutofill()
+            vals = {p["fields"][0]["uid"]: "Ada", p["fields"][1]["uid"]: "ada@example.test"}
+            if expect_ok:
+                tab.applyAutofill(p, vals).diff()
+                assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, document.querySelector('#count').textContent, lpWrites]") == ["Ada", "ada@example.test", "2/2", 2]
+            else:
+                with pytest.raises(RuntimeError, match="field changed"):
+                    tab.applyAutofill(p, vals).diff()
+                assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, lpWrites]") == ["Ada", "", 1]
         # Focus-time label retargeting must fail before writing for prepared fields.
         for html, on_focus in (
             ('<label id="fl" for="ret">Email address</label><input id="ret">', "document.querySelector('#fl').textContent = 'City'"),
@@ -1219,6 +1246,41 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             with pytest.raises(RuntimeError, match="field changed"):
                 op_fn()
             assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, pfWrites]") == ["", 0]
+        # Plain fill/select must reject focus-time cross-section moves while allowing in-place id addition.
+        for ctrl_html, target_sel, value, is_select in (
+            ('<input name="email" type="email" aria-label="Email address">', '#billing [name="email"]', "ada@example.test", False),
+            ('<select name="city" aria-label="City"><option value=""></option><option value="Boston">Boston</option></select>', '#billing [name="city"]', "Boston", True),
+        ):
+            for keep in (False, True):
+                tab.evalValue(f"""() => {{
+                  document.querySelector('#checkout-form').innerHTML =
+                    '<fieldset id="billing"><legend>Billing</legend>' + {ctrl_html!r} + '</fieldset>' +
+                    '<fieldset id="shipping"><legend>Shipping</legend></fieldset>';
+                  window.spWrites = 0;
+                  const f = document.querySelector('#checkout-form');
+                  const el = f.querySelector('input, select');
+                  f.oninput = () => window.spWrites++;
+                  el.onfocus = () => {{
+                    if ({str(keep).lower()}) {{ el.id = 'billing-' + el.name; return; }}
+                    const clone = el.cloneNode(true);
+                    clone.id = 'billing-' + el.name;
+                    el.before(clone);
+                    el.id = 'shipping-' + el.name;
+                    f.querySelector('#shipping').append(el);
+                  }};
+                }}""")
+                action = (
+                    (lambda: tab.select(target_sel, value).diff())
+                    if is_select
+                    else (lambda: tab.fill(target_sel, value).diff())
+                )
+                if keep:
+                    action()
+                    assert tab.evalValue(f"[document.querySelector({target_sel!r}).value, spWrites]") == [value, 1]
+                else:
+                    with pytest.raises(RuntimeError, match="field changed"):
+                        action()
+                    assert tab.evalValue(f"[document.querySelector({target_sel!r}).value, document.querySelector('#shipping [name]').value, spWrites]") == ["", "", 0]
     finally:
         rt.shutdown()
 
