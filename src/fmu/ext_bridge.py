@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from contextvars import ContextVar
 import hashlib
 import json
@@ -26,11 +27,12 @@ from fmu.browser_cdp import (
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
-from fmu.cli import DEFAULT_RUNTIME_SOCK
+from fmu.cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK
 from fmu.prefs import get_profile_prefs
 from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
+SHARED_BRIDGE_PORT = 19222
 MAX_INLINE_UPLOAD_BYTES = 25 * 1024 * 1024
 
 MAX_CHUNKED_UPLOAD_BYTES: int | None = None
@@ -125,6 +127,14 @@ def _prepare_extension_batch(
     return batch, wait_s
 
 
+def _skip_summary(skipped: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "skipped": skipped,
+        "skippedCount": len(skipped),
+        "skippedCounts": dict(Counter(row["reason"] for row in skipped)),
+    }
+
+
 class _BridgeClient:
     """One connected MV3 Chrome extension WebSocket client (one Chrome profile)."""
 
@@ -173,7 +183,8 @@ class ExtensionWebSocketBridge:
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         if preferred_port is None:
-            preferred_port = int(os.environ.get("FMU_BRIDGE_PORT", "19222"))
+            shared = os.environ.get("FMU_RUNTIME_SOCK", SHARED_RUNTIME_SOCK) == SHARED_RUNTIME_SOCK
+            preferred_port = int(os.environ.get("FMU_BRIDGE_PORT", SHARED_BRIDGE_PORT if shared else 0))
         self.preferred_port = preferred_port
         self.port: int = 0
         self.port_fallback_reason: str | None = None
@@ -222,6 +233,7 @@ class ExtensionWebSocketBridge:
         if not bound:
             self.port_fallback_reason = str(last_err) if last_err else "address in use"
             srv.bind(("127.0.0.1", 0))
+            srv.settimeout(1.0)
         srv.listen(8)
         self.port = int(srv.getsockname()[1])
         self._srv_sock = srv
@@ -229,27 +241,26 @@ class ExtensionWebSocketBridge:
         t.start()
 
     def ensure_preferred_port(self) -> None:
-        if self._stopped or self.preferred_port == 0 or self.port == self.preferred_port or self._ready_event.is_set():
+        if not self.port_fallback_reason:
             return
-        test_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            test_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            test_srv.bind(("127.0.0.1", self.preferred_port))
-        except OSError:
-            test_srv.close()
-            return
-        old_srv = self._srv_sock
-        test_srv.listen(8)
-        self._srv_sock = test_srv
-        self.port = int(test_srv.getsockname()[1])
-        self.port_fallback_reason = None
-        if old_srv is not None:
+        with self._client_lock:
+            if self._stopped or self._clients or not self.port_fallback_reason:
+                return
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                old_srv.close()
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", self.preferred_port))
+                srv.listen(8)
             except OSError:
-                pass
-        t = threading.Thread(target=self._accept_loop, name="fmu-ext-ws-bridge", daemon=True)
-        t.start()
+                srv.close()
+                return
+            old_srv = self._srv_sock
+            self._srv_sock = srv
+            self.port = self.preferred_port
+            self.port_fallback_reason = None
+            if old_srv is not None:
+                old_srv.close()
+            threading.Thread(target=self._accept_loop, name="fmu-ext-ws-bridge", daemon=True).start()
 
     def _daemon_request(self, request: dict[str, Any], timeout: float) -> str:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -440,17 +451,22 @@ class ExtensionWebSocketBridge:
             "connected": connected,
             "port": self.port,
             "preferredPort": self.preferred_port,
-            "wsUrl": f"ws://127.0.0.1:{self.preferred_port}/ext",
+            "wsUrl": f"ws://127.0.0.1:{self.preferred_port or self.port}/ext",
             "portFallbackReason": self.port_fallback_reason,
             "client": primary_hello,
+            "extensionBuild": primary_hello.get("extensionBuild", ""),
             "clientCount": len(ordered),
             "clients": clients_info,
         }
 
     def _accept_loop(self) -> None:
-        while not self._stopped and self._srv_sock is not None:
+        listener = self._srv_sock
+        while listener is not None and not self._stopped and listener is self._srv_sock:
             try:
-                conn, _ = self._srv_sock.accept()
+                conn, _ = listener.accept()
+            except TimeoutError:
+                self.ensure_preferred_port()
+                continue
             except OSError:
                 break
             threading.Thread(
@@ -921,6 +937,14 @@ class ExtensionWebSocketBridge:
                         continue
                     if msg_type == "tabRemoved":
                         self._drop_tab_route(msg.get("tabId"), only_client_id=client.client_id)
+                    elif msg_type == "tabReplaced":
+                        old_id, new_id = msg["oldTabId"], msg["newTabId"]
+                        with self._route_lock:
+                            if self._tab_to_client.get(old_id) == client.client_id:
+                                del self._tab_to_client[old_id]
+                            self._tab_to_client[new_id] = client.client_id
+                    elif msg_type == "tabClaimed":
+                        self._record_routes(client.client_id, tab_id=msg["tabId"], window_id=msg.get("windowId"))
                     elif msg_type == "tabsReaped" and isinstance(msg.get("tabs"), list):
                         for t_rec in msg["tabs"]:
                             if isinstance(t_rec, dict):
@@ -1346,7 +1370,7 @@ class ExtensionWebSocketBridge:
             if method in ("createBrowserTab", "getTab", "getTabInfo", "reopenTab"):
                 res["profileId"] = client.profile_id
             if method in ("sweepTabs", "reapAgentTabs", "restoreTabClaims", "listTabs", "closeAgentTabs"):
-                for field in ("tabs", "reapedTabs", "closedTabs", "skipped"):
+                for field in ("tabs", "reapedTabs", "closedTabs", "skipped", "protectedTabs"):
                     for row in res.get(field) or []:
                         row["profileId"] = client.profile_id
         return res
@@ -1646,16 +1670,17 @@ class ExtensionWebSocketBridge:
                     result = self._call_rpc_on_client(
                         target, method, {**p, field: batch}, timeout, check_stopped=check_stopped
                     )
-                except (ConnectionError, TimeoutError):
+                except (ConnectionError, TimeoutError) as exc:
+                    reason = "rpc-timeout" if isinstance(exc, TimeoutError) else "profile-offline"
                     merged["skipped"].extend(
-                        {"profileId": pid, "tabId": row["tabId"], "reason": "profile-offline"} for row in batch
+                        {"profileId": pid, "tabId": row["tabId"], "reason": reason} for row in batch
                     )
                     continue
                 self._record_result_routes(target.client_id, method, result)
                 for key, values in result.items():
                     if isinstance(values, list):
                         merged.setdefault(key, []).extend(values)
-            return merged
+            return {**merged, **_skip_summary(merged["skipped"])}
 
         if client_id is not None:
             target = self._get_client(client_id)
@@ -2023,6 +2048,7 @@ class ExtensionWebSocketBridge:
             kept_count = 0
             ungrouped_count = 0
             protected_tabs: list[Any] = []
+            skipped: list[dict[str, Any]] = []
             closed_tabs: list[Any] = []
             first_err = None
             any_ok = False
@@ -2039,6 +2065,7 @@ class ExtensionWebSocketBridge:
                     kept_count += int(res.get("keptCount") or 0)
                     ungrouped_count += int(res.get("ungroupedCount") or 0)
                     protected_tabs.extend(res.get("protectedTabs") or [])
+                    skipped.extend(res.get("skipped") or res.get("protectedTabs") or [])
                     closed_tabs.extend(res.get("closedTabs") or [])
             if not any_ok and first_err is not None:
                 raise first_err
@@ -2048,6 +2075,7 @@ class ExtensionWebSocketBridge:
                 "keptCount": kept_count,
                 "ungroupedCount": ungrouped_count,
                 "protectedTabs": protected_tabs,
+                **_skip_summary(skipped),
                 "closedTabs": closed_tabs,
             }
 
@@ -2071,6 +2099,7 @@ class ExtensionWebSocketBridge:
 
         if method == "sweepTabs":
             merged_counts: dict[str, int] = {}
+            skipped = []
             swept_profiles: list[str] = []
             parked_ids: list[Any] = []
             collapsed_ids: list[Any] = []
@@ -2097,6 +2126,7 @@ class ExtensionWebSocketBridge:
                         for k, v in res["counts"].items():
                             if isinstance(v, (int, float)) and not isinstance(v, bool):
                                 merged_counts[k] = merged_counts.get(k, 0) + int(v)
+                    skipped.extend(res.get("skipped") or [])
                     parked_ids.extend(res.get("parkedTabIds") or [])
                     collapsed_ids.extend(res.get("collapsedGroupIds") or [])
                     reaped_tabs.extend(res.get("reapedTabs") or [])
@@ -2107,6 +2137,7 @@ class ExtensionWebSocketBridge:
             return {
                 **base_meta,
                 "counts": merged_counts,
+                **_skip_summary(skipped),
                 "parkedTabIds": parked_ids,
                 "collapsedGroupIds": collapsed_ids,
                 "reapedTabs": reaped_tabs,

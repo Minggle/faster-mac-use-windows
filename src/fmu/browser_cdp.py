@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -20,6 +21,8 @@ from urllib.parse import urljoin, urlparse
 from fmu.browser_runtime_js import _IFRAME_PROBE_JS
 from fmu.prefs import load_prefs
 from fmu.request import (
+    listener_deadline,
+    step_wait_ms,
     _HAS_SCHEME_RE,
     _SHORTHAND_STEP_VERBS as _SHORTHAND_STEP_VERBS,
     _normalize_nav_url as _normalize_nav_url,
@@ -34,8 +37,9 @@ if TYPE_CHECKING:
 _LINE_UID_RE = re.compile(r"^(?:[+~-] )?(@u\d+) ")
 
 try:
-    from playwright.sync_api import Error as _PlaywrightError
+    from playwright.sync_api import Error as _PlaywrightError, Page as _PlaywrightPage
 except ImportError:
+    _PlaywrightPage = None
     _PlaywrightError = None  # type: ignore[assignment]
 
 _BROWSER_OPS_ERRORS: tuple[type[BaseException], ...] = (
@@ -43,6 +47,33 @@ _BROWSER_OPS_ERRORS: tuple[type[BaseException], ...] = (
     if _PlaywrightError is not None
     else (OSError, RuntimeError, TimeoutError, ValueError, KeyError, AttributeError, TypeError)
 )
+
+
+def evaluate_page(page: Any, expression: str, *args: Any) -> Any:
+    """Bound Playwright evaluation on its own loop, including a nonresponsive renderer."""
+    if _PlaywrightPage is None or not isinstance(page, _PlaywrightPage):
+        return page.evaluate(expression, *args)
+    # Page.evaluate has no timeout parameter. FMU passes serializable values,
+    # so we can time out the underlying coroutine on the same dispatcher.
+    steps = args[0].get("steps", []) if args and isinstance(args[0], dict) else []
+    timeout = min(180.0, 30.0 + sum(step_wait_ms(s) for s in steps if isinstance(s, dict)) / 1000)
+    deadline = listener_deadline.get()
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError("Playwright evaluation deadline expired")
+
+    async def evaluate() -> Any:
+        task = asyncio.create_task(page._impl_obj.evaluate(expression, *args))
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if done:
+            return task.result()
+        # Playwright still owns the protocol response. Drain it on completion
+        # or page teardown without cancelling the transport or replaying the action.
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise TimeoutError(f"Playwright evaluation timed out after {timeout:.2f}s, completion uncertain")
+
+    return page._sync(evaluate())
 
 
 def _url_matches_target(live_url: str | None, requested_url: str | None) -> bool:
@@ -726,7 +757,8 @@ def dispatch_cdp_text_keys(sess: BrowserTabSession, text: str) -> None:
 def prep_cdp_iframe_target(sess: BrowserTabSession, spec: dict[str, Any]) -> dict[str, Any]:
     uid = str(spec.get("uid") or spec.get("label") or "iframe")
     try:
-        prep = sess._raw_page.evaluate(
+        prep = evaluate_page(
+            sess._raw_page,
             "s => (window.__fmu && typeof window.__fmu.prepIframeTarget === 'function' ? window.__fmu.prepIframeTarget(s) : null)",
             {
                 "uid": spec.get("uid"),

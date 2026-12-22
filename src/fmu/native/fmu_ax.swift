@@ -5110,6 +5110,7 @@ final class MenuBarController: NSObject {
 
     let statusLock = NSLock()
     var statusItem: NSStatusItem?
+    private var tabCloseStatus: String?
     var hudPanel: FMUHudPanel?
     var hudView: FMUHudView?
     var highlightPanel: FMUHudPanel?
@@ -6433,6 +6434,11 @@ final class MenuBarController: NSObject {
         addAction("Sweep Safe Stale Agent Tabs", .closeTabs, #selector(menuSweepSafeTabsClicked))
         addAction("Reopen Last Closed Agent Tab", .reset, #selector(menuReopenClosedTabClicked))
         addAction("Close All Agent-Opened Chrome Tabs", .closeTabs, #selector(menuCloseAgentTabsClicked))
+        if let status = tabCloseStatus {
+            let item = NSMenuItem(title: status, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
 
         menu.addItem(NSMenuItem.separator())
         addAction("Quit fmu Menu Bar & Daemon", .close, #selector(menuQuitClicked))
@@ -6560,8 +6566,26 @@ final class MenuBarController: NSObject {
 
     @objc private func menuCloseAgentTabsClicked() {
         let rtSock = self.runtimeSocketPath
+        tabCloseStatus = "Closing agent tabs…"
         DispatchQueue.global(qos: .userInteractive).async {
-            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"closeAgentTabs\":true,\"all\":true,\"force\":true}")
+            let payload = #"{"closeAgentTabs":true,"all":true,"force":true,"format":"json"}"#
+            let raw = trySendToDaemon(socketPath: rtSock, payload: payload, timeoutSec: 15)
+            let status: String
+            if let data = raw?.data(using: .utf8),
+               let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let closed = result["closedCount"] as? Int {
+                let reasons = result["skippedCounts"] as? [String: Int] ?? [:]
+                let details = reasons.sorted { $0.key < $1.key }.map { "\($0.value) \($0.key)" }
+                status = "Closed \(closed) Chrome tabs" + (details.isEmpty ? "" : " · Skipped " + details.joined(separator: ", "))
+            } else if let error = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
+                status = "Close failed · " + String(error.prefix(100))
+            } else {
+                status = "Close unconfirmed · Daemon unavailable or timed out"
+            }
+            DispatchQueue.main.async {
+                self.tabCloseStatus = status
+                self.statusItem?.button?.toolTip = status
+            }
         }
     }
 

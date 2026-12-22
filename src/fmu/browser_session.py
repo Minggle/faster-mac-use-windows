@@ -14,6 +14,7 @@ from typing import Any, TYPE_CHECKING
 
 from fmu import browser_cdp as _browser_cdp
 from fmu.browser_cdp import (
+    evaluate_page,
     _BROWSER_OPS_ERRORS,
     _LINE_UID_RE,
     _PREVIEW_FILE_LOCK,
@@ -64,7 +65,7 @@ def _append_uid_boxes(sess: Any, lines: list[str]) -> list[str]:
     uids = [m.group(1) for line in lines if isinstance(line, str) and (m := _LINE_UID_RE.match(line))]
     if not uids:
         return lines
-    boxes = sess._raw_page.evaluate(_UID_BOXES_JS, uids) or {}
+    boxes = evaluate_page(sess._raw_page, _UID_BOXES_JS, uids) or {}
     out_lines: list[str] = []
     for line in lines:
         m = _LINE_UID_RE.match(line) if isinstance(line, str) else None
@@ -439,7 +440,8 @@ class BrowserTabSession:
                 except _BROWSER_OPS_ERRORS:
                     pass
             try:
-                self._raw_page.evaluate(
+                evaluate_page(
+                    self._raw_page,
                     "() => { window.__fmuExpectedViewport = null; if (window.__fmuStore) window.__fmuStore.mutationSeq++; }"
                 )
             except _BROWSER_OPS_ERRORS:
@@ -462,7 +464,8 @@ class BrowserTabSession:
             },
         )
         try:
-            self._raw_page.evaluate(
+            evaluate_page(
+                self._raw_page,
                 f"() => {{ window.__fmuExpectedViewport = {{ width: {w}, height: {h} }}; if (window.__fmuStore) window.__fmuStore.mutationSeq++; }}"
             )
         except _BROWSER_OPS_ERRORS:
@@ -482,7 +485,7 @@ class BrowserTabSession:
         max_attempts = 12 if self.is_extension else 6
         for attempt in range(max_attempts):
             try:
-                self._raw_page.evaluate(IN_PAGE_RUNTIME_JS)
+                evaluate_page(self._raw_page, IN_PAGE_RUNTIME_JS)
                 self._runtime_ensured = True
                 return
             except Exception as exc:

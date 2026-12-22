@@ -7,6 +7,7 @@ import ast
 from contextvars import copy_context
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -16,6 +17,7 @@ import time
 from typing import Any
 
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+from .ext_bridge import _skip_summary
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
 from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
@@ -1986,6 +1988,8 @@ class CuaNamespace:
         if kwargs:
             opts.update(kwargs)
         res = self.runtime.run_maintenance_sweep(
+            prune_clients=False,
+            keep_chrome_ids={int(tid) for tid in opts.get("keepTabIds") or []},
             dry_run=bool(opts.get("dryRun") or opts.get("dry_run")),
             force_safe_reap=bool(opts.get("forceSafeReap") or opts.get("force_safe_reap")),
             mode=str(opts["mode"]) if opts.get("mode") else None,
@@ -2746,6 +2750,7 @@ class CuaNamespace:
         if kwargs:
             opts.update(kwargs)
         keep_chrome, keep_tabs = self._resolve_tab_refs(opts.get("keep"))
+        keep_chrome.update(int(tid) for tid in opts.get("keepTabIds") or [])
         only_chrome: set[int] | None = None
         only_tabs: set[str] | None = None
         if opts.get("tabs") is not None:
@@ -2772,6 +2777,8 @@ class CuaNamespace:
             only_chrome_ids=only_chrome,
             only_tab_ids=only_tabs,
             force=bool(opts.get("force")),
+            include_pinned=opts.get("includePinned") is True,
+            as_json=opts.get("format") == "json",
         )
         self.runtime._prune_closed_tab_handles()
         return out
@@ -5021,11 +5028,14 @@ class FasterMacUseRuntime:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
         from fmu.tab_ledger import TabLedger
 
+        control = ("bridgeStatus", "listTabs", "agentTabs", "agentSessions", "closeAgentTabs", "closeMyTabs",
+                   "cleanupTabs", "sweepTabs", "closedTabs", "sessionEnd", "_bridgeRpc", "stop", "resume")
         for dead in self.browser.clients.take_dead():
             self._pool.submit(self._retire_client, dead)
-        for idle in self._prune_idle_clients():
-            if ident is None or idle.owner != ident.owner:
-                self._pool.submit(self.browser.retire_client, idle, idle=True)
+        if not any(key in req for key in control):
+            for idle in self._prune_idle_clients():
+                if ident is None or idle.owner != ident.owner:
+                    self._pool.submit(self.browser.retire_client, idle, idle=True)
         if req.get("sessionEnd"):
             if ident is None:
                 return "# fmu session end ignored (unknown caller)"
@@ -5077,24 +5087,8 @@ class FasterMacUseRuntime:
     ) -> list[AgentClient]:
         from fmu.prefs import get_tab_cleanup_policy
 
-        clients = self.browser.clients
-        if min_interval_s > 0 and not clients.idle_prune_due(min_interval_s, now):
-            return []
         eff_idle = float(get_tab_cleanup_policy().get("sessionIdleSec", 1800)) if idle_sec is None else float(idle_sec)
-        if eff_idle <= 0:
-            return []
-        # Liveness probes can wait on the browser worker and re-enter the registry.
-        # A request that finishes during the scan may have created a tab after
-        # the snapshot. Keep its namespace until a fresh scan can see that tab.
-        scan_started = time.monotonic()
-        busy = self.browser.active_session_short_ids()
-        idle_clients = clients.take_idle(
-            eff_idle,
-            busy_short_ids=busy,
-            scan_started=scan_started,
-            min_interval_s=min_interval_s,
-            now=now,
-        )
+        idle_clients = self.browser.clients.prune_idle(eff_idle, self.browser.active_session_short_ids, min_interval_s, now)
         if idle_clients:
             with self._global_lock:
                 for client in idle_clients:
@@ -5110,9 +5104,11 @@ class FasterMacUseRuntime:
         mode: str | None = None,
         now_ms: int | None = None,
         policy_override: dict[str, Any] | None = None,
+        prune_clients: bool = True,
+        keep_chrome_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        for dead in self.browser.clients.take_dead(min_interval_s=0.0):
-            if not dry_run:
+        if prune_clients and not dry_run:
+            for dead in self.browser.clients.take_dead(min_interval_s=0.0):
                 self._retire_client(dead)
         live: list[dict[str, Any]] = []
         sweep_res = self.browser.sweep_tabs(
@@ -5122,6 +5118,7 @@ class FasterMacUseRuntime:
             now_ms=now_ms,
             policy_override=policy_override,
             live_tabs=live if not dry_run else None,
+            keep_chrome_ids=keep_chrome_ids,
         )
         retired_idle: list[str] = []
         if not dry_run:
@@ -5131,13 +5128,22 @@ class FasterMacUseRuntime:
                 idle_sec=float(pol.get("sessionIdleSec", 1800)),
                 min_interval_s=0.0,
                 now=now_s,
-            )
+            ) if prune_clients else []
             for client in idle_clients:
                 self.browser.retire_client(client, idle=True)
             retired_idle = [c.short_id for c in idle_clients]
             if isinstance(sweep_res.get("chrome"), dict):
-                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(live_tabs=live, policy=pol or None, now=now_s)
+                sweep_res["orphanReap"] = self.browser.reap_ledger_orphans(
+                    live_tabs=live, policy=pol or None, now=now_s, keep_chrome_ids=keep_chrome_ids,
+                )
             self._prune_closed_tab_handles()
+        chrome = sweep_res.get("chrome") or {}
+        orphans = sweep_res.get("orphanReap") or {}
+        # An orphan can be kept in the idle pass and closed moments later.
+        outcomes = {(t.get("profileId"), t["tabId"]) for t in orphans.get("reapedTabs", [])}
+        skipped = {(t.get("profileId"), t["tabId"]): t for t in chrome.get("skipped", []) + orphans.get("skipped", [])}
+        sweep_res.update(_skip_summary([t for key, t in skipped.items() if key not in outcomes]
+                                       + sweep_res["headless"].get("skipped", [])))
         sweep_res["retiredIdleSessions"] = retired_idle
         return sweep_res
 
@@ -5255,6 +5261,7 @@ class FasterMacUseRuntime:
             caller_agent = str(req.get("agent") or "default").strip() or "default"
             helper_cua = self._get_agent_session(caller_agent).cua
             keep_chrome, keep_tabs = helper_cua._resolve_tab_refs(eff_keep)
+            keep_chrome.update(int(tid) for tid in spec.get("keepTabIds") or req.get("keepTabIds") or [])
             only_chrome: set[int] | None = None
             only_tabs: set[str] | None = None
             if eff_tabs is not None:
@@ -5289,6 +5296,8 @@ class FasterMacUseRuntime:
                 only_chrome_ids=only_chrome,
                 only_tab_ids=only_tabs,
                 force=eff_force,
+                include_pinned=req.get("includePinned") is True or spec.get("includePinned") is True,
+                as_json=(spec.get("format") or req.get("format")) == "json",
             )
             self._prune_closed_tab_handles()
             return out
@@ -5300,6 +5309,8 @@ class FasterMacUseRuntime:
             raw_spec = req.get("cleanupTabs") if req.get("cleanupTabs") not in (None, False) else req.get("sweepTabs")
             spec = raw_spec if isinstance(raw_spec, dict) else {}
             res = self.run_maintenance_sweep(
+                prune_clients=False,
+                keep_chrome_ids={int(tid) for tid in spec.get("keepTabIds") or req.get("keepTabIds") or []},
                 dry_run=bool(spec.get("dryRun") or spec.get("dry_run") or req.get("dryRun")),
                 force_safe_reap=bool(spec.get("forceSafeReap") or spec.get("force_safe_reap") or req.get("forceSafeReap")),
                 mode=str(spec.get("mode") or req.get("mode")) if (spec.get("mode") or req.get("mode")) else None,
@@ -5532,6 +5543,7 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     import fcntl
     import threading
 
+    os.environ["FMU_RUNTIME_SOCK"] = socket_path
     lock_path = Path(f"{socket_path}.lock")
     lock_fp = open(lock_path, "a+", encoding="utf-8")
     locked = False
@@ -5559,13 +5571,22 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     stop_ev = threading.Event()
 
     def _maintenance_sweeper() -> None:
+        from fmu.telemetry import record_perf_event, sanitize_error
+
         while not stop_ev.wait(30.0):
             if is_user_stopped():
                 continue
             try:
-                runtime.run_maintenance_sweep()
-            except (ConnectionError, TimeoutError, RuntimeError):
-                pass
+                result = runtime.run_maintenance_sweep()
+                skips = result.get("orphanReap", {}).get("skippedCounts")
+                if skips:
+                    record_perf_event({"surface": "maintenance", "op": "orphanReap",
+                                       "skippedCount": sum(skips.values()), "skippedCounts": skips})
+                error = (result.get("chrome") or {}).get("error")
+            except (ConnectionError, TimeoutError, RuntimeError) as exc:
+                error = str(exc)
+            if error:
+                record_perf_event({"surface": "maintenance", "op": "sweepTabs", "errors": [sanitize_error(error)]})
 
     threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
 

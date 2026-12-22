@@ -19,7 +19,8 @@ if _SRC_DIR not in sys.path:
 
 from fmu import ATTRIBUTION, __version__  # noqa: E402
 
-DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock")
+SHARED_RUNTIME_SOCK = "/tmp/fmu-runtime.sock"
+DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", SHARED_RUNTIME_SOCK)
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )

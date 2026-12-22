@@ -65,6 +65,7 @@ import { readRecaptchaChallengeFrame, dispatchHumanizedClick } from "./lib/cdp_i
 import { buildUploadCandidateSelectors, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
 import {
   loadAgentTabClaims,
+  migrateTabId,
   saveAgentTabClaims,
   isAgentGroupId,
   claimTab,
@@ -114,6 +115,8 @@ import {
 } from "./lib/rpc_tabs.js";
 
 registerDownloadListeners();
+
+chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => migrateTabId(removedTabId, addedTabId));
 
 chrome.tabs.onRemoved.addListener(tabId => {
   removedTabIds.add(tabId);
@@ -261,7 +264,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
           return;
         }
         if (createdUrl) rememberAgentTabUrl(tab.id, createdUrl);
-        await claimTab(
+        const claim = await claimTab(
           tab.id,
           inheritedOwner,
           true,
@@ -271,6 +274,11 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
             parentTabId: Number(tab.openerTabId) || 0
           }
         );
+        if (agentTabClaims.get(tab.id) !== claim || removedTabIds.has(tab.id)) return;
+        pushBridgeEvent({
+          type: "tabClaimed", tabId: tab.id, windowId: tab.windowId, groupId: tab.groupId,
+          url: createdUrl, ...claim
+        });
         if (tab.audible) {
           void maybeAutoMuteTab(tab.id, tab);
         }
@@ -396,11 +404,12 @@ function onTabGroupChanged(tabId, groupId) {
   const check = target instanceof Promise
     ? target.catch(() => null).then(id => id === groupId || isAgentGroupId(groupId))
     : isAgentGroupId(groupId);
-  pendingGroupChecks.set(tabId, check);
+  const move = { tabId };
+  pendingGroupChecks.set(tabId, move);
   void check.then(agentGroup => {
-    if (pendingGroupChecks.get(tabId) !== check) return;
-    pendingGroupChecks.delete(tabId);
-    if (!agentGroup) recordUserTouch(tabId, "regrouped");
+    if (pendingGroupChecks.get(move.tabId) !== move) return;
+    pendingGroupChecks.delete(move.tabId);
+    if (!agentGroup) recordUserTouch(move.tabId, "regrouped");
   });
 }
 
@@ -1120,6 +1129,21 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
   }
 }
 
+// Compute once per service worker from the installed sources, even for unpacked builds.
+async function extensionBuild() {
+  const files = ["manifest.json", "background.js", ...[
+    "cdp_input", "debugger", "downloads", "eval_upload", "execute_batch",
+    "network", "rpc_tabs", "screencast", "state", "tab_claims"
+  ].map(name => `lib/${name}.js`)];
+  const sources = await Promise.all(files.map(async file => {
+    const response = await fetch(chrome.runtime.getURL(file));
+    return response.text();
+  }));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sources.join("\n")));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+const buildFingerprint = extensionBuild().catch(() => "");
+
 function connectRelay() {
   if (extState.isConnecting || (extState.ws && (extState.ws.readyState === WebSocket.OPEN || extState.ws.readyState === WebSocket.CONNECTING))) {
     return;
@@ -1161,8 +1185,9 @@ function connectRelay() {
             windowIds = [];
           }
         }
+        const extensionBuild = await buildFingerprint;
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess, wantsBridgeConfig: true };
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, extensionBuild, allowFileSchemeAccess, wantsBridgeConfig: true };
           if (profileId) helloMsg.profileId = profileId;
           if (windowIds.length > 0) helloMsg.windowIds = windowIds;
           extState.ws.send(JSON.stringify(helloMsg));
