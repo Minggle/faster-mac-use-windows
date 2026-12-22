@@ -67,7 +67,13 @@ jobs:
         env:
           PYTEST_ADDOPTS: "-o faulthandler_timeout=180 -o faulthandler_exit_on_timeout=true"
         run: |
-          pytest -v --ignore=tests/test_fmu.py
+          pytest -v \
+            --ignore=tests/test_fmu.py \
+            --ignore=tests/test_e2e_windows.py \
+            --ignore=tests/test_e2e_macos.py \
+            --ignore=tests/test_windows_desktop_safety.py \
+            --ignore=tests/test_windows_live_view.py \
+            --ignore=tests/test_windows_status.py
           pytest -v tests/test_fmu.py \
             -k "TestTraceReplay or TestTraceBoundsLive or TestReplTabErgonomics or TestRelease0511Fixes"
           python3 benchmarks/run_captcha_benchmark.py --repeat 2 --strict

@@ -135,6 +135,7 @@ class E2EEnv:
 
     _MANAGED_KEYS = (
         "FMU_HOME",
+        "FMU_TAB_LEDGER",
         "FMU_PREFS",
         "FMU_LOG",
         "FMU_LOG_DIR",
@@ -199,6 +200,7 @@ class E2EEnv:
 
         desired: dict[str, str | None] = {
             "FMU_HOME": str(self.home),
+            "FMU_TAB_LEDGER": str(self.home / "agent-tabs.json"),
             "FMU_PREFS": str(self.prefs_path),
             "FMU_LOG": "1",
             "FMU_LOG_DIR": str(self.log_dir),
