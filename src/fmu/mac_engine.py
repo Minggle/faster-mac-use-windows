@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any
 
-from fmu.telemetry import record_perf_event, sanitize_error
+from fmu.telemetry import native_visual_metrics, record_perf_event, sanitize_error
 
 PKG_DIR = Path(__file__).resolve().parent
 ROOT = PKG_DIR.parents[1]
@@ -653,6 +653,9 @@ class MacNativeEngine:
                 rep = max(1, min(8, int(st.get("count") or 1)))
                 if sop in ("wait", "sleep", "delay"):
                     extra_s += max(0.0, float(st.get("ms") or 0) / 1000.0)
+                elif sop in ("waitforvisualchange", "waitforvisualquiet"):
+                    default_ms = 5000 if sop == "waitforvisualchange" else 3000
+                    extra_s += max(0, float(st.get("timeoutMs") or default_ms)) / 1000
                 elif sop in ("longpress", "long_press", "hold"):
                     extra_s += max(0.65, float(st.get("durationMs") or st.get("duration_ms") or st.get("ms") or 650) / 1000.0) + 0.5
                 elif sop in ("drag", "swipe", "scroll"):
@@ -738,6 +741,7 @@ class MacNativeEngine:
                         "total": round(total_ms, 2),
                         "daemon_boot": round(daemon_boot_ms, 2),
                         "native_ax": round(native_ax_ms, 2),
+                        **native_visual_metrics(first_line),
                         "ipc_overhead": round(ipc_overhead_ms, 2),
                     },
                 },

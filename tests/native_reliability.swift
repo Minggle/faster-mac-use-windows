@@ -111,6 +111,10 @@ struct SCWindow {
     let isOnScreen = true
 }
 struct SCShareableContent {
+    static func getExcludingDesktopWindows(_ exclude: Bool, onScreenWindowsOnly: Bool,
+                                           completion: (Self?, Error?) -> Void) {
+        completion(Self(windows: [SCWindow(windowID: windowID, frame: frame)]), nil)
+    }
     let windows: [SCWindow]
     static func excludingDesktopWindows(_ exclude: Bool, onScreenWindowsOnly: Bool) async throws -> Self {
         enumerations += 1
@@ -120,6 +124,23 @@ struct SCShareableContent {
 struct SCContentFilter {
     let desktopIndependentWindow: SCWindow
     let pointPixelScale = 2
+}
+protocol SCStreamOutput {}
+protocol SCStreamDelegate {}
+final class SCStream {
+    static var fps: [CGWindowID: Int32] = [:]
+    let id: CGWindowID
+    init(filter: SCContentFilter, configuration: SCStreamConfiguration, delegate: SCStreamDelegate) {
+        id = filter.desktopIndependentWindow.windowID
+        Self.fps[id] = configuration.minimumFrameInterval.timescale
+    }
+    func addStreamOutput(_ output: SCStreamOutput, type: SCStreamOutputType, sampleHandlerQueue: DispatchQueue) throws {}
+    func startCapture(completionHandler: (Error?) -> Void) { completionHandler(nil) }
+    func stopCapture(completionHandler: ((Error?) -> Void)?) { Self.fps[id] = nil }
+    func updateConfiguration(_ configuration: SCStreamConfiguration, completionHandler: (Error?) -> Void) {
+        Self.fps[id] = configuration.minimumFrameInterval.timescale
+        completionHandler(nil)
+    }
 }
 enum SCScreenshotManager {
     static func captureImage(contentFilter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
@@ -147,6 +168,23 @@ func run(_ options: [String: Any] = [:]) -> String {
 
 let scenario = CommandLine.arguments[1]
 switch scenario {
+case "streams":
+    let pool = WindowStreamPool.shared
+    let first = SCWindow(windowID: 1, frame: frame)
+    let original = pool.start(first)!
+    for id in 2...4 { pool.start(SCWindow(windowID: CGWindowID(id), frame: frame)) }
+    precondition(pool.start(first) === original && SCStream.fps[1] == 2)
+    pool.start(SCWindow(windowID: 5, frame: frame))
+    precondition(SCStream.fps.count == 4 && SCStream.fps[2] == nil && SCStream.fps[1] == 2)
+    pool.didMutate(pid: pid, windowID: 1)
+    precondition(SCStream.fps[1] == 10)
+    let wait = run(["steps": [["op": "waitForVisualChange", "timeoutMs": 50]]])
+    precondition(wait.contains("visual wait timed out") && wait.contains("visual_wait_ms="), wait)
+    precondition(SCStream.fps[windowID] == 2)
+    Thread.sleep(forTimeInterval: 1.6)
+    precondition(pool.start(first) === original && SCStream.fps[1] == 2)
+    pool.start(SCWindow(windowID: 1, frame: frame.offsetBy(dx: 10, dy: 20)))
+    precondition(!original.isAvailable)
 case "coverage":
     for i in 0..<100 { _ = node("button", "Button \(i)") }
     for i in 0..<150 {

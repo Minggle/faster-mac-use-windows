@@ -265,6 +265,17 @@ def _ensure_writer() -> None:
             _writer_started = True
 
 
+def native_visual_metrics(header: str) -> dict[str, str | float]:
+    metrics: dict[str, str | float] = {}
+    for key, value in re.findall(r"\b(capture_source|capture_ms|ocr_crop_ratio|visual_wait_ms)=(\S+)", header):
+        if key == "capture_source":
+            if value in ("scstream_ring", "scscreenshot"):
+                metrics[key] = value
+        elif re.fullmatch(r"\d+(?:\.\d+)?", value):
+            metrics[key] = float(value)
+    return metrics
+
+
 def record_perf_event(event: dict[str, Any], *, sync: bool = False) -> None:
     """Record a single structured performance event without blocking the hot path.
 
@@ -424,7 +435,7 @@ def summarize_perf_events(events: list[dict[str, Any]], *, days: int = 7, log_di
             eval_truncations += 1
 
         for pk, pv in timings.items():
-            if pk == "total":
+            if pk in ("total", "capture_source", "ocr_crop_ratio"):
                 continue
             try:
                 fval = float(pv)

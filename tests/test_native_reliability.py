@@ -85,6 +85,6 @@ def native_fixture(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize("scenario", ["coverage", "order", "limits", "lazy", "policy", "click", "cache", "vision", "spaces", "diff"])
+@pytest.mark.parametrize("scenario", ["streams", "coverage", "order", "limits", "lazy", "policy", "click", "cache", "vision", "spaces", "diff"])
 def test_native_request(native_fixture, scenario):
     subprocess.run([str(native_fixture), scenario], cwd=native_fixture.parent, check=True, timeout=10)

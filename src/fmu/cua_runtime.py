@@ -441,20 +441,24 @@ class AppHandle:
         self._pending_steps.append({"op": "menu", "path": list(path)})
         return self
 
-    def ocr(self, clip: dict[str, float] | None = None) -> AppHandle:
+    def ocr(self, clip: dict[str, float] | None = None, *, ocrMode: str = "auto") -> AppHandle:
+        if ocrMode not in ("auto", "delta", "full"):
+            raise ValueError("ocrMode must be auto, delta or full")
         self._fresh = False
         step: dict[str, Any] = {"op": "ocr"}
+        if ocrMode != "auto":
+            step["ocrMode"] = ocrMode
         if clip is not None:
             step["clip"] = clip
         self._pending_steps.append(step)
         return self
 
-    def ocrValue(self, clip: dict[str, float] | None = None) -> str:
-        out = self.ocr(clip).flush(diff=True)
+    def ocrValue(self, clip: dict[str, float] | None = None, *, ocrMode: str = "auto") -> str:
+        out = self.ocr(clip, ocrMode=ocrMode).flush(diff=True)
         ocr_lines = [
             line
             for line in out.splitlines()
-            if line.startswith(("[ocr:", "@ocr", "@ax-text ", "# continuity_status=", "# ax_blind ", "# ocr_recovery ", "! errors:"))
+            if line.startswith(("[ocr:", "@ocr", "+ @ocr ", "~ @ocr ", "- @ocr ", "@ax-text ", "# continuity_status=", "# ax_blind ", "# ocr_recovery ", "! errors:"))
         ]
         return "\n".join(ocr_lines) if ocr_lines else out
 
@@ -486,6 +490,25 @@ class AppHandle:
         if err_m:
             raise RuntimeError(err_m.group(1).strip())
         raise RuntimeError(f"Screenshot failed on app {self.app_name}: {out}")
+
+    def waitForVisualChange(self, timeoutMs: int = 5000, clip: dict[str, float] | None = None,
+                            minChangedPx: int = 1) -> AppHandle:
+        self._fresh = False
+        step: dict[str, Any] = {"op": "waitForVisualChange", "timeoutMs": int(timeoutMs),
+                                "minChangedPx": int(minChangedPx)}
+        if clip is not None:
+            step["clip"] = clip
+        self._pending_steps.append(step)
+        return self
+
+    def waitForVisualQuiet(self, quietMs: int = 180, timeoutMs: int = 3000,
+                           clip: dict[str, float] | None = None) -> AppHandle:
+        self._fresh = False
+        step: dict[str, Any] = {"op": "waitForVisualQuiet", "timeoutMs": int(timeoutMs), "quietMs": int(quietMs)}
+        if clip is not None:
+            step["clip"] = clip
+        self._pending_steps.append(step)
+        return self
 
     def wait(self, ms: int | float = 250) -> AppHandle:
         self._fresh = False
@@ -3152,6 +3175,8 @@ _TAB_CHAIN_METHODS: frozenset[str] = frozenset(
         "wait",
         "sleep",
         "waitFor",
+        "waitForVisualChange",
+        "waitForVisualQuiet",
         "wait_for",
         "waitUntil",
         "requireWait",
