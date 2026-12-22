@@ -1658,17 +1658,40 @@ IN_PAGE_RUNTIME_JS = r"""
     return target;
   }
 
+  function visibleTextOf(rootEl, skipControls = false) {
+    if (!rootEl) return "";
+    const parts = [];
+    const walk = (node, visHidden) => {
+      if (node.nodeType === 3) {
+        if (visHidden) return;
+        const t = String(node.nodeValue || "").replace(/\s+/g, " ").trim();
+        if (t) parts.push(t);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (skipControls && ["input", "select", "textarea", "button"].includes(tagOf(node))) return;
+      if (node.hidden) return;
+      let nextHidden = visHidden;
+      try {
+        const cs = window.getComputedStyle(node);
+        if (cs) {
+          if (cs.display === "none") return;
+          if (cs.visibility === "hidden" || cs.visibility === "collapse") nextHidden = true;
+          else if (cs.visibility === "visible") nextHidden = false;
+        }
+      } catch (_) {}
+      for (const child of node.childNodes) walk(child, nextHidden);
+    };
+    walk(rootEl, false);
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
   function resolveNativeLabelText(node) {
     const root = node.getRootNode?.();
-    const readLabel = lbl => {
-      const clone = lbl.cloneNode(true);
-      clone.querySelectorAll("input, select, textarea, button").forEach(n => n.remove());
-      return String(clone.textContent || "").replace(/\s+/g, " ").trim();
-    };
     const parts = [];
     if (node.labels && node.labels.length) {
       for (const lbl of node.labels) {
-        const t = readLabel(lbl);
+        const t = visibleTextOf(lbl, true);
         if (t) parts.push(t);
       }
     } else if (node.id) {
@@ -1678,7 +1701,7 @@ IN_PAGE_RUNTIME_JS = r"""
           ? root.querySelector(`label[for="${esc}"]`)
           : null) || document.querySelector(`label[for="${esc}"]`);
         if (lbl) {
-          const t = readLabel(lbl);
+          const t = visibleTextOf(lbl, true);
           if (t) parts.push(t);
         }
       } catch (_) {}
@@ -1704,14 +1727,18 @@ IN_PAGE_RUNTIME_JS = r"""
       .map(id => {
         const ref = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null)
           || document.getElementById(id);
-        return ref ? String(ref.innerText || ref.textContent || "").trim() : "";
-      }).join(" ");
+        return ref ? visibleTextOf(ref, false) : "";
+      }).filter(Boolean).join(" ");
+    const ariaLabel = String(node.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+    const explicitLabel = resolveNativeLabelText(node);
     const placeholder = String(
       node.getAttribute?.("placeholder")
       || node.getAttribute?.("data-placeholder")
       || node.getAttribute?.("aria-placeholder")
       || ""
-    ).trim();
+    ).replace(/\s+/g, " ").trim();
+    const titleAttr = String(node.getAttribute?.("title") || "").replace(/\s+/g, " ").trim();
+    const effectiveLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr;
     return [
       tagOf(node),
       node.type || "",
@@ -1719,11 +1746,7 @@ IN_PAGE_RUNTIME_JS = r"""
       node.id || "",
       node.getAttribute?.("autocomplete") || "",
       node.getAttribute?.("role") || "",
-      node.getAttribute?.("aria-label") || "",
-      labelledBy,
-      placeholder,
-      node.getAttribute?.("title") || "",
-      resolveNativeLabelText(node)
+      effectiveLabel
     ];
   }
 
@@ -1761,13 +1784,20 @@ IN_PAGE_RUNTIME_JS = r"""
     }
   }
 
-  async function setNativeValue(el, value, append, writes, expectedField, formTarget) {
+  async function setNativeValue(el, value, append, writes, expectedField, formTarget, focusFirst = false) {
     checkFormTarget(formTarget);
     const target = editableTarget(el);
 
     if (expectedField && fieldIdentity(el) !== expectedField) throw new Error("Autofill field changed");
     const initialForm = target.form;
     const initialControlSig = controlSignature(target);
+    if (focusFirst) {
+      el.focus({ preventScroll: true });
+      checkFormTarget(formTarget);
+      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm || controlSignature(target) !== initialControlSig) {
+        throw new Error("Autofill field changed");
+      }
+    }
     const choice = tagOf(target) === "input" && ["checkbox", "radio"].includes(target.type);
     const disabled = () => target.disabled || target.readOnly || target.matches?.(':disabled,[aria-disabled="true"]');
     if (disabled() || !target.isConnected) {
@@ -1778,7 +1808,7 @@ IN_PAGE_RUNTIME_JS = r"""
       // the next step, even when that step is in the same in-page batch.
       await new Promise(resolve => setTimeout(resolve, 0));
       const check = () => {
-        if (target.form !== initialForm || controlSignature(target) !== initialControlSig) {
+        if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm || controlSignature(target) !== initialControlSig) {
           throw new Error("Form field changed");
         }
         if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
@@ -1839,12 +1869,14 @@ IN_PAGE_RUNTIME_JS = r"""
           const delBi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward", data: null });
           target.dispatchEvent(delBi);
         } catch (_) {}
+        checkFormTarget(formTarget);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           selectContents(false);
           try {
             document.execCommand("delete", false, null);
           } catch (_) {}
         }
+        checkFormTarget(formTarget);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           const leaves = target.querySelectorAll ? target.querySelectorAll("[data-text='true']") : [];
           if (leaves && leaves.length === 1) {
@@ -1856,6 +1888,7 @@ IN_PAGE_RUNTIME_JS = r"""
         }
       }
       if (strVal.length > 0) {
+        checkFormTarget(formTarget);
         const expNorm = normWs(strVal);
         const expectedFullNorm = append && prevNorm.length > 0 ? normWs(prevNorm + " " + expNorm) : expNorm;
         const baseLen = append ? prevNorm.length : 0;
@@ -1878,6 +1911,7 @@ IN_PAGE_RUNTIME_JS = r"""
             });
             pasteHandled = !target.dispatchEvent(pasteEv);
           } catch (_) {}
+          checkFormTarget(formTarget);
           const afterPasteNorm = normWs(target.innerText || target.textContent || "");
           if (pasteHandled || afterPasteNorm.length > baseLen) {
             return finishEdit();
@@ -1888,6 +1922,7 @@ IN_PAGE_RUNTIME_JS = r"""
           const bi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: strVal });
           biHandled = !target.dispatchEvent(bi);
         } catch (_) {}
+        checkFormTarget(formTarget);
         const afterBiNorm = normWs(target.innerText || target.textContent || "");
         const okAfterBi = biHandled || (
           append
@@ -1903,6 +1938,7 @@ IN_PAGE_RUNTIME_JS = r"""
             inserted = Boolean(document.execCommand("insertText", false, strVal));
           } catch (_) {}
         }
+        checkFormTarget(formTarget);
         const afterExecNorm = normWs(target.innerText || target.textContent || "");
         const okAfterExec = append ? afterExecNorm.endsWith(expNorm) : (afterExecNorm === expNorm || afterExecNorm.length > 0);
         if (!inserted && !okAfterExec) {
@@ -4322,12 +4358,10 @@ ${expr}
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
-          el.focus({ preventScroll: true });
-          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget);
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget, true);
         } else if (op === "select") {
           if (!el.options) throw new Error("Target is not a select field");
-          el.focus({ preventScroll: true });
-          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget);
+          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget, true);
         }
       } catch (err) {
         // A submit-only batch may have no preceding fill to mark it as a form.

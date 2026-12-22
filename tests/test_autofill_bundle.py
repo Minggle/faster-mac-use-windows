@@ -1017,6 +1017,24 @@ def test_prepared_wrapped_input_matches_live_target(checkout_origin: str) -> Non
         with pytest.raises(RuntimeError, match="field changed"):
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps})
         assert tab.evalValue("[document.querySelector('#wrapped-city input').value, writes]") == ["", 0]
+        # Post-input replacement of the wrapped inner input into a hidden container must fail before continuing.
+        tab.evalValue("""() => {
+          document.querySelector('#wrapped-city').outerHTML =
+            '<div role="textbox" id="swap-box" aria-label="Email address"><input id="swap-old" type="text"></div>'
+            + '<div id="swap-past" hidden></div>'
+            + '<button type="button" id="swap-after" onclick="window.swapNext++">Next</button>';
+          window.swapNext = 0;
+          const old = document.querySelector('#swap-old');
+          old.addEventListener('change', () => {
+            document.querySelector('#swap-past').appendChild(old);
+            document.querySelector('#swap-box').insertAdjacentHTML('beforeend', '<input id="swap-live" type="text">');
+          });
+        }""")
+        swap_plan = tab.prepareAutofill()
+        swap_field = next(f for f in swap_plan["fields"] if f.get("label") == "Email address")
+        with pytest.raises(RuntimeError, match="field changed"):
+            tab.applyAutofill(swap_plan, {swap_field["uid"]: "ada@example.test"}).click("#swap-after").diff()
+        assert tab.evalValue("[document.querySelector('#swap-live').value, swapNext]") == ["", 0]
     finally:
         rt.shutdown()
 
@@ -1101,6 +1119,7 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
         for html, mutate in (
             ('<label for="ret">Email address</label><input id="ret">', "document.querySelector('label[for=ret]').textContent = 'City'"),
             ('<label><span>Email address</span><input id="ret"></label>', "document.querySelector('label span').textContent = 'City'"),
+            ('<label for="ret"><span id="m">Email address</span><span id="c" hidden>City</span></label><input id="ret">', "(() => { document.querySelector('#m').hidden = true; document.querySelector('#c').hidden = false; })()"),
             ('<input id="ret" placeholder="Email address">', "document.querySelector('#ret').placeholder = 'City'"),
             ('<input id="ret" aria-label="Email address">', "document.querySelector('#ret').setAttribute('aria-label', 'City')"),
             ('<span id="tag">Email address</span><input id="ret" aria-labelledby="tag">', "document.querySelector('#tag').textContent = 'City'"),
@@ -1124,6 +1143,24 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             fresh = tab.prepareAutofill()
             tab.applyAutofill(fresh, {fresh["fields"][0]["uid"]: "Boston"}).diff()
             assert tab.evalValue("document.querySelector('#ret').value") == "Boston"
+        # Clearing an example placeholder on focus must not invalidate a labeled prepared field.
+        for html in (
+            '<label for="ph">Email address</label><input id="ph" name="email" type="email" autocomplete="email" placeholder="name@example.test">',
+            '<input id="ph" name="email" type="email" autocomplete="email" aria-label="Email address" placeholder="name@example.test">',
+        ):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = {html!r};
+              const el = document.querySelector('#ph');
+              el.addEventListener('focus', () => el.removeAttribute('placeholder'));
+            }}""")
+            p = tab.prepareAutofill()
+            uid = p["fields"][0]["uid"]
+            steps_ph = rt.cua.buildAutofillSteps(p, {uid: "ada@example.test"})
+            tab.applyAutofill(p, {uid: "ada@example.test"}).diff()
+            assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
+            tab.evalValue("const el = document.querySelector('#ph'); el.value = ''; el.placeholder = 'name@example.test';")
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
+            assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
     finally:
         rt.shutdown()
 
@@ -1205,6 +1242,35 @@ def test_form_target_url_path_rechecked_after_focus_and_between_writes(checkout_
             res = tab.evalValue(f"window.__fmu.executeBatch({json.dumps(payload)})")
             assert any("URL path mismatch" in e for e in res.get("errors", [])), (mode, res)
             assert tab.evalValue("[location.pathname, document.querySelector('#fn').value, fnWrites]") == ["/address", "", 0]
+        # Contenteditable beforeinput (insert or delete) moving the URL path must stop before mutating the editor.
+        for phase, seed in (("insertText", ""), ("deleteContentBackward", "seed")):
+            tab.evalValue(f"""() => {{
+              history.replaceState({{}}, '', '/checkout.html');
+              let ed = document.querySelector('#ed');
+              if (!ed) {{
+                document.querySelector('#checkout-form').insertAdjacentHTML('beforeend',
+                  '<div id=ed role=textbox contenteditable=true style="width:200px;height:40px"></div>');
+                ed = document.querySelector('#ed');
+              }}
+              ed.textContent = {seed!r};
+              window.edWrites = 0;
+              ed.oninput = () => window.edWrites++;
+              ed.onbeforeinput = ev => {{
+                if (ev.inputType === {phase!r} && location.pathname === '/checkout.html') {{
+                  history.replaceState({{}}, '', '/address');
+                }}
+              }};
+            }}""")
+            payload = {
+                "agent": "default",
+                "formTarget": {"tabId": None, "origin": checkout_origin, "url": url},
+                "steps": [{"op": "fill", "selector": "#ed", "value": "blue"}],
+                "skipSnapshot": True,
+                "settle": False,
+            }
+            res = tab.evalValue(f"window.__fmu.executeBatch({json.dumps(payload)})")
+            assert any("URL path mismatch" in e for e in res.get("errors", [])), (phase, res)
+            assert tab.evalValue("[location.pathname, document.querySelector('#ed').innerText, edWrites]") == ["/address", seed, 0]
     finally:
         rt.shutdown()
 
