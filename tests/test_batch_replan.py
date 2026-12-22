@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 import json
+from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "benchmarks")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
 
 from _bg_harness import run_bg_json
 from fmu import mac_engine
@@ -115,11 +121,10 @@ def test_concurrent_hud_and_status_stress(tmp_path):
 
     if sys.platform != "darwin":
         pytest.skip("macOS fmu-ax HUD test")
-    from benchmarks.guard import BackgroundIntrusionGuard
-
     ax_bin = Path(__file__).parents[1] / "bin" / "fmu-ax"
     if not ax_bin.is_file():
         pytest.skip("bin/fmu-ax not built")
+    from guard import BackgroundIntrusionGuard
 
     raw = b"".join(b"\x00" + b"\x40\x80\xc0\xff" * 160 for _ in range(100))
     def chunk(tag, data):
@@ -248,7 +253,7 @@ def test_returned_dialog_controls(web):
 
 
 def test_unexpected_route_change(web):
-    from benchmarks.test_app_server import BenchWebServer
+    from test_app_server import BenchWebServer
 
     server = BenchWebServer().start()
     try:
@@ -345,7 +350,7 @@ def test_virtual_macro_snapshot_includes_next_frame(web):
 
 
 def test_cross_origin_click_transfers_focus_before_keyboard_suffix(web):
-    from benchmarks.test_app_server import BenchWebServer
+    from test_app_server import BenchWebServer
 
     server = BenchWebServer().start()
     try:
@@ -363,7 +368,7 @@ def test_cross_origin_click_transfers_focus_before_keyboard_suffix(web):
 
 
 def test_adapter_miss_reused_until_publish(web, monkeypatch, tmp_path):
-    from benchmarks.test_app_server import BenchWebServer
+    from test_app_server import BenchWebServer
     from fmu import headlessify
 
     monkeypatch.setenv("FMU_SITES_DIR", str(tmp_path))
