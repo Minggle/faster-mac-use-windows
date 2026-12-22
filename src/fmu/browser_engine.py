@@ -993,10 +993,12 @@ class BrowserEngine:
             raise ValueError(f"Session {sess.tab_id} does not match chromeTabId={chrome_tab_id}")
         if not self._matches_chrome_filters(sess, profile, window_id):
             raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}, windowId={window_id}")
-        if chrome_tab_id is not None and reuse_url:
+        if reuse_url and reuse_url != "about:blank":
             origin = normalize_target_origin(_normalize_nav_url(reuse_url))
             if origin and origin != normalize_target_origin(sess.last_url):
                 raise ValueError("Requested Chrome tab has a different origin")
+            if origin and not _url_matches_target(sess.last_url, reuse_url):
+                raise ValueError("Requested Chrome tab has a different URL path")
 
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
         if sess.is_extension:
@@ -5077,7 +5079,7 @@ class BrowserEngine:
         group_name = str(req.get("sessionName") or req.get("group") or default_group)
         group_color = self._get_agent_color(agent_id)
         mode = str(req.get("mode") or "chrome")
-        require_ext = bool(req.get("requireExtension")) or mode in ("extension", "chrome-extension", "live")
+        require_ext = bool(req.get("requireExtension") or req.get("require_extension")) or mode in ("extension", "chrome-extension", "live")
         window_filter = str(req["window"]) if req.get("window") else None
         window_id = int(req["windowId"]) if req.get("windowId") is not None else None
         chrome_tab_id = req.get("chromeTabId")
@@ -5127,6 +5129,9 @@ class BrowserEngine:
             mode = "extension" if self._tabs[tab_id].is_extension else "headless"
 
         existing_sess = self._tabs.get(tab_id)
+        explicit_session = req.get("session") or req.get("tab")
+        if require_ext and (mode == "headless" or (explicit_session and existing_sess and not existing_sess.is_extension)):
+            raise ValueError("Requested tab has a different mode")
         form_target = _form_target(req, steps, mode, existing_sess.last_url if existing_sess else None)
         if form_target and chrome_tab_id is not None:
             # On an existing tab, URL is an expectation, never a recovery navigation.
@@ -5307,6 +5312,7 @@ class BrowserEngine:
             if not has_pipe_boundaries and (not form_target or (url and chrome_tab_id is None)) and req.get("ocr") is not True:
                 pipe_req = {
                     **({"formTarget": form_target} if form_target else {}),
+                    **({"formBatchId": t0} if form_target or has_form_steps(active_for_pipe) else {}),
                     "agent": agent_id,
                     "steps": active_for_pipe,
                     "virtualTools": self.get_macros_for_url(restore_url),

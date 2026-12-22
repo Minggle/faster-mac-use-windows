@@ -1485,7 +1485,7 @@ return {
         with self.assertRaises(ValueError):
             autofill_bridge.build_autofill_steps(rows_with_btn, {"@u9": "click"})
 
-        # 10e: non-consent checkboxes/radios emit click or skip (never fill)
+        # 10e: non-consent choices request a specific checked state.
         rows_checks = [
             {"uid": "@u2", "field_id": "remember_me", "type": "checkbox"},
             {"uid": "@u3", "field_id": "gift_wrap", "type": "checkbox"},
@@ -1497,7 +1497,9 @@ return {
         )
         self.assertEqual(
             steps_checks,
-            [{"op": "click", "uid": "@u2"}, {"op": "click", "uid": "@u4"}],
+            [{"op": "fill", "uid": "@u2", "value": True},
+             {"op": "fill", "uid": "@u3", "value": False},
+             {"op": "fill", "uid": "@u4", "value": True}],
         )
 
         # 10c: Shadow DOM <label for> and aria-labelledby resolution inside el.getRootNode()

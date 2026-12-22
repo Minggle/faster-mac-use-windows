@@ -884,6 +884,7 @@ def test_plain_form_rechecks_earlier_writes_and_native_submission(checkout_origi
           field.name = 'first_name';
           document.querySelector('#st').onchange = () => field.value = '';
         }""")
+        plan = tab.prepareAutofill()
         with pytest.raises(RuntimeError, match="rejected"):
             tab.applyAutofill(plan, values).diff()
         with pytest.raises(RuntimeError, match="rejected"):
@@ -917,6 +918,127 @@ def test_plain_form_rechecks_earlier_writes_and_native_submission(checkout_origi
         tab.evalValue("document.querySelector('#pay-btn').formNoValidate = true")
         tab.fill("#fn", "blue").click("#pay-btn").click("#after").diff()
         assert tab.evalValue("[submits, after, invalid]") == [2, 2, 3]
+    finally:
+        rt.shutdown()
+
+
+def test_prepare_and_lookup_share_mode_and_path_filters(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        tab = rt.cua.createBrowserTab("headless", url)
+        opts = {"url": url, "mode": "chrome", "reuseExisting": True, "requireExtension": True}
+        for spec in ({"prepareAutofill": True, **opts}, {"prepareAutofill": opts},
+                     {"prepareAutofill": tab.tab_id, **opts}):
+            with pytest.raises((ValueError, RuntimeError), match="mode|matching"):
+                rt.execute(spec)
+        with pytest.raises(RuntimeError, match="matching"):
+            rt.cua.getTab(opts)
+        with pytest.raises((ValueError, RuntimeError), match="extension|Extension"):
+            rt.cua.createBrowserTab(opts)
+        with pytest.raises(ValueError, match="mode"):
+            tab.prepareAutofill({"require_extension": True})
+        for lookup in (rt.cua.getTab, rt.cua.prepareAutofill):
+            with pytest.raises(ValueError, match="path"):
+                lookup({"session": tab.tab_id, "url": url + "/other"})
+        assert rt.cua.getTab(tab.tab_id, url=url) is tab
+        assert rt.cua.createBrowserTab({**opts, "requireExtension": False}) is tab
+    finally:
+        rt.shutdown()
+
+
+def test_prepared_fields_cannot_follow_in_place_changes(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("window.writes = 0; document.addEventListener('input', () => writes++)")
+        for change in ("name='city'", "type='email'", "autocomplete='email'", "id='email'"):
+            plan = tab.prepareAutofill()
+            field = plan["match_form_fields_args"]["fields"][0]
+            rows = [{"uid": field["uid"], "field_id": field["field_id"], "status": "matched",
+                     "matched_field_ids": ["contact"]}]
+            steps = rt.cua.buildAutofillSteps(rows, {"contact": "test"})
+            tab.evalValue("document.querySelector('input')." + change)
+            for source in (plan, rows):
+                with pytest.raises(RuntimeError, match="field changed"):
+                    tab.applyAutofill(source, {field["uid"]: "test"}).diff()
+            with pytest.raises(RuntimeError, match="field changed"):
+                rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps})
+        assert tab.evalValue("writes") == 0
+        tab.applyAutofill(tab.prepareAutofill(), {"email": "ada@example.test"}).diff()
+        assert tab.evalValue("document.querySelector('#email').value") == "ada@example.test"
+    finally:
+        rt.shutdown()
+
+
+def test_plain_submit_checks_blur_disabled_and_trusted_clicks(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          window.nextClicks = window.submitClicks = 0;
+          const button = document.querySelector('#pay-btn');
+          button.onclick = () => submitClicks++;
+          button.insertAdjacentHTML('beforebegin', '<button type=button id=mid>Update</button><input type=checkbox id=box>');
+          document.body.insertAdjacentHTML('beforeend', '<button id=after onclick="nextClicks++">Next</button>');
+          document.querySelector('#mid').onclick = document.querySelector('#box').onchange =
+            () => document.querySelector('#fn').value = '';
+        }""")
+        plan = tab.prepareAutofill()
+        for action in ("value = ''", "disabled = true", "setCustomValidity('invalid')"):
+            tab.evalValue(f"() => {{ document.querySelector('#fn').onblur = e => e.target.{action}; }}")
+            with pytest.raises(RuntimeError, match="rejected|validation"):
+                tab.applyAutofill(plan, {"fn": "Ada"}).click("#pay-btn").click("#after").diff()
+            tab.evalValue("document.querySelector('#fn').disabled = false")
+        tab.evalValue("""() => {
+          const field = document.querySelector('#fn');
+          field.onblur = null;
+          field.setCustomValidity('');
+        }""")
+        for target, wait in (("#mid", 0), ("#mid", 100), ("#box", 0)):
+            queue = tab.fill("#fn", "Ada").click(target)
+            if wait:
+                queue.wait(wait)
+            with pytest.raises(RuntimeError, match="rejected"):
+                queue.click("#pay-btn").click("#after").diff()
+        tab.evalValue("document.querySelector('form').setAttribute('toolname','checkout')")
+        with pytest.raises(RuntimeError, match="rejected"):
+            tab.callTool("checkout", {"first_name": "Ada", "__submit": False}).click("#mid").click("#after").diff()
+        for change in ("disabled = true", "outerHTML = '<fieldset disabled><button id=pay-btn>Pay</button></fieldset>'"):
+            tab.evalValue("document.querySelector('#pay-btn')." + change)
+            with pytest.raises(RuntimeError, match="disabled"):
+                tab.fill("#fn", "Ada").click("#pay-btn").click("#after").diff()
+        assert tab.evalValue("[!!window.__submitted, submitClicks, nextClicks]") == [False, 0, 0]
+    finally:
+        rt.shutdown()
+
+
+def test_autofill_choices_require_exact_checked_state(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          document.querySelector('form').insertAdjacentHTML('beforeend', `
+            <input type=checkbox name=ice id=ice checked>
+            <input type=radio name=color id=red onchange="this.checked=false">`);
+          window.changes = 0;
+          document.querySelector('#ice').onchange = () => changes++;
+        }""")
+        plan = tab.prepareAutofill()
+        for checked, changes in ((True, 0), (False, 1), (False, 1), (True, 2)):
+            tab.applyAutofill(plan, {"ice": checked}).diff()
+            assert tab.evalValue("[document.querySelector('#ice').checked, changes]") == [checked, changes]
+        for field, change in (("red", "checked=false"), ("ice", "disabled=true"),
+                              ("ice", "onchange=e=>e.target.checked=false"),
+                              ("ice", "onchange=()=>document.querySelector('#fn').value=''")):
+            tab.evalValue(f"""() => {{
+              const el = document.querySelector('#{field}');
+              el.checked = el.disabled = false;
+              el.{change};
+            }}""")
+            with pytest.raises(RuntimeError, match="rejected|disabled"):
+                tab.applyAutofill(plan, {"fn": "Ada", field: True}).click("#pay-btn").diff()
+        assert not tab.evalValue("!!window.__submitted")
     finally:
         rt.shutdown()
 

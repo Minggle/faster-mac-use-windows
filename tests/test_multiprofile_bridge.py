@@ -571,6 +571,16 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.assertIs(cua.getTab({"chromeTabId": 101, **same}, chrome_tab_id=101, window_id=first.window_id), tab)
         self.assertIs(cua.getTab({"tabId": 101, **same}), tab)
         self.assertIs(cua.createBrowserTab({**reuse, "chromeTabId": 101, **same}), tab)
+        target = {**reuse, "chromeTabId": 101, **same}
+        for direct in (False, True):
+            opts = {**target, "reuseExisting": not direct}
+            for conflicting in ({"chrome_tab_id": 201}, {"window_id": second.window_id},
+                                {"profile": second.profile_id}, {"browser": "headless"}):
+                with self.assertRaisesRegex(ValueError, "Conflicting"):
+                    cua.createBrowserTab(opts, **conflicting)
+        self.assertIs(cua.createBrowserTab(target, chrome_tab_id=101, window_id=first.window_id), tab)
+        with self.assertRaisesRegex(ValueError, "path"):
+            cua.getTab({"session": tab.tab_id, "url": url + "/other"})
         other = cua.getTab({"url": url, "profile": second.profile_id})
         self.assertEqual(other.chromeTabId, 201)
         self.assertIs(cua.createBrowserTab({**reuse, "url": url, **same}), tab)

@@ -336,6 +336,7 @@ const runtimeCode = fs.readFileSync(process.argv[2], "utf8");
 let submittedPayload = null;
 const inputEl = {
   tagName: "INPUT",
+  isConnected: true,
   name: "q",
   get form() { return formEl; },
   value: "",

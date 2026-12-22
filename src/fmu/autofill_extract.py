@@ -446,6 +446,7 @@ LIVE_DOM_EXTRACT_JS = r"""
   const controlSel = "input, select, textarea, iframe, [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], [role='textbox'], [role='combobox'], [role='checkbox'], [role='radio'], [role='switch']";
   const nodes = queryDeep(controlSel, scopeRoot);
   const fields = [];
+  const formFields = {};
   const paymentIframes = [];
   const skipTypes = new Set(["hidden", "submit", "button", "reset", "image", "file"]);
   const selectPlaceholders = new Set(["", "select", "select...", "choose", "choose...", "--", "none", "please select"]);
@@ -486,6 +487,7 @@ LIVE_DOM_EXTRACT_JS = r"""
 
     const preLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr;
     const uid = ensureUid(el, tag === "input" ? ("input:" + inputType) : role, preLabel);
+    if (store?.waitDocument) formFields[uid] = window.__fmu.fieldIdentity(el);
     const label = preLabel || uid;
 
     let hasPageDefault = false;
@@ -561,6 +563,7 @@ LIVE_DOM_EXTRACT_JS = r"""
   return {
     url: String(location.href || ""),
     formDocument: store?.waitDocument,
+    formFields,
     title: clean(document.title || "", 120),
     fields,
     payment_iframes: paymentIframes,

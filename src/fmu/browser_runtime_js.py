@@ -1642,7 +1642,20 @@ IN_PAGE_RUNTIME_JS = r"""
     return delta;
   }
 
-  async function setNativeValue(el, value, append = false, writes = null) {
+  // A snapshot UID can follow a replacement node. A prepared field cannot.
+  // Keep only an opaque per-document revision in plans and broker field IDs.
+  const fieldIdentities = store.fieldIdentities ||= new WeakMap();
+  function fieldIdentity(el) {
+    const signature = JSON.stringify([tagOf(el), el.type, el.name, el.id,
+      el.getAttribute("autocomplete"), el.getAttribute("role")]);
+    const old = fieldIdentities.get(el);
+    if (old && old.form === el.form && old.signature === signature) return old.token;
+    const token = String(store.nextFieldIdentity = (store.nextFieldIdentity || 0) + 1);
+    fieldIdentities.set(el, { form: el.form, signature, token });
+    return token;
+  }
+
+  async function setNativeValue(el, value, append, writes, expectedField) {
     let target = el;
     if (tagOf(target) === "label" && target.control) {
       target = target.control;
@@ -1656,24 +1669,42 @@ IN_PAGE_RUNTIME_JS = r"""
       if (inner) target = inner;
     }
 
-    const { form, name, type } = target;
-    const disabled = () => target.disabled || target.readOnly || target.matches?.(":disabled");
-    if (disabled()) throw new Error("Field is disabled or read-only");
+    const identity = fieldIdentity(target);
+    if (expectedField && identity !== expectedField) throw new Error("Autofill field changed");
+    const choice = tagOf(target) === "input" && ["checkbox", "radio"].includes(target.type);
+    const disabled = () => target.disabled || target.readOnly || target.matches?.(':disabled,[aria-disabled="true"]');
+    if (disabled() || !target.isConnected) {
+      throw new Error(choice ? `Choice is disabled: ${target.name}` : "Field is disabled or read-only");
+    }
     const verify = async (accepted, message = "Field rejected the value") => {
       // Let input/change listeners and their queued microtasks settle before
       // the next step, even when that step is in the same in-page batch.
       await new Promise(resolve => setTimeout(resolve, 0));
       const check = () => {
-        if (target.form !== form || target.name !== name || target.type !== type) {
+        if (fieldIdentity(target) !== identity) {
           throw new Error("Form field changed");
         }
         if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
       };
       check();
-      writes?.set(target, check);
+      writes.set(target, check);
       store.mutationSeq++;
       return check;
     };
+    if (choice && typeof value === "boolean") {
+      const option = target.value;
+      if (target.checked !== value) {
+        if (target.type === "radio" && !value) {
+          target.checked = false;
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+        } else {
+          target.click();
+        }
+      }
+      return verify(() => target.checked === value && target.value === option,
+        `Form rejected choice: ${target.name}`);
+    }
     if (tagOf(target) === "button" || (tagOf(target) === "input" &&
         ["submit", "button", "reset", "image", "radio", "checkbox"].includes(target.type))) {
       throw new Error("Target is not an editable field");
@@ -3040,61 +3071,46 @@ ${expr}
 
   class FormValidationError extends Error {}
 
-  function validateSubmission(form, submitter) {
+  function checkWrites(writes) {
+    for (const check of writes.values()) check();
+  }
+
+  function validateSubmission(form, submitter, writes) {
+    checkWrites(writes);
+    if (submitter && (!submitter.isConnected || submitter.matches(':disabled,[aria-disabled="true"]'))) {
+      throw new FormValidationError("Submit control is disabled");
+    }
     if (!form.noValidate && !submitter?.formNoValidate && !form.checkValidity()) {
       throw new FormValidationError("Form failed native validation");
     }
+    writes.clear();
   }
 
-  async function invokeDeclarativeWebMcpForm(decl, args) {
+  async function invokeDeclarativeWebMcpForm(decl, args, writes) {
     const form = decl.form;
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
-    const checks = [];
     const missing = new Set(Object.keys(payload).filter(key => key !== "__submit"));
-    const unavailable = ctrl => ctrl.disabled || ctrl.matches?.(":disabled") || ctrl.isConnected === false;
     const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
     for (const ctrl of controls) {
       const fieldName = String(ctrl.getAttribute("name") || "").trim();
       if (!fieldName || !(fieldName in payload)) continue;
       const val = payload[fieldName];
-      const tag = String(ctrl.tagName || "").toUpperCase();
-      const fType = String(ctrl.getAttribute("type") || "").toLowerCase();
-      let check;
-      if (tag === "INPUT" && (fType === "checkbox" || fType === "radio")) {
-        const radio = fType === "radio";
-        if (radio && String(ctrl.value) !== String(val)) continue;
-        if (unavailable(ctrl)) throw new Error(`Choice is disabled: ${fieldName}`);
-        const checked = radio || Boolean(val);
-        const value = ctrl.value;
-        check = () => {
-          if (unavailable(ctrl) || ctrl.checked !== checked || ctrl.value !== value) {
-            throw new Error(`Form rejected choice: ${fieldName}`);
-          }
-        };
-        ctrl.checked = checked;
-        ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-        ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-      } else {
-        check = await setNativeValue(ctrl, String(val ?? ""), false);
-      }
-      checks.push(() => {
-        if (ctrl.form !== form || ctrl.name !== fieldName || (ctrl.getAttribute("type") || "").toLowerCase() !== fType) {
-          throw new Error(`Form field changed: ${fieldName}`);
-        }
-        check();
-      });
+      const radio = ctrl.type === "radio";
+      if (radio && String(ctrl.value) !== String(val)) continue;
+      const value = String(val ?? "");
+      const checked = !["", "false", "0", "off", "no", "unchecked"].includes(value.trim().toLowerCase());
+      await setNativeValue(ctrl, radio || (ctrl.type === "checkbox" ? checked : value), false, writes);
       fieldsFilled.push(fieldName);
       missing.delete(fieldName);
     }
     if (missing.size) throw new Error(`Unavailable form field or choice: ${[...missing].join(", ")}`);
     // A later input or change listener can invalidate an earlier field.
-    if (checks.length) await new Promise(resolve => setTimeout(resolve, 0));
-    for (const check of checks) check();
+    if (writes.size) await new Promise(resolve => setTimeout(resolve, 0));
     const shouldSubmit = payload.__submit !== false;
     let submitted = false;
     if (shouldSubmit) {
-      validateSubmission(form);
+      validateSubmission(form, undefined, writes);
       if (typeof form.requestSubmit === "function") {
         form.requestSubmit();
         submitted = true;
@@ -3102,6 +3118,8 @@ ${expr}
         form.submit();
         submitted = true;
       }
+    } else {
+      checkWrites(writes);
     }
     return {
       ok: true,
@@ -3112,7 +3130,7 @@ ${expr}
     };
   }
 
-  async function invokeWebMcp(toolName, args, formTarget) {
+  async function invokeWebMcp(toolName, args, formTarget, writes = new Map()) {
     const targetName = String(toolName);
     const callArgs = args || {};
     const testCtx = getWebMcpTestingContext();
@@ -3160,7 +3178,7 @@ ${expr}
     }
     const decl = collectDeclarativeWebMcpForms().find(d => d.name === targetName);
     if (decl) {
-      return invokeDeclarativeWebMcpForm(decl, callArgs);
+      return invokeDeclarativeWebMcpForm(decl, callArgs, writes);
     }
     const vTool = virtualTools.get(targetName);
     if (vTool) {
@@ -3172,7 +3190,7 @@ ${expr}
         steps: interpolatedSteps,
         skipSnapshot: true,
         settle: true
-      });
+      }, writes);
       if (subRes.errors && subRes.errors.length > 0) {
         throw new Error(`Virtual WebMCP macro '${targetName}' failed: ${subRes.errors.join("; ")}`);
       }
@@ -3458,7 +3476,7 @@ ${expr}
   // private to this runtime and consume them only in the same agent's batch.
   const pendingWrites = new WeakMap();
 
-  async function executeBatch(req) {
+  async function executeBatch(req, inheritedWrites) {
     if (req.formTarget && location.origin !== req.formTarget.origin) {
       throw new Error("Form target origin mismatch");
     }
@@ -3693,17 +3711,22 @@ ${expr}
     }
 
     const pending = req.formBatchId && pendingWrites.get(st);
-    const writes = pending && pending.id === req.formBatchId ? pending.writes : new Map();
-    if (req.formBatchId) pendingWrites.delete(st);
-    const checkWrites = () => {
-      for (const check of writes.values()) check();
-    };
-    const checkClick = el => {
+    const writes = inheritedWrites || (pending && pending.id === req.formBatchId ? pending.writes : new Map());
+    // Trusted input returns to the host mid-loop. Register this same map
+    // before dispatch so every continuation sees writes made so far.
+    if (req.formBatchId) pendingWrites.set(st, { id: req.formBatchId, writes });
+    const checkClick = async el => {
       const button = el?.closest?.("button,input") || el;
-      if (button?.form && ["submit", "image"].includes(button.type)) {
-        validateSubmission(button.form, button);
-        writes.clear();
+      if (!button?.form || !["submit", "image"].includes(button.type)) return;
+      const form = button.form;
+      // Let the focused field's blur/change handlers run before handing
+      // the click to Chrome, while all earlier field checks still apply.
+      button.focus({ preventScroll: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (button.form !== form || !["submit", "image"].includes(button.type)) {
+        throw new FormValidationError("Submit control changed");
       }
+      validateSubmission(form, button, writes);
     };
     let pendingFile = false;
     for (let i = 0; i < steps.length; i++) {
@@ -3739,7 +3762,7 @@ ${expr}
         continue;
       }
       try {
-        checkWrites();
+        checkWrites(writes);
         // Implicit file fills can collect several input IDs for the host.
         // A dependent action must wait for host confirmation of each upload.
         const nextFile = pendingFile && targetRef && resolveEl(targetRef);
@@ -3891,7 +3914,7 @@ ${expr}
         }
         if (op === "webmcp" || op === "calltool") {
           const tName = s.tool || s.name || s.target;
-          const res = await invokeWebMcp(tName, s.args || stepValue || {}, req.formTarget);
+          const res = await invokeWebMcp(tName, s.args || stepValue || {}, req.formTarget, writes);
           store.mutationSeq++;
           if (res !== undefined) {
             evalOutputs.push(`webmcp(${tName}): ${safeStringifyEval(res)}`);
@@ -3909,10 +3932,8 @@ ${expr}
           active.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
           active.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
           if (key === "Enter" && active && active.form) {
-            checkWrites();
             const submitter = ["submit", "image"].includes(active.type) ? active : undefined;
-            validateSubmission(active.form, submitter);
-            writes.clear();
+            validateSubmission(active.form, submitter, writes);
             active.form.requestSubmit ? active.form.requestSubmit(submitter) : active.form.submit();
             if (!store.navigating) await new Promise(r => setTimeout(r, 0));
           }
@@ -3924,7 +3945,7 @@ ${expr}
           const hitEl = document.elementFromPoint(s.x, s.y);
           updateAgentCursor(st, hitEl, op, s.x, s.y);
           if (op === "click") {
-            checkClick(hitEl);
+            await checkClick(hitEl);
             const vw = window.innerWidth || document.documentElement.clientWidth || 0;
             const vh = window.innerHeight || document.documentElement.clientHeight || 0;
             if (req.cdpClick && s.x >= 0 && s.y >= 0 && s.x < vw && s.y < vh) {
@@ -3955,6 +3976,9 @@ ${expr}
         }
 
         const el = nextFile || resolveEl(targetRef);
+        if (s.formField && (!el || fieldIdentity(el) !== s.formField)) {
+          throw new Error("Autofill field changed. Prepare the form again.");
+        }
         if (!el) {
           const ocrItem = resolveOcrTarget(targetRef);
           if (ocrItem) {
@@ -4084,7 +4108,7 @@ ${expr}
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
-          if (op === "click") checkClick(el);
+          if (op === "click") await checkClick(el);
           if (req.cdpClick) {
             const pt = resolveTrustedClickPoint(el);
             if (pt) {
@@ -4153,11 +4177,11 @@ ${expr}
             continue;
           }
           el.focus({ preventScroll: true });
-          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes);
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField);
         } else if (op === "select") {
           if (!el.options) throw new Error("Target is not a select field");
           el.focus({ preventScroll: true });
-          await setNativeValue(el, stepValue ?? "", false, writes);
+          await setNativeValue(el, stepValue ?? "", false, writes, s.formField);
         }
       } catch (err) {
         // A submit-only batch may have no preceding fill to mark it as a form.
@@ -4167,12 +4191,8 @@ ${expr}
       }
     }
 
-    if (!errors.length && writes.size) {
-      checkWrites();
-      if (req.formBatchId && (req.skipSnapshot || req.moreFormSteps)) {
-        pendingWrites.set(st, { id: req.formBatchId, writes });
-      }
-    }
+    if (req.formBatchId && !req.skipSnapshot && !req.moreFormSteps) pendingWrites.delete(st);
+    if (!errors.length) checkWrites(writes);
     const execMs = +(performance.now() - tExecStart).toFixed(2);
     if (store.navigating) {
       return makeNavigatedEarlyReturn(steps.length);
@@ -4197,7 +4217,7 @@ ${expr}
     if ((steps.length > 0 || req.hadPreSteps) && req.settle !== false) {
       const tSettle0 = performance.now();
       await waitQuietDom(14, 100);
-      if (!errors.length) checkWrites();
+      if (!errors.length) checkWrites(writes);
       settleMs = +(performance.now() - tSettle0).toFixed(2);
     }
     if (store.navigating) {
@@ -4474,6 +4494,7 @@ ${expr}
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
     formTargets: true,
+    fieldIdentity,
     executeBatch,
     inspectCaptchaChallenge,
     extractCaptchaSolveInfo,
