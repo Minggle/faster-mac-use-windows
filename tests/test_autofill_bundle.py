@@ -487,6 +487,37 @@ def test_reuse_root_url_only_fills_the_requested_origin(checkout_origin: str, tm
             thread.join()
 
 
+def test_lookup_and_fresh_plan_follow_live_origin(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    other = checkout_origin.replace("127.0.0.1", "localhost")
+    try:
+        b = rt.cua.createBrowserTab("headless", other + "/checkout.html")
+        a = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html?returnTo=" + other)
+        assert rt.cua.getTab(other) is b
+        assert rt.cua.prepareAutofill(other)["formDocument"] == b.prepareAutofill()["formDocument"]
+        criteria = {"session": a.tab_id, "url": other}
+        for lookup in (rt.cua.getTab, rt.cua.prepareAutofill):
+            with pytest.raises(ValueError, match="origin"):
+                lookup(criteria)
+        with pytest.raises(ValueError, match="origin"):
+            rt.execute({**criteria, "prepareAutofill": True})
+        with pytest.raises(ValueError, match="Conflicting"):
+            rt.execute({"url": other, "prepareAutofill": {"session": a.tab_id, "url": checkout_origin}})
+        old = a.prepareAutofill()
+        a.evalValue(f"""document.body.insertAdjacentHTML('afterbegin',
+            '<a id="next" href="{other}/checkout.html">Next</a>')""")
+        a.click("#next").wait(200).diff()
+        fresh = a.prepareAutofill(targetOrigin=other)
+        assert fresh["formDocument"] != old["formDocument"]
+        a.applyAutofill(fresh, {fresh["fields"][0]["uid"]: "blue"}).diff()
+        assert a.evalValue("document.querySelector('#fn').value") == "blue"
+        with pytest.raises((ValueError, RuntimeError), match="origin|document"):
+            a.applyAutofill(old, {old["fields"][0]["uid"]: "stale"}).diff()
+        assert a.evalValue("document.querySelector('#fn').value") == "blue"
+    finally:
+        rt.shutdown()
+
+
 def test_form_steps_use_the_explicit_tab_and_stop_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     rt = FasterMacUseRuntime()
     bridge = rt.browser.ensure_bridge()
@@ -689,11 +720,23 @@ def test_implicit_upload_cannot_skip_a_split_wait(checkout_origin: str, tmp_path
         assert tab.evalValue("fileCounts") == []
         rt.execute({**req, "steps": [upload, *suffix]})
         assert tab.evalValue("fileCounts") == [1]
+        wait = {"waitFor": {"selector": "#pay-btn", "required": True, "timeoutMs": 1000}}
+        for steps in (
+            [{"op": "type", "selector": "#file", "text": str(file)}],
+            [{"wait": 100}, {"type": str(file), "selector": "#file"}],
+        ):
+            tab.evalValue("document.querySelector('#file').value=''")
+            rt.execute({**req, "steps": [*steps, wait, {"click": "#pay-btn"}]})
+            assert tab.evalValue("document.querySelector('#file').files[0].name") == file.name
+        assert tab.evalValue("fileCounts") == [1, 1, 1]
     finally:
         rt.shutdown()
 
 
-def test_declarative_form_checks_choices_before_submit_and_suffix(checkout_origin: str) -> None:
+def test_declarative_form_checks_choices_before_submit_and_suffix(
+    checkout_origin: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FMU_MACROS_DIR", str(tmp_path / "macros"))
     rt = FasterMacUseRuntime()
     try:
         tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
@@ -719,6 +762,9 @@ def test_declarative_form_checks_choices_before_submit_and_suffix(checkout_origi
                 rt.execute({**req, "steps": [{**tool, "args": args}]})
         args = {"state": "NY", "__submit": False}
         click = {"click": "#pay-btn"}
+        rt.execute({**req, "saveMacro": {
+            "name": "choose", "domain": "unrelated.example", "steps": [{"op": "text", "selector": "#fn"}],
+        }})
         for suffix in ([click], [{"wait": 100}, click]):
             with pytest.raises(RuntimeError, match="disabled"):
                 rt.execute({**req, "steps": [{**tool, "args": args}, *suffix]})
@@ -728,6 +774,51 @@ def test_declarative_form_checks_choices_before_submit_and_suffix(checkout_origi
         tab.callTool("choose", {"ok": True, "color": "blue"}).diff()
         tab.callTool("choose", {"state": "CA", "__submit": False}).click("#pay-btn").diff()
         assert tab.evalValue("[clicks, submits]") == [1, 2]
+    finally:
+        rt.shutdown()
+
+
+def test_declarative_form_rechecks_fields_and_native_validity(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          const form = document.querySelector('form');
+          form.setAttribute('toolname', 'choose');
+          window.clicks = window.submits = window.invalid = 0;
+          form.onsubmit = e => { e.preventDefault(); submits++; };
+          form.addEventListener('invalid', () => invalid++, true);
+          document.querySelector('#fn').pattern = '[0-9]+';
+          document.querySelector('#pay-btn').onclick = e => { e.preventDefault(); clicks++; };
+        }""")
+
+        def choose(value: str) -> None:
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [
+                {"op": "callTool", "name": "choose", "args": {"first_name": value, "state": "CA"}},
+                {"wait": 100}, {"click": "#pay-btn"},
+            ]})
+
+        for change in ("value = ''", "disabled = true", "name = 'other'"):
+            tab.evalValue(f"""() => {{
+              const field = document.querySelector('#fn');
+              field.disabled = false;
+              field.name = 'first_name';
+              document.querySelector('#st').onchange = () => field.{change};
+            }}""")
+            with pytest.raises(RuntimeError, match="rejected|changed"):
+                choose("123")
+        tab.evalValue("""() => {
+          document.querySelector('#st').onchange = null;
+          document.querySelector('#fn').name = 'first_name';
+        }""")
+        for value in ("abc", ""):
+            with pytest.raises(RuntimeError, match="validation"):
+                choose(value)
+        assert tab.evalValue("[clicks, submits, invalid]") == [0, 0, 2]
+        choose("123")
+        tab.evalValue("document.querySelector('form').noValidate = true")
+        choose("abc")
+        assert tab.evalValue("[clicks, submits, invalid]") == [2, 2, 2]
     finally:
         rt.shutdown()
 
@@ -1247,11 +1338,12 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
     af_storage = pytest.importorskip("agent_autofill.storage")
 
     core_tools = af_catalog.core_tools()
-    assert len(af_catalog.TOOLS) == 29
-    assert len(core_tools) == 11
+    assert {t["name"]: t for t in af_catalog.TOOLS} == af_catalog.TOOLS_BY_NAME
+    assert len({t["name"] for t in core_tools}) == len(core_tools)
     assert af_catalog.ROUTER == autofill_bridge._AUTOFILL_TOOLS_ROUTER == "autofill_tools"
 
     core_direct_names = {t["name"] for t in core_tools} - {af_catalog.ROUTER}
+    assert {"match_form_fields"} <= core_direct_names <= set(af_catalog.TOOLS_BY_NAME)
     router_spec = next(t for t in core_tools if t["name"] == af_catalog.ROUTER)
     router_props = set(router_spec["inputSchema"]["properties"])
     router_actions = set(router_spec["inputSchema"]["properties"]["action"]["enum"])
@@ -1276,22 +1368,21 @@ def test_cross_repo_core_contract_matches_agent_autofill_catalog_when_available(
             handoff = plan[key]
             rec = handoff["recommended_tools"]
             assert all(op in af_catalog.TOOLS_BY_NAME for op in rec)
-            expected_routed = [op for op in rec if op not in core_direct_names]
-            if expected_routed:
+            if "tool_router" in handoff:
                 router = handoff["tool_router"]
                 assert "call" not in router
                 assert router["tool"] == af_catalog.ROUTER
-                assert router["operations"] == expected_routed
-                assert all(op in af_catalog.TOOLS_BY_NAME and op not in core_direct_names for op in router["operations"])
+                # The router can also describe operations promoted to Core, such as write_records.
+                assert router["operations"] == rec
                 assert router["list"] == {"action": "list"}
                 assert set(router["list"]) <= router_props
-                assert router["describe"] == [{"action": "describe", "name": op} for op in expected_routed]
+                assert router["describe"] == [{"action": "describe", "name": op} for op in rec]
                 for desc_req in router["describe"]:
                     assert set(desc_req) == {"action", "name"}
                     assert set(desc_req) <= router_props
                     assert desc_req["name"] in af_catalog.TOOLS_BY_NAME
             else:
-                assert "tool_router" not in handoff
+                assert set(rec) <= core_direct_names
 
     # Every agent-autofill MCP operation named in generated templates must exist in Core/full catalog.
     op_re = re.compile(

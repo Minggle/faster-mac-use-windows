@@ -29,7 +29,7 @@ from fmu.browser_cdp import (
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
 from fmu.cli import DEFAULT_RUNTIME_SOCK
 from fmu.prefs import get_profile_prefs
-from fmu.request import has_form_steps
+from fmu.request import has_form_steps, upload_paths
 from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
@@ -110,7 +110,7 @@ def _prepare_extension_batch(
             wait_s += max(0.2, float(ms) / 1000.0)
         elif op in ("wait", "sleep", "delay", "settle"):
             wait_s += max(0.0, float(step.get("ms") or 30) / 1000.0)
-        files = step.get("files") or (step.get("value") if op == "upload" else None)
+        files = upload_paths(step) if op == "upload" else step.get("files")
         if (
             page is not None and files and "inlineFiles" not in step and not batch.get("skipSnapshot")
             and page._bridge.allow_file_scheme_access_for_tab(page.chrome_tab_id) is not True
@@ -2596,23 +2596,24 @@ class _ExtensionPageAdapter:
                                 if 0 <= step_idx < len(steps_for_esc) and isinstance(steps_for_esc[step_idx], dict)
                                 else {}
                             )
-                            raw_files = step_obj.get("files") or step_obj.get("value")
-                            if esc_uid and raw_files:
-                                flist = [
-                                    os.path.abspath(os.path.expanduser(str(f)))
-                                    for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
-                                ]
-                                sel = f'[data-fmu-upload-uid="{esc_uid}"]'
-                                try:
-                                    self.set_input_files(sel, flist)
-                                    esc["handled"] = True
-                                    did_host_upload = True
-                                except Exception as up_exc:
-                                    esc["handled"] = True
-                                    errs_list = list(res.get("errors") or [])
-                                    errs_list.append(str(up_exc))
-                                    res["errors"] = errs_list
-                                    break
+                            raw_files = upload_paths(step_obj)
+                            if not esc_uid or not raw_files:
+                                raise RuntimeError("File operation failed: missing input or file path")
+                            flist = [
+                                os.path.abspath(os.path.expanduser(str(f)))
+                                for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
+                            ]
+                            sel = f'[data-fmu-upload-uid="{esc_uid}"]'
+                            try:
+                                self.set_input_files(sel, flist)
+                                esc["handled"] = True
+                                did_host_upload = True
+                            except Exception as up_exc:
+                                esc["handled"] = True
+                                errs_list = list(res.get("errors") or [])
+                                errs_list.append(str(up_exc))
+                                res["errors"] = errs_list
+                                break
                         if did_host_upload:
                             try:
                                 refresh_opts = {

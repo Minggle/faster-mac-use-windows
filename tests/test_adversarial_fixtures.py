@@ -1087,6 +1087,27 @@ class TestAdversarialOopifAndDiscardedTabs(unittest.TestCase):
     def _run_mv3_node_harness(self, harness_body: str) -> dict[str, Any]:
         return run_bg_json(harness_body, "return await runScenario();", timeout=15)
 
+    def test_full_url_lookup_ignores_active_tab_title_and_return_url(self) -> None:
+        result = self._run_mv3_node_harness(r"""
+const urlPattern = "http://127.0.0.1:8001";
+const tabs = [
+  {id: 1, active: false, url: urlPattern + "/form"},
+  {id: 2, active: true, title: urlPattern, url: "http://127.0.0.1:8002/?returnTo=" + urlPattern}
+];
+globalThis.chrome = {
+  alarms: {create(){}, onAlarm: {addListener(){}}},
+  tabs: {query: async () => tabs, onRemoved: {addListener(){}}}
+};
+async function runScenario() {
+  const params = {urlPattern, focusEmulation: false, allowMissing: true};
+  const lookup = async () => (await handleRpc({id: 1, method: "getTab", params})).result;
+  const first = await lookup();
+  tabs.shift();
+  return {tabId: first.tabId, missing: !(await lookup()).found};
+}
+""")
+        self.assertEqual(result, {"tabId": 1, "missing": True})
+
     def test_missing_explicit_chrome_tab_never_selects_active_tab(self) -> None:
         result = self._run_mv3_node_harness(r"""
 const active = {id: 1, windowId: 10, active: true, url: "http://127.0.0.1:8080"};

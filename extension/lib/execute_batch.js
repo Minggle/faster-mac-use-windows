@@ -557,34 +557,30 @@ export async function handleExecuteBatch(id, params) {
         }
       } else if (esc.reason === "file_input" && !esc.handled && !reqPayload.skipSnapshot) {
         const stepObj = steps[(esc.step || 1) - 1] || {};
-        const files = stepObj.files || stepObj.value;
-        if (files) {
-          if (!esc.uid) {
+        const files = stepObj.files ?? stepObj.value ?? stepObj.text;
+        if (!esc.uid || !files) {
+          esc.handled = true;
+          batchRes.errors.push(!esc.uid
+            ? `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
+            : `step ${esc.step || 1} (upload): missing file path`);
+          break;
+        }
+        const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
+        try {
+          await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
+          esc.handled = true;
+          didMutate = true;
+        } catch (upErr) {
+          const upMsg = String((upErr && upErr.message) || upErr);
+          const hasInlineFiles = Array.isArray(stepObj.inlineFiles) && stepObj.inlineFiles.length > 0;
+          if (upMsg.includes("Allow access to file URLs") && !hasInlineFiles) {
+            esc.needsHostUpload = true;
+            esc.uploadError = upMsg;
+          } else {
             esc.handled = true;
             didMutate = true;
-            batchRes.errors.push(
-              `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
-            );
+            batchRes.errors.push(upMsg);
             break;
-          } else {
-            const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
-            try {
-              await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
-              esc.handled = true;
-              didMutate = true;
-            } catch (upErr) {
-              const upMsg = String((upErr && upErr.message) || upErr);
-              const hasInlineFiles = Array.isArray(stepObj.inlineFiles) && stepObj.inlineFiles.length > 0;
-              if (upMsg.includes("Allow access to file URLs") && !hasInlineFiles) {
-                esc.needsHostUpload = true;
-                esc.uploadError = upMsg;
-              } else {
-                esc.handled = true;
-                didMutate = true;
-                batchRes.errors.push(upMsg);
-                break;
-              }
-            }
           }
         }
       }

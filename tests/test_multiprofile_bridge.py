@@ -604,6 +604,10 @@ class TestMultiProfileBridge(unittest.TestCase):
             )
         by_window = rt.cua.getTab({"chromeTabId": 101, "windowId": second.window_id})
         self.assertEqual(by_window.profile, second.profile_id)
+        self.bridge.call_rpc("listTabs", {"profile": first.profile_id})
+        self.assertIs(rt.cua.getTab({"session": by_window.tab_id, "url": second.tabs[0]["url"]}), by_window)
+        with self.assertRaisesRegex(ValueError, "origin"):
+            rt.cua.getTab({"session": by_window.tab_id, "url": "https://unrelated.example/"})
         with self.assertRaisesRegex(ValueError, "profile"):
             rt.execute({**request, "profile": first.profile_id, "steps": [{**fill, "profile": second.profile_id}]})
 

@@ -198,6 +198,11 @@ def peer_pid(conn: socket.socket) -> int:
 FORM_ORIGIN_KEYS = ("targetOrigin", "target_origin", "expectedOrigin", "expected_origin")
 
 
+def upload_paths(step: dict[str, Any]) -> Any:
+    """Read paths only for an explicit upload or a resolved file input."""
+    return step.get("files", step.get("value", step.get("text")))
+
+
 def has_form_steps(steps: list[dict[str, Any]]) -> bool:
     return any(
         step.get("files") or str(step.get("op") or step.get("action")).strip().lower()

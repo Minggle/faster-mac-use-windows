@@ -1662,8 +1662,12 @@ IN_PAGE_RUNTIME_JS = r"""
       // Let input/change listeners and their queued microtasks settle before
       // the next step, even when that step is in the same in-page batch.
       await new Promise(resolve => setTimeout(resolve, 0));
-      if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
+      const check = () => {
+        if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
+      };
+      check();
       store.mutationSeq++;
+      return check;
     };
     if (tagOf(target) === "button" || (tagOf(target) === "input" &&
         ["submit", "button", "reset", "image", "radio", "checkbox"].includes(target.type))) {
@@ -3033,7 +3037,7 @@ ${expr}
     const form = decl.form;
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
-    const choices = [];
+    const checks = [];
     const missing = new Set(Object.keys(payload).filter(key => key !== "__submit"));
     const unavailable = ctrl => ctrl.disabled || ctrl.matches?.(":disabled") || ctrl.isConnected === false;
     const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
@@ -3043,32 +3047,41 @@ ${expr}
       const val = payload[fieldName];
       const tag = String(ctrl.tagName || "").toUpperCase();
       const fType = String(ctrl.getAttribute("type") || "").toLowerCase();
+      let check;
       if (tag === "INPUT" && (fType === "checkbox" || fType === "radio")) {
         const radio = fType === "radio";
         if (radio && String(ctrl.value) !== String(val)) continue;
         if (unavailable(ctrl)) throw new Error(`Choice is disabled: ${fieldName}`);
         const checked = radio || Boolean(val);
-        choices.push({ ctrl, checked, fieldName, value: ctrl.value });
+        const value = ctrl.value;
+        check = () => {
+          if (unavailable(ctrl) || ctrl.checked !== checked || ctrl.value !== value) {
+            throw new Error(`Form rejected choice: ${fieldName}`);
+          }
+        };
         ctrl.checked = checked;
         ctrl.dispatchEvent(new Event("input", { bubbles: true }));
         ctrl.dispatchEvent(new Event("change", { bubbles: true }));
       } else {
-        await setNativeValue(ctrl, String(val ?? ""), false);
+        check = await setNativeValue(ctrl, String(val ?? ""), false);
       }
+      checks.push(() => {
+        if (ctrl.form !== form || ctrl.name !== fieldName || (ctrl.getAttribute("type") || "").toLowerCase() !== fType) {
+          throw new Error(`Form field changed: ${fieldName}`);
+        }
+        check();
+      });
       fieldsFilled.push(fieldName);
       missing.delete(fieldName);
     }
     if (missing.size) throw new Error(`Unavailable form field or choice: ${[...missing].join(", ")}`);
-    if (choices.length) await new Promise(resolve => setTimeout(resolve, 0));
-    for (const { ctrl, checked, fieldName, value } of choices) {
-      if (unavailable(ctrl) || ctrl.form !== form || ctrl.name !== fieldName ||
-          ctrl.checked !== checked || ctrl.value !== value) {
-        throw new Error(`Form rejected choice: ${fieldName}`);
-      }
-    }
+    // A later input or change listener can invalidate an earlier field.
+    if (checks.length) await new Promise(resolve => setTimeout(resolve, 0));
+    for (const check of checks) check();
     const shouldSubmit = payload.__submit !== false;
     let submitted = false;
     if (shouldSubmit) {
+      if (!form.noValidate && !form.checkValidity()) throw new Error("Form failed native validation");
       if (typeof form.requestSubmit === "function") {
         form.requestSubmit();
         submitted = true;

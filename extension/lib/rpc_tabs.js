@@ -812,6 +812,16 @@ export async function handleGetTab(id, params) {
     }
   }
   const pat = String(urlPattern || queryFilter || windowFilter || "").trim().toLowerCase();
+  const target = /^https?:\/\//i.test(urlPattern) ? new URL(urlPattern) : null;
+  const matchesPattern = t => {
+    const url = String(t.url || t.pendingUrl || "");
+    if (!target) return url.toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat);
+    const live = new URL(url || "about:blank");
+    return live.origin === target.origin && (
+      (target.pathname === "/" && !target.search && !target.hash)
+      || live.href.replace(/\/+$/, "") === target.href.replace(/\/+$/, "")
+    );
+  };
   if (!match && !pat && explicitWindowId === undefined && !sessionName && sessionTabs.has(sessionId)) {
     const savedId = sessionTabs.get(sessionId);
     const cand = allTabs.find(t => t.id === savedId) || null;
@@ -824,7 +834,7 @@ export async function handleGetTab(id, params) {
     if (gid !== undefined) {
       const gTabs = allTabs.filter(t => t.groupId === gid && (explicitWindowId === undefined || t.windowId === explicitWindowId));
       const filtered = pat
-        ? gTabs.filter(t => String(t.url || t.pendingUrl || "").toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat))
+        ? gTabs.filter(matchesPattern)
         : gTabs.filter(t => {
             const u = String(t.url || t.pendingUrl || "");
             return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
@@ -845,7 +855,7 @@ export async function handleGetTab(id, params) {
         return false;
       }
       if (!pat) return u !== "" && u !== "about:blank";
-      return u.toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat);
+      return matchesPattern(t);
     });
     if (candidates.length > 0) {
       const liveCandidates = candidates.filter(t => !isDiscardedTab(t));

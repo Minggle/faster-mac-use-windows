@@ -1478,6 +1478,9 @@ class TabHandle:
             purpose=eff_purpose,
             selector=eff_sel,
         )
+        # Extraction verified the live document, including an explicitly
+        # requested new origin after a link navigation.
+        self._requested_origin = plan["target_origin"]
         self._autofill_origin = plan["target_origin"]
         self._autofill_document = plan["formDocument"]
         self.chrome_tab_id = self.chromeTabId
@@ -2140,6 +2143,8 @@ class CuaNamespace:
 
     def getTab(self, criteria: dict[str, Any] | str | int | None = None, **kwargs: Any) -> TabHandle:
         self._materialize_deferred_handles()
+        if isinstance(criteria, str) and re.match(r"^https?://", criteria.strip(), re.I):
+            criteria = {"url": criteria.strip()}
         # Direct Chrome integer tabId (`cua.getTab(501)`)
         if isinstance(criteria, int) and not isinstance(criteria, bool) and not kwargs:
             sess = self.runtime.browser.attach_existing_tab(
@@ -2168,6 +2173,8 @@ class CuaNamespace:
                     merged["url"] = criteria
                 else:
                     merged["window"] = criteria
+            if "url" in merged and "url" in kwargs and merged["url"] != kwargs["url"]:
+                raise ValueError("Conflicting tab URLs")
             merged.update(kwargs)
             criteria = merged
 
@@ -2235,15 +2242,28 @@ class CuaNamespace:
             )
 
         if isinstance(criteria, dict):
-            raw_ctid = (
-                criteria.get("chromeTabId")
-                if criteria.get("chromeTabId") is not None
-                else criteria.get("chrome_tab_id")
-            )
+            want_url = criteria.get("url")
             id_keys = ("tabId", "tab_id", "session", "sessionId", "tab")
             tid = next((str(criteria[k]).strip() for k in id_keys if criteria.get(k) is not None), None)
+            raw_ctid = criteria.get("chromeTabId")
+            if raw_ctid is None:
+                raw_ctid = criteria.get("chrome_tab_id")
             if raw_ctid is None and tid and tid.isdigit():
                 raw_ctid = int(tid)
+            origin = None
+            if want_url and (tid is not None or raw_ctid is not None or "://" in str(want_url)):
+                url = _normalize_nav_url(want_url)
+                origin = normalize_target_origin(url)
+                if not origin and re.match(r"^https?://", url, re.I):
+                    raise ValueError("Invalid requested tab origin")
+
+            def selected(handle: TabHandle, live_url: str | None = None) -> TabHandle:
+                if origin:
+                    if normalize_target_origin(live_url or handle._live_url()) != origin:
+                        raise ValueError("Requested tab has a different origin")
+                    handle._requested_origin = origin
+                return handle
+
             profile = criteria.get("profile")
             raw_win_id = criteria.get("windowId", criteria.get("window_id"))
             win_id = int(raw_win_id) if raw_win_id is not None else None
@@ -2256,13 +2276,13 @@ class CuaNamespace:
                     scope=self._session_scope,
                 )
                 if sess is not None:
-                    self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id, criteria.get("url"))
+                    self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id)
                     for key in id_keys:
                         if key in criteria and str(criteria[key]) not in (
                             str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:"),
                         ):
                             raise ValueError(f"Conflicting {key} for chromeTabId={raw_ctid}")
-                    return self._bind_existing_session(sess)
+                    return selected(self._bind_existing_session(sess))
                 raise RuntimeError(
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
                 )
@@ -2278,7 +2298,7 @@ class CuaNamespace:
                 for key in id_keys:
                     if key in criteria and str(criteria[key]) not in (sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
                         raise ValueError(f"Conflicting {key} for session={tid}")
-                return found_h
+                return selected(found_h)
 
             filter_keys = (
                 "profile",
@@ -2304,7 +2324,6 @@ class CuaNamespace:
                     or criteria.get("session_label")
                     or criteria.get("group")
                 )
-                want_url = criteria.get("url")
                 want_win = criteria.get("window")
 
                 def matches_url(live_url: str) -> bool:
@@ -2341,14 +2360,13 @@ class CuaNamespace:
                     if not self.runtime.browser._matches_chrome_filters(b_s, profile, win_id):
                         continue
                     h_url = h._live_url()
-                    h_title = h._live_title()
                     if not matches_url(h_url):
                         continue
                     if want_win:
                         wl = str(want_win).lower()
                         if (
                             wl not in h_url.lower()
-                            and wl not in h_title.lower()
+                            and wl not in h._live_title().lower()
                             and not (h.window and wl == h.window.lower())
                         ):
                             continue
@@ -2369,7 +2387,7 @@ class CuaNamespace:
                 for h in matched_handles:
                     u_val = h._live_url()
                     if u_val and u_val != "about:blank":
-                        return h
+                        return selected(h, u_val)
                 if matched_handles and not want_url and not want_win:
                     return matched_handles[0]
 
@@ -2393,7 +2411,7 @@ class CuaNamespace:
                         wl = str(want_win).lower()
                         if wl not in b_url.lower() and wl not in b_title.lower():
                             continue
-                    return self._bind_existing_session(b_s)
+                    return selected(self._bind_existing_session(b_s))
 
                 # Attach-only via MV3 bridge; never silently spawn a new tab on miss
                 if want_mode != "headless":
@@ -2407,7 +2425,7 @@ class CuaNamespace:
                         scope=self._session_scope,
                     )
                     if attached is not None and matches_url(attached.last_url):
-                        return self._bind_existing_session(attached)
+                        return selected(self._bind_existing_session(attached))
 
                 raise RuntimeError(
                     f"No matching tab found for {criteria!r}; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
@@ -2811,6 +2829,8 @@ class CuaNamespace:
             return {"chromeTabId": source}
         if isinstance(source, str):
             stripped = source.strip()
+            if re.fullmatch(r"https?://\S+", stripped, re.I):
+                return {"url": stripped, "reuseExisting": True}
             if stripped.isdigit():
                 return {"chromeTabId": int(stripped)}
             if "\n" not in stripped and not stripped.startswith(("@u", "@a", "@e", "@ocr", "<", "#", "+", "~")):
@@ -2835,6 +2855,8 @@ class CuaNamespace:
             if any(k in source for k in ("chromeTabId", "chrome_tab_id", "tabId", "tab_id", "tab", "session", "sessionId", "window")):
                 return self.getTab(source)
             if source.get("url") and "snapshot" not in source and "html" not in source:
+                if source.get("reuseExisting"):
+                    return self.getTab(source)
                 return self.createBrowserTab(source)
             if source.get("html"):
                 return str(source["html"])
@@ -5472,11 +5494,13 @@ class FasterMacUseRuntime:
                 raw_spec = af_sess.cua._autofill_reference(raw_spec)
                 if raw_spec is True:
                     source = {k: req[k] for k in target_keys if k in req} or None
+                    if req.get("url"):
+                        source = {**(source or {}), "url": req["url"], "reuseExisting": True}
                 elif isinstance(raw_spec, dict):
                     source = dict(raw_spec)
                     for key in (*target_keys, "mode", "url", "sessionLabel"):
                         if key in req:
-                            if key in target_keys and key in source and req[key] != source[key]:
+                            if key in (*target_keys, "url") and key in source and req[key] != source[key]:
                                 raise ValueError(f"Conflicting autofill {key}")
                             source.setdefault(key, req[key])
                 else:

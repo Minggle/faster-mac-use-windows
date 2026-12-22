@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterator
 
 from fmu.autofill_extract import normalize_target_origin
 from fmu.prefs import get_tab_cleanup_policy
-from fmu.request import FORM_ORIGIN_KEYS, has_form_steps, listener_deadline, requires_form_target, step_wait_ms
+from fmu.request import FORM_ORIGIN_KEYS, has_form_steps, listener_deadline, requires_form_target, step_wait_ms, upload_paths
 from fmu.sessions import SessionRegistry
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.mac_engine import (
@@ -164,7 +164,9 @@ def _upload_files(sess: BrowserTabSession, uid: str, files: Any) -> None:
         raise RuntimeError(f"File operation failed: {exc}") from exc
 
 
-def _form_target(req: dict[str, Any], steps: list[dict[str, Any]], mode: str) -> dict[str, Any] | None:
+def _form_target(
+    req: dict[str, Any], steps: list[dict[str, Any]], mode: str, session_url: str | None,
+) -> dict[str, Any] | None:
     if not steps:
         return None
     origins = {
@@ -178,7 +180,11 @@ def _form_target(req: dict[str, Any], steps: list[dict[str, Any]], mode: str) ->
     if len(documents) > 1 or (documents and not all(documents)):
         raise ValueError("Invalid or conflicting autofill documents")
     if not origins and not documents and not req.get("_form_tool"):
-        if not has_form_steps(steps) or (chrome_id is None and mode == "headless"):
+        # A page form takes precedence over a virtual macro, even if a macro
+        # with the same name is registered. Only host-run waits bypass the page.
+        page_tools = {_tool_name(s) for s in steps} - {""} - req.get("_guarded_tools", set())
+        web_tool = page_tools and (mode != "headless" or normalize_target_origin(req.get("url") or session_url))
+        if not web_tool and (not has_form_steps(steps) or (chrome_id is None and mode == "headless")):
             return None
     if req.get("url"):
         origins.add(normalize_target_origin(_normalize_nav_url(req["url"])))
@@ -1738,16 +1744,16 @@ class BrowserEngine:
             if ctid is not None and self._ext_bridge is not None and self._ext_bridge.is_connected():
                 info: Any = None
                 try:
-                    info = self._ext_bridge.call_rpc(
+                    info = sess._raw_page._rpc(
                         "getTabInfo",
-                        {"tabId": int(ctid)},
+                        {},
                         timeout=2.0,
                         check_stopped=False,
                     )
                 except Exception as exc:
                     if "Unknown extension RPC method" in str(exc):
                         try:
-                            info = self._ext_bridge.call_rpc(
+                            info = sess._raw_page._rpc(
                                 "getTab",
                                 {"chromeTabId": int(ctid), "allowMissing": True, "focusEmulation": False},
                                 timeout=2.0,
@@ -4738,8 +4744,6 @@ class BrowserEngine:
         forms = callers({m["name"] for m in macros if has_form_steps(
             [normalize_step_dict(s) for s in m.get("guardedSteps") or m.get("steps") or []]
         )})
-        # Page tools can be declarative forms. Only a known non-form macro
-        # can run without a form boundary before the next host step.
         return waits, bool(forms or names.difference(m["name"] for m in macros))
 
     def _execute_batch_with_retry(self, req: dict[str, Any]) -> str:
@@ -5085,7 +5089,7 @@ class BrowserEngine:
         ]
         for step in steps:
             if str(step.get("op") or step.get("action")).strip().lower() == "upload" or "files" in step:
-                files = step.get("files", step.get("value"))
+                files = upload_paths(step)
                 if not files or (isinstance(files, list) and not all(files)):
                     raise ValueError("File operation failed: upload requires at least one file")
 
@@ -5122,7 +5126,8 @@ class BrowserEngine:
                 return "Error: No open shell tab. Run fmu open URL first."
             mode = "extension" if self._tabs[tab_id].is_extension else "headless"
 
-        form_target = _form_target(req, steps, mode)
+        existing_sess = self._tabs.get(tab_id)
+        form_target = _form_target(req, steps, mode, existing_sess.last_url if existing_sess else None)
         if form_target and chrome_tab_id is not None:
             # On an existing tab, URL is an expectation, never a recovery navigation.
             if not form_target["origin"] and existing:
@@ -5149,7 +5154,6 @@ class BrowserEngine:
             if steps and isinstance(steps[0], dict)
             else ("diff" if req.get("diff") else "snap")
         ) or "work"
-        existing_sess = self._tabs.get(tab_id)
         initial_prev = existing_sess.last_preview_path if existing_sess is not None else None
         initial_vw = existing_sess.last_vw if existing_sess is not None else None
         initial_vh = existing_sess.last_vh if existing_sess is not None else None
@@ -5918,7 +5922,7 @@ class BrowserEngine:
                             'refusing to fall back to an unrelated input[type="file"]'
                         )
                     if not file_esc.get("handled"):
-                        _upload_files(sess, file_esc["uid"], b_step.get("files") or b_step.get("value"))
+                        _upload_files(sess, file_esc["uid"], upload_paths(b_step))
                     escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                     had_pre_on_current_page = True
                 last_idx = b_idx + 1
@@ -5972,18 +5976,6 @@ class BrowserEngine:
                 full_page=full_page,
                 skip_snapshot=False,
             )
-            if not sess.is_extension:
-                for f_esc in (res.get("escalations") or []):
-                    if not isinstance(f_esc, dict) or f_esc.get("reason") != "file_input" or f_esc.get("handled"):
-                        continue
-                    f_uid = str(f_esc.get("uid") or "").strip()
-                    st_idx = int(f_esc.get("step") or 1) - 1
-                    st_obj = post_steps[st_idx] if 0 <= st_idx < len(post_steps) and isinstance(post_steps[st_idx], dict) else {}
-                    raw_f = st_obj.get("files") or st_obj.get("value")
-                    if f_uid and raw_f:
-                        _upload_files(sess, f_uid, raw_f)
-                        f_esc["handled"] = True
-            escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
             res["errors"] = combined_errors + (res.get("errors") or [])
             res["evalOutputs"] = combined_evals + (res.get("evalOutputs") or [])
         else:
@@ -6075,18 +6067,20 @@ class BrowserEngine:
                 full_page=full_page,
                 skip_snapshot=False,
             )
-            if not sess.is_extension:
-                for f_esc in (res.get("escalations") or []):
-                    if not isinstance(f_esc, dict) or f_esc.get("reason") != "file_input" or f_esc.get("handled"):
-                        continue
-                    f_uid = str(f_esc.get("uid") or "").strip()
-                    st_idx = int(f_esc.get("step") or 1) - 1
-                    st_obj = active_steps[st_idx] if 0 <= st_idx < len(active_steps) and isinstance(active_steps[st_idx], dict) else {}
-                    raw_f = st_obj.get("files") or st_obj.get("value")
-                    if f_uid and raw_f:
-                        _upload_files(sess, f_uid, raw_f)
-                        f_esc["handled"] = True
-            escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
+            post_steps = active_steps
+
+        if not sess.is_extension:
+            for esc in res.get("escalations") or []:
+                if not isinstance(esc, dict) or esc.get("reason") != "file_input" or esc.get("handled"):
+                    continue
+                uid = str(esc.get("uid") or "").strip()
+                index = int(esc.get("step") or 1) - 1
+                files = upload_paths(post_steps[index]) if 0 <= index < len(post_steps) else None
+                if not uid or not files:
+                    raise RuntimeError("File operation failed: missing input or file path")
+                _upload_files(sess, uid, files)
+                esc["handled"] = True
+        escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
 
         if is_user_stopped():
             return USER_STOPPED_ERROR
