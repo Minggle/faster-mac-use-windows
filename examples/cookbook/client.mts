@@ -28,9 +28,13 @@ async function request(method: string, params: object) {
   }
 }
 
-async function run(code: string): Promise<string> {
+async function run(code: string, expectError = false): Promise<string> {
   const result = await request("tools/call", { name: "cua", arguments: { code } });
   const text = result.content[0].text;
+  if (expectError) {
+    assert.equal(result.isError, true, `Expected isError=true, got: ${text}`);
+    return text;
+  }
   if (result.isError) throw Error(text);
   return text;
 }
@@ -50,7 +54,7 @@ try {
     const old = snapshot.match(/(@u\d+) button "Review"/)![1];
     await run(`return tab.click('${old}').diff()`);
     // Only provoke this error on the synthetic, side-effect-free page.
-    assert.match(await run(`return tab.click('${old}').diff()`), /target not found/);
+    assert.match(await run(`return tab.click('${old}').diff()`, true), /target not found/);
     const current = await run("return tab.snapshot(full=True)");
     const next = current.match(/(@u\d+) button "Confirm"/)![1];
     assert.notEqual(old, next);

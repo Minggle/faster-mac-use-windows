@@ -1396,10 +1396,19 @@ func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? {
         }
     }
     let ws = NSWorkspace.shared
-    if let match = ws.runningApplications.first(where: {
-        (($0.localizedName?.lowercased() == lower) || ($0.bundleIdentifier?.lowercased() == lower))
-            && !$0.isTerminated
-    }) {
+    let runningApps = ws.runningApplications.filter { !$0.isTerminated }
+    let primaryMatches = runningApps.filter {
+        ($0.localizedName?.lowercased() == lower) || ($0.bundleIdentifier?.lowercased() == lower)
+    }
+    let primaryPids = Set(primaryMatches.map { $0.processIdentifier })
+    let fallbackMatches = runningApps.filter {
+        !primaryPids.contains($0.processIdentifier)
+            && (
+                ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == lower)
+                    || ($0.executableURL?.lastPathComponent.lowercased() == lower)
+            )
+    }
+    for match in (primaryMatches + fallbackMatches) {
         let pid = match.processIdentifier
         if isProcessAndAXAlive(pid) && (hasReadyAXWindow(pid) || !launchIfNeeded) {
             let found = TargetApp(pid: pid, name: match.localizedName ?? nameOrBundle)

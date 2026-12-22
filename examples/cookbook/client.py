@@ -66,11 +66,14 @@ def demo():
                 assert any(t["name"] == "cua" for t in tools)
                 print(info["name"], info["version"], "cua")
 
-                def run(code):
+                def run(code, *, expect_error=False):
                     result = request(
                         "tools/call", {"name": "cua", "arguments": {"code": code}}
                     )
                     text = result["content"][0]["text"]
+                    if expect_error:
+                        assert result.get("isError"), f"Expected isError=True, got: {text}"
+                        return text
                     if result.get("isError"):
                         raise RuntimeError(text)
                     return text
@@ -84,7 +87,7 @@ def demo():
                     old = re.search(r'(@u\d+) button "Review"', snapshot)[1]
                     run(f"return tab.click('{old}').diff()")
                     # Exercise a stale reference only on this deliberately harmless page.
-                    stale = run(f"return tab.click('{old}').diff()")
+                    stale = run(f"return tab.click('{old}').diff()", expect_error=True)
                     assert "target not found" in stale
                     current = run("return tab.snapshot(full=True)")
                     new = re.search(r'(@u\d+) button "Confirm"', current)[1]
