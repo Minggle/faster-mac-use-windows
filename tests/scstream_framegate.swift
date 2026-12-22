@@ -184,16 +184,32 @@ case "stop":
     precondition(message == userStoppedErrorMessage && visualClock() - start < 0.5)
 case "quiet":
     precondition(frames.wait(clip: nil, minChangedPx: 1, quietMs: 5, until: visualClock() + 0.02).contains("timed out"))
+    let edited = pixels([smallEdit])
     submit(pixels())
-    let start = visualClock()
+    let ready = DispatchSemaphore(value: 0)
+    let go = DispatchSemaphore(value: 0)
+    let editDone = DispatchSemaphore(value: 0)
+    var editAt = 0.0
     Thread.detachNewThread {
+        ready.signal()
+        go.wait()
         Thread.sleep(forTimeInterval: 0.05)
-        submit(pixels([smallEdit]))
+        editAt = visualClock()
+        submit(edited)
+        editDone.signal()
     }
-    let result = frames.wait(clip: nil, minChangedPx: 1, quietMs: 160, until: start + 2)
-    precondition(result.contains("visual_quiet") && visualClock() - start >= 0.19, "\(result) dt=\(visualClock() - start)")
+    ready.wait()
+    let start = visualClock()
+    go.signal()
+    let result = frames.wait(clip: nil, minChangedPx: 1, quietMs: 500, until: start + 5)
+    let finished = visualClock()
+    editDone.wait()
+    precondition(
+        result == "# visual_quiet seq=2" && finished - start >= 0.54 && finished - editAt >= 0.49,
+        "\(result) dt=\(finished - start) sinceEdit=\(finished - editAt)"
+    )
     frames.stop()
-    precondition(frames.wait(clip: nil, minChangedPx: 1, quietMs: 0, until: start + 3).contains("unavailable"))
+    precondition(frames.wait(clip: nil, minChangedPx: 1, quietMs: 0, until: start + 6).contains("unavailable"))
 case "denied":
     let unavailable = captureAppWindowCGImage(app: target, generation: 1)
     precondition(unavailable == nil)

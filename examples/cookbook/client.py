@@ -87,7 +87,10 @@ def demo():
                     try:
                         run(f"return tab.click('{old}').diff()")
                     except RuntimeError as exc:
-                        assert "target not found" in str(exc)
+                        if "target not found" not in str(exc):
+                            raise AssertionError(
+                                f"unexpected stale-click error: {exc}"
+                            ) from exc
                     else:
                         raise AssertionError("expected stale click to fail with isError")
                     current = run("return tab.snapshot(full=True)")

@@ -378,8 +378,9 @@ def test_cookbook_mcp_clients_recover_from_stale_click_is_error(tmp_path):
 
     node = shutil.which("node")
     if node:
-        ver = subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"], text=True).strip()
-        if ver.isdigit() and int(ver) >= 22:
+        ver = subprocess.check_output([node, "-p", "process.versions.node"], text=True).strip()
+        parts = ver.split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() and (int(parts[0]), int(parts[1])) >= (22, 6):
             ts_out = subprocess.check_output(
                 [node, "--experimental-strip-types", str(root / "examples" / "cookbook" / "client.mts")],
                 env=env,
