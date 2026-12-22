@@ -1642,20 +1642,7 @@ IN_PAGE_RUNTIME_JS = r"""
     return delta;
   }
 
-  // A snapshot UID can follow a replacement node. A prepared field cannot.
-  // Keep only an opaque per-document revision in plans and broker field IDs.
-  const fieldIdentities = store.fieldIdentities ||= new WeakMap();
-  function fieldIdentity(el) {
-    const signature = JSON.stringify([tagOf(el), el.type, el.name, el.id,
-      el.getAttribute("autocomplete"), el.getAttribute("role")]);
-    const old = fieldIdentities.get(el);
-    if (old && old.form === el.form && old.signature === signature) return old.token;
-    const token = String(store.nextFieldIdentity = (store.nextFieldIdentity || 0) + 1);
-    fieldIdentities.set(el, { form: el.form, signature, token });
-    return token;
-  }
-
-  async function setNativeValue(el, value, append, writes, expectedField) {
+  function editableTarget(el) {
     let target = el;
     if (tagOf(target) === "label" && target.control) {
       target = target.control;
@@ -1668,6 +1655,25 @@ IN_PAGE_RUNTIME_JS = r"""
       );
       if (inner) target = inner;
     }
+    return target;
+  }
+
+  // A snapshot UID can follow a replacement node. A prepared field cannot.
+  // Keep only an opaque per-document revision in plans and broker field IDs.
+  const fieldIdentities = store.fieldIdentities ||= new WeakMap();
+  function fieldIdentity(el) {
+    const target = editableTarget(el);
+    const signature = JSON.stringify([tagOf(target), target.type, target.name, target.id,
+      target.getAttribute("autocomplete"), target.getAttribute("role")]);
+    const old = fieldIdentities.get(target);
+    if (old && old.form === target.form && old.signature === signature) return old.token;
+    const token = String(store.nextFieldIdentity = (store.nextFieldIdentity || 0) + 1);
+    fieldIdentities.set(target, { form: target.form, signature, token });
+    return token;
+  }
+
+  async function setNativeValue(el, value, append, writes, expectedField) {
+    const target = editableTarget(el);
 
     const identity = fieldIdentity(target);
     if (expectedField && identity !== expectedField) throw new Error("Autofill field changed");
@@ -2979,8 +2985,9 @@ ${expr}
       const autoSubmit = form.hasAttribute("toolautosubmit");
       const properties = {};
       const required = [];
-      const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
+      const controls = Array.from(form.elements || form.querySelectorAll("input[name], select[name], textarea[name]"));
       for (const ctrl of controls) {
+        if (!["input", "select", "textarea"].includes(tagOf(ctrl)) || ctrl.form !== form) continue;
         const fieldName = String(ctrl.getAttribute("name") || "").trim();
         if (!fieldName) continue;
         const fType = String(ctrl.getAttribute("type") || ctrl.tagName || "text").toLowerCase();
@@ -3091,8 +3098,9 @@ ${expr}
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
     const missing = new Set(Object.keys(payload).filter(key => key !== "__submit"));
-    const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
+    const controls = Array.from(form.elements || form.querySelectorAll("input[name], select[name], textarea[name]"));
     for (const ctrl of controls) {
+      if (!["input", "select", "textarea"].includes(tagOf(ctrl)) || ctrl.form !== form) continue;
       const fieldName = String(ctrl.getAttribute("name") || "").trim();
       if (!fieldName || !(fieldName in payload)) continue;
       const val = payload[fieldName];

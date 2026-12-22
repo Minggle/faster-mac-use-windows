@@ -995,9 +995,9 @@ class BrowserEngine:
             raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}, windowId={window_id}")
         if reuse_url and reuse_url != "about:blank":
             origin = normalize_target_origin(_normalize_nav_url(reuse_url))
-            if origin and origin != normalize_target_origin(sess.last_url):
-                raise ValueError("Requested Chrome tab has a different origin")
             if origin and not _url_matches_target(sess.last_url, reuse_url):
+                if origin != normalize_target_origin(sess.last_url):
+                    raise ValueError("Requested Chrome tab has a different origin")
                 raise ValueError("Requested Chrome tab has a different URL path")
 
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
@@ -1263,6 +1263,7 @@ class BrowserEngine:
         recycle: bool = True,
         allow_audio: bool | None = None,
         profile: str | None = None,
+        reuse_url: str | None = None,
     ) -> BrowserTabSession:
         self._cancel_pending_preview()
         with self._state_lock:
@@ -1292,7 +1293,10 @@ class BrowserEngine:
         )
         if tid in self._tabs:
             sess = self._tabs[tid]
-            self._check_chrome_target(sess, chrome_tab_id, profile, window_id, url if reuse_existing else None)
+            self._check_chrome_target(
+                sess, chrome_tab_id, profile, window_id,
+                reuse_url if reuse_url is not None else (url if reuse_existing else None),
+            )
             if (
                 self._is_session_alive(sess)
                 and (not must_use_ext or sess.is_extension)
@@ -1433,6 +1437,11 @@ class BrowserEngine:
                 sess.keep_reason = str(keep_reason or ("handoff" if keep else ""))
                 sess.allow_audio = bool(allow_audio) if allow_audio is not None else False
                 sess_holder.append(sess)
+                if chrome_tab_id is not None:
+                    self._check_chrome_target(
+                        sess, chrome_tab_id, profile, window_id,
+                        reuse_url if reuse_url is not None else (url if reuse_existing else None),
+                    )
                 if record_open and not ext_res.get("reused"):
                     accepted = False
                     try:
@@ -5133,6 +5142,7 @@ class BrowserEngine:
         if require_ext and (mode == "headless" or (explicit_session and existing_sess and not existing_sess.is_extension)):
             raise ValueError("Requested tab has a different mode")
         form_target = _form_target(req, steps, mode, existing_sess.last_url if existing_sess else None)
+        reuse_url = str(url) if url and (reuse_existing or (form_target and chrome_tab_id is not None)) else None
         if form_target and chrome_tab_id is not None:
             # On an existing tab, URL is an expectation, never a recovery navigation.
             if not form_target["origin"] and existing:
@@ -5149,6 +5159,8 @@ class BrowserEngine:
             if step_url:
                 url = step_url
             steps = steps[1:]
+        if reuse_existing and url and not reuse_url:
+            reuse_url = str(url)
 
         restore_url = url or (self._tab_last_urls.get(tab_id) if chrome_tab_id is None else None) or "about:blank"
         if is_user_stopped():
@@ -5205,6 +5217,7 @@ class BrowserEngine:
                 chrome_tab_id=chrome_tab_id,
                 form_target=form_target,
                 reuse_existing=reuse_existing,
+                reuse_url=reuse_url,
                 url=url,
                 steps=steps,
                 restore_url=restore_url,
@@ -5236,6 +5249,7 @@ class BrowserEngine:
         chrome_tab_id: int | None,
         form_target: dict[str, Any] | None,
         reuse_existing: bool,
+        reuse_url: str | None,
         url: Any,
         steps: list[dict[str, Any]],
         restore_url: str,
@@ -5356,10 +5370,11 @@ class BrowserEngine:
                 recycle=eff_recycle,
                 allow_audio=eff_allow_audio,
                 profile=str(req["profile"]).strip() if req.get("profile") else None,
+                reuse_url=reuse_url,
             )
         else:
             sess = self._tabs[tab_id]
-            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"), window_id, url if reuse_existing else None)
+            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"), window_id, reuse_url)
 
             def _prepare_existing_session() -> None:
                 sess.start_playwright_screencast()

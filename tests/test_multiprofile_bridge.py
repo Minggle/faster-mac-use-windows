@@ -631,6 +631,42 @@ class TestMultiProfileBridge(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile"):
             rt.execute({**request, "profile": first.profile_id, "steps": [{**fill, "profile": second.profile_id}]})
 
+    def test_chrome_batch_validates_requested_url_path(self) -> None:
+        first, second = self._make_two_profiles()
+        url = "http://127.0.0.1:8011"
+        first.tabs[0]["url"] = url
+        second.tabs[0]["url"] = url
+        for client in self.bridge._snapshot_clients():
+            client.hello_info["formTargets"] = True
+        self.bridge.call_rpc("listTabs", {})
+        rt = FasterMacUseRuntime()
+        rt.browser._ext_bridge_inst = self.bridge
+        self.addCleanup(rt.shutdown)
+        rt.execute({"session": "t1", "chromeTabId": 101, "ocr": False})
+        fill = {"op": "fill", "selector": "#field", "value": "blue"}
+        for extra, pattern in (
+            ({"chromeTabId": 101, "url": url + "/checkout", "reuseExisting": True}, "path"),
+            ({"chromeTabId": 101, "session": "t1", "url": url + "/checkout", "reuseExisting": True}, "path"),
+            ({"chromeTabId": 201, "url": url + "/checkout", "reuseExisting": True}, "path"),
+            ({"chromeTabId": 101, "url": url + "/checkout"}, "path"),
+            ({"chromeTabId": 101, "url": "http://127.0.0.1:8012/checkout", "reuseExisting": True}, "origin"),
+        ):
+            first.calls.clear()
+            second.calls.clear()
+            with self.assertRaisesRegex(ValueError, pattern):
+                rt.execute({"mode": "extension", "steps": [fill], "ocr": False, **extra})
+            self.assertEqual(
+                [(c.name, p["tabId"]) for c in (first, second)
+                 for method, p in c.calls if method == "executeBatch" and (p.get("steps") or p.get("guardedSteps"))],
+                [],
+            )
+        first.calls.clear()
+        rt.execute({"mode": "extension", "chromeTabId": 101, "url": url + "/", "reuseExisting": True, "steps": [fill], "ocr": False})
+        self.assertEqual(
+            [p["tabId"] for method, p in first.calls if method == "executeBatch" and p.get("guardedSteps")],
+            [101],
+        )
+
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()
 

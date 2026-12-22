@@ -971,6 +971,83 @@ def test_prepared_fields_cannot_follow_in_place_changes(checkout_origin: str) ->
         rt.shutdown()
 
 
+def test_prepared_wrapped_input_matches_live_target(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          document.querySelector('#fn').outerHTML =
+            '<div role="textbox" id="wrapped-email" aria-label="Email address"><input id="entry" type="text"></div>';
+          window.writes = 0;
+          document.addEventListener('input', () => writes++);
+        }""")
+        plan = tab.prepareAutofill()
+        field = next(f for f in plan["match_form_fields_args"]["fields"] if f.get("label") == "Email address")
+        rows = [{"uid": field["uid"], "field_id": field["field_id"], "status": "matched",
+                 "matched_field_ids": ["h_email"]}]
+        steps = rt.cua.buildAutofillSteps(rows, {"h_email": "ada@example.test"})
+        for apply_fn, expected in (
+            (lambda: tab.applyAutofill(plan, {field["uid"]: "a@example.test"}).diff(), "a@example.test"),
+            (lambda: tab.applyAutofill(rows, {"h_email": "b@example.test"}).diff(), "b@example.test"),
+            (lambda: rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps}), "ada@example.test"),
+        ):
+            apply_fn()
+            assert tab.evalValue("document.querySelector('#wrapped-email input').value") == expected
+        tab.evalValue("window.writes = 0; document.querySelector('#entry').outerHTML = '<input id=city name=city>'")
+        for source, vals in ((plan, {field["uid"]: "bad"}), (rows, {"h_email": "bad"})):
+            with pytest.raises(RuntimeError, match="field changed"):
+                tab.applyAutofill(source, vals).diff()
+        with pytest.raises(RuntimeError, match="field changed"):
+            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps})
+        assert tab.evalValue("[document.querySelector('#wrapped-email input').value, writes]") == ["", 0]
+    finally:
+        rt.shutdown()
+
+
+def test_declarative_webmcp_enforces_form_owner(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          window.nextClicks = window.edits = 0;
+          const form = document.querySelector('form');
+          form.setAttribute('toolname', 'checkout');
+          form.setAttribute('toolautosubmit', '');
+          form.addEventListener('submit', e => { window.submittedFirst = new FormData(e.target).get('first_name'); });
+          document.querySelector('#fn').insertAdjacentHTML('beforebegin', '<input id=city name=city>');
+          document.body.insertAdjacentHTML('beforeend',
+            '<form id=second></form><button type=button id=after onclick="nextClicks++">Next</button>');
+          document.querySelector('#fn').addEventListener('input', () => edits++);
+        }""")
+        for setup, args in (
+            ("document.querySelector('#fn').setAttribute('form', 'second')", {"first_name": "Ada"}),
+            ("document.querySelector('#fn').setAttribute('form', 'absent')", {"first_name": "Ada"}),
+            ("(() => { const f = document.querySelector('#fn'); f.setAttribute('form', 'second'); f.type = 'radio'; f.value = 'Ada'; })()",
+             {"first_name": "Ada"}),
+            ("""() => {
+              const fn = document.querySelector('#fn');
+              fn.type = 'text';
+              fn.value = '';
+              fn.removeAttribute('form');
+              document.querySelector('#city').onchange = () => fn.setAttribute('form', 'second');
+            }""", {"city": "Boston", "first_name": "Ada"}),
+        ):
+            tab.evalValue(setup)
+            with pytest.raises(RuntimeError, match="Unavailable form field"):
+                tab.callTool("checkout", args).click("#after").diff()
+        assert tab.evalValue("[!!window.__submitted, nextClicks, edits, new FormData(document.querySelector('#second')).get('first_name')]") == [False, 0, 0, ""]
+        tab.evalValue("""() => {
+          const fn = document.querySelector('#fn');
+          document.querySelector('#city').onchange = null;
+          fn.setAttribute('form', 'checkout-form');
+          document.body.appendChild(fn);
+        }""")
+        tab.callTool("checkout", {"first_name": "Ada"}).click("#after").diff()
+        assert tab.evalValue("[!!window.__submitted, nextClicks, submittedFirst]") == [True, 1, "Ada"]
+    finally:
+        rt.shutdown()
+
+
 def test_plain_submit_checks_blur_disabled_and_trusted_clicks(checkout_origin: str) -> None:
     rt = FasterMacUseRuntime()
     try:
