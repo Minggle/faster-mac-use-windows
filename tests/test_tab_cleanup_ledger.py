@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -895,6 +896,71 @@ chrome.tabs.query = async () => {
         finally:
             listener_deadline.reset(token)
         self.assertEqual(engine._run_sync(lambda: evaluate_page(session._raw_page, "() => 6 * 7")), 42)
+        self.assertEqual(engine._run_sync(lambda: evaluate_page(session._raw_page, "x => x * 7", 6)), 42)
+
+    def test_evaluate_page_passes_required_impl_arg_and_enforces_deadline(self) -> None:
+        from playwright.sync_api import Page as PlaywrightPage
+
+        calls: list[tuple[str, Any]] = []
+        cancelled = False
+
+        class _StrictImpl:
+            async def evaluate(self, expression: str, arg: Any) -> Any:
+                nonlocal cancelled
+                calls.append((expression, arg))
+                if expression == "hang":
+                    try:
+                        await asyncio.sleep(5)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
+                return (expression, arg)
+
+        page = object.__new__(PlaywrightPage)
+        page._impl_obj = _StrictImpl()  # type: ignore[attr-defined]
+        page._sync = asyncio.run  # type: ignore[attr-defined]
+
+        self.assertEqual(evaluate_page(page, "() => 1"), ("() => 1", None))
+        self.assertEqual(evaluate_page(page, "x => x", 0), ("x => x", 0))
+        self.assertEqual(evaluate_page(page, "x => x", {"k": "v"}), ("x => x", {"k": "v"}))
+        self.assertEqual(calls, [("() => 1", None), ("x => x", 0), ("x => x", {"k": "v"})])
+
+        token = listener_deadline.set(time.monotonic() - 1.0)
+        try:
+            with self.assertRaisesRegex(TimeoutError, "deadline expired"):
+                evaluate_page(page, "() => 2")
+        finally:
+            listener_deadline.reset(token)
+        self.assertEqual(len(calls), 3)
+
+        loop = asyncio.new_event_loop()
+        try:
+            page._sync = loop.run_until_complete  # type: ignore[attr-defined]
+            token = listener_deadline.set(time.monotonic() + 0.05)
+            try:
+                with self.assertRaisesRegex(TimeoutError, "evaluation timed out"):
+                    evaluate_page(page, "hang")
+            finally:
+                listener_deadline.reset(token)
+            self.assertFalse(cancelled)
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for t in pending:
+                t.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+        fallback_calls: list[tuple[Any, ...]] = []
+
+        class _FallbackPage:
+            def evaluate(self, *args: Any) -> tuple[Any, ...]:
+                fallback_calls.append(args)
+                return args
+
+        self.assertEqual(evaluate_page(_FallbackPage(), "() => 3"), ("() => 3",))
+        self.assertEqual(evaluate_page(_FallbackPage(), "x => x", 9), ("x => x", 9))
+        self.assertEqual(fallback_calls, [("() => 3",), ("x => x", 9)])
 
     def test_tab_claimed_and_replaced_during_sweep_survive_stale_snapshot(self) -> None:
         engine = self.rt.browser
