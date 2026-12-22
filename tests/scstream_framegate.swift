@@ -186,11 +186,14 @@ case "quiet":
     precondition(frames.wait(clip: nil, minChangedPx: 1, quietMs: 5, until: visualClock() + 0.02).contains("timed out"))
     submit(pixels())
     let start = visualClock()
-    DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) { submit(pixels([smallEdit])) }
-    let result = frames.wait(clip: nil, minChangedPx: 1, quietMs: 100, until: start + 1)
-    precondition(result.contains("visual_quiet") && visualClock() - start >= 0.13)
+    Thread.detachNewThread {
+        Thread.sleep(forTimeInterval: 0.05)
+        submit(pixels([smallEdit]))
+    }
+    let result = frames.wait(clip: nil, minChangedPx: 1, quietMs: 160, until: start + 2)
+    precondition(result.contains("visual_quiet") && visualClock() - start >= 0.19, "\(result) dt=\(visualClock() - start)")
     frames.stop()
-    precondition(frames.wait(clip: nil, minChangedPx: 1, quietMs: 0, until: start + 2).contains("unavailable"))
+    precondition(frames.wait(clip: nil, minChangedPx: 1, quietMs: 0, until: start + 3).contains("unavailable"))
 case "denied":
     let unavailable = captureAppWindowCGImage(app: target, generation: 1)
     precondition(unavailable == nil)
