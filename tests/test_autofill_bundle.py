@@ -1167,14 +1167,19 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             tab.evalValue(f"const el = document.querySelector('#ph'); el.value = ''; el.placeholder = {orig_ph!r};")
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
             assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
-        # Live progress counter inside a fieldset legend must not invalidate sibling prepared fields,
-        # while swapping the legend section (Billing -> Shipping) or person role (Patient -> Parent / Guardian)
+        # Live progress/status regions inside a fieldset legend (counter or role="status" aria-live)
+        # must not invalidate sibling prepared fields, while swapping the legend section (Billing -> Shipping),
+        # person role (Patient -> Parent / Guardian), or static passenger index (Passenger 1 of 2 -> Passenger 2 of 2)
         # must fail before writing (both before and during focus).
-        for kind, expect_ok in (("counter", True), ("section", False)):
+        for legend_html, kind, expect_ok in (
+            ('Billing contact <span id="count" aria-live="polite">0/2</span>', "counter", True),
+            ('Billing contact <span id="count" role="status" aria-live="polite">2 remaining</span>', "remaining", True),
+            ('Billing contact <span id="count" aria-live="polite">0/2</span>', "section", False),
+        ):
             tab.evalValue(f"""() => {{
               document.querySelector('#checkout-form').innerHTML = `
                 <fieldset id="address">
-                  <legend id="caption">Billing contact <span id="count" aria-live="polite">0/2</span></legend>
+                  <legend id="caption">{legend_html}</legend>
                   <label for="firstName">First name</label><input id="firstName" name="first_name" autocomplete="given-name">
                   <label for="entry">Email address</label><input id="entry" type="email" name="email" autocomplete="email">
                 </fieldset>`;
@@ -1184,34 +1189,40 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
                 window.lpWrites++;
                 if ({kind!r} === 'section') document.querySelector('#caption').textContent = 'Shipping contact';
                 if ({kind!r} === 'counter') document.querySelector('#count').textContent = refs.filter(i => i.value).length + '/2';
+                if ({kind!r} === 'remaining') document.querySelector('#count').textContent = refs.filter(i => !i.value).length + ' remaining';
               }};
             }}""")
             p = tab.prepareAutofill()
             vals = {p["fields"][0]["uid"]: "Ada", p["fields"][1]["uid"]: "ada@example.test"}
             if expect_ok:
                 tab.applyAutofill(p, vals).diff()
-                assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, document.querySelector('#count').textContent, lpWrites]") == ["Ada", "ada@example.test", "2/2", 2]
+                exp_cnt = "2/2" if kind == "counter" else "0 remaining"
+                assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, document.querySelector('#count').textContent, lpWrites]") == ["Ada", "ada@example.test", exp_cnt, 2]
             else:
                 with pytest.raises(RuntimeError, match="field changed"):
                     tab.applyAutofill(p, vals).diff()
                 assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, lpWrites]") == ["Ada", "", 1]
-        for on_focus in (False, True):
-            tab.evalValue("""() => {
-              document.querySelector('#checkout-form').innerHTML = `
-                <fieldset id="contact"><legend id="person">Patient</legend>
-                <label for="entry">Email</label><input id="entry" type="email" name="email" autocomplete="email"></fieldset>`;
-              window.personWrites = 0;
-              document.querySelector('#entry').oninput = () => window.personWrites++;
-            }""")
-            p = tab.prepareAutofill()
-            uid = p["fields"][0]["uid"]
-            if on_focus:
-                tab.evalValue("document.querySelector('#entry').onfocus = () => { document.querySelector('#person').textContent = 'Parent / Guardian'; }")
-            else:
-                tab.evalValue("document.querySelector('#person').textContent = 'Parent / Guardian'")
-            with pytest.raises(RuntimeError, match="field changed"):
-                tab.applyAutofill(p, {uid: "patient@example.test"}).diff()
-            assert tab.evalValue("[document.querySelector('#entry').value, personWrites]") == ["", 0]
+        for before_legend, after_legend in (
+            ("Patient", "Parent / Guardian"),
+            ("Passenger 1 of 2", "Passenger 2 of 2"),
+        ):
+            for on_focus in (False, True):
+                tab.evalValue(f"""() => {{
+                  document.querySelector('#checkout-form').innerHTML = `
+                    <fieldset id="contact"><legend id="person">{before_legend}</legend>
+                    <label for="entry">Email</label><input id="entry" type="email" name="email" autocomplete="email"></fieldset>`;
+                  window.personWrites = 0;
+                  document.querySelector('#entry').oninput = () => window.personWrites++;
+                }}""")
+                p = tab.prepareAutofill()
+                uid = p["fields"][0]["uid"]
+                if on_focus:
+                    tab.evalValue(f"document.querySelector('#entry').onfocus = () => {{ document.querySelector('#person').textContent = {after_legend!r}; }}")
+                else:
+                    tab.evalValue(f"document.querySelector('#person').textContent = {after_legend!r}")
+                with pytest.raises(RuntimeError, match="field changed"):
+                    tab.applyAutofill(p, {uid: "patient@example.test"}).diff()
+                assert tab.evalValue("[document.querySelector('#entry').value, personWrites]") == ["", 0]
         # Focus-time label retargeting must fail before writing for prepared fields.
         for html, on_focus in (
             ('<label id="fl" for="ret">Email address</label><input id="ret">', "document.querySelector('#fl').textContent = 'City'"),
@@ -1349,6 +1360,47 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
                 else:
                     action()
                     assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, trWrites]") == [value, 1]
+        # Plain fill/select must reject focus-time semantic autocomplete switches (e.g. billing -> shipping),
+        # even when placeholder is also cleared on focus.
+        for ctrl_html, target_sel, value, is_select, focus_js in (
+            (
+                '<input id="em" name="email" type="email" placeholder="name@example.test" autocomplete="billing email" aria-label="Email address">',
+                '[autocomplete="billing email"]',
+                "ada@example.test",
+                False,
+                "el.autocomplete = 'shipping email';",
+            ),
+            (
+                '<input id="em" name="email" type="email" placeholder="name@example.test" autocomplete="billing email" aria-label="Email address">',
+                'input[placeholder="name@example.test"]',
+                "ada@example.test",
+                False,
+                "el.removeAttribute('placeholder'); el.autocomplete = 'shipping email';",
+            ),
+            (
+                '<select id="ct" name="city" autocomplete="billing address-level2" aria-label="City"><option value=""></option><option value="Boston">Boston</option></select>',
+                '[autocomplete="billing address-level2"]',
+                "Boston",
+                True,
+                "el.autocomplete = 'shipping address-level2';",
+            ),
+        ):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = {ctrl_html!r};
+              window.acWrites = 0;
+              const f = document.querySelector('#checkout-form');
+              const el = f.querySelector('input, select');
+              f.oninput = () => window.acWrites++;
+              el.onfocus = () => {{ {focus_js} }};
+            }}""")
+            action = (
+                (lambda: tab.select(target_sel, value).diff())
+                if is_select
+                else (lambda: tab.fill(target_sel, value).diff())
+            )
+            with pytest.raises(RuntimeError, match="field changed"):
+                action()
+            assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, acWrites]") == ["", 0]
     finally:
         rt.shutdown()
 
