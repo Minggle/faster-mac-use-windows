@@ -1168,7 +1168,8 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
             assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
         # Live progress counter inside a fieldset legend must not invalidate sibling prepared fields,
-        # while swapping the legend section (Billing -> Shipping) still must fail before writing.
+        # while swapping the legend section (Billing -> Shipping) or person role (Patient -> Parent / Guardian)
+        # must fail before writing (both before and during focus).
         for kind, expect_ok in (("counter", True), ("section", False)):
             tab.evalValue(f"""() => {{
               document.querySelector('#checkout-form').innerHTML = `
@@ -1194,6 +1195,23 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
                 with pytest.raises(RuntimeError, match="field changed"):
                     tab.applyAutofill(p, vals).diff()
                 assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, lpWrites]") == ["Ada", "", 1]
+        for on_focus in (False, True):
+            tab.evalValue("""() => {
+              document.querySelector('#checkout-form').innerHTML = `
+                <fieldset id="contact"><legend id="person">Patient</legend>
+                <label for="entry">Email</label><input id="entry" type="email" name="email" autocomplete="email"></fieldset>`;
+              window.personWrites = 0;
+              document.querySelector('#entry').oninput = () => window.personWrites++;
+            }""")
+            p = tab.prepareAutofill()
+            uid = p["fields"][0]["uid"]
+            if on_focus:
+                tab.evalValue("document.querySelector('#entry').onfocus = () => { document.querySelector('#person').textContent = 'Parent / Guardian'; }")
+            else:
+                tab.evalValue("document.querySelector('#person').textContent = 'Parent / Guardian'")
+            with pytest.raises(RuntimeError, match="field changed"):
+                tab.applyAutofill(p, {uid: "patient@example.test"}).diff()
+            assert tab.evalValue("[document.querySelector('#entry').value, personWrites]") == ["", 0]
         # Focus-time label retargeting must fail before writing for prepared fields.
         for html, on_focus in (
             ('<label id="fl" for="ret">Email address</label><input id="ret">', "document.querySelector('#fl').textContent = 'City'"),
@@ -1281,6 +1299,56 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
                     with pytest.raises(RuntimeError, match="field changed"):
                         action()
                     assert tab.evalValue(f"[document.querySelector({target_sel!r}).value, document.querySelector('#shipping [name]').value, spWrites]") == ["", "", 0]
+        # Plain fill/select targeted by transient placeholder/autocomplete selectors must allow clearing
+        # placeholder or toggling autocomplete on the same unchanged control, while rejecting if a replacement
+        # control matches the selector after focus.
+        for ctrl_html, target_sel, value, is_select, focus_js, swap_js in (
+            (
+                '<input id="em" name="email" type="email" placeholder="name@example.test" autocomplete="email" aria-label="Email address">',
+                'input[placeholder="name@example.test"]',
+                "ada@example.test",
+                False,
+                "el.removeAttribute('placeholder');",
+                "const c = el.cloneNode(true); c.id = 'other'; c.name = 'other'; c.placeholder = 'name@example.test'; el.after(c);",
+            ),
+            (
+                '<input id="em" name="email" type="email" autocomplete="email" aria-label="Email address">',
+                '[autocomplete="email"]',
+                "ada@example.test",
+                False,
+                "el.autocomplete = 'off';",
+                "const c = el.cloneNode(true); c.id = 'other'; c.name = 'other'; c.autocomplete = 'email'; el.after(c);",
+            ),
+            (
+                '<select id="ct" name="city" autocomplete="address-level2" aria-label="City"><option value=""></option><option value="Boston">Boston</option></select>',
+                '[autocomplete="address-level2"]',
+                "Boston",
+                True,
+                "el.autocomplete = 'off';",
+                "const c = el.cloneNode(true); c.id = 'other'; c.name = 'other'; c.autocomplete = 'address-level2'; el.after(c);",
+            ),
+        ):
+            for swap in (False, True):
+                tab.evalValue(f"""() => {{
+                  document.querySelector('#checkout-form').innerHTML = {ctrl_html!r};
+                  window.trWrites = 0;
+                  const f = document.querySelector('#checkout-form');
+                  const el = f.querySelector('input, select');
+                  f.oninput = () => window.trWrites++;
+                  el.onfocus = () => {{ {focus_js} {swap_js if swap else ''} }};
+                }}""")
+                action = (
+                    (lambda: tab.select(target_sel, value).diff())
+                    if is_select
+                    else (lambda: tab.fill(target_sel, value).diff())
+                )
+                if swap:
+                    with pytest.raises(RuntimeError, match="field changed"):
+                        action()
+                    assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, trWrites]") == ["", 0]
+                else:
+                    action()
+                    assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, trWrites]") == [value, 1]
     finally:
         rt.shutdown()
 

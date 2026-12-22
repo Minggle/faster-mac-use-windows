@@ -1752,7 +1752,18 @@ IN_PAGE_RUNTIME_JS = r"""
     return { legend, section };
   }
 
-  function elementSignature(node) {
+  function normalizeLegendSignature(text) {
+    return String(text || "")
+      .replace(/\b\d+\s*\/\s*\d+\b/g, " ")
+      .replace(/\b\d+\s+of\s+\d+\b/gi, " ")
+      .replace(/\b\d+\s*%/g, " ")
+      .replace(/[\(\[\{]\s*[\)\]\}]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function resolveExplicitLabelParts(node) {
     const root = node.getRootNode?.();
     const labelledBy = (node.getAttribute?.("aria-labelledby") || "")
       .trim().split(/\s+/).filter(Boolean)
@@ -1763,13 +1774,18 @@ IN_PAGE_RUNTIME_JS = r"""
       }).filter(Boolean).join(" ");
     const ariaLabel = String(node.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
     const explicitLabel = resolveNativeLabelText(node);
+    const titleAttr = String(node.getAttribute?.("title") || "").replace(/\s+/g, " ").trim();
+    return { labelledBy, ariaLabel, explicitLabel, titleAttr };
+  }
+
+  function elementSignature(node) {
+    const { labelledBy, ariaLabel, explicitLabel, titleAttr } = resolveExplicitLabelParts(node);
     const placeholder = String(
       node.getAttribute?.("placeholder")
       || node.getAttribute?.("data-placeholder")
       || node.getAttribute?.("aria-placeholder")
       || ""
     ).replace(/\s+/g, " ").trim();
-    const titleAttr = String(node.getAttribute?.("title") || "").replace(/\s+/g, " ").trim();
     const { legend, section } = resolveLegendAndSection(node);
     const nameAttr = String(node.getAttribute?.("name") || "").trim();
     const idAttr = String(node.id || "").trim();
@@ -1782,6 +1798,7 @@ IN_PAGE_RUNTIME_JS = r"""
       node.getAttribute?.("autocomplete") || "",
       node.getAttribute?.("role") || "",
       effectiveLabel,
+      normalizeLegendSignature(legend),
       section
     ];
   }
@@ -1829,7 +1846,15 @@ IN_PAGE_RUNTIME_JS = r"""
     const preFocusTag = tagOf(target);
     const preFocusId = target.id || "";
     const preFocusName = target.name || "";
-    const preFocusSection = resolveLegendAndSection(target).section;
+    const preFocusElParent = el.parentNode;
+    const preFocusTargetParent = target.parentNode;
+    const preFocusGroup = resolveLegendAndSection(target);
+    const preFocusSection = preFocusGroup.section;
+    const preFocusLegend = normalizeLegendSignature(preFocusGroup.legend);
+    const preFocusLabelParts = resolveExplicitLabelParts(target);
+    const preFocusStableLabel = preFocusLabelParts.labelledBy || preFocusLabelParts.ariaLabel || preFocusLabelParts.explicitLabel || preFocusLabelParts.titleAttr;
+    const preFocusElPlaceholder = el.getAttribute?.("placeholder") ?? null;
+    const preFocusElAutocomplete = el.getAttribute?.("autocomplete") ?? null;
     let preFocusCssMatch = false;
     let preFocusPwMatch = false;
     if (focusFirst && !expectedField && typeof targetRef === "string" && targetRef.trim()) {
@@ -1845,16 +1870,44 @@ IN_PAGE_RUNTIME_JS = r"""
     if (focusFirst) {
       el.focus({ preventScroll: true });
       checkFormTarget(formTarget);
+      const postFocusGroup = resolveLegendAndSection(target);
+      const postFocusLegend = normalizeLegendSignature(postFocusGroup.legend);
+      const postFocusLabelParts = resolveExplicitLabelParts(target);
+      const postFocusStableLabel = postFocusLabelParts.labelledBy || postFocusLabelParts.ariaLabel || postFocusLabelParts.explicitLabel || postFocusLabelParts.titleAttr;
+      const transientFocusAttrOk = () => {
+        if (el.parentNode !== preFocusElParent || target.parentNode !== preFocusTargetParent) return false;
+        if (postFocusLegend !== preFocusLegend || postFocusStableLabel !== preFocusStableLabel) return false;
+        const postElPlaceholder = el.getAttribute?.("placeholder") ?? null;
+        const postElAutocomplete = el.getAttribute?.("autocomplete") ?? null;
+        const placeholderCleared = preFocusElPlaceholder !== null && (postElPlaceholder === null || postElPlaceholder === "");
+        const autocompleteChanged = postElAutocomplete !== preFocusElAutocomplete;
+        return (placeholderCleared && /\bplaceholder\b/i.test(targetRef))
+          || (autocompleteChanged && /\bautocomplete\b/i.test(targetRef));
+      };
       let postFocusTargetOk = true;
       if (preFocusCssMatch) {
         try {
-          postFocusTargetOk = Boolean(el.matches?.(targetRef) && queryOneDeep(targetRef) === el);
+          const reResolved = queryOneDeep(targetRef);
+          if (el.matches?.(targetRef) && reResolved === el) {
+            postFocusTargetOk = true;
+          } else if (reResolved && reResolved !== el) {
+            postFocusTargetOk = false;
+          } else {
+            postFocusTargetOk = !reResolved && transientFocusAttrOk();
+          }
         } catch (_) {
           postFocusTargetOk = false;
         }
       } else if (preFocusPwMatch) {
         try {
-          postFocusTargetOk = Boolean(resolvePlaywrightSelector(targetRef) === el);
+          const reResolved = resolvePlaywrightSelector(targetRef);
+          if (reResolved === el) {
+            postFocusTargetOk = true;
+          } else if (reResolved && reResolved !== el) {
+            postFocusTargetOk = false;
+          } else {
+            postFocusTargetOk = !reResolved && transientFocusAttrOk();
+          }
         } catch (_) {
           postFocusTargetOk = false;
         }
@@ -1863,7 +1916,7 @@ IN_PAGE_RUNTIME_JS = r"""
           || tagOf(target) !== preFocusTag
           || (preFocusId && (target.id || "") !== preFocusId)
           || (target.name || "") !== preFocusName
-          || resolveLegendAndSection(target).section !== preFocusSection
+          || postFocusGroup.section !== preFocusSection
           || !postFocusTargetOk) {
         throw new Error("Autofill field changed");
       }
