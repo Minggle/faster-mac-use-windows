@@ -1298,35 +1298,39 @@ code.inline-code {{
   }}
 
   function scheduleNextProbe() {{
-    if (!refreshState) return;
-    const elapsedMs = Date.now() - refreshState.startedAt;
-    if (refreshState.probes >= refreshState.maxProbes || elapsedMs >= refreshState.maxMs) {{
+    const probe = refreshState;
+    if (!probe) return;
+    const elapsedMs = Date.now() - probe.startedAt;
+    if (probe.probes >= probe.maxProbes || elapsedMs >= probe.maxMs) {{
       stopBoundedRefresh();
       showNotice("Bounded 30s refresh paused (0 background polling). Complete approval or restart host / run fmu --reset, then click Recheck now.");
       return;
     }}
-    const idx = Math.min(refreshState.probes, refreshState.intervals.length - 1);
-    const delayMs = Math.min(refreshState.intervals[idx] * 1000, Math.max(250, refreshState.maxMs - elapsedMs));
+    const idx = Math.min(probe.probes, probe.intervals.length - 1);
+    const delayMs = Math.min(probe.intervals[idx] * 1000, Math.max(250, probe.maxMs - elapsedMs));
     document.getElementById("refresh-text").textContent =
-      `Bounded refresh (${{refreshState.probes}}/${{refreshState.maxProbes}} probes · ≤30s) — waiting for ${{refreshState.target}}…`;
+      `Bounded refresh (${{probe.probes}}/${{probe.maxProbes}} probes · ≤30s) — waiting for ${{probe.target}}…`;
     refreshTimer = setTimeout(async () => {{
-      if (!refreshState) return;
-      refreshState.probes += 1;
-      await fetchStatus(false);
-      const cur = (state.permissions || {{}})[refreshState.target];
+      if (probe !== refreshState) return;
+      probe.probes += 1;
+      await fetchStatus(false, probe);
+      if (probe !== refreshState) return;
+      const cur = (state.permissions || {{}})[probe.target];
       if (cur && cur.state === "ready") {{
         stopBoundedRefresh();
-        showNotice(`${{refreshState.target}} is now ready.`);
+        showNotice(`${{probe.target}} is now ready.`);
         return;
       }}
       scheduleNextProbe();
     }}, delayMs);
   }}
 
-  async function fetchStatus(announce = false) {{
+  async function fetchStatus(announce = false, probe = null) {{
     const res = await fetch("/api/status", {{ cache: "no-store" }});
     if (!res.ok) return;
-    state = await res.json();
+    const status = await res.json();
+    if (probe && probe !== refreshState) return;
+    state = status;
     render();
     if (announce) {{
       showNotice("Status refreshed via read-only probe (no macOS dialogs triggered).");

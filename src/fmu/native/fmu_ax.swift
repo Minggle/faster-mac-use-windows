@@ -6461,7 +6461,7 @@ final class MenuBarController: NSObject {
             menu = found?.submenu
         }
         guard let item = found, let action = item.action else { return "Error: no actionable menu item at '\(path)'" }
-        NSApp.sendAction(action, to: item.target, from: item)
+        NSApplication.shared.sendAction(action, to: item.target, from: item)
         return "# fmu-menu performed \"\(item.title)\""
     }
 
@@ -6600,11 +6600,8 @@ final class MenuBarController: NSObject {
             }
             previewQueue.sync {}
         }
-        var saved: [String] = []
-        let sem = DispatchSemaphore(value: 0)
-        DispatchQueue.main.async { [weak self] in
-            defer { sem.signal() }
-            guard let self = self else { return }
+        func saveSnapshots() -> [String] {
+            var saved: [String] = []
             self.applyTitleOnMain(force: true)
             try? FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
 
@@ -6631,8 +6628,9 @@ final class MenuBarController: NSObject {
             if let btn = self.statusItem?.button {
                 saveViewPng(btn, name: "menubar-\(self.hudView?.state ?? "status").png")
             }
+            return saved
         }
-        _ = sem.wait(timeout: .now() + 2.0)
+        let saved = Thread.isMainThread ? saveSnapshots() : DispatchQueue.main.sync(execute: saveSnapshots)
         return "# fmu-ui-snapshots count=\(saved.count) files=\(saved.joined(separator: ","))"
     }
 }
@@ -6813,11 +6811,13 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
     }
 
     if req.menuOutline == true {
-        return DispatchQueue.main.sync { MenuBarController.shared.menuOutline() }
+        let outline = MenuBarController.shared.menuOutline
+        return Thread.isMainThread ? outline() : DispatchQueue.main.sync(execute: outline)
     }
 
     if let path = req.menuAction {
-        return DispatchQueue.main.sync { MenuBarController.shared.performMenuAction(path: path) }
+        let action = { MenuBarController.shared.performMenuAction(path: path) }
+        return Thread.isMainThread ? action() : DispatchQueue.main.sync(execute: action)
     }
 
     if let enabled = req.liveView {

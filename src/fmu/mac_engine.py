@@ -492,16 +492,15 @@ class MacNativeEngine:
         self._last_bin_check_mono: float = 0.0
 
     def ensure_daemon(self, *, force_restart: bool = False) -> bool:
-        now_mono = time.monotonic()
-        if (
-            not force_restart
-            and self._cached_ax_bin is not None
-            and (now_mono - self._last_bin_check_mono) < 2.0
-            and self._can_connect()
-        ):
-            return False
         with _daemon_boot_lock:
             now_mono = time.monotonic()
+            if (
+                not force_restart
+                and self._cached_ax_bin is not None
+                and (now_mono - self._last_bin_check_mono) < 2.0
+                and self._can_connect()
+            ):
+                return False
             ax_bin = _resolve_ax_binary()
             self._cached_ax_bin = ax_bin
             self._last_bin_check_mono = now_mono
