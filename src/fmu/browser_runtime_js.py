@@ -1743,7 +1743,11 @@ IN_PAGE_RUNTIME_JS = r"""
       || ""
     ).replace(/\s+/g, " ").trim();
     const titleAttr = String(node.getAttribute?.("title") || "").replace(/\s+/g, " ").trim();
-    const effectiveLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr;
+    const fieldset = node.closest?.("fieldset");
+    const legend = fieldset ? visibleTextOf(fieldset.querySelector("legend"), false) : "";
+    const nameAttr = String(node.getAttribute?.("name") || "").trim();
+    const idAttr = String(node.id || "").trim();
+    const effectiveLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr;
     return [
       tagOf(node),
       node.type || "",
@@ -1795,10 +1799,14 @@ IN_PAGE_RUNTIME_JS = r"""
 
     if (expectedField && fieldIdentity(el) !== expectedField) throw new Error("Autofill field changed");
     const initialForm = target.form;
+    const preFocusTag = tagOf(target);
+    const preFocusId = target.id || "";
+    const preFocusName = target.name || "";
     if (focusFirst) {
       el.focus({ preventScroll: true });
       checkFormTarget(formTarget);
-      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm) {
+      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm
+          || tagOf(target) !== preFocusTag || (target.id || "") !== preFocusId || (target.name || "") !== preFocusName) {
         throw new Error("Autofill field changed");
       }
       if (expectedField && fieldIdentity(el) !== expectedField) {

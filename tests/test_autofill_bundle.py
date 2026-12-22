@@ -1147,10 +1147,12 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             fresh = tab.prepareAutofill()
             tab.applyAutofill(fresh, {fresh["fields"][0]["uid"]: "Boston"}).diff()
             assert tab.evalValue("document.querySelector('#ret').value") == "Boston"
-        # Clearing an example placeholder on focus must not invalidate a labeled prepared field.
-        for html in (
-            '<label for="ph">Email address</label><input id="ph" name="email" type="email" autocomplete="email" placeholder="name@example.test">',
-            '<input id="ph" name="email" type="email" autocomplete="email" aria-label="Email address" placeholder="name@example.test">',
+        # Clearing an example placeholder on focus must not invalidate a labeled prepared field
+        # (including when effective label falls back to matching name/id).
+        for html, orig_ph in (
+            ('<label for="ph">Email address</label><input id="ph" name="email" type="email" autocomplete="email" placeholder="name@example.test">', "name@example.test"),
+            ('<input id="ph" name="email" type="email" autocomplete="email" aria-label="Email address" placeholder="name@example.test">', "name@example.test"),
+            ('<input id="ph" name="email" type="email" autocomplete="email" placeholder="email">', "email"),
         ):
             tab.evalValue(f"""() => {{
               document.querySelector('#checkout-form').innerHTML = {html!r};
@@ -1162,7 +1164,7 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             steps_ph = rt.cua.buildAutofillSteps(p, {uid: "ada@example.test"})
             tab.applyAutofill(p, {uid: "ada@example.test"}).diff()
             assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
-            tab.evalValue("const el = document.querySelector('#ph'); el.value = ''; el.placeholder = 'name@example.test';")
+            tab.evalValue(f"const el = document.querySelector('#ph'); el.value = ''; el.placeholder = {orig_ph!r};")
             rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
             assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
         # Focus-time label retargeting must fail before writing for prepared fields.
@@ -1197,6 +1199,23 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
             }}""")
             op_fn()
             assert tab.evalValue("document.querySelector('#pf').value") == expected
+        # Plain fill/select must reject focus-time id/name retargeting before writing.
+        for html, on_focus, op_fn in (
+            ('<input id="pf" name="email">', "e.id = 'city'; e.name = 'city'", lambda: tab.fill("#pf", "ada@example.test").diff()),
+            ('<input id="pf" name="email">', "e.name = 'city'", lambda: tab.fill('[name="email"]', "ada@example.test").diff()),
+            ('<select id="pf" name="billing"><option value=""></option><option value="Boston">Boston</option></select>', "e.id = 'shipping'; e.name = 'shipping'", lambda: tab.select("#pf", "Boston").diff()),
+            ('<select id="pf" name="billing"><option value=""></option><option value="Boston">Boston</option></select>', "e.name = 'shipping'", lambda: tab.select('[name="billing"]', "Boston").diff()),
+        ):
+            tab.evalValue(f"""() => {{
+              document.querySelector('#checkout-form').innerHTML = {html!r};
+              window.pfWrites = 0;
+              const e = document.querySelector('#pf');
+              e.addEventListener('input', () => window.pfWrites++);
+              e.onfocus = () => {{ {on_focus}; }};
+            }}""")
+            with pytest.raises(RuntimeError, match="field changed"):
+                op_fn()
+            assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, pfWrites]") == ["", 0]
     finally:
         rt.shutdown()
 
