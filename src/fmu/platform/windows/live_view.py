@@ -156,7 +156,18 @@ class LiveView:
         state = str(data.get('state') or 'idle').lower()
         updated = float(data.get('updated') or 0.0)
         age = (time.time() - updated) if updated > 0 else 9999.0
-        active_run = (state in ('working', 'running', 'active') and age < 30.0) or (state == 'done' and age < 2.5)
+        try:
+            hold_s = max(0.5, float(os.environ.get('FMU_ACTIVE_HOLD_SEC', '12.0')))
+        except ValueError:
+            hold_s = 12.0
+        try:
+            inflight_s = max(1.0, float(os.environ.get('FMU_MAX_INFLIGHT_SEC', '20.0')))
+        except ValueError:
+            inflight_s = 20.0
+        active_run = (
+            (state in ('working', 'frame', 'running', 'active') and age < inflight_s)
+            or (state == 'done' and age < hold_s)
+        )
         always_visible = os.environ.get('FMU_LIVE_VIEW_ALWAYS_VISIBLE') == '1'
         show = self.menu_open or (live_enabled and (active_run or self.pinned_visible or always_visible))
         width, height = (660, 500) if prefs.get('liveZoom') else (440, 350)
