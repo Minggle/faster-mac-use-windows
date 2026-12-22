@@ -50,7 +50,7 @@ try {
     const old = snapshot.match(/(@u\d+) button "Review"/)![1];
     await run(`return tab.click('${old}').diff()`);
     // Only provoke this error on the synthetic, side-effect-free page.
-    assert.match(await run(`return tab.click('${old}').diff()`), /target not found/);
+    await assert.rejects(run(`return tab.click('${old}').diff()`), /target not found/);
     const current = await run("return tab.snapshot(full=True)");
     const next = current.match(/(@u\d+) button "Confirm"/)![1];
     assert.notEqual(old, next);

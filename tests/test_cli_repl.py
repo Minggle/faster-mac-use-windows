@@ -5,7 +5,12 @@
 import fcntl
 import io
 import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
+import textwrap
 from unittest.mock import Mock, patch
 
 import pytest
@@ -297,6 +302,7 @@ def test_invalid_script(tmp_path, monkeypatch, daemon, capsys, contents):
 @pytest.mark.parametrize("reply", [
     "Error: No Chrome tab found with tabId=43",
     "# web tab=t1\n! errors: step 1 (fill): target not found\n= unchanged",
+    '# web tab=t1 group="Agent" els=1 crc=7779ee07 seq=2 ms=57.0\n! errors: step 1 (click): target not found (@u1)\n= unchanged (crc=7779ee07, seq=2)',
     "=== [agent-1] ===\n! error: RuntimeError: Form step failed",
 ])
 def test_form_failures_reach_mcp(monkeypatch, daemon, capsys, reply):
@@ -306,6 +312,82 @@ def test_form_failures_reach_mcp(monkeypatch, daemon, capsys, reply):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(msg) + "\n"))
     cli._serve_mcp_loop(None)
     assert json.loads(capsys.readouterr().out)["result"]["isError"]
+
+
+def test_cookbook_mcp_clients_recover_from_stale_click_is_error(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / "faster-mac-use"
+    launcher.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import sys
+            sys.path.insert(0, {str(root / "src")!r})
+            from unittest.mock import patch
+            from fmu import cli
+
+            if sys.argv[1:] == ["--shutdown"]:
+                print("# fmu daemon stopped")
+                raise SystemExit(0)
+            if sys.argv[1:] != ["mcp"]:
+                raise SystemExit(f"unexpected args: {{sys.argv[1:]}}")
+
+            clicked_review = False
+
+            def fake_daemon(req, _entry):
+                global clicked_review
+                code = str(req.get("code") or "")
+                if "createBrowserTab" in code:
+                    return '# web tab=t1\\n@u1 button "Review"'
+                if "tab.click('@u1')" in code:
+                    if not clicked_review:
+                        clicked_review = True
+                        return '# web tab=t1\\n- @u1 button "Review"\\n+ @u2 button "Confirm"'
+                    return (
+                        '# web tab=t1 group="Agent" els=1 crc=7779ee07 seq=2 ms=57.0\\n'
+                        '! errors: step 1 (click): target not found (@u1)\\n'
+                        '= unchanged (crc=7779ee07, seq=2)'
+                    )
+                if "tab.snapshot(full=True)" in code:
+                    return '# web tab=t1\\n@u2 button "Confirm"'
+                if "tab.click('@u2')" in code:
+                    return '# web tab=t1\\n~ @u2 button "Saved"'
+                if "tab.close()" in code:
+                    return "# web tab=t1 closed"
+                raise AssertionError(f"unexpected request: {{req!r}}")
+
+            with patch.object(cli, "execute_via_daemon", side_effect=fake_daemon):
+                cli._serve_mcp_loop(None)
+            """
+        ),
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    py_out = subprocess.check_output(
+        [sys.executable, str(root / "examples" / "cookbook" / "client.py")],
+        env=env,
+        text=True,
+        timeout=30,
+    )
+    assert "Recovered @u1 → @u2 Saved" in py_out
+    assert "# web tab=t1 closed" in py_out
+
+    node = shutil.which("node")
+    if node:
+        ver = subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"], text=True).strip()
+        if ver.isdigit() and int(ver) >= 22:
+            ts_out = subprocess.check_output(
+                [node, "--experimental-strip-types", str(root / "examples" / "cookbook" / "client.mts")],
+                env=env,
+                text=True,
+                timeout=30,
+            )
+            assert "Recovered @u1 → @u2 Saved" in ts_out
+            assert "# web tab=t1 closed" in ts_out
 
 
 @pytest.mark.parametrize("request_body", [
