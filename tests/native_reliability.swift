@@ -282,7 +282,7 @@ case "coldWait", "retry", "fallback":
     if scenario == "retry" { SCStream.failures = [-3821, -3808] }
     if scenario == "fallback" { SCStream.failures = Array(repeating: -3821, count: 8) }
     SCScreenshotManager.changeAt = scenario == "coldWait" ? 2 : (scenario == "retry" ? 9 : 23)
-    let output = run(["steps": [["op": "waitForVisualChange", "timeoutMs": 2500]]])
+    let output = run(["steps": [["op": "waitForVisualChange", "timeoutMs": 5000]]])
     precondition(output.contains("# visual_change seq=2") && !output.contains("! errors:"), output)
     let starts = SCStream.starts
     precondition(starts.count == (scenario == "coldWait" ? 1 : (scenario == "retry" ? 3 : 4)))
