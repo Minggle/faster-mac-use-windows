@@ -59,7 +59,7 @@ def connect(command, env):
 
 
 def demo():
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         env = environment(Path(tmp))
         try:
             with connect(["faster-mac-use", "mcp"], env) as (request, info, tools):

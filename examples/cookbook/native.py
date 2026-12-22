@@ -42,7 +42,7 @@ def batch(name, ticket):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         binary = build(root)
         env = environment(root)

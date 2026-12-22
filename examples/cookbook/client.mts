@@ -3,11 +3,16 @@
 import { strict as assert } from "node:assert";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-const dir = mkdtempSync("/tmp/fmu-mcp-");
-const env = { ...process.env, FMU_RUNTIME_SOCK: dir + "/f.sock", FMU_LOG_DIR: dir,
+const dir = mkdtempSync(join(tmpdir(), "fmu-mcp-"));
+const homeDir = join(dir, "home");
+mkdirSync(homeDir, { recursive: true });
+const env = { ...process.env, FMU_HOME: homeDir, FMU_TAB_LEDGER: join(homeDir, "agent-tabs.json"),
+  FMU_RUNTIME_SOCK: join(dir, "f.sock"), FMU_LOG_DIR: dir,
   FMU_MENUBAR: "0", FMU_BRIDGE_PORT: "0", FMU_NO_AUTO_UPDATE: "1", FMU_NO_UPDATE_CHECK: "1" };
 const server = spawn("faster-mac-use", ["mcp"], { env, stdio: ["pipe", "pipe", "inherit"] });
 const closed = once(server, "close");

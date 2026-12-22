@@ -89,8 +89,12 @@ def fixture():
 
 
 def environment(root):
+    home = root / "home"
+    home.mkdir(exist_ok=True)
     return dict(
         os.environ,
+        FMU_HOME=str(home),
+        FMU_TAB_LEDGER=str(home / "agent-tabs.json"),
         FMU_SITES_DIR=str(root / "sites"),
         FMU_LOG_DIR=str(root / "logs"),
         FMU_RUNTIME_SOCK=str(root / "f.sock"),
@@ -109,7 +113,7 @@ def learn(server, root, run):
 
 
 def demo():
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, fixture() as server:
+    with tempfile.TemporaryDirectory() as tmp, fixture() as server:
         root = Path(tmp)
 
         def run(*args):

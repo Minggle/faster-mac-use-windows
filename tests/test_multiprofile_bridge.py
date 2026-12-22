@@ -317,7 +317,12 @@ class TestBridgePortConflict(unittest.TestCase):
                 reserved.bind(("127.0.0.1", 0))
                 port = reserved.getsockname()[1]
             path = f"{tmp}/runtime.sock"
-            env = {"FMU_RUNTIME_SOCK": path, "FMU_BRIDGE_PORT": str(port), "FMU_LOG_DIR": tmp}
+            env = {
+                "FMU_RUNTIME_SOCK": path,
+                "FMU_BRIDGE_PORT": str(port),
+                "FMU_BRIDGE_COLD_WAIT_S": "0",
+                "FMU_LOG_DIR": tmp,
+            }
             with mock.patch.dict(os.environ, env), subprocess.Popen(
                 [sys.executable, str(ROOT / "bin/fmu"), "--daemon", path]
             ) as daemon:
