@@ -23,6 +23,7 @@ from typing import Any, Callable
 from fmu.browser_cdp import (
     _BROWSER_OPS_ERRORS,
     _preview_enabled,
+    _url_matches_target,
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
@@ -1539,20 +1540,6 @@ class ExtensionWebSocketBridge:
                         return client
         return None
 
-    @staticmethod
-    def _hostname_from_url(url: str) -> str:
-        raw = str(url or "").strip()
-        if not raw or raw == "about:blank":
-            return ""
-        if "://" not in raw:
-            raw = "https://" + raw
-        try:
-            from urllib.parse import urlparse
-
-            return (urlparse(raw).hostname or "").lower()
-        except ValueError:
-            return ""
-
     def _pick_client_for_create_tab(
         self,
         clients: list[_BridgeClient],
@@ -1561,19 +1548,20 @@ class ExtensionWebSocketBridge:
         timeout: float,
         check_stopped: bool,
     ) -> _BridgeClient:
-        explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
-        if explicit_tid is not None:
-            found = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
-            if found is not None:
-                return found
-            raise RuntimeError(f"No Chrome tab found with tabId={explicit_tid}")
-
+        # Different profiles can have the same numeric Chrome tab ID.
         explicit_wid = self._as_int_or_none(params.get("windowId"))
         if explicit_wid is not None:
             found = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
             if found is not None:
                 return found
             raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
+
+        explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
+        if explicit_tid is not None:
+            found = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
+            if found is not None:
+                return found
+            raise RuntimeError(f"No Chrome tab found with tabId={explicit_tid}")
 
         ordered, default_client, _ = self._order_clients_default_first(clients)
         assert default_client is not None
@@ -1594,16 +1582,8 @@ class ExtensionWebSocketBridge:
                     if wf in tu or wf in tt:
                         return client
             if reuse and url and url != "about:blank":
-                url_low = url.lower()
-                want_host = self._hostname_from_url(url)
-                has_scheme = "://" in url
                 for client, t in discovered:
-                    if t.get("discarded"):
-                        continue
-                    tu = str(t.get("url") or "")
-                    if tu.startswith(url) or url_low in tu.lower():
-                        return client
-                    if not has_scheme and want_host and self._hostname_from_url(tu) == want_host:
+                    if not t.get("discarded") and _url_matches_target(t.get("url"), url):
                         return client
             if (reattach or reuse) and session_name:
                 for client, t in discovered:
@@ -1884,7 +1864,8 @@ class ExtensionWebSocketBridge:
             explicit_tid = self._as_int_or_none(
                 p.get("chromeTabId") if p.get("chromeTabId") is not None else p.get("tabId")
             )
-            if explicit_tid is not None:
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_tid is not None and explicit_wid is None:
                 target = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
                 if target is None:
                     if p.get("allowMissing"):
@@ -1893,7 +1874,6 @@ class ExtensionWebSocketBridge:
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
                 return res
-            explicit_wid = self._as_int_or_none(p.get("windowId"))
             if explicit_wid is not None:
                 target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
                 if target is None:

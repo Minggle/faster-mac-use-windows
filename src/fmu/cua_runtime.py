@@ -19,7 +19,7 @@ from .autofill_extract import normalize_target_origin
 from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
-from .request import FORM_ORIGIN_KEYS
+from .request import FORM_ORIGIN_KEYS, _normalize_nav_url
 from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
 from .mac_engine import (
     USER_STOPPED_ERROR,
@@ -599,6 +599,7 @@ class TabHandle:
         if profile:
             init_req["profile"] = str(profile)
         self._init_req = init_req
+        self._requested_origin = normalize_target_origin(_normalize_nav_url(url))
         if defer_init:
             self._uninitialized = True
             self._initial_state = ""
@@ -692,6 +693,7 @@ class TabHandle:
 
     def goto(self, url: str) -> TabHandle:
         self._fresh = False
+        self._requested_origin = normalize_target_origin(_normalize_nav_url(url))
         self._pending_steps.append({"op": "goto", "url": str(url)})
         return self
 
@@ -760,7 +762,6 @@ class TabHandle:
     def _queue_form_steps(self, steps: list[dict[str, Any]]) -> TabHandle:
         # Pin what the caller observed, before a later flush or value read can
         # see another document or a replacement for this logical session.
-        requested = self._init_req.get("url") if self._uninitialized else None
         self._ensure_initialized()
         sess = self.runtime.browser._tabs.get(self.tab_id)
         if sess is None:
@@ -769,11 +770,13 @@ class TabHandle:
             self.runtime.browser._check_chrome_target(sess, self.chrome_tab_id, self.profile, self.window_id)
             self.chrome_tab_id = self.chromeTabId
             self.profile = sess._raw_page.profile_id or self.profile
-        expected = normalize_target_origin(requested) or normalize_target_origin(sess.last_url)
+        expected = self._requested_origin or normalize_target_origin(sess.last_url)
         for step in steps:
             if "chromeTabId" in step and step["chromeTabId"] != self.chrome_tab_id:
                 raise ValueError("Autofill plan belongs to a different Chrome tab")
             if expected:
+                if "targetOrigin" in step and normalize_target_origin(step["targetOrigin"]) != expected:
+                    raise RuntimeError("Form target origin mismatch")
                 step.setdefault("targetOrigin", expected)
             if self.chrome_tab_id is not None:
                 step.setdefault("chromeTabId", self.chrome_tab_id)
@@ -1225,8 +1228,11 @@ class TabHandle:
     evaluate_value = evalValue
 
     def callTool(self, name: str, args: dict[str, Any] | None = None) -> TabHandle:
+        step = {"op": "webmcp", "name": str(name), "args": args or {}}
+        if self.reuse_existing and self._requested_origin:
+            return self._queue_form_steps([step])
         self._fresh = False
-        self._pending_steps.append({"op": "webmcp", "name": str(name), "args": args or {}})
+        self._pending_steps.append(step)
         return self
 
     def saveMacro(
@@ -1468,7 +1474,7 @@ class TabHandle:
             eff_sel = eff_sel or str(options.get("selector") or "")
         plan = prepare_autofill_plan(
             self,
-            target_origin=eff_origin,
+            target_origin=eff_origin or self._requested_origin,
             purpose=eff_purpose,
             selector=eff_sel,
         )
@@ -1551,9 +1557,7 @@ class TabHandle:
     fill_matched_fields = applyAutofill
 
     def upload(self, target: str, files: str | list[str]) -> TabHandle:
-        self._fresh = False
-        self._pending_steps.append({"op": "click", "uid": str(target), "files": files})
-        return self
+        return self._queue_form_steps([{"op": "upload", "uid": str(target), "files": files}])
 
     def keep(self, reason: str = "handoff") -> TabHandle:
         self._ensure_initialized()
@@ -1859,6 +1863,7 @@ class CuaNamespace:
         profile_opt = str(opts["profile"]).strip() if opts.get("profile") else None
         if reuse_existing and not explicit_tid:
             browser = self.runtime.browser
+            requested_origin = normalize_target_origin(_normalize_nav_url(actual_url))
             for b_tid, b_s in reversed(list(browser._tabs.items())):
                 if not self._shares_session(b_tid):
                     continue
@@ -1873,10 +1878,16 @@ class CuaNamespace:
                 if win_filter and win_filter.lower() not in f"{b_s.last_url} {b_s.last_title}".lower():
                     continue
                 live_ctid = getattr(b_s._raw_page, "chrome_tab_id", None) if b_s.is_extension else None
-                if (chrome_tid is not None and live_ctid == chrome_tid) or (
-                    chrome_tid is None and _url_matches_target(b_s.last_url, actual_url)
-                ):
-                    return self._bind_existing_session(b_s)
+                if chrome_tid is not None:
+                    if live_ctid != chrome_tid:
+                        continue
+                    browser._check_chrome_target(b_s, chrome_tid, reuse_url=actual_url)
+                elif not _url_matches_target(b_s.last_url, actual_url):
+                    continue
+                handle = self._bind_existing_session(b_s)
+                if requested_origin:
+                    handle._requested_origin = requested_origin
+                return handle
         prefix = "" if self.agent_id == "default" else f"{self.agent_id}:"
         if explicit_tid:
             tab_id = str(explicit_tid)
@@ -1930,7 +1941,7 @@ class CuaNamespace:
             session_name=session_name,
             agent_id=self.agent_id,
             window=win_filter,
-            window_id=win_id,
+            window_id=win_id if mode != "headless" else None,
             chrome_tab_id=chrome_tid,
             reuse_existing=reuse_existing,
             require_extension=require_ext,
@@ -2245,6 +2256,7 @@ class CuaNamespace:
                     scope=self._session_scope,
                 )
                 if sess is not None:
+                    self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id, criteria.get("url"))
                     for key in id_keys:
                         if key in criteria and str(criteria[key]) not in (
                             str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:"),
@@ -2294,6 +2306,14 @@ class CuaNamespace:
                 )
                 want_url = criteria.get("url")
                 want_win = criteria.get("window")
+
+                def matches_url(live_url: str) -> bool:
+                    if not want_url or want_url == "about:blank":
+                        return True
+                    if "://" in str(want_url):
+                        return _url_matches_target(live_url, str(want_url))
+                    return str(want_url).lower().rstrip("/") in live_url.lower()
+
                 want_mode_raw = criteria.get("mode") or criteria.get("browser")
                 want_mode: str | None = None
                 if want_mode_raw:
@@ -2322,11 +2342,8 @@ class CuaNamespace:
                         continue
                     h_url = h._live_url()
                     h_title = h._live_title()
-                    if want_url and str(want_url) != "about:blank":
-                        u_needle = str(want_url).lower()
-                        u_stripped = re.sub(r"^[a-z]+://(www\.)?", "", u_needle).rstrip("/")
-                        if u_needle not in h_url.lower() and (not u_stripped or u_stripped not in h_url.lower()):
-                            continue
+                    if not matches_url(h_url):
+                        continue
                     if want_win:
                         wl = str(want_win).lower()
                         if (
@@ -2370,11 +2387,8 @@ class CuaNamespace:
                         continue
                     b_url = str(getattr(b_s, "last_url", "") or getattr(b_s._raw_page, "url", "") or "")
                     b_title = str(getattr(b_s, "last_title", "") or "")
-                    if want_url and str(want_url) != "about:blank":
-                        u_needle = str(want_url).lower()
-                        u_stripped = re.sub(r"^[a-z]+://(www\.)?", "", u_needle).rstrip("/")
-                        if u_needle not in b_url.lower() and (not u_stripped or u_stripped not in b_url.lower()):
-                            continue
+                    if not matches_url(b_url):
+                        continue
                     if want_win:
                         wl = str(want_win).lower()
                         if wl not in b_url.lower() and wl not in b_title.lower():
@@ -2392,7 +2406,7 @@ class CuaNamespace:
                         group_color=self.runtime.browser._get_agent_color(self.agent_id),
                         scope=self._session_scope,
                     )
-                    if attached is not None:
+                    if attached is not None and matches_url(attached.last_url):
                         return self._bind_existing_session(attached)
 
                 raise RuntimeError(
@@ -2792,6 +2806,18 @@ class CuaNamespace:
     closeAgentTabs = closeMyTabs
     close_agent_tabs = closeMyTabs
 
+    def _autofill_reference(self, source: Any) -> Any:
+        if type(source) is int:
+            return {"chromeTabId": source}
+        if isinstance(source, str):
+            stripped = source.strip()
+            if stripped.isdigit():
+                return {"chromeTabId": int(stripped)}
+            if "\n" not in stripped and not stripped.startswith(("@u", "@a", "@e", "@ocr", "<", "#", "+", "~")):
+                if self._AGENT_TAB_ID_RE.fullmatch(stripped) or self._lookup_handle_by_id(stripped) is not None:
+                    return {"session": stripped}
+        return source
+
     def _resolve_autofill_source(self, source: Any) -> Any:
         if source is None:
             for h in reversed(list(self.handles.values())):
@@ -2802,8 +2828,7 @@ class CuaNamespace:
             )
         if isinstance(source, TabHandle):
             return source
-        if isinstance(source, int) and not isinstance(source, bool):
-            return self.getTab(source)
+        source = self._autofill_reference(source)
         if isinstance(source, dict):
             if "fields" in source:
                 return source
@@ -2818,11 +2843,6 @@ class CuaNamespace:
             if any(k in source for k in ("profile", "windowId", "window_id")):
                 return self.getTab(source)
             return source
-        if isinstance(source, str):
-            stripped = source.strip()
-            if "\n" not in stripped and not stripped.startswith(("@u", "@a", "@e", "@ocr", "<", "#", "+", "~")):
-                if stripped.isdigit() or self._lookup_handle_by_id(stripped) is not None:
-                    return self.getTab(stripped)
         return source
 
     def prepareAutofill(
@@ -5449,6 +5469,7 @@ class FasterMacUseRuntime:
             target_keys = ("chromeTabId", "profile", "window", "windowId", "session", "sessionId", "tab", "tabId")
             origin = _autofill_target_origin(req, raw_spec)
             with af_sess.lock:
+                raw_spec = af_sess.cua._autofill_reference(raw_spec)
                 if raw_spec is True:
                     source = {k: req[k] for k in target_keys if k in req} or None
                 elif isinstance(raw_spec, dict):

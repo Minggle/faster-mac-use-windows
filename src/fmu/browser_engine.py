@@ -137,6 +137,33 @@ def _check_form_result(out: Any) -> None:
             raise RuntimeError("Form step failed")
 
 
+def _upload_files(sess: BrowserTabSession, uid: str, files: Any) -> None:
+    items = [files] if isinstance(files, (str, Path)) else files
+    paths = [os.path.abspath(os.path.expanduser(str(f))) for f in items]
+    selector = f'[data-fmu-upload-uid="{uid}"]'
+    try:
+        if sess.is_extension:
+            _check_form_result(sess._raw_page.set_input_files(selector, paths))
+            return
+        field = sess._raw_page.query_selector(selector)
+        if not field or not field.is_enabled():
+            raise RuntimeError("File input is missing or disabled")
+        if not all(Path(path).is_file() for path in paths):
+            raise RuntimeError("Upload file not found")
+        # Keep the original element across change handlers. Some applications
+        # consume the attachment and immediately unmount their file picker.
+        field.set_input_files(paths)
+        accepted = field.evaluate("""async (el, names) => {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            return !el.isConnected || (!el.matches(":disabled") && el.getAttribute("aria-invalid") !== "true"
+                && el.files.length === names.length && names.every((name, i) => el.files[i].name === name));
+        }""", [Path(path).name for path in paths])
+        if not accepted:
+            raise RuntimeError("File input rejected the upload")
+    except Exception as exc:
+        raise RuntimeError(f"File operation failed: {exc}") from exc
+
+
 def _form_target(req: dict[str, Any], steps: list[dict[str, Any]], mode: str) -> dict[str, Any] | None:
     if not steps:
         return None
@@ -150,7 +177,7 @@ def _form_target(req: dict[str, Any], steps: list[dict[str, Any]], mode: str) ->
     documents = {source["formDocument"] for source in (req, *steps) if "formDocument" in source}
     if len(documents) > 1 or (documents and not all(documents)):
         raise ValueError("Invalid or conflicting autofill documents")
-    if not origins and not documents and not req.get("_form_macro"):
+    if not origins and not documents and not req.get("_form_tool"):
         if not has_form_steps(steps) or (chrome_id is None and mode == "headless"):
             return None
     if req.get("url"):
@@ -954,12 +981,16 @@ class BrowserEngine:
 
     def _check_chrome_target(
         self, sess: BrowserTabSession, chrome_tab_id: int | None, profile: str | None = None,
-        window_id: int | None = None,
+        window_id: int | None = None, reuse_url: str | None = None,
     ) -> None:
         if chrome_tab_id is not None and (not sess.is_extension or sess._raw_page.chrome_tab_id != chrome_tab_id):
             raise ValueError(f"Session {sess.tab_id} does not match chromeTabId={chrome_tab_id}")
         if not self._matches_chrome_filters(sess, profile, window_id):
             raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}, windowId={window_id}")
+        if chrome_tab_id is not None and reuse_url:
+            origin = normalize_target_origin(_normalize_nav_url(reuse_url))
+            if origin and origin != normalize_target_origin(sess.last_url):
+                raise ValueError("Requested Chrome tab has a different origin")
 
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
         if sess.is_extension:
@@ -1253,7 +1284,7 @@ class BrowserEngine:
         )
         if tid in self._tabs:
             sess = self._tabs[tid]
-            self._check_chrome_target(sess, chrome_tab_id, profile, window_id)
+            self._check_chrome_target(sess, chrome_tab_id, profile, window_id, url if reuse_existing else None)
             if (
                 self._is_session_alive(sess)
                 and (not must_use_ext or sess.is_extension)
@@ -1572,9 +1603,8 @@ class BrowserEngine:
                     existing.is_extension
                     and self._is_session_alive(existing)
                     and getattr(existing._raw_page, "chrome_tab_id", None) == int(chrome_tab_id)
+                    and self._matches_chrome_filters(existing, None, window_id)
                 ):
-                    if window_id is not None and existing._raw_page.window_id != window_id:
-                        raise ValueError("Chrome tab does not match windowId")
                     return existing
         if os.environ.get("FMU_USE_EXTENSION", "1") == "0":
             return None
@@ -1619,6 +1649,8 @@ class BrowserEngine:
             return None
 
         if not isinstance(ext_res, dict) or not ext_res.get("found") or not ext_res.get("tabId"):
+            if chrome_tab_id is not None and window_id is not None:
+                raise ValueError("Chrome tab not found in requested windowId")
             return None
 
         matched_chrome_tid = int(ext_res["tabId"])
@@ -4148,7 +4180,7 @@ class BrowserEngine:
                 )
             else:
                 sess = self._tabs[tab_id]
-                self._check_chrome_target(sess, chrome_tab_id)
+                self._check_chrome_target(sess, chrome_tab_id, reuse_url=url if reuse_existing else None)
                 if (
                     url
                     and url != "about:blank"
@@ -4706,20 +4738,24 @@ class BrowserEngine:
         forms = callers({m["name"] for m in macros if has_form_steps(
             [normalize_step_dict(s) for s in m.get("guardedSteps") or m.get("steps") or []]
         )})
-        return waits, bool(forms)
+        # Page tools can be declarative forms. Only a known non-form macro
+        # can run without a form boundary before the next host step.
+        return waits, bool(forms or names.difference(m["name"] for m in macros))
 
     def _execute_batch_with_retry(self, req: dict[str, Any]) -> str:
         t0 = time.perf_counter()
         # A prepared autofill plan can be run directly as a list of steps.
-        if "chromeTabId" not in req:
-            for step in req.get("steps") or []:
-                step = normalize_step_dict(step)
-                if isinstance(step, dict) and "chromeTabId" in step:
-                    req = {**req, "chromeTabId": step["chromeTabId"]}
-                    break
-        guarded_tools, form_macro = self._tool_guards(req.get("steps") or [])
-        if form_macro:
-            req = {**req, "_form_macro": True}
+        for step in req.get("steps") or []:
+            step = normalize_step_dict(step)
+            for key in ("chromeTabId", "profile", "windowId"):
+                if key in step:
+                    if key in req and req[key] != step[key]:
+                        raise ValueError(f"Conflicting {key} in steps")
+                    if key not in req:
+                        req = {**req, key: step[key]}
+        guarded_tools, form_tool = self._tool_guards(req.get("steps") or [])
+        if form_tool:
+            req = {**req, "_form_tool": True}
         if guarded_tools:
             req = {**req, "_guarded": True, "_guarded_tools": guarded_tools}
         try:
@@ -5047,6 +5083,11 @@ class BrowserEngine:
             normalize_step_dict(s) if isinstance(s, dict) else s
             for s in (req.get("steps") or [])
         ]
+        for step in steps:
+            if str(step.get("op") or step.get("action")).strip().lower() == "upload" or "files" in step:
+                files = step.get("files", step.get("value"))
+                if not files or (isinstance(files, list) and not all(files)):
+                    raise ValueError("File operation failed: upload requires at least one file")
 
         if "chromeTabId" in req:
             if type(chrome_tab_id) is not int or chrome_tab_id <= 0 or mode == "headless":
@@ -5054,11 +5095,18 @@ class BrowserEngine:
             if not req.get("session") and not req.get("tab"):
                 # Prefer this caller's handle. Never reuse t1 on the strength of its name.
                 prefix = "" if agent_id == "default" else f"{agent_id}:"
-                tab_id = next((
-                    tid for tid, s in list(self._tabs.items())
-                    if (tid.startswith(prefix) if prefix else ":" not in tid)
-                    and s.is_extension and s._raw_page.chrome_tab_id == chrome_tab_id
-                ), f"{prefix}chrome-{chrome_tab_id}")
+                for tid, s in list(self._tabs.items()):
+                    if ((tid.startswith(prefix) if prefix else ":" not in tid)
+                            and s.is_extension and s._raw_page.chrome_tab_id == chrome_tab_id
+                            and self._matches_chrome_filters(s, req.get("profile"), window_id)):
+                        tab_id = tid
+                        break
+                else:
+                    base = tab_id = f"{prefix}chrome-{chrome_tab_id}"
+                    index = 1
+                    while tab_id in self._tabs:
+                        index += 1
+                        tab_id = f"{base}-{index}"
             existing = self._tabs.get(tab_id)
             if existing:
                 self._check_chrome_target(existing, chrome_tab_id, req.get("profile"), window_id)
@@ -5301,7 +5349,7 @@ class BrowserEngine:
             )
         else:
             sess = self._tabs[tab_id]
-            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"), window_id)
+            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"), window_id, url if reuse_existing else None)
 
             def _prepare_existing_session() -> None:
                 sess.start_playwright_screencast()
@@ -5859,59 +5907,19 @@ class BrowserEngine:
                     )
                     combined_errors.extend(res.get("errors") or [])
                     combined_evals.extend(res.get("evalOutputs") or [])
-                    files = b_step.get("files") or b_step.get("value")
-                    if files:
-                        file_list = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([files] if isinstance(files, (str, Path)) else list(files))
-                        ]
-                        file_escs = [
-                            e
-                            for e in (res.get("escalations") or [])
-                            if isinstance(e, dict) and e.get("reason") == "file_input"
-                        ]
-                        missing_escs = [
-                            e
-                            for e in (res.get("escalations") or [])
-                            if isinstance(e, dict) and e.get("reason") == "file_input_missing"
-                        ]
-                        if missing_escs or res.get("errors"):
-                            pass
-                        elif not file_escs:
-                            target_hint = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
-                            combined_errors.append(
-                                f'step {b_idx + 1} (upload): no <input type="file"> resolved for target '
-                                f'{target_hint!r}; refusing to fall back to an unrelated input[type="file"]'
-                            )
-                        else:
-                            last_esc = file_escs[-1]
-                            esc_uid = str(last_esc.get("uid") or "").strip()
-                            already_handled = bool(last_esc.get("handled"))
-                            if not already_handled:
-                                if not esc_uid:
-                                    target_hint = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
-                                    combined_errors.append(
-                                        f'step {b_idx + 1} (upload): target {target_hint!r} has no associated '
-                                        '<input type="file"> (likely a detached JS file input); refusing to fall back '
-                                        'to an unrelated input[type="file"]'
-                                    )
-                                else:
-                                    sel = f'[data-fmu-upload-uid="{esc_uid}"]'
-                                    try:
-                                        if sess.is_extension:
-                                            sess._raw_page.set_input_files(sel, file_list)
-                                        else:
-                                            if sess._raw_page.locator(sel).count() == 0:
-                                                raise RuntimeError(
-                                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
-                                                    'refusing to fall back to an unrelated input[type="file"]'
-                                                )
-                                            sess._raw_page.set_input_files(sel, file_list)
-                                    except Exception as upload_exc:
-                                        combined_errors.append(str(upload_exc))
-                    escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                     if combined_errors:
                         raise RuntimeError("File operation failed: " + "; ".join(map(str, combined_errors)))
+                    file_esc = next((e for e in reversed(res.get("escalations") or [])
+                                     if e.get("reason") == "file_input"), None)
+                    if not file_esc or not file_esc.get("uid"):
+                        target = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
+                        raise RuntimeError(
+                            f'File operation failed: no <input type="file"> resolved for target {target!r}; '
+                            'refusing to fall back to an unrelated input[type="file"]'
+                        )
+                    if not file_esc.get("handled"):
+                        _upload_files(sess, file_esc["uid"], b_step.get("files") or b_step.get("value"))
+                    escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                     had_pre_on_current_page = True
                 last_idx = b_idx + 1
 
@@ -5973,21 +5981,8 @@ class BrowserEngine:
                     st_obj = post_steps[st_idx] if 0 <= st_idx < len(post_steps) and isinstance(post_steps[st_idx], dict) else {}
                     raw_f = st_obj.get("files") or st_obj.get("value")
                     if f_uid and raw_f:
-                        flist = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([raw_f] if isinstance(raw_f, (str, Path)) else list(raw_f))
-                        ]
-                        sel = f'[data-fmu-upload-uid="{f_uid}"]'
-                        try:
-                            if sess._raw_page.locator(sel).count() == 0:
-                                raise RuntimeError(
-                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
-                                    'refusing to fall back to an unrelated input[type="file"]'
-                                )
-                            sess._raw_page.set_input_files(sel, flist)
-                            f_esc["handled"] = True
-                        except Exception as up_exc:
-                            raise RuntimeError(f"File operation failed: {up_exc}") from up_exc
+                        _upload_files(sess, f_uid, raw_f)
+                        f_esc["handled"] = True
             escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
             res["errors"] = combined_errors + (res.get("errors") or [])
             res["evalOutputs"] = combined_evals + (res.get("evalOutputs") or [])
@@ -6089,21 +6084,8 @@ class BrowserEngine:
                     st_obj = active_steps[st_idx] if 0 <= st_idx < len(active_steps) and isinstance(active_steps[st_idx], dict) else {}
                     raw_f = st_obj.get("files") or st_obj.get("value")
                     if f_uid and raw_f:
-                        flist = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([raw_f] if isinstance(raw_f, (str, Path)) else list(raw_f))
-                        ]
-                        sel = f'[data-fmu-upload-uid="{f_uid}"]'
-                        try:
-                            if sess._raw_page.locator(sel).count() == 0:
-                                raise RuntimeError(
-                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
-                                    'refusing to fall back to an unrelated input[type="file"]'
-                                )
-                            sess._raw_page.set_input_files(sel, flist)
-                            f_esc["handled"] = True
-                        except Exception as up_exc:
-                            raise RuntimeError(f"File operation failed: {up_exc}") from up_exc
+                        _upload_files(sess, f_uid, raw_f)
+                        f_esc["handled"] = True
             escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
 
         if is_user_stopped():

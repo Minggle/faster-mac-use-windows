@@ -1062,9 +1062,11 @@ globalThis.chrome = {
     def test_set_input_files_on_tab_survives_spa_unmount_after_cdp_change(self) -> None:
         preamble = r"""
 let mounted = true;
+let unmountOnChange = false;
 const changeListeners = [];
 const pageWindow = {};
 const inputEl = {
+  get isConnected() { return mounted; },
   tagName: "INPUT",
   type: "file",
   files: [],
@@ -1105,7 +1107,7 @@ globalThis.chrome = {
       if (method === "DOM.setFileInputFiles") {
         // Simulate SPA change handler synchronously unmounting the <input type="file">
         for (const fn of changeListeners.splice(0)) fn();
-        mounted = false;
+        if (unmountOnChange) mounted = false;
         return {};
       }
       if (method === "Runtime.evaluate") {
@@ -1125,6 +1127,11 @@ globalThis.chrome = {
 """
         body = r"""
 (async () => {
+  const assert = await import("node:assert/strict");
+  await assert.rejects(
+    setInputFilesOnTab(801, '[data-fmu-upload-uid="@u51"]', ["/tmp/video.mp4"]), /rejected/
+  );
+  unmountOnChange = true;
   const res = await setInputFilesOnTab(801, '[data-fmu-upload-uid="@u51"]', ["/tmp/video.mp4"]);
   console.log("OUT:" + JSON.stringify({ res, mounted, remainingKeys: Object.keys(pageWindow) }));
   process.exit(0);

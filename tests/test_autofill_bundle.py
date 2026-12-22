@@ -468,6 +468,25 @@ def checkout_origin(tmp_path: Path) -> Iterator[str]:
             thread.join()
 
 
+def test_reuse_root_url_only_fills_the_requested_origin(checkout_origin: str, tmp_path: Path) -> None:
+    rt = FasterMacUseRuntime()
+    (tmp_path / "index.html").write_bytes((tmp_path / "checkout.html").read_bytes())
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=tmp_path)) as other:
+        thread = Thread(target=other.serve_forever)
+        thread.start()
+        try:
+            a = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+            assert rt.cua.createBrowserTab("headless", checkout_origin, reuseExisting=True) is a
+            b = rt.cua.createBrowserTab("headless", f"http://127.0.0.1:{other.server_port}", reuseExisting=True)
+            b.fill("#fn", "blue").diff()
+            assert b.evalValue("document.querySelector('#fn').value") == "blue"
+            assert a.evalValue("document.querySelector('#fn').value") == ""
+        finally:
+            rt.shutdown()
+            other.shutdown()
+            thread.join()
+
+
 def test_form_steps_use_the_explicit_tab_and_stop_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     rt = FasterMacUseRuntime()
     bridge = rt.browser.ensure_bridge()
@@ -508,6 +527,9 @@ def test_form_steps_use_the_explicit_tab_and_stop_on_failure(monkeypatch: pytest
         for plan in (True, {"selector": "form"}):
             with pytest.raises(ValueError, match="windowId"):
                 rt.execute({"chromeTabId": 22, "windowId": 999, "prepareAutofill": plan})
+        for plan in (11, "11"):
+            with pytest.raises(ValueError, match="Conflicting.*chromeTabId"):
+                rt.execute({"chromeTabId": 22, "prepareAutofill": plan})
         with pytest.raises(ValueError, match="chromeTabId"):
             rt.browser.create_tab(tab_id="t1", chrome_tab_id=22)
         assert len(batches) == before
@@ -617,8 +639,10 @@ def test_autofill_plan_keeps_session_and_checks_nested_origins(checkout_origin: 
         document = first.prepareAutofill()["formDocument"]
         assert other.prepareAutofill()["formDocument"] != document
         request = {"session": first.tab_id, "mode": "headless", "targetOrigin": checkout_origin}
-        for spec in (True, {"targetOrigin": url}, {"target_origin": url}):
+        for spec in (True, first.tab_id, {"targetOrigin": url}, {"target_origin": url}):
             assert json.loads(rt.execute({**request, "prepareAutofill": spec}))["formDocument"] == document
+        with pytest.raises(ValueError, match="Conflicting.*session"):
+            rt.execute({**request, "prepareAutofill": other.tab_id})
         for key in ("targetOrigin", "target_origin", "expectedOrigin"):
             with pytest.raises(ValueError, match="conflicting autofill target origins"):
                 rt.execute({**request, "targetOrigin": "http://127.0.0.1:1", "prepareAutofill": {key: url}})
@@ -647,8 +671,63 @@ def test_implicit_upload_cannot_skip_a_split_wait(checkout_origin: str, tmp_path
         with pytest.raises(RuntimeError, match="Use an upload step"):
             rt.execute({**req, "steps": [{"op": "fill", "selector": "#file", "value": str(file)}, *suffix]})
         assert tab.evalValue("fileCounts") == []
-        rt.execute({**req, "steps": [{"op": "upload", "selector": "#file", "files": [str(file)]}, *suffix]})
+        upload = {"op": "upload", "selector": "#file"}
+        for step in (upload, {**upload, "files": []}):
+            with pytest.raises(ValueError, match="requires at least one file"):
+                rt.execute({**req, "steps": [step, *suffix]})
+        tab.evalValue("document.querySelector('#file').disabled=true")
+        with pytest.raises(RuntimeError, match="disabled"):
+            tab.upload("#file", str(file)).click("#pay-btn").diff()
+        tab.evalValue("""() => {
+          const file = document.querySelector('#file');
+          file.disabled = false;
+          file.addEventListener('change', () => queueMicrotask(() => file.value = ''), {once:true});
+        }""")
+        upload["files"] = [str(file)]
+        with pytest.raises(RuntimeError, match="rejected"):
+            rt.execute({**req, "steps": [upload, *suffix]})
+        assert tab.evalValue("fileCounts") == []
+        rt.execute({**req, "steps": [upload, *suffix]})
         assert tab.evalValue("fileCounts") == [1]
+    finally:
+        rt.shutdown()
+
+
+def test_declarative_form_checks_choices_before_submit_and_suffix(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        tab.evalValue("""() => {
+          const form = document.querySelector('form');
+          form.setAttribute('toolname', 'choose');
+          form.noValidate = true;
+          window.clicks = window.submits = 0;
+          form.onsubmit = e => { e.preventDefault(); submits++; };
+          document.querySelector('#pay-btn').onclick = () => clicks++;
+          document.querySelector('#st option[value=NY]').disabled = true;
+          form.insertAdjacentHTML('beforeend', `
+            <input type=checkbox name=off disabled>
+            <input type=checkbox name=revert onchange="queueMicrotask(() => this.checked=false)">
+            <input type=checkbox name=ok>
+            <input type=radio name=color value=red onchange="this.checked=false">
+            <input type=radio name=color value=blue>`);
+        }""")
+        req = {"session": tab.tab_id, "mode": "headless"}
+        tool = {"op": "callTool", "name": "choose"}
+        for args in ({"off": True}, {"revert": True}, {"color": "red"}, {"color": "missing"}):
+            with pytest.raises(RuntimeError, match="choice|disabled"):
+                rt.execute({**req, "steps": [{**tool, "args": args}]})
+        args = {"state": "NY", "__submit": False}
+        click = {"click": "#pay-btn"}
+        for suffix in ([click], [{"wait": 100}, click]):
+            with pytest.raises(RuntimeError, match="disabled"):
+                rt.execute({**req, "steps": [{**tool, "args": args}, *suffix]})
+        with pytest.raises(RuntimeError, match="disabled"):
+            tab.callTool("choose", args).click("#pay-btn").diff()
+        assert tab.evalValue("[clicks, submits]") == [0, 0]
+        tab.callTool("choose", {"ok": True, "color": "blue"}).diff()
+        tab.callTool("choose", {"state": "CA", "__submit": False}).click("#pay-btn").diff()
+        assert tab.evalValue("[clicks, submits]") == [1, 2]
     finally:
         rt.shutdown()
 

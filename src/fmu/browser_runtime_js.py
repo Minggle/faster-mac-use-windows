@@ -3033,6 +3033,9 @@ ${expr}
     const form = decl.form;
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
+    const choices = [];
+    const missing = new Set(Object.keys(payload).filter(key => key !== "__submit"));
+    const unavailable = ctrl => ctrl.disabled || ctrl.matches?.(":disabled") || ctrl.isConnected === false;
     const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
     for (const ctrl of controls) {
       const fieldName = String(ctrl.getAttribute("name") || "").trim();
@@ -3040,21 +3043,27 @@ ${expr}
       const val = payload[fieldName];
       const tag = String(ctrl.tagName || "").toUpperCase();
       const fType = String(ctrl.getAttribute("type") || "").toLowerCase();
-      if (tag === "INPUT" && fType === "checkbox") {
-        ctrl.checked = Boolean(val);
+      if (tag === "INPUT" && (fType === "checkbox" || fType === "radio")) {
+        const radio = fType === "radio";
+        if (radio && String(ctrl.value) !== String(val)) continue;
+        if (unavailable(ctrl)) throw new Error(`Choice is disabled: ${fieldName}`);
+        const checked = radio || Boolean(val);
+        choices.push({ ctrl, checked, fieldName, value: ctrl.value });
+        ctrl.checked = checked;
         ctrl.dispatchEvent(new Event("input", { bubbles: true }));
         ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-        fieldsFilled.push(fieldName);
-      } else if (tag === "INPUT" && fType === "radio") {
-        if (String(ctrl.value) === String(val)) {
-          ctrl.checked = true;
-          ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-          ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-          fieldsFilled.push(fieldName);
-        }
       } else {
         await setNativeValue(ctrl, String(val ?? ""), false);
-        fieldsFilled.push(fieldName);
+      }
+      fieldsFilled.push(fieldName);
+      missing.delete(fieldName);
+    }
+    if (missing.size) throw new Error(`Unavailable form field or choice: ${[...missing].join(", ")}`);
+    if (choices.length) await new Promise(resolve => setTimeout(resolve, 0));
+    for (const { ctrl, checked, fieldName, value } of choices) {
+      if (unavailable(ctrl) || ctrl.form !== form || ctrl.name !== fieldName ||
+          ctrl.checked !== checked || ctrl.value !== value) {
+        throw new Error(`Form rejected choice: ${fieldName}`);
       }
     }
     const shouldSubmit = payload.__submit !== false;
@@ -3443,7 +3452,7 @@ ${expr}
     const agentId = String(req.agent || "default");
     const st = getAgentState(agentId);
     const steps = req.steps || [];
-    const formBatch = req.formTarget || steps.some(s => /^(fill|set|type|select|upload)$/i.test(s.op || s.action));
+    const formBatch = req.formTarget || steps.some(s => /^(fill|set|type|select|upload|webmcp|calltool)$/i.test(s.op || s.action));
     const query = String(req.query || "");
     const foldTables = req.fullTable !== true;
     const fullPage = req.fullPage === true;
@@ -4020,6 +4029,7 @@ ${expr}
               continue;
             }
             if (req.virtualMacro) throw new Error("File uploads must run through the host");
+            if (fileEl.disabled || fileEl.matches?.(":disabled")) throw new Error("File input is disabled");
             const fUid = getUid(fileEl);
             fileEl.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
@@ -4085,6 +4095,7 @@ ${expr}
               continue;
             }
             if (req.virtualMacro) throw new Error("File uploads must run through the host");
+            if (el.disabled || el.matches?.(":disabled")) throw new Error("File input is disabled");
             pendingFile = true;
             const fUid = getUid(el);
             el.setAttribute("data-fmu-upload-uid", fUid);

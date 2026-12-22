@@ -62,7 +62,7 @@ import {
   handleBgFetch
 } from "./lib/network.js";
 import { readRecaptchaChallengeFrame, dispatchHumanizedClick } from "./lib/cdp_input.js";
-import { buildUploadCandidateSelectors, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
+import { buildUploadCandidateSelectors, confirmUpload, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
 import {
   loadAgentTabClaims,
   saveAgentTabClaims,
@@ -825,19 +825,14 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
             ${FIND_FILE_INPUT_DEEP_JS}
             const el = __findFileInputDeep(sels);
             if (!el) return { found: false, fileCount: 0 };
+            if (el.disabled || el.matches?.(":disabled")) throw new Error("File input is disabled");
             const dt = new DataTransfer();
             for (const f of st.files) {
               dt.items.add(new File(f.blobs, f.name, { type: f.type, lastModified: Date.now() }));
             }
             el.files = dt.files;
-            const count = el.files ? el.files.length : 0;
-            if (count > 0) {
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-            }
-            return { found: true, fileCount: count };
-          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`,
-          false
+            return (${confirmUpload})(el, st.files.map(f => f.name));
+          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`
         );
         if (!commitRes || !commitRes.found || Number(commitRes.fileCount || 0) === 0) {
           throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);

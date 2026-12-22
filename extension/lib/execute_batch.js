@@ -172,7 +172,7 @@ export async function handleExecuteBatch(id, params) {
   );
 
   const origSteps = Array.isArray(reqPayload.steps) ? reqPayload.steps : [];
-  const formBatch = formTarget || origSteps.some(s => /^(fill|set|type|select)$/i.test(s.op || s.action));
+  const formBatch = formTarget || origSteps.some(s => /^(fill|set|type|select|upload|webmcp|calltool)$/i.test(s.op || s.action));
   rememberAgentTabUrl(tabId, curTabUrl);
   const trackDownloadAction = origSteps.length > 0;
   if (trackDownloadAction) {

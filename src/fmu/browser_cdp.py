@@ -17,6 +17,7 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
+from fmu.autofill_extract import normalize_target_origin
 from fmu.browser_runtime_js import _IFRAME_PROBE_JS
 from fmu.prefs import load_prefs
 from fmu.request import (
@@ -50,27 +51,19 @@ def _url_matches_target(live_url: str | None, requested_url: str | None) -> bool
     req = str(requested_url or "").strip()
     if not live or not req or req in ("about:blank", "*"):
         return False
+    bare_domain = not _HAS_SCHEME_RE.match(req) and "/" not in req
+    req = _normalize_nav_url(req)
     if live == req:
         return True
-    live_l = live.lower()
-    req_l = req.lower()
-    if not _HAS_SCHEME_RE.match(req):
-        stripped = re.sub(r"^/+|/+$", "", req_l)
-        return bool(stripped) and stripped in live_l
-    if req.endswith("/") and live == req[:-1]:
-        return True
-    if live.endswith("/") and req == live[:-1]:
-        return True
-    try:
-        lp = urlparse(live)
-        rp = urlparse(req)
-        lh = (lp.hostname or "").lower().removeprefix("www.")
-        rh = (rp.hostname or "").lower().removeprefix("www.")
-        if lh and lh == rh and (rp.path in ("", "/")) and not rp.query and not rp.fragment:
-            return True
-    except ValueError:
-        pass
-    return False
+    origin = normalize_target_origin(req)
+    live_origin = normalize_target_origin(live)
+    if not origin:
+        return False
+    # A bare domain is also a lookup for its conventional www host.
+    if live_origin != origin and not (bare_domain and live_origin == origin.replace("://", "://www.", 1)):
+        return False
+    target = urlparse(req)
+    return (target.path in ("", "/") and not target.query and not target.fragment) or live.rstrip("/") == req.rstrip("/")
 
 
 def _same_origin_and_path(u1: str | None, u2: str | None) -> bool:
