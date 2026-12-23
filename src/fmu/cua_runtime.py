@@ -1243,25 +1243,6 @@ class TabHandle(_AnnotationActions):
         return True
 
     def textValue(self, selector: str | dict[str, Any] = "", maxChars: int = 4000, **kwargs: Any) -> str:
-        self._fresh = False
-        sess_cur = self.runtime._agents.get(self.agent_id)
-        if sess_cur is not None:
-            sess_cur.cua._materialize_deferred_handles(exclude=self)
-        init_url: str | None = None
-        fused_pre: list[dict[str, Any]] | None = None
-        if self._can_fuse_into_value_eval():
-            if self._uninitialized:
-                self._uninitialized = False
-                raw_u = self._init_req.get("url")
-                init_url = str(raw_u) if raw_u is not None else None
-            if self._pending_steps:
-                fused_pre = list(self._pending_steps)
-                self._pending_steps.clear()
-        elif self.has_pending() or self._uninitialized:
-            flushed = self.flush(diff=True)
-            sess = self.runtime._get_agent_session(self.agent_id)
-            if sess.active_outputs is not None and flushed:
-                sess.active_outputs.append(flushed)
         sel_str = ""
         cap = int(kwargs.get("max_chars") or kwargs.get("maxChars") or maxChars or 4000)
         if isinstance(selector, dict):
@@ -1269,28 +1250,7 @@ class TabHandle(_AnnotationActions):
             cap = int(selector.get("maxChars") or selector.get("max_chars") or cap)
         elif selector:
             sel_str = str(selector)
-        eval_kwargs: dict[str, Any] = {
-            "code": "",
-            "agent": self.agent_id,
-            "session": self.tab_id,
-            "mode": self.mode,
-            "session_name": self.session_name,
-            "window": self.window,
-            "window_id": self.window_id,
-            "chrome_tab_id": self.chrome_tab_id,
-            "require_extension": self.require_extension,
-            "step_override": {"op": "text", "selector": sel_str, "maxChars": cap},
-        }
-        if init_url is not None:
-            eval_kwargs["url"] = init_url
-        if self.reuse_existing:
-            eval_kwargs["reuse_existing"] = True
-        if fused_pre:
-            eval_kwargs["pre_steps"] = fused_pre
-        if self._guarded_next:
-            eval_kwargs["guarded"] = True
-            self._guarded_next = False
-        val = self.runtime.browser.evaluate_value(**eval_kwargs)
+        val = self._read_value("", None, {"op": "text", "selector": sel_str, "maxChars": cap})
         return "" if val is None else str(val)
 
     def eval(self, code: str, options: int | dict[str, Any] | None = None) -> TabHandle:
@@ -1315,6 +1275,18 @@ class TabHandle(_AnnotationActions):
         maxChars: int | None = None,
         max_chars: int | None = None,
     ) -> Any:
+        cap: int | None = maxChars if maxChars is not None else max_chars
+        if cap is None:
+            if isinstance(options, int) and not isinstance(options, bool):
+                cap = options
+            elif isinstance(options, dict) and (
+                options.get("maxChars") is not None or options.get("max_chars") is not None
+            ):
+                raw_cap = options.get("maxChars") if options.get("maxChars") is not None else options.get("max_chars")
+                cap = int(raw_cap)
+        return self._read_value(code, cap)
+
+    def _read_value(self, code: str, cap: int | None, step: dict[str, Any] | None = None) -> Any:
         self._fresh = False
         sess_cur = self.runtime._agents.get(self.agent_id)
         if sess_cur is not None:
@@ -1322,7 +1294,7 @@ class TabHandle(_AnnotationActions):
         init_url: str | None = None
         fused_pre: list[dict[str, Any]] | None = None
         guarded = self._guarded_next
-        if self._can_fuse_into_value_eval():
+        if self._can_fuse_into_value_eval() and not (step and step["op"] == "prepareAutofill" and self._pending_steps):
             if self._uninitialized:
                 self._uninitialized = False
                 raw_u = self._init_req.get("url")
@@ -1335,15 +1307,6 @@ class TabHandle(_AnnotationActions):
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
-        cap: int | None = maxChars if maxChars is not None else max_chars
-        if cap is None:
-            if isinstance(options, int) and not isinstance(options, bool):
-                cap = options
-            elif isinstance(options, dict) and (
-                options.get("maxChars") is not None or options.get("max_chars") is not None
-            ):
-                raw_cap = options.get("maxChars") if options.get("maxChars") is not None else options.get("max_chars")
-                cap = int(raw_cap)
         eval_kwargs: dict[str, Any] = {
             "code": str(code),
             "agent": self.agent_id,
@@ -1355,6 +1318,8 @@ class TabHandle(_AnnotationActions):
             "chrome_tab_id": self.chrome_tab_id,
             "require_extension": self.require_extension,
         }
+        if step:
+            eval_kwargs["step_override"] = step
         if init_url is not None:
             eval_kwargs["url"] = init_url
         if self.reuse_existing:
@@ -1631,12 +1596,9 @@ class TabHandle(_AnnotationActions):
         self._autofill_document = plan["formDocument"]
         # A bare row cannot distinguish two documents with identical locators.
         # Never transfer such a locator to a later document on this handle.
-        for field in plan["fields"]:
-            uid = field["uid"]
-            self._field_bindings.setdefault((uid, field["field_id"]), (plan["formDocument"], plan["formFields"][uid]))
-        self.chrome_tab_id = self.chromeTabId
-        if self.chrome_tab_id is not None:
-            plan["chromeTabId"] = self.chrome_tab_id
+        for item in plan["fields"]:
+            uid = item["uid"]
+            self._field_bindings.setdefault((uid, item["field_id"]), (plan["formDocument"], plan["formFields"][uid]))
         return plan
 
     prepare_autofill = prepareAutofill
@@ -1694,6 +1656,13 @@ class TabHandle(_AnnotationActions):
                 eff_otp_uid = str(options.get("otpUid") if options.get("otpUid") is not None else options.get("otp_uid"))
             if options.get("submitUids") or options.get("submit_uids"):
                 eff_submit_uids = list(options.get("submitUids") or options.get("submit_uids") or [])
+        plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
+        if plan.get("formDocument") and plan.get("documentToken") != plan["formDocument"]:
+            raise ValueError("Autofill document changed. Prepare the form again.")
+        for source in (plan, options or {}, {"chromeTabId": chromeTabId}):
+            for key in ("chromeTabId", "chrome_tab_id"):
+                if source.get(key) is not None and source[key] != self.chromeTabId:
+                    raise ValueError("Autofill tab mismatch")
         steps = build_autofill_steps(
             rows_or_plan,
             values,
@@ -1705,22 +1674,23 @@ class TabHandle(_AnnotationActions):
         )
         if steps and steps[0]["op"] == "autofill":
             delivery = values or eff_otp
-            plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
             target = plan.get("target_origin")
             tab = plan.get("chromeTabId")
-            if not target or not tab or not plan.get("documentToken"):
+            if not target or not tab or not plan.get("documentToken") or not plan.get("documentId"):
                 raise ValueError("Use the live prepareAutofill plan for handle delivery")
             for source in (plan, options or {}, delivery, dict(targetOrigin=targetOrigin, chromeTabId=chromeTabId)):
                 if any(source.get(k) not in (None, target) for k in ("targetOrigin", "target_origin")):
                     raise ValueError("Autofill origin mismatch")
                 if any(source.get(k) not in (None, tab) for k in ("chromeTabId", "chrome_tab_id")):
                     raise ValueError("Autofill tab mismatch")
-            if self.chromeTabId != tab or self._uninitialized:
+            if self._uninitialized:
                 raise ValueError("Autofill tab mismatch")
+            for step in steps:
+                step["formField"] = plan["formFields"][step["uid"]]
             self._flush_pending_for_read()
             self._fresh = False
             self._autofill_receipt = self.runtime.browser.autofill(
-                self.tab_id, tab, target, plan["documentToken"], steps, delivery["handle"]
+                self.tab_id, tab, target, plan["documentToken"], plan["documentId"], steps, delivery["handle"]
             )
             return self
         if self._autofill_document and not (isinstance(rows_or_plan, dict) and rows_or_plan.get("formDocument")):

@@ -280,37 +280,16 @@ def _sanitize_descriptor(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 LIVE_DOM_EXTRACT_JS = r"""
-((opts) => {
-  const rootSel = (opts && opts.selector) ? String(opts.selector).trim() : "";
-  if (window.__fmu && typeof window.__fmu.collectSnapshot === "function") {
-    try { window.__fmu.collectSnapshot("", 320, false, true); } catch (_) {}
-  }
-  const store = window.__fmuStore || null;
-  let fallbackSeq = 1;
-
+((scopeRoot, observeRoot) => {
   function clean(s, cap = 160) {
     const c = String(s || "").replace(/\s+/g, " ").trim();
     return c.length > cap ? c.slice(0, cap).trim() : c;
   }
 
-  function tagOf(el) {
-    return (el && typeof el.tagName === "string") ? el.tagName.toLowerCase() : "";
-  }
-
   function ensureUid(el, roleHint, labelHint) {
-    if (store && store.elToUid) {
-      let uid = store.elToUid.get(el);
-      if (!uid) {
-        uid = "@u" + (store.nextUid++);
-        store.elToUid.set(el, uid);
-      }
-      if (store.uidToRef) store.uidToRef.set(uid, new WeakRef(el));
-      if (store.uidToMeta && !store.uidToMeta.has(uid)) {
-        store.uidToMeta.set(uid, { role: roleHint || tagOf(el), label: labelHint || "" });
-      }
-      return uid;
-    }
-    return "@u" + (fallbackSeq++);
+    const uid = getUid(el);
+    if (!uidToMeta.has(uid)) uidToMeta.set(uid, { role: roleHint, label: labelHint });
+    return uid;
   }
 
   function isVisible(el) {
@@ -346,88 +325,11 @@ LIVE_DOM_EXTRACT_JS = r"""
       const all = node.querySelectorAll("*");
       for (let i = 0; i < all.length; i++) {
         const sr = all[i].shadowRoot;
-        if (sr) walk(sr);
+        if (sr) { observeRoot(sr); walk(sr); }
       }
     }
     walk(root);
     return out;
-  }
-
-  function resolveLabelledBy(el) {
-    const raw = el.getAttribute && el.getAttribute("aria-labelledby");
-    if (!raw) return "";
-    const rootNode = (el.getRootNode && el.getRootNode()) || document;
-    const parts = [];
-    for (const id of raw.split(/\s+/)) {
-      if (!id) continue;
-      let ref = null;
-      if (rootNode && typeof rootNode.getElementById === "function") {
-        ref = rootNode.getElementById(id);
-      }
-      if (!ref && rootNode && rootNode !== document && typeof rootNode.querySelector === "function") {
-        try {
-          ref = rootNode.querySelector(`#${CSS.escape(id)}`);
-        } catch (_) {}
-      }
-      if (!ref) ref = document.getElementById(id);
-      if (ref) {
-        const t = clean(ref.innerText || ref.textContent || "");
-        if (t) parts.push(t);
-      }
-    }
-    return clean(parts.join(" "));
-  }
-
-  function resolveExplicitLabel(el) {
-    if (el.id) {
-      try {
-        const rootNode = (el.getRootNode && el.getRootNode()) || document;
-        const escapedId = CSS.escape(el.id);
-        const lbl = (rootNode && typeof rootNode.querySelector === "function"
-          ? rootNode.querySelector(`label[for="${escapedId}"]`)
-          : null) || document.querySelector(`label[for="${escapedId}"]`);
-        if (lbl) return clean(lbl.innerText || lbl.textContent || "");
-      } catch (_) {}
-    }
-    const wrap = el.closest && el.closest("label");
-    if (wrap) {
-      const clone = wrap.cloneNode(true);
-      const inputs = clone.querySelectorAll("input, select, textarea, button");
-      for (let i = 0; i < inputs.length; i++) inputs[i].remove();
-      const wt = clean(clone.innerText || clone.textContent || "");
-      if (wt) return wt;
-    }
-    return "";
-  }
-
-  function resolveLegendAndSection(el) {
-    let legend = "";
-    let section = "";
-    let cur = el.parentElement;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      if (tagOf(cur) === "fieldset" && !legend) {
-        const leg = cur.querySelector("legend");
-        if (leg) legend = clean(leg.innerText || leg.textContent || "");
-      }
-      const blob = clean(
-        [
-          legend,
-          cur.getAttribute && cur.getAttribute("aria-label"),
-          cur.getAttribute && cur.getAttribute("data-section"),
-          cur.id,
-          typeof cur.className === "string" ? cur.className : ""
-        ].filter(Boolean).join(" "),
-        200
-      ).toLowerCase();
-      if (!section && blob) {
-        const ship = /\b(shipping|delivery|ship[-_\s]?to)\b/.test(blob);
-        const bill = /\b(billing|bill[-_\s]?to)\b/.test(blob);
-        if (ship && !bill) section = "shipping";
-        else if (bill && !ship) section = "billing";
-      }
-      cur = cur.parentElement;
-    }
-    return { legend, section };
   }
 
   const openModals = Array.from(
@@ -442,17 +344,17 @@ LIVE_DOM_EXTRACT_JS = r"""
     return true;
   }
 
-  const scopeRoot = rootSel ? (document.querySelector(rootSel) || document) : document;
   const controlSel = "input, select, textarea, iframe, [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], [role='textbox'], [role='combobox'], [role='checkbox'], [role='radio'], [role='switch']";
   const nodes = queryDeep(controlSel, scopeRoot);
   const fields = [];
   const formFields = {};
   const paymentIframes = [];
   const skipTypes = new Set(["hidden", "submit", "button", "reset", "image", "file"]);
-  const selectPlaceholders = new Set(["", "select", "select...", "choose", "choose...", "--", "none", "please select"]);
+  const structure = [];
+  const labelIds = new Set();
 
   for (const el of nodes) {
-    if (!isVisible(el) || el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) continue;
+    if (!isVisible(el) || el.matches(":disabled") || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) continue;
     const tag = tagOf(el);
     if (tag === "iframe") {
       const src = String(el.getAttribute("src") || el.src || "").trim();
@@ -463,6 +365,7 @@ LIVE_DOM_EXTRACT_JS = r"""
       if (!iframeOrigin || iframeOrigin === "null" || iframeOrigin === location.origin) continue;
       const iLabel = clean(el.getAttribute("title") || el.getAttribute("aria-label") || el.getAttribute("name") || el.id || iframeOrigin);
       const uid = ensureUid(el, "iframe", iLabel);
+      structure.push([tag, iframeOrigin, iLabel]);
       paymentIframes.push({ uid, label: iLabel, origin: iframeOrigin });
       continue;
     }
@@ -472,40 +375,22 @@ LIVE_DOM_EXTRACT_JS = r"""
       : (tag === "select" ? "select" : (tag === "textarea" ? "textarea" : "text"));
     if (tag === "input" && skipTypes.has(inputType)) continue;
 
-    const labelledBy = resolveLabelledBy(el);
-    const ariaLabel = clean(el.getAttribute && el.getAttribute("aria-label"));
-    const explicitLabel = resolveExplicitLabel(el);
+    const { labelledBy, ariaLabel, explicitLabel, titleAttr } = resolveExplicitLabelParts(el);
+    const labelled = el.getAttribute("aria-labelledby");
+    if (labelled) for (const id of labelled.split(/\s+/)) labelIds.add(id);
     const placeholder = clean(
       (el.getAttribute && (el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || el.getAttribute("aria-placeholder"))) || ""
     );
-    const titleAttr = clean(el.getAttribute && el.getAttribute("title"));
     const { legend, section } = resolveLegendAndSection(el);
     const nameAttr = clean(el.getAttribute && el.getAttribute("name"), 128);
     const idAttr = clean(el.id || "", 128);
     const explicitRole = clean(el.getAttribute && el.getAttribute("role"), 64).toLowerCase();
     const role = explicitRole || (tag === "select" ? "combobox" : (inputType === "checkbox" || inputType === "radio" ? inputType : "textbox"));
 
-    const preLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr;
+    const preLabel = clean(labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr);
     const uid = ensureUid(el, tag === "input" ? ("input:" + inputType) : role, preLabel);
-    if (store?.waitDocument) formFields[uid] = window.__fmu.fieldIdentity(el);
+    formFields[uid] = fieldIdentity(el);
     const label = preLabel || uid;
-
-    let hasPageDefault = false;
-    if (tag === "input") {
-      if (inputType === "checkbox" || inputType === "radio") {
-        hasPageDefault = false;
-      } else {
-        hasPageDefault = Boolean(String(el.value || "").trim());
-      }
-    } else if (tag === "textarea") {
-      hasPageDefault = Boolean(String(el.value || "").trim());
-    } else if (tag === "select") {
-      const selOpt = el.selectedOptions && el.selectedOptions[0];
-      const rawVal = String(el.value || "").trim().toLowerCase();
-      const optTxt = selOpt ? String(selOpt.textContent || "").trim().toLowerCase() : "";
-      hasPageDefault = Boolean(rawVal && !selectPlaceholders.has(rawVal) && !selectPlaceholders.has(optTxt) && el.selectedIndex > 0);
-    }
-
     const item = {
       uid,
       field_id: idAttr || nameAttr || uid,
@@ -517,58 +402,52 @@ LIVE_DOM_EXTRACT_JS = r"""
     if (ac) item.autocomplete = ac;
     if (inputType) item.type = inputType;
     if (role) item.role = role;
-    if (ariaLabel) item.aria_label = ariaLabel;
+    if (ariaLabel) item.aria_label = clean(ariaLabel);
     if (placeholder) item.placeholder = placeholder;
     const im = clean(el.getAttribute && el.getAttribute("inputmode"), 64);
     if (im) item.inputmode = im;
     const maxLen = el.maxLength;
     if (typeof maxLen === "number" && maxLen >= 1 && maxLen <= 10000) item.maxlength = maxLen;
     if (section) item.section = section;
-    if (legend) item.group_legend = legend;
-    if (hasPageDefault) {
-      item.page_default = true;
-      item.value_state = "page_default";
-    }
+    if (legend) item.group_legend = clean(legend);
     if (el.getAttribute && el.getAttribute("aria-invalid") === "true") {
       item.validation_error = true;
     }
     if (isObscuredByModal(el)) {
       item.obscured = true;
     }
+    // Exclude per-document IDs, UID fallbacks, validation and all value state.
+    structure.push([tag, idAttr, nameAttr, inputType, role, ac, preLabel, labelled,
+      ariaLabel, placeholder, im, item.maxlength, item.required, !!el.readOnly,
+      el.getAttribute("contenteditable"), el.form?.id, section, legend, !!item.obscured]);
     fields.push(item);
   }
 
   const submitControls = [];
   const btnNodes = queryDeep("button, input[type='submit'], input[type='button'], [role='button']", scopeRoot);
   for (const btn of btnNodes) {
-    if (!isVisible(btn) || btn.disabled) continue;
+    if (!isVisible(btn) || btn.matches(":disabled")) continue;
     const bTag = tagOf(btn);
     const bType = String((btn.getAttribute && btn.getAttribute("type")) || (bTag === "button" ? "submit" : "")).toLowerCase();
     const bLabel = clean(
       (btn.getAttribute && btn.getAttribute("aria-label"))
-      || btn.innerText
-      || btn.textContent
-      || btn.value
+      || visibleTextOf(btn, false, true)
+      || (bTag === "input" ? btn.getAttribute("value") : "")
       || btn.getAttribute("title")
-      || ""
+      || (bType === "submit" ? "Submit" : "")
     );
     if (!bLabel) continue;
     const inForm = Boolean(btn.closest && btn.closest("form"));
     if (bType === "submit" || inForm || /\b(submit|continue|next|sign\s*in|log\s*in|sign\s*up|register|pay|checkout|place\s*order|confirm|verify|complete|save|apply|book)\b/i.test(bLabel)) {
       const bUid = ensureUid(btn, "button", bLabel);
+      structure.push([bTag, bType, bLabel]);
       submitControls.push({ uid: bUid, label: bLabel, role: "button" });
     }
   }
 
   return {
-    url: String(location.href || ""),
-    formDocument: store?.waitDocument,
-    documentToken: store?.waitDocument,
-    formFields,
-    title: clean(document.title || "", 120),
-    fields,
-    payment_iframes: paymentIframes,
-    submit_controls: submitControls
+    structure, labelIds,
+    data: { fields, formFields, payment_iframes: paymentIframes, submit_controls: submitControls }
   };
 })
 """.strip()

@@ -100,7 +100,20 @@ def check(rt, origin, home):
     for name in ("a", "b"):
         run(f'{name}=cua.createBrowserTab("extension","{origin}/{name}",sessionName="{label}",recycle=False)')
     run(f'plan=a.prepareAutofill("login", targetOrigin="{origin}")')
+    first = json.loads(run("plan"))
+    warm = json.loads(run(f'a.prepareAutofill("login", targetOrigin="{origin}")'))
+    assert not first["cacheHit"] and warm["cacheHit"] and warm["structureUnchanged"]
+    for key in ("chromeTabId", "documentToken", "documentId", "formFingerprint", "formFields", "fields"):
+        assert first[key] == warm[key]
     login = issue(broker.request_credential("service:fixture", "fmu", "demo", target_origin=origin, purpose="login"))
+    reject(f'a.applyAutofill(dict(plan, documentId="stale"),{login}).diff()')
+    reject(f'a.applyAutofill(dict(plan, documentToken="stale"),{login}).diff()')
+    run("""a.evalValue("document.querySelector('input').name='renamed'")""")
+    reject(f'a.applyAutofill(plan,{login}).diff()')
+    changed = json.loads(run(f'a.prepareAutofill("login", targetOrigin="{origin}")'))
+    assert not changed["cacheHit"] and changed["formFingerprint"] != first["formFingerprint"]
+    run("""a.evalValue("document.querySelector('input').name='email'")""")
+    run(f'plan=a.prepareAutofill("login", targetOrigin="{origin}")')
     reject(f'b.applyAutofill(plan,{login}).diff()')
     reject(f'a.applyAutofill(plan,{login},chromeTabId=1).diff()')
     reject(f'a.applyAutofill(plan,{login},targetOrigin="{origin}/wrong").diff()')
@@ -109,6 +122,9 @@ def check(rt, origin, home):
     run(f'a.goto("{origin}/again").diff()')
     reject(f'a.applyAutofill(plan,{login}).diff()')
     assert run('a.evalValue("window.changes")') == "0" and run('b.evalValue("window.changes")') == "0"
+    fresh = json.loads(run(f'a.prepareAutofill("login", targetOrigin="{origin}")'))
+    assert not fresh["cacheHit"] and fresh["documentId"] != first["documentId"]
+    assert fresh["formFingerprint"] == first["formFingerprint"]
     run(f'plan=b.prepareAutofill("login",targetOrigin="{origin}")')
     run('b.close()')
     reject(f'b.applyAutofill(plan,{login}).diff()')
@@ -174,7 +190,7 @@ def main(home, binary, chrome):
             server.shutdown()
     outputs.extend([*broker_io, *browser_io, captured.getvalue().encode()])
     assert not any(n.encode() in chunk for n in needles for chunk in outputs)
-    print(json.dumps(dict(filled=4, rejected=8, submitted=0, captures=len(outputs), secret_bytes=0)))
+    print(json.dumps(dict(filled=4, rejected=11, submitted=0, captures=len(outputs), secret_bytes=0)))
 
 
 if __name__ == "__main__":

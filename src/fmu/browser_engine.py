@@ -204,6 +204,11 @@ def _form_target(
         target["windowId"] = int(req["windowId"])
     if documents:
         target["document"] = documents.pop()
+        ids = {step["documentId"] for step in steps if "documentId" in step}
+        if len(ids) > 1 or (ids and not all(ids)):
+            raise ValueError("Invalid or conflicting Chrome document IDs")
+        if ids:
+            target["documentId"] = ids.pop()
     return target
 
 
@@ -4726,7 +4731,7 @@ class BrowserEngine:
         return self._run_sync(_audit)
 
     def autofill(
-        self, session: str, tab_id: int, origin: str, token: str,
+        self, session: str, tab_id: int, origin: str, token: str, document_id: str,
         targets: list[dict[str, str]], handle: str,
     ) -> str:
         """One attempt on an existing MV3 document, outside batch replay and recording."""
@@ -4747,13 +4752,13 @@ class BrowserEngine:
                     raise RuntimeError("Autofill tab closed or replaced")
 
             check_tab()
-            params = dict(tabId=tab_id, origin=origin, token=token, targets=targets, profile=page.profile_id)
+            params = dict(tabId=tab_id, origin=origin, token=token, documentId=document_id, targets=targets, profile=page.profile_id)
             try:
                 probe = page._rpc("autofill", params)
             except (RuntimeError, OSError):
                 probe = None
             if (not probe or probe.get("tabId") != tab_id or probe.get("origin") != origin
-                    or not probe.get("documentId") or not probe.get("clientId") or probe.get("filled") is not False):
+                    or probe.get("documentId") != document_id or not probe.get("clientId") or probe.get("filled") is not False):
                 raise RuntimeError("Autofill tab, document, origin or fields changed")
             check_tab()
             fields = redeem(handle, origin, probe["origin"])
@@ -4768,7 +4773,7 @@ class BrowserEngine:
             values = [next(digits) if split and name == "code" else fields[name] for name in names]
             try:
                 result = self._ext_bridge.call_rpc(
-                    "autofill", {**params, "documentId": probe["documentId"], "values": values},
+                    "autofill", {**params, "values": values},
                     client_id=probe["clientId"],
                 )
             except (RuntimeError, OSError):

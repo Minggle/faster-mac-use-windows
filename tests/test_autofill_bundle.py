@@ -2318,3 +2318,142 @@ def test_handle_targets_keep_capabilities_and_values_out_of_steps():
         autofill_bridge.build_autofill_steps(plan, ref, submit_uids=["@u2"])
     with pytest.raises(ValueError):
         autofill_bridge.build_autofill_steps([*plan["fields"], {"type": "password", "uid": "@u5"}], ref)
+
+
+def test_form_fingerprint_cache_hit_invalidation_and_value_isolation(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        tab = rt.cua.createBrowserTab("headless", url)
+        page = rt.browser._tabs[tab.tab_id]._raw_page
+        # Instrument document.querySelectorAll directly on the page so evalValue's
+        # own executeBatch scaffolding does not pollute prepareAutofill's scan count.
+        rt.browser._run_sync(lambda: page.evaluate("""() => {
+          window.__qsaCount = 0;
+          const orig = Document.prototype.querySelectorAll;
+          Document.prototype.querySelectorAll = function(...args) {
+            window.__qsaCount++;
+            return orig.apply(this, args);
+          };
+        }"""))
+        def qsa_count() -> int:
+            return rt.browser._run_sync(lambda: page.evaluate("window.__qsaCount"))
+
+        def reset_qsa() -> None:
+            rt.browser._run_sync(lambda: page.evaluate("window.__qsaCount = 0"))
+
+        cold = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        cold_qsa = qsa_count()
+        assert cold["cacheHit"] is False and cold["structureUnchanged"] is False
+        assert isinstance(cold["formFingerprint"], str) and len(cold["formFingerprint"]) == 16
+        assert cold_qsa > 0
+
+        # Repeat prepareAutofill without form mutations must hit cache with 0 DOM scans.
+        reset_qsa()
+        warm = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert qsa_count() == 0
+        assert warm["cacheHit"] is True and warm["structureUnchanged"] is True
+        for key in ("formFingerprint", "formDocument", "documentToken", "formFields", "fields"):
+            assert warm[key] == cold[key]
+
+        # Unrelated DOM mutation outside forms/labels keeps cache valid (0 DOM scans).
+        rt.browser._run_sync(lambda: page.evaluate("""() => {
+          const d = document.createElement('div');
+          d.textContent = 'Live banner update';
+          document.body.appendChild(d);
+          window.__qsaCount = 0;
+        }"""))
+        still_warm = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert qsa_count() == 0
+        assert still_warm["cacheHit"] is True and still_warm["formFingerprint"] == cold["formFingerprint"]
+
+        # Typing secret values into inputs / wrapped controls / contenteditable must NOT leak into fingerprint.
+        secret = "TOP_SECRET_VALUE_987654321"
+        rt.browser._run_sync(lambda: page.evaluate(f"""() => {{
+          document.querySelector('#fn').value = {json.dumps(secret)};
+          document.querySelector('#fn').setAttribute('value', {json.dumps(secret)});
+          window.__qsaCount = 0;
+        }}"""))
+        after_type = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert qsa_count() == 0
+        assert after_type["cacheHit"] is True
+        assert after_type["formFingerprint"] == cold["formFingerprint"]
+        assert secret not in json.dumps(after_type)
+        assert after_type["fields"][0].get("value_state") == "page_default"
+
+        # Force a fresh scan while secret value is populated: fingerprint must remain identical to empty form!
+        rt.browser._run_sync(lambda: page.evaluate("window.dispatchEvent(new Event('resize')); window.__qsaCount = 0;"))
+        rescanned_with_value = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert rescanned_with_value["cacheHit"] is False
+        assert qsa_count() > 0
+        assert rescanned_with_value["formFingerprint"] == cold["formFingerprint"]
+        assert secret not in json.dumps(rescanned_with_value)
+
+        # Attribute mutation (name/required/visibility) invalidates cache and changes formFingerprint.
+        tab.evalValue("document.querySelector('#fn').required = !document.querySelector('#fn').required")
+        mut_attr = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert mut_attr["cacheHit"] is False and mut_attr["structureUnchanged"] is False
+        assert mut_attr["formFingerprint"] != cold["formFingerprint"]
+
+        # Label text mutation invalidates cache and changes formFingerprint.
+        tab.evalValue("document.querySelector('label[for=\"fn\"]').textContent = 'Given Name'")
+        mut_label = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert mut_label["cacheHit"] is False and mut_label["structureUnchanged"] is False
+        assert mut_label["formFingerprint"] != mut_attr["formFingerprint"]
+
+        # Multi-step wizard mutation (adding a field + input[type=submit] caption) invalidates cache.
+        tab.evalValue("""() => {
+          const f = document.querySelector('form');
+          const wrap = document.createElement('div');
+          wrap.innerHTML = '<label for="step2_zip">Postal Code</label><input id="step2_zip" name="postal_code">'
+            + '<input type="submit" value="Continue Step 2">'
+            + '<div contenteditable="true" aria-label="Notes">Editable secret note</div>';
+          f.appendChild(wrap);
+        }""")
+        step2 = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert step2["cacheHit"] is False and step2["structureUnchanged"] is False
+        assert step2["formFingerprint"] != mut_label["formFingerprint"]
+        assert any(c["label"] == "Continue Step 2" for c in step2["submit_controls"])
+        assert "Editable secret note" not in json.dumps(step2)
+
+        # Typing into contenteditable does NOT change fingerprint even after rescan.
+        tab.evalValue("""() => {
+          document.querySelector('[contenteditable]').textContent = 'ANOTHER_SECRET_NOTE';
+          window.dispatchEvent(new Event('resize'));
+        }""")
+        step2_rescan = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert step2_rescan["cacheHit"] is False
+        assert step2_rescan["formFingerprint"] == step2["formFingerprint"]
+        assert "ANOTHER_SECRET_NOTE" not in json.dumps(step2_rescan)
+
+        # Same-task synchronous mutation (via takeRecords) invalidates cache immediately.
+        sync_hit = tab.evalValue("""() => {
+          window.__fmu.prepareAutofill({selector: ""});
+          const inp = document.createElement("input");
+          inp.name = "sync_added";
+          document.querySelector("form").appendChild(inp);
+          return window.__fmu.prepareAutofill({selector: ""}).cacheHit;
+        }""")
+        assert sync_hit is False
+
+        # SPA history.pushState invalidates cache and rotates documentToken so stale plans fail fast.
+        pre_spa = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        tab.evalValue("history.pushState({}, '', '/checkout.html?wizard=2')")
+        with pytest.raises(RuntimeError, match="document changed"):
+            tab.applyAutofill(pre_spa, {pre_spa["fields"][0]["uid"]: "Ada"}).diff()
+        post_spa = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert post_spa["cacheHit"] is False and post_spa["structureUnchanged"] is False
+        assert post_spa["documentToken"] != pre_spa["documentToken"]
+
+        # Cross-origin navigation to identical HTML yields a DIFFERENT formFingerprint (origin is hashed).
+        other_origin = checkout_origin.replace("127.0.0.1", "localhost")
+        tab.goto(other_origin + "/checkout.html").diff()
+        other_plan = tab.prepareAutofill("checkout", targetOrigin=other_origin)
+        assert other_plan["cacheHit"] is False and other_plan["structureUnchanged"] is False
+        assert other_plan["formFingerprint"] != cold["formFingerprint"]
+        with pytest.raises(ValueError, match="target origins"):
+            tab.applyAutofill(cold, {cold["fields"][0]["uid"]: "Ada"}, targetOrigin=other_origin).diff()
+        with pytest.raises(ValueError, match="target origins"):
+            tab.applyAutofill(cold, {cold["fields"][0]["uid"]: "Ada"}).diff()
+    finally:
+        rt.shutdown()

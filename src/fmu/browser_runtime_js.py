@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from .autofill_extract import LIVE_DOM_EXTRACT_JS
+
 _UID_BOXES_JS = """uids => {
   const out = {};
   const store = window.__fmuStore;
@@ -170,7 +172,7 @@ _FMU_RUNTIME_VERSION = "1.0.3"
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
   const FMU_RUNTIME_VERSION = "1.0.3";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify && window.__fmu.visualBatch) return true;
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify && window.__fmu.visualBatch && window.__fmu.prepareAutofill) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -1674,7 +1676,8 @@ IN_PAGE_RUNTIME_JS = r"""
         }
         if (node.nodeType !== 1) return;
         const nodeTag = tagOf(node);
-        if (skipControls && ["input", "select", "textarea", "button"].includes(nodeTag)) return;
+        if (skipControls && (["input", "select", "textarea", "button", "output"].includes(nodeTag)
+            || isContentEditableEl(node) || node.getAttribute("role") === "textbox")) return;
         if (skipLive && !isRoot) {
           const live = String(node.getAttribute?.("aria-live") || "").trim().toLowerCase();
           const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
@@ -1745,7 +1748,7 @@ IN_PAGE_RUNTIME_JS = r"""
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (tagOf(cur) === "fieldset" && !legend) {
         const leg = cur.querySelector("legend");
-        if (leg) legend = visibleTextOf(leg, false, true) || visibleTextOf(leg, false, false);
+        if (leg) legend = visibleTextOf(leg, true, true) || visibleTextOf(leg, true);
       }
       const blob = [
         legend,
@@ -1782,7 +1785,7 @@ IN_PAGE_RUNTIME_JS = r"""
       .map(id => {
         const ref = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null)
           || document.getElementById(id);
-        return ref ? visibleTextOf(ref, false) : "";
+        return ref ? visibleTextOf(ref, true) : "";
       }).filter(Boolean).join(" ");
     const ariaLabel = String(node.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
     const explicitLabel = resolveNativeLabelText(node);
@@ -1830,6 +1833,103 @@ IN_PAGE_RUNTIME_JS = r"""
     const token = String(store.nextFieldIdentity = (store.nextFieldIdentity || 0) + 1);
     fieldIdentities.set(el, { target, form: target.form, signature, token });
     return token;
+  }
+
+  // One entry per live document. Keep output state (values, validation policy,
+  // purpose) out of the fingerprint and never use it to authorize a write.
+  const scanForm = """ + LIVE_DOM_EXTRACT_JS + r""";
+  const formNodes = "form,input,textarea,select,button,iframe,fieldset,label,legend,dialog,style,link,[contenteditable],[role]";
+  const formAttrs = [
+    "name", "id", "type", "form", "for", "autocomplete", "role", "contenteditable",
+    "required", "disabled", "readonly", "hidden", "open", "style", "class", "src",
+    "title", "inputmode", "maxlength", "data-section", "data-placeholder", "placeholder",
+    "aria-placeholder", "aria-label", "aria-labelledby", "aria-hidden", "aria-disabled",
+    "aria-required", "aria-invalid", "aria-modal", "aria-live"
+  ];
+  let cachedForm, formObserver;
+  function clearForm() {
+    cachedForm = null;
+    formObserver.disconnect();
+  }
+
+  function formChanged(records, labelIds) {
+    for (const r of records) {
+      if (r.type === "attributes") return true;
+      const parent = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      if (parent?.closest("label,legend,button,[role=button],style")) return true;
+      if (labelIds.size) {
+        for (let el = parent; el; el = el.parentElement) if (labelIds.has(el.id)) return true;
+      }
+      if (r.type !== "childList") continue;
+      for (const node of [...r.addedNodes, ...r.removedNodes]) {
+        if (node.nodeType !== 1) continue;
+        if (node.shadowRoot || node.matches(formNodes) || node.querySelector(formNodes)) return true;
+        if (labelIds.size && (labelIds.has(node.id) || [...node.querySelectorAll("[id]")].some(el => labelIds.has(el.id)))) return true;
+      }
+    }
+    return false;
+  }
+
+  function watchForm(root) {
+    formObserver.observe(root, { subtree: true, childList: true, characterData: true, attributeFilter: formAttrs });
+  }
+
+  function formFingerprint(structure) {
+    const bytes = new TextEncoder().encode(JSON.stringify([location.origin, structure]));
+    let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+    for (const byte of bytes) {
+      h1 = Math.imul(h1 ^ byte, 0x01000193);
+      h2 = Math.imul(h2 ^ byte, 0x85ebca6b);
+    }
+    return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+  }
+
+  const emptyChoices = new Set(["", "select", "select...", "choose", "choose...", "--", "none", "please select"]);
+  function withDefault(field) {
+    const el = uidToRef.get(field.uid).deref();
+    const tag = tagOf(el);
+    if (tag === "select") {
+      if (el.selectedIndex <= 0 || emptyChoices.has(el.value.trim().toLowerCase()) ||
+          emptyChoices.has((el.selectedOptions[0]?.textContent || "").trim().toLowerCase())) return field;
+    } else if ((tag !== "input" && tag !== "textarea") || ["checkbox", "radio"].includes(field.type) ||
+               !el.value.trim()) return field;
+    return { ...field, page_default: true, value_state: "page_default" };
+  }
+
+  function prepareAutofill({ selector = "", chromeTabId, documentId } = {}) {
+    if (!formObserver) {
+      formObserver = new MutationObserver(records => {
+        if (cachedForm && formChanged(records, cachedForm.labelIds)) clearForm();
+      });
+      const leave = () => {
+        clearForm();
+        store.waitDocument = Math.random().toString(36).slice(2);
+      };
+      window.addEventListener("pagehide", leave, true);
+      window.navigation?.addEventListener("currententrychange", leave);
+      window.addEventListener("resize", clearForm);
+    }
+    const sel = String(selector || "").trim();
+    const scope = sel ? document.querySelector(sel) || document : document;
+    const { href, origin } = location;
+    const token = store.waitDocument;
+    // takeRecords also covers synchronous reads in the same task as a mutation.
+    const hit = !!cachedForm && cachedForm.doc === document && cachedForm.href === href &&
+      cachedForm.origin === origin && cachedForm.token === token && cachedForm.scope === scope &&
+      cachedForm.selector === sel && cachedForm.chromeTabId === chromeTabId &&
+      cachedForm.documentId === documentId && !formChanged(formObserver.takeRecords(), cachedForm.labelIds);
+    if (!hit) {
+      clearForm();
+      watchForm(document);
+      const { data, structure, labelIds } = scanForm(scope, watchForm);
+      cachedForm = { doc: document, href, origin, token, scope, selector: sel, chromeTabId, documentId,
+        data, labelIds, fingerprint: formFingerprint(structure) };
+    }
+    const { data, fingerprint } = cachedForm;
+    return {
+      ...data, fields: data.fields.map(withDefault), url: href, formDocument: token, documentToken: token,
+      chromeTabId, documentId, formFingerprint: fingerprint, cacheHit: hit, structureUnchanged: hit
+    };
   }
 
   function checkFormTarget(formTarget) {
@@ -4176,6 +4276,10 @@ ${expr}
     if (req.dryRun || req.annotate || req.clearAnnotations) {
       return {lines: visualBatch(req).split("\n"), errors: [], seq: store.mutationSeq};
     }
+    if (req.steps?.length === 1 && req.steps[0].op === "prepareAutofill") {
+      const plan = prepareAutofill(req.steps[0]);
+      return { url: location.href, title: document.title, rawEvalValues: [plan], errors: [], lines: [] };
+    }
     checkFormTarget(req.formTarget);
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
@@ -5236,7 +5340,7 @@ ${expr}
     conditionWaits: true,
     annotate, clearAnnotations, visualBatch,
     formTargets: true,
-    fieldIdentity,
+    fieldIdentity, prepareAutofill,
     verify,
     executeBatch,
     inspectCaptchaChallenge,

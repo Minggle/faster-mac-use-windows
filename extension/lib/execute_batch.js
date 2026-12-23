@@ -25,6 +25,7 @@ import {
   ensureResponsiveTabDebugger,
   evalInTab
 } from "./debugger.js";
+import { prepareAutofill, topDocument } from "./autofill.js";
 import { stopLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
 import { dispatchCdpInput, dispatchHumanizedClick } from "./cdp_input.js";
 import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
@@ -101,6 +102,9 @@ export async function handleExecuteBatch(id, params) {
       || new URL(curTabUrl).origin !== formTarget.origin)) {
     throw new Error("Form target tab or origin mismatch");
   }
+  if (formTarget?.documentId && await topDocument(tabId, formTarget.origin) !== formTarget.documentId) {
+    throw new Error("Autofill document changed. Prepare the form again.");
+  }
   if (formTarget?.url && !urlMatchesTarget(curTabUrl, formTarget.url)) {
     throw new Error("Form target URL path mismatch");
   }
@@ -131,6 +135,10 @@ export async function handleExecuteBatch(id, params) {
         );
         initializedRuntimeTabs.set(tabId, effectiveRuntimeVer);
       }
+    }
+    if (payloadObj.steps?.length === 1 && payloadObj.steps[0].op === "prepareAutofill") {
+      if (curTab?.id !== tabId || curTab.pendingUrl || curTab.discarded) throw new Error("Autofill tab changed");
+      return prepareAutofill(tabId, curTabUrl, payloadObj.steps[0].selector);
     }
     const stepBudgetMs = Array.isArray(payloadObj && payloadObj.steps)
       ? payloadObj.steps.reduce((acc, st) => {
