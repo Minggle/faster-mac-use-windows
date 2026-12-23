@@ -4546,7 +4546,7 @@ private struct AnnotationMark {
         let extra: CGFloat = spec.kind == .card ? 20 : 0
         let width = min(viewport.width, badge + (text.isEmpty ? 0 : min(320, ceil(caption.size().width) + 16 + extra)))
         let height: CGFloat = spec.kind == .card ? 32 : 24
-        let leading = rect.width > width + 80 ? rect.maxX - width : rect.minX
+        let leading = rect.width >= 200 && rect.width > width + 80 ? rect.maxX - width : rect.minX
         let x = max(0, min(leading, viewport.width - width))
         let y = rect.minY >= height + 4 ? rect.minY - height - 4 : min(viewport.height - height, rect.maxY + 4)
         let tag = CGRect(x: x, y: y, width: width, height: height)
@@ -4569,7 +4569,9 @@ private struct AnnotationMark {
         if spec.kind == .card {
             FMUIcon.target.draw(in: CGRect(x: x + badge + 8, y: tag.midY - 7, width: 14, height: 14), color: color)
         }
-        caption.draw(at: CGPoint(x: x + badge + 8 + extra, y: tag.midY - caption.size().height/2))
+        if !text.isEmpty {
+            caption.draw(at: CGPoint(x: x + badge + 8 + extra, y: tag.midY - caption.size().height/2))
+        }
     }
 }
 
@@ -7032,7 +7034,7 @@ final class MenuBarController: NSObject {
         _menuBarVisible = false
         statusLock.unlock()
         DispatchQueue.global(qos: .userInteractive).async {
-            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"shutdown_daemon\":true}")
+            _ = trySendToDaemon(socketPath: rtSock, payload: "{\"shutdown_daemon\":true,\"force\":true}")
             unlink(axSock)
             unlink(stopFile)
             exit(0)
@@ -7247,6 +7249,31 @@ struct ModalWatch {
     }
 }
 
+private func visibleAnnotationLabel(attrs: FastAXAttrs) -> String {
+    let title = cleanDisplayText(attrs.title)
+    if !title.isEmpty { return title }
+    if attrs.role == "statictext" || attrs.role == "popupbutton" {
+        return cleanDisplayText(attrs.value)
+    }
+    return ""
+}
+
+private func normalizeAnnotationLabel(_ raw: String) -> String {
+    cleanDisplayText(raw)
+        .split(whereSeparator: { $0.isWhitespace })
+        .joined(separator: " ")
+        .lowercased()
+}
+
+private func resolveAnnotationCaption(kind: AnnotationSpec.Kind, step: Int?, rawText: String?, visibleLabel: String) -> String? {
+    let caption = cleanDisplayText(String((rawText ?? "").prefix(120)))
+    guard !caption.isEmpty else { return nil }
+    if kind == .card || (kind == .label && step == nil) { return caption }
+    let vis = normalizeAnnotationLabel(visibleLabel)
+    if !vis.isEmpty && normalizeAnnotationLabel(caption) == vis { return nil }
+    return caption
+}
+
 private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: WindowSnapshots,
                                title: String, live: () -> LiveWindow, walk: () -> AXSnapshot) -> String {
     let window = live()
@@ -7259,12 +7286,12 @@ private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: W
         return "Error: annotation window unavailable"
     }
     var tree: AXSnapshot?
-    func resolve(_ t: StepSpec) -> (CGRect, String)? {
+    func resolve(_ t: StepSpec) -> (CGRect, String, String)? {
         if let uid = t.effectiveUid, uid.hasPrefix("@o") {
             guard case .matched(let n) = resolveOCRTarget(snapshot: { snapshots.ocr }, uid: uid, name: nil,
                 expectedTitle: title, isStopped: { MenuBarController.shared.checkStopped() },
                 readLive: { window }) else { return nil }
-            return (ocrBox(n), "\(uid) text \(n.label)")
+            return (ocrBox(n), "\(uid) text \(n.label)", n.label)
         }
         let source: AXSnapshot
         let index: Int
@@ -7275,12 +7302,12 @@ private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: W
             index = i
         } else if let rx = t.rx, let ry = t.ry, (0...1).contains(rx), (0...1).contains(ry) {
             let pt = resolveRelativePoint(frame: frame, rx: rx, ry: ry)
-            return (CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20), "point")
+            return (CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20), "point", "")
         } else if let x = t.x, let y = t.y {
             guard (t.w ?? 20) > 0, (t.h ?? 20) > 0 else { return nil }
             let rect = CGRect(x: CGFloat(x) - (t.w == nil ? 10 : 0), y: CGFloat(y) - (t.h == nil ? 10 : 0),
                               width: CGFloat(t.w ?? 20), height: CGFloat(t.h ?? 20))
-            return (rect, "point")
+            return (rect, "point", "")
         } else {
             guard t.index != nil || t.effectiveName != nil else { return nil }
             if tree == nil { tree = walk() }
@@ -7298,7 +7325,7 @@ private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: W
         let a = readBatchedAttrs(element)
         let node = source.nodes[index]
         guard !a.role.isEmpty, a.w > 0, a.h > 0, !preview || a.enabled else { return nil }
-        return (CGRect(x: a.x, y: a.y, width: a.w, height: a.h), "\(node.uid) \(node.role) \(node.label)")
+        return (CGRect(x: a.x, y: a.y, width: a.w, height: a.h), "\(node.uid) \(node.role) \(node.label)", visibleAnnotationLabel(attrs: a))
     }
     let items = preview ? steps.enumerated().map { i, s in
         AnnotationSpec(target: s, kind: .step, step: i + 1,
@@ -7314,11 +7341,12 @@ private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: W
         let ttl = item.ttlMs ?? 8000
         guard item.rgb != nil, (1...99).contains(item.step ?? 1), ttl >= 0 else { return "Error: invalid annotation" }
         let id = item.id ?? "@" + UUID().uuidString.prefix(8)
-        guard let (box, description) = resolve(item.target), !box.isEmpty,
+        guard let (box, description, visibleLabel) = resolve(item.target), !box.isEmpty,
               frame.contains(CGPoint(x: box.midX, y: box.midY)) else {
             lines.append("\(i+1) \(id) error=target missing, stale or hidden")
             continue
         }
+        item.text = resolveAnnotationCaption(kind: item.kind ?? .box, step: item.step, rawText: item.text, visibleLabel: visibleLabel)
         marks.append(AnnotationMark(id: id, owner: req.effectiveAgent, app: req.app!.lowercased(), pid: app.pid,
                      windowID: window.token.windowId, spec: item, preview: preview,
                      includeInCapture: item.includeInCapture ?? req.includeInCapture ?? false,

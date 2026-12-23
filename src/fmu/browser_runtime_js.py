@@ -3901,6 +3901,87 @@ ${expr}
     });
   }
 
+  function normAnnotationLabel(s) {
+    return cleanStr(s, 200).toLowerCase();
+  }
+
+  function isVisiblySized(el) {
+    if (!el || !el.isConnected || !isVisible(el)) return false;
+    const st = window.getComputedStyle(el);
+    if (st.clip === "rect(0px, 0px, 0px, 0px)" || st.clipPath === "inset(50%)") return false;
+    const r = getEffectiveRect(el);
+    return r.width > 1 && r.height > 1;
+  }
+
+  function visibleElementLabel(el) {
+    if (!el || !el.isConnected) return "";
+    const tag = tagOf(el);
+    if (tag === "input") {
+      const type = String((el.getAttribute && el.getAttribute("type")) || "text").toLowerCase();
+      if (type === "submit" || type === "button" || type === "reset") {
+        return cleanStr(el.value || "", 200);
+      }
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
+        } catch (_) {}
+      }
+      return "";
+    }
+    if (tag === "textarea" || isContentEditableEl(el)) {
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
+        } catch (_) {}
+      }
+      return "";
+    }
+    if (tag === "select") {
+      const opt = el.selectedOptions && el.selectedOptions[0];
+      if (opt) {
+        const optTxt = cleanStr(opt.textContent || "", 200);
+        if (optTxt) return optTxt;
+      }
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
+        } catch (_) {}
+      }
+      return "";
+    }
+    const parts = [];
+    const stack = [el];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const raw = (node.nodeValue || "").trim();
+        if (!raw) continue;
+        const parent = node.parentElement;
+        if (parent && isVisiblySized(parent)) parts.push(raw);
+      } else if (node.nodeType === 1) {
+        const t = tagOf(node);
+        if (t === "svg" || t === "script" || t === "style" || t === "noscript" || t === "template") continue;
+        if (!isVisible(node)) continue;
+        const children = node.childNodes;
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
+    return cleanStr(parts.join(" "), 200);
+  }
+
+  function resolveAnnotationCaption(kind, step, rawText, visibleLabel) {
+    const caption = cleanStr(rawText, 120);
+    if (!caption) return "";
+    if (kind === "card" || (kind === "label" && step == null)) return caption;
+    const vis = normAnnotationLabel(visibleLabel);
+    if (vis && normAnnotationLabel(caption) === vis) return "";
+    return caption;
+  }
+
   function anchorFor(target) {
     const t = typeof target === "string" ? {uid: target} : target;
     if (!t) return null;
@@ -3914,7 +3995,9 @@ ${expr}
       const r = getEffectiveRect(el);
       if (ocr && !(ocr.x >= r.left && ocr.x < r.right && ocr.y >= r.top && ocr.y < r.bottom)) return null;
       return {
-        el, description: ocr ? ocr.uid + " " + ocr.label : [getUid(el), getRole(el), getLabel(el)].join(" ").trim(),
+        el,
+        description: ocr ? ocr.uid + " " + ocr.label : [getUid(el), getRole(el), getLabel(el)].join(" ").trim(),
+        visibleLabel: ocr ? ocr.label : visibleElementLabel(el),
         measure() {
           const b = getEffectiveRect(el);
           return ocr ? [b.x - r.x + ocr.x - ocr.w / 2, b.y - r.y + ocr.y - ocr.h / 2, ocr.w, ocr.h]
@@ -3925,7 +4008,7 @@ ${expr}
     const relative = Number.isFinite(t.rx) && Number.isFinite(t.ry);
     if (relative && (t.rx < 0 || t.rx > 1 || t.ry < 0 || t.ry > 1)) return null;
     if (!relative && !(Number.isFinite(t.x) && Number.isFinite(t.y))) return null;
-    return {description: "point", measure() {
+    return {description: "point", visibleLabel: "", measure() {
       const x = relative ? t.rx * innerWidth : t.x, y = relative ? t.ry * innerHeight : t.y;
       return [x - (t.w == null ? 10 : 0), y - (t.h == null ? 10 : 0), t.w ?? 20, t.h ?? 20];
     }};
@@ -3986,7 +4069,7 @@ ${expr}
       });
       // Leave room for a form's own label above the left edge of wide fields.
       const tw = tag.offsetWidth, th = tag.offsetHeight;
-      const left = w > tw + 80 ? w - tw - 2 : 0;
+      const left = w >= 200 && w > tw + 80 ? w - tw - 2 : 0;
       tag.style.left = Math.max(2-x, Math.min(left, innerWidth-x-tw-3)) + "px";
       tag.style.top = (y >= th+5 ? -th-4 : Math.min(h+3, innerHeight-y-th-3)) + "px";
     }
@@ -4050,8 +4133,9 @@ ${expr}
       if ((preview && anchor?.el && !resolveTrustedClickPoint(anchor.el))
           || !box || !box.every(Number.isFinite) || w <= 0 || h <= 0 || x+w <= 0 || y+h <= 0 || x >= innerWidth || y >= innerHeight)
         return {id, error: "target missing, stale or hidden"};
+      const caption = resolveAnnotationCaption(kind, step, item.text, anchor.visibleLabel);
       return {id, box, description: anchor.description, mark: {anchor, preview, ttl,
-        ...markNode(kind, step, cleanStr(item.text, 120), palette[color] || color)}};
+        ...markNode(kind, step, caption, palette[color] || color)}};
     });
     const replace = new Set(plan.map(p => p.id));
     if (replace.size !== plan.length) throw new Error("Duplicate annotation ID");

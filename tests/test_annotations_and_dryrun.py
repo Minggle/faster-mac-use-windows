@@ -16,7 +16,7 @@ from fmu.request import visual_request
 from test_native_reliability import native_fixture  # noqa: F401
 
 
-@pytest.mark.parametrize("scenario", ["annotations", "preview"])
+@pytest.mark.parametrize("scenario", ["annotations", "preview", "duplicateLabels"])
 def test_native_overlay(native_fixture, scenario, tmp_path):
     subprocess.run([native_fixture, scenario], check=True, timeout=10, cwd=tmp_path)
 
@@ -180,6 +180,9 @@ def test_native_api_and_wire_format():
     preview = visual_request(mac.execute.call_args.args[0])
     assert preview["previewSteps"] == [{"op": "click", "uid": "@a1"}]
     assert "steps" not in preview and not app.has_pending()
+    app.guide([{"uid": "@a1", "caption": "Confirm"}], ttlMs=0, includeInCapture=True)
+    guide_req = mac.execute.call_args.args[0]
+    assert guide_req["dryRun"] is True and guide_req["ttlMs"] == 0 and guide_req["includeInCapture"] is True
     assert {"dryRun","annotate","clearAnnotations","guide"} <= MCP_TOOL_SCHEMA["inputSchema"]["properties"].keys()
 
 
@@ -247,3 +250,55 @@ def test_canvas_preview_and_nested_guide(tab, runtime):
     result = runtime.cua.guide(tab, [{"target":{"uid":"@u1"}, "text":"Next step"}])
     assert "resolved=1/1" in result
     assert "Next step" in tab.evalValue(HOST + ".shadowRoot.textContent")
+
+
+def test_duplicate_label_suppression_and_caption_preservation(runtime):
+    html = """<style>
+        .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
+        button,input{display:inline-block;margin:8px;min-width:40px;height:36px}
+      </style>
+      <label for="desc">Description</label><input id="desc" value="Window seat">
+      <input id="blank" placeholder="Notes">
+      <button id="save">Save draft</button>
+      <button id="cancel">Cancel</button>
+      <button id="settings" aria-label="Settings" title="Settings"><svg width="16" height="16"><circle cx="8" cy="8" r="6"/></svg></button>
+      <button id="close"><span class="sr-only">Close</span><svg width="16" height="16"><line x1="2" y1="2" x2="14" y2="14"/></svg></button>"""
+    t = runtime.cua.createBrowserTab("headless", "data:text/html," + html)
+    t.snapshot()
+    try:
+        out = t.guide([
+            {"target": "#desc", "caption": "Check the description"},
+            {"target": "#blank", "caption": "Notes"},
+            {"target": "#save", "caption": "Save draft"},
+            {"target": "#cancel", "caption": "  cancel  "},
+            {"target": "#settings", "caption": "Settings"},
+            {"target": "#close", "caption": "Close"},
+        ], ttlMs=0)
+        assert "resolved=6/6" in out, out
+        texts = t.evalValue(f"() => [...{HOST}.shadowRoot.children].map(n => n.textContent)")
+        assert texts == [
+            "1Check the description",
+            "2Notes",
+            "3",
+            "4",
+            "5Settings",
+            "6Close",
+        ], texts
+        # Matching visible <label for> suppresses duplicate, while distinct instruction on button stays.
+        t.guide([
+            {"target": "#desc", "caption": "Description"},
+            {"target": "#save", "caption": "Submit after review"},
+        ], ttlMs=0)
+        texts2 = t.evalValue(f"() => [...{HOST}.shadowRoot.children].map(n => n.textContent)")
+        assert texts2 == ["1", "2Submit after review"], texts2
+        # Explicit card and unnumbered label marks keep text even when matching visible text.
+        t.clearAnnotations()
+        t.annotate([
+            {"kind": "card", "id": "c1", "target": "#save", "text": "Save draft", "ttlMs": 0},
+            {"kind": "label", "id": "l1", "target": "#cancel", "text": "Cancel", "ttlMs": 0},
+            {"kind": "box", "id": "b1", "target": "#save", "text": "Save draft", "ttlMs": 0},
+        ])
+        texts3 = t.evalValue(f"() => [...{HOST}.shadowRoot.children].map(n => n.textContent)")
+        assert texts3 == ["Save draft", "Cancel", ""], texts3
+    finally:
+        t.close()

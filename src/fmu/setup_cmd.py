@@ -173,6 +173,57 @@ def _has_existing_mcp_server(dst: Path, server_name: str) -> bool:
     return isinstance(servers, dict) and server_name in servers
 
 
+def _is_installed_fmu_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    cmd = entry.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    return Path(cmd.strip()).name.lower() not in ("uvx", "npx")
+
+
+def _existing_fmu_mcp_entry(dst: Path) -> dict[str, Any] | None:
+    if not dst.is_file():
+        return None
+    try:
+        parsed = json.loads(dst.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    servers = parsed.get("mcpServers")
+    if not isinstance(servers, dict):
+        return None
+    entry = servers.get("faster-mac-use")
+    return dict(entry) if isinstance(entry, dict) else None
+
+
+def _running_from_installed_fmu_bin(
+    argv0: str | None = None,
+    executable: str | None = None,
+) -> bool:
+    raw_argv0 = sys.argv[0] if argv0 is None else argv0
+    raw_exe = sys.executable if executable is None else executable
+    if not raw_argv0:
+        return False
+    try:
+        argv_path = Path(raw_argv0).expanduser()
+    except (OSError, ValueError):
+        return False
+    if argv_path.name != "fmu" or not argv_path.is_file():
+        return False
+    for candidate in (argv_path, Path(raw_exe) if raw_exe else None):
+        if candidate is None:
+            continue
+        try:
+            resolved = str(candidate.resolve())
+        except OSError:
+            resolved = str(candidate)
+        if any(tok in resolved for tok in ("/uv/archive-v", "/uv/cache/", "/.cache/uv/", "/Caches/uv/")):
+            return False
+    return True
+
+
 def install_antigravity_plugin(
     home: Path,
     dry_run: bool = False,
@@ -180,15 +231,25 @@ def install_antigravity_plugin(
     installing_shared: bool = False,
 ) -> list[str]:
     plugin_dir = home / ".gemini" / "config" / "plugins" / "faster-mac-use"
+    mcp_dst = plugin_dir / "mcp_config.json"
+    existing_entry = _existing_fmu_mcp_entry(mcp_dst)
+    if _is_installed_fmu_entry(existing_entry):
+        mcp_payload = {"mcpServers": {"faster-mac-use": existing_entry}}
+    else:
+        mcp_payload = _build_mcp_config(use_installed_bin)
     written = [
         _copy_file(ANTIGRAVITY_SOURCE / "plugin.json", plugin_dir / "plugin.json", dry_run),
-        _write_json(_build_mcp_config(use_installed_bin), plugin_dir / "mcp_config.json", dry_run),
+        _write_json(mcp_payload, mcp_dst, dry_run),
         _copy_file(ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md", plugin_dir / "rules" / "AGENTS.md", dry_run),
         _copy_file(ANTIGRAVITY_SOURCE / "assets" / "logo.svg", plugin_dir / "assets" / "logo.svg", dry_run),
     ]
     gemini = home / ".gemini" / "skills"
     shared = home / ".agents" / "skills"
-    if gemini.resolve() != shared.resolve() or not (installing_shared or (shared / "browser-routing/SKILL.md").is_file()):
+    gemini_has_skill = (gemini / "browser-routing").exists() or (gemini / "browser-routing" / "SKILL.md").is_file()
+    shared_covers_gemini = gemini.resolve() == shared.resolve() and (
+        installing_shared or (shared / "browser-routing" / "SKILL.md").is_file()
+    )
+    if not gemini_has_skill and not shared_covers_gemini:
         written.append(install_skill(plugin_dir / "skills", dry_run))
     return written
 
@@ -439,9 +500,11 @@ def run_setup(
             if af_shared:
                 written.append(af_shared)
 
+    use_installed_bin = args.use_installed_bin or _running_from_installed_fmu_bin()
+
     if do_antigravity:
         written.extend(
-            install_antigravity_plugin(home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin,
+            install_antigravity_plugin(home, dry_run=args.dry_run, use_installed_bin=use_installed_bin,
                                        installing_shared=do_shared)
         )
         plugin_dir = home / ".gemini" / "config" / "plugins" / "faster-mac-use"
@@ -455,7 +518,7 @@ def run_setup(
             af_written, af_note = install_antigravity_autofill_plugin(
                 home,
                 dry_run=args.dry_run,
-                use_installed_bin=args.use_installed_bin,
+                use_installed_bin=use_installed_bin,
                 has_server_bin=has_autofill_server,
             )
             written.extend(af_written)

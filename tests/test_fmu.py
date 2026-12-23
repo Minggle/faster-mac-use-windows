@@ -263,7 +263,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertIn("ENT-1000-OK", out2)
         self.assertLess(warm_cli_ms, 400.0, f"Warm CLI call took too long: {warm_cli_ms:.1f}ms")
 
-        subprocess.run([fmu_bin, json.dumps({"shutdown_daemon": True})], capture_output=True, text=True, timeout=10)
+        subprocess.run([fmu_bin, "--shutdown"], capture_output=True, text=True, timeout=10)
 
     def test_09_browser_crash_recovery(self) -> None:
         url = f"{self.server.base_url}/pricing"
@@ -469,7 +469,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertIn("ENT-1000-OK", r1)
         self.assertIn("Approve #ORD-409", r2)
         self.assertIn("42", r3)
-        subprocess.run([fmu_bin, json.dumps({"shutdown_daemon": True})], capture_output=True, text=True, timeout=10)
+        subprocess.run([fmu_bin, "--shutdown"], capture_output=True, text=True, timeout=10)
 
     def test_13_no_devtools_active_port_popup_and_tab_goto_folded_row(self) -> None:
         import os

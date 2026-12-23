@@ -310,6 +310,49 @@ case "annotations", "preview":
         precondition(controller.timer == nil)
         precondition(run(["annotate": items]).contains("window unavailable"))
     }
+case "duplicateLabels":
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let controller = FMUAnnotationController.shared
+    attrs[CFHash(root)]?.x = 100
+    fixtureBounds = CGRect(x: 100, y: 50, width: 400, height: 240)
+    let saveBtn = node("button", "", kAXPressAction)
+    attrs[CFHash(saveBtn)]?.title = "Save draft"
+    attrs[CFHash(saveBtn)]?.x = 120
+    let cancelBtn = node("button", "", kAXPressAction)
+    attrs[CFHash(cancelBtn)]?.title = "Cancel"
+    attrs[CFHash(cancelBtn)]?.x = 170
+    let iconBtn = node("button", "Settings", kAXPressAction)
+    attrs[CFHash(iconBtn)]?.title = ""
+    attrs[CFHash(iconBtn)]?.x = 220
+    let blankInput = node("textfield", "Description")
+    attrs[CFHash(blankInput)]?.title = ""
+    attrs[CFHash(blankInput)]?.value = ""
+    attrs[CFHash(blankInput)]?.x = 270
+    let heading = node("statictext", "")
+    attrs[CFHash(heading)]?.value = "Order details"
+    attrs[CFHash(heading)]?.x = 320
+    _ = run(["full": true])
+    let guideOut = run(["dryRun": true, "ttlMs": 0, "previewSteps": [
+        ["uid": "@a1", "caption": "Save draft"],
+        ["uid": "@a2", "caption": "  cancel  "],
+        ["uid": "@a3", "caption": "Settings"],
+        ["uid": "@a4", "caption": "Description"],
+        ["uid": "@a1", "caption": "Confirm before sending"],
+        ["uid": "@a5", "caption": "Order details"],
+    ]])
+    precondition(guideOut.hasPrefix("# dry_run resolved=6/6"), guideOut)
+    precondition(controller.marks.map(\.spec.text) == [nil, nil, "Settings", "Description", "Confirm before sending", nil],
+                 "unexpected texts: \(controller.marks.map(\.spec.text))")
+    precondition(controller.marks.compactMap(\.spec.step) == [1, 2, 3, 4, 5, 6])
+    // Explicit card preserves text; numbered step suppresses duplicate.
+    let cardOut = run(["annotate": [
+        ["kind": "card", "id": "c1", "target": ["uid": "@a1"], "text": "Save draft", "ttlMs": 0],
+        ["kind": "label", "id": "l1", "target": ["uid": "@a2"], "text": "Cancel", "ttlMs": 0],
+    ]])
+    precondition(cardOut.hasPrefix("# annotations resolved=2/2"), cardOut)
+    let byId = Dictionary(uniqueKeysWithValues: controller.marks.map { ($0.id, $0.spec.text) })
+    precondition(byId["c1"] == "Save draft" && byId["l1"] == "Cancel", "unexpected card/label texts: \(byId)")
+    _ = controller.clear()
 case "restart":
     _ = node("button", "Press", kAXPressAction)
     EngineState.shared.appPidByKey["fixture"] = pid - 1

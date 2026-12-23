@@ -182,10 +182,29 @@ class _AnnotationActions:
     def clearAnnotations(self, ids: list[str] | None = None) -> str:
         return self._visual(clearAnnotations=True if ids is None else ids)
 
-    def dryRun(self, steps: list[dict[str, Any]] | None = None, *, ttlMs: int = 8000) -> str:
+    def dryRun(
+        self,
+        steps: list[dict[str, Any]] | None = None,
+        *,
+        ttlMs: int = 8000,
+        includeInCapture: bool = False,
+    ) -> str:
         """Consume queued actions so REPL end-of-turn flush cannot execute them."""
         queued, self._pending_steps = self._pending_steps, []
-        return self._visual(dryRun=True, steps=queued + (steps or []), ttlMs=ttlMs)
+        opts: dict[str, Any] = {"dryRun": True, "steps": queued + (steps or []), "ttlMs": ttlMs}
+        if includeInCapture:
+            opts["includeInCapture"] = True
+        return self._visual(**opts)
+
+    def guide(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        ttlMs: int = 8000,
+        includeInCapture: bool = False,
+    ) -> str:
+        """Show numbered targets; redundant captions matching visible target labels collapse to the step badge."""
+        return self.dryRun(steps, ttlMs=ttlMs, includeInCapture=includeInCapture)
 
 
 class AppHandle(_AnnotationActions):
@@ -2639,9 +2658,20 @@ class CuaNamespace:
         removed = clear_perf_logs()
         return f'# fmu-perf cleared={removed} logs="{get_log_dir()}"'
 
-    def guide(self, target: TabHandle | AppHandle, steps: list[dict[str, Any]], *, ttlMs: int = 8000) -> str:
-        """Show numbered targets with optional captions and leave the user in control."""
-        return target.dryRun(steps, ttlMs=ttlMs)
+    def guide(
+        self,
+        target: TabHandle | AppHandle,
+        steps: list[dict[str, Any]],
+        *,
+        ttlMs: int = 8000,
+        includeInCapture: bool = False,
+    ) -> str:
+        """Show numbered targets with optional captions and leave the user in control.
+
+        Captions duplicating the target's visible label collapse to the compact number badge;
+        distinct instructions and unlabeled/icon-only targets keep their caption text.
+        """
+        return target.dryRun(steps, ttlMs=ttlMs, includeInCapture=includeInCapture)
 
     def getApp(
         self,
@@ -5804,6 +5834,13 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 conn.sendall((json.dumps({"runtimeVersion": __version__, "conditionWaits": True, "formTargets": True}) + "\n").encode())
                 return
             if req.get("shutdown_daemon"):
+                from fmu import __version__
+                from fmu.cli import allow_daemon_shutdown
+
+                allowed, reason = allow_daemon_shutdown(req, __version__)
+                if not allowed:
+                    conn.sendall(((reason or "Error: refused shutdown_daemon") + "\n").encode("utf-8"))
+                    return
                 conn.sendall(b"# fmu daemon stopped\n")
                 stop_ev.set()
                 try:
