@@ -969,35 +969,32 @@ class TestE3HeadlessBrowserTier2(unittest.TestCase):
             self.assertIn("exceeds the 25 MB inline cap", reason2)
 
             tab = rt.cua.createBrowserTab("headless", srv.url("/editor"))
-            up_err = tab.upload("Add modal media", missing_path).diff()
-            self.assertIn("! errors:", up_err)
+            with self.assertRaisesRegex(RuntimeError, "Upload file not found"):
+                tab.upload("Add modal media", missing_path).diff()
 
     def test_e3_t2_06_oopif_offscreen_and_masked_unverifiable(self) -> None:
         with E2EEnv(), E2EFixtureServer() as srv, runtime_session() as rt:
             tab = rt.cua.createBrowserTab("headless", srv.url("/frames"))
-            # Masked input in cross-origin iframe returns masked_unverifiable
-            masked_out = tab.fill("Masked Secret Frame", "s3cr3t").diff()
-            self.assertIn("! errors:", masked_out)
-            self.assertIn("cross-origin iframe verification failed", masked_out)
-            self.assertIn("masked_unverifiable", masked_out)
+            # Masked input in cross-origin iframe fails loudly as masked_unverifiable
+            with self.assertRaisesRegex(RuntimeError, "cross-origin iframe verification failed.*masked_unverifiable"):
+                tab.fill("Masked Secret Frame", "s3cr3t").diff()
 
             # Out-of-viewport cross-origin iframe target
-            offscreen_out = rt.execute(
-                {
-                    "surface": "web",
-                    "session": tab.tab_id,
-                    "steps": [
-                        {
-                            "op": "fill",
-                            "target": "Offscreen Decoy",
-                            "frameSrc": srv.secondary("/frames/input?label=offscreen"),
-                            "value": "X",
-                        }
-                    ],
-                }
-            )
-            self.assertIn("! errors:", offscreen_out)
-            self.assertIn("outside visible viewport", offscreen_out)
+            with self.assertRaisesRegex(RuntimeError, "outside visible viewport"):
+                rt.execute(
+                    {
+                        "surface": "web",
+                        "session": tab.tab_id,
+                        "steps": [
+                            {
+                                "op": "fill",
+                                "target": "Offscreen Decoy",
+                                "frameSrc": srv.secondary("/frames/input?label=offscreen"),
+                                "value": "X",
+                            }
+                        ],
+                    }
+                )
 
     def test_e3_t2_07_query_baseline_preservation_and_mid_batch_nav(self) -> None:
         with E2EEnv(), E2EFixtureServer() as srv, runtime_session() as rt:
@@ -1020,19 +1017,20 @@ class TestE3HeadlessBrowserTier2(unittest.TestCase):
             self.assertNotIn("! errors:", nav_out)
             self.assertIn("CONFIRMED:ORD-991", nav_out)
 
-            # A form navigation can invalidate the context after the click was
-            # dispatched. The remaining read must survive and return the full
-            # receipt, including fields beyond the compact snapshot's text cap.
+            # In 1.0.3, a guarded form batch that navigates raises loudly so
+            # callers never blindly replay submission; read the receipt separately.
             form = rt.cua.createBrowserTab("headless", srv.url("/forms"))
-            receipt = (
-                form.fill("Full Name", "Navigation receipt")
-                .fill("Notes", "x" * 200)
-                .select("Role", "admin")
-                .click("Submit Form")
-                .waitFor("Form Submitted")
-                .text("#form-result")
-                .diff()
-            )
+            with self.assertRaisesRegex(RuntimeError, "Form batch interrupted, completion uncertain"):
+                (
+                    form.fill("Full Name", "Navigation receipt")
+                    .fill("Notes", "x" * 200)
+                    .select("Role", "admin")
+                    .click("Submit Form")
+                    .waitFor("Form Submitted")
+                    .text("#form-result")
+                    .diff()
+                )
+            receipt = form.waitFor("Form Submitted").text("#form-result").diff()
             self.assertNotIn("! errors:", receipt)
             self.assertIn('"role": "admin"', receipt)
 

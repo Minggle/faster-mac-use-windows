@@ -37,7 +37,7 @@ Use the local `agent-autofill` MCP broker alongside `faster-mac-use` whenever a 
 
 1. Extract form metadata in 1 turn via `tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) and pass `match_form_fields_args` to `match_form_fields` (`@uid` preserved on every row) — never pass raw form values.
 2. Request only approved fields needed for the current `target_origin` and `purpose` (`request_profile_fields`, `request_credential`, or `match_financial_records` -> `request_financial_fields`), and fetch 2FA codes via `request_messages_auth_code` or `request_auth_code_for_recipient`.
-3. Under the default Core MCP profile, route any operation absent from the direct tool list (such as `match_financial_records`, `request_financial_fields`, `write_records`, `record_form_mapping_feedback`, or `generate_and_store_password`) through `autofill_tools`: `{"action":"list"}`, `{"action":"describe","name":"<operation>"}`, then `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments under the same grants and confirmation checks (`--profile full` exposes all 29 directly).
+3. The default Core MCP profile exposes `write_records` directly. For operations missing from the direct tool list, such as `match_financial_records`, `request_financial_fields`, `record_form_mapping_feedback`, or `generate_and_store_password`, use `autofill_tools`. Start with `{"action":"list"}`, then `{"action":"describe","name":"<operation>"}`. After the same grants and confirmation checks, use `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments. The `--profile full` option exposes all operations directly.
 4. Batch-fill matched controls with `tab.applyAutofill(matchedRows, values).diff()` without clicking submit.
 5. Always pause for explicit user confirmation before any external form submission, account change, or payment (routine saved sign-in excepted).
 """
@@ -52,7 +52,7 @@ triggers: [user]
 
 Prepare, fill, and gate external form submissions using Agent Autofill's local metadata and scoped reads alongside `faster-mac-use`.
 
-If an operation below is absent from the direct MCP tool list (the default Core profile advertises 10 direct tools plus `autofill_tools`; `--profile full` exposes all 29 directly), use `autofill_tools`: `{"action":"list"}` to list operations, `{"action":"describe","name":"<operation>"}` to inspect its schema, and — after the same grants and confirmation checks — `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments.
+The default Core profile includes `autofill_tools` for operations missing from the direct MCP tool list. Use `{"action":"list"}` to list operations and `{"action":"describe","name":"<operation>"}` to inspect a schema. After the same grants and confirmation checks, use `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments. The `--profile full` option exposes all operations directly.
 
 ## 1. Atomic form-field preflight & retrieval
 
@@ -187,15 +187,20 @@ def install_antigravity_plugin(
     home: Path,
     dry_run: bool = False,
     use_installed_bin: bool = False,
+    installing_shared: bool = False,
 ) -> list[str]:
     plugin_dir = home / ".gemini" / "config" / "plugins" / "faster-mac-use"
-    return [
+    written = [
         _copy_file(ANTIGRAVITY_SOURCE / "plugin.json", plugin_dir / "plugin.json", dry_run),
         _write_json(_build_mcp_config(use_installed_bin), plugin_dir / "mcp_config.json", dry_run),
-        _copy_file(SKILL_SOURCE, plugin_dir / "skills" / "browser-routing" / "SKILL.md", dry_run),
         _copy_file(ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md", plugin_dir / "rules" / "AGENTS.md", dry_run),
         _copy_file(ANTIGRAVITY_SOURCE / "assets" / "logo.svg", plugin_dir / "assets" / "logo.svg", dry_run),
     ]
+    gemini = home / ".gemini" / "skills"
+    shared = home / ".agents" / "skills"
+    if gemini.resolve() != shared.resolve() or not (installing_shared or (shared / "browser-routing/SKILL.md").is_file()):
+        written.append(install_skill(plugin_dir / "skills", dry_run))
+    return written
 
 
 def install_autofill_skill_if_missing(dest_root: Path, dry_run: bool = False) -> str | None:
@@ -446,7 +451,8 @@ def run_setup(
 
     if do_antigravity:
         written.extend(
-            install_antigravity_plugin(home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin)
+            install_antigravity_plugin(home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin,
+                                       installing_shared=do_shared)
         )
         plugin_dir = home / ".gemini" / "config" / "plugins" / "faster-mac-use"
         if args.dry_run:

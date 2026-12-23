@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -17,10 +18,13 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
+from fmu.autofill_extract import normalize_target_origin
 from fmu.browser_runtime_js import _IFRAME_PROBE_JS
 from fmu.platform import get_platform_backend
 from fmu.prefs import load_prefs
 from fmu.request import (
+    listener_deadline,
+    step_wait_ms,
     _HAS_SCHEME_RE,
     _SHORTHAND_STEP_VERBS as _SHORTHAND_STEP_VERBS,
     _normalize_nav_url as _normalize_nav_url,
@@ -35,8 +39,9 @@ if TYPE_CHECKING:
 _LINE_UID_RE = re.compile(r"^(?:[+~-] )?(@u\d+) ")
 
 try:
-    from playwright.sync_api import Error as _PlaywrightError
+    from playwright.sync_api import Error as _PlaywrightError, Page as _PlaywrightPage
 except ImportError:
+    _PlaywrightPage = None
     _PlaywrightError = None  # type: ignore[assignment]
 
 _BROWSER_OPS_ERRORS: tuple[type[BaseException], ...] = (
@@ -46,32 +51,51 @@ _BROWSER_OPS_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+def evaluate_page(page: Any, expression: str, *args: Any) -> Any:
+    """Bound Playwright evaluation on its own loop, including a nonresponsive renderer."""
+    if _PlaywrightPage is None or not isinstance(page, _PlaywrightPage):
+        return page.evaluate(expression, *args)
+    # Page.evaluate has no timeout parameter. FMU passes serializable values,
+    # so we can time out the underlying coroutine on the same dispatcher.
+    steps = args[0].get("steps", []) if args and isinstance(args[0], dict) else []
+    timeout = min(180.0, 30.0 + sum(step_wait_ms(s) for s in steps if isinstance(s, dict)) / 1000)
+    deadline = listener_deadline.get()
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError("Playwright evaluation deadline expired")
+
+    async def evaluate() -> Any:
+        task = asyncio.create_task(page._impl_obj.evaluate(expression, args[0] if args else None))
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if done:
+            return task.result()
+        # Playwright still owns the protocol response. Drain it on completion
+        # or page teardown without cancelling the transport or replaying the action.
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise TimeoutError(f"Playwright evaluation timed out after {timeout:.2f}s, completion uncertain")
+
+    return page._sync(evaluate())
+
+
 def _url_matches_target(live_url: str | None, requested_url: str | None) -> bool:
     live = str(live_url or "").strip()
     req = str(requested_url or "").strip()
     if not live or not req or req in ("about:blank", "*"):
         return False
+    bare_domain = not _HAS_SCHEME_RE.match(req) and "/" not in req
+    req = _normalize_nav_url(req)
     if live == req:
         return True
-    live_l = live.lower()
-    req_l = req.lower()
-    if not _HAS_SCHEME_RE.match(req):
-        stripped = re.sub(r"^/+|/+$", "", req_l)
-        return bool(stripped) and stripped in live_l
-    if req.endswith("/") and live == req[:-1]:
-        return True
-    if live.endswith("/") and req == live[:-1]:
-        return True
-    try:
-        lp = urlparse(live)
-        rp = urlparse(req)
-        lh = (lp.hostname or "").lower().removeprefix("www.")
-        rh = (rp.hostname or "").lower().removeprefix("www.")
-        if lh and lh == rh and (rp.path in ("", "/")) and not rp.query and not rp.fragment:
-            return True
-    except ValueError:
-        pass
-    return False
+    origin = normalize_target_origin(req)
+    live_origin = normalize_target_origin(live)
+    if not origin:
+        return False
+    # A bare domain is also a lookup for its conventional www host.
+    if live_origin != origin and not (bare_domain and live_origin == origin.replace("://", "://www.", 1)):
+        return False
+    target = urlparse(req)
+    return (target.path in ("", "/") and not target.query and not target.fragment) or live.rstrip("/") == req.rstrip("/")
 
 
 def _same_origin_and_path(u1: str | None, u2: str | None) -> bool:
@@ -730,7 +754,8 @@ def dispatch_cdp_text_keys(sess: BrowserTabSession, text: str) -> None:
 def prep_cdp_iframe_target(sess: BrowserTabSession, spec: dict[str, Any]) -> dict[str, Any]:
     uid = str(spec.get("uid") or spec.get("label") or "iframe")
     try:
-        prep = sess._raw_page.evaluate(
+        prep = evaluate_page(
+            sess._raw_page,
             "s => (window.__fmu && typeof window.__fmu.prepIframeTarget === 'function' ? window.__fmu.prepIframeTarget(s) : null)",
             {
                 "uid": spec.get("uid"),

@@ -158,6 +158,34 @@ def normalize_step_dict(step: dict[str, Any]) -> dict[str, Any]:
     return step
 
 
+def validate_execution(req: dict[str, Any], *, native: bool) -> None:
+    if req.get("observe", "diff") not in ("header", "verify", "diff"):
+        raise ValueError("observe must be header, verify or diff")
+    if "abortOnModal" in req and not isinstance(req["abortOnModal"], bool):
+        raise ValueError("abortOnModal must be boolean")
+    keys = {"axLabel", "ocrText", "visualChange"} if native else {"text", "selector", "urlContains", "js"}
+    for obj in [req, *(req.get("steps") or [])]:
+        if not isinstance(obj, dict) or "expect" not in obj:
+            continue
+        spec = obj["expect"]
+        if not isinstance(spec, dict) or not keys.intersection(spec) or spec.keys() - keys - {"timeoutMs"}:
+            raise ValueError("expect requires " + ", ".join(sorted(keys)))
+        for key in keys.intersection(spec):
+            value = spec[key]
+            valid = value is True if key == "visualChange" else isinstance(value, str) and value.strip()
+            if not valid:
+                raise ValueError(f"invalid expect.{key}")
+        timeout = spec.get("timeoutMs", 3000)
+        if type(timeout) is not int or timeout < 0:
+            raise ValueError("expect.timeoutMs must be a nonnegative integer")
+
+
+def expect_wait_s(req: dict[str, Any]) -> float:
+    spec = req.get("expect")
+    ms = spec.get("timeoutMs", 3000) if isinstance(spec, dict) else 0
+    return ms / 1000 if type(ms) is int and ms > 0 else 0.0
+
+
 def step_wait_ms(step: dict[str, Any], *, guarded: bool = False) -> float:
     """Use the normalized step the runtime sees, including zero and the page default."""
     op = str(step.get("op") or step.get("action") or "").strip().lower()
@@ -195,6 +223,38 @@ def peer_pid(conn: Any) -> int | None:
     from fmu.platform import get_platform_backend
 
     return get_platform_backend().process_inspector.resolve_peer_pid(conn)
+
+
+FORM_ORIGIN_KEYS = ("targetOrigin", "target_origin", "expectedOrigin", "expected_origin")
+
+
+def upload_paths(step: dict[str, Any]) -> Any:
+    """Read paths only for an explicit upload or a resolved file input."""
+    return step.get("files", step.get("value", step.get("text")))
+
+
+def has_form_steps(steps: list[dict[str, Any]]) -> bool:
+    return any(
+        step.get("files") or str(step.get("op") or step.get("action")).strip().lower()
+        in ("fill", "set", "type", "select", "upload")
+        for step in steps
+    )
+
+
+def requires_form_target(req: dict[str, Any]) -> bool:
+    # REPL calls can run a previously bound method or flush a pending form.
+    # The current code string alone cannot identify that operation.
+    if req.get("code") or req.get("prepareAutofill") is not None or req.get("autofillPlan") is not None:
+        return True
+    if req.get("steps"):
+        steps = [normalize_step_dict(s) for s in req["steps"] if isinstance(s, dict)]
+        if has_form_steps(steps):
+            return True
+        for source in (req, *steps):
+            if ("chromeTabId" in source or "formDocument" in source or any(k in source for k in FORM_ORIGIN_KEYS)
+                    or str(source.get("op") or source.get("action")).strip().lower() in ("webmcp", "calltool")):
+                return True
+    return any(requires_form_target(sub) for sub in req.get("parallel") or [] if isinstance(sub, dict))
 
 
 def requires_condition_wait(req: dict[str, Any]) -> bool:

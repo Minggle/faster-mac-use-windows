@@ -23,7 +23,8 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from fmu import stop_control
-from fmu.telemetry import record_perf_event, sanitize_error
+from fmu.request import expect_wait_s, validate_execution
+from fmu.telemetry import native_visual_metrics, record_perf_event, sanitize_error
 
 PKG_DIR = Path(__file__).resolve().parents[2]
 ROOT = PKG_DIR.parents[1]
@@ -303,16 +304,15 @@ class MacNativeEngine:
         resolve_fn = _shim_attr("_resolve_ax_binary", _resolve_ax_binary)
         subproc = _shim_attr("subprocess", subprocess)
         live_sock = _shim_attr("LIVE_SOCK", LIVE_SOCK)
-        now_mono = time.monotonic()
-        if (
-            not force_restart
-            and self._cached_ax_bin is not None
-            and (now_mono - self._last_bin_check_mono) < 2.0
-            and self._can_connect()
-        ):
-            return False
         with _daemon_boot_lock:
             now_mono = time.monotonic()
+            if (
+                not force_restart
+                and self._cached_ax_bin is not None
+                and (now_mono - self._last_bin_check_mono) < 2.0
+                and self._can_connect()
+            ):
+                return False
             ax_bin = resolve_fn()
             self._cached_ax_bin = ax_bin
             self._last_bin_check_mono = now_mono
@@ -450,6 +450,7 @@ class MacNativeEngine:
                     return f"Error: step {idx + 1} must be a JSON object"
                 norm_steps_list.append(normalize_step_dict(st))
             req = {**req, "steps": norm_steps_list}
+        validate_execution(req, native=True)
         _other_payload = (
             "liveView" in req
             or "menuAction" in req
@@ -518,14 +519,18 @@ class MacNativeEngine:
                 pass
             chunks: list[bytes] = []
             s.settimeout(0.05)
-            extra_s = 0.0
+            extra_s = expect_wait_s(req)
             for st in req.get("steps") or []:
                 if not isinstance(st, dict):
                     continue
+                extra_s += expect_wait_s(st)
                 sop = str(st.get("op") or st.get("action") or "").lower()
                 rep = max(1, min(8, int(st.get("count") or 1)))
                 if sop in ("wait", "sleep", "delay"):
                     extra_s += max(0.0, float(st.get("ms") or 0) / 1000.0)
+                elif sop in ("waitforvisualchange", "waitforvisualquiet"):
+                    default_ms = 5000 if sop == "waitforvisualchange" else 3000
+                    extra_s += max(0, float(st.get("timeoutMs") or default_ms)) / 1000
                 elif sop in ("longpress", "long_press", "hold"):
                     extra_s += max(0.65, float(st.get("durationMs") or st.get("duration_ms") or st.get("ms") or 650) / 1000.0) + 0.5
                 elif sop in ("drag", "swipe", "scroll"):
@@ -571,7 +576,8 @@ class MacNativeEngine:
             first_line = out.splitlines()[0] if out else ""
             ms_m = re.search(r"\bms=([\d.]+)", first_line)
             els_m = re.search(r"\bels=(\d+)", first_line)
-            native_ax_ms = float(ms_m.group(1)) if ms_m else 0.0
+            replan = re.match(r"# replan_needed .*?completed=(\d+)", first_line)
+            native_ax_ms = float(ms_m.group(1)) if ms_m and first_line.startswith("# app=") else 0.0
             els_count = int(els_m.group(1)) if els_m else 0
             ipc_overhead_ms = max(0.0, total_ms - daemon_boot_ms - native_ax_ms)
             steps_list = req.get("steps") or []
@@ -589,6 +595,8 @@ class MacNativeEngine:
             _shim_attr("record_perf_event", record_perf_event)(
                 {
                     "surface": "app",
+                    "replan_aborts": int(replan is not None),
+                    "expect_verified": int(any(line.startswith("# verified ok=true ") for line in out.splitlines())),
                     "bridge": "ax",
                     "agent": str(req.get("agent") or "default"),
                     "target": str(req.get("app") or ""),
@@ -597,7 +605,7 @@ class MacNativeEngine:
                         for st in steps_list
                         if isinstance(st, dict) and (st.get("op") or st.get("action"))
                     ],
-                    "step_count": len(steps_list),
+                    "step_count": int(replan[1]) if replan else len(steps_list),
                     "els": els_count,
                     "mode_out": mode_out,
                     "out_chars": len(out),
@@ -609,6 +617,7 @@ class MacNativeEngine:
                         "total": round(total_ms, 2),
                         "daemon_boot": round(daemon_boot_ms, 2),
                         "native_ax": round(native_ax_ms, 2),
+                        **native_visual_metrics(first_line),
                         "ipc_overhead": round(ipc_overhead_ms, 2),
                     },
                 },

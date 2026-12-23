@@ -19,6 +19,7 @@ class BridgeBackgroundTests(unittest.TestCase):
             bridge = ExtensionWebSocketBridge(preferred_port=0)
             client = _ws_connect_localhost(bridge.port)
             try:
+                _ws_send_masked_text(client, json.dumps({"type": "hello", "profileId": "p1"}))
                 self.assertTrue(bridge.wait_connected())
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     reply = pool.submit(bridge.call_rpc, "probe", {}, 5.0)

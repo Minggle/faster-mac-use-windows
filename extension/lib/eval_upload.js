@@ -219,11 +219,28 @@ export const FIND_FILE_INPUT_DEEP_JS = `const __findFileInputDeep = (sels, root 
   return null;
 };`;
 
+// Runs in the page. A change event can consume and remove the picker, or
+// reject the selection and leave an empty picker in the form.
+export async function confirmUpload(el, names, changed = false) {
+  if (!changed) {
+    if (el.files.length !== names.length) throw new Error("File selection failed");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (el.isConnected !== false && (el.matches?.(":disabled") || el.getAttribute?.("aria-invalid") === "true"
+      || el.files.length !== names.length || names.some((name, i) => el.files[i].name !== name))) {
+    throw new Error("File input rejected the upload");
+  }
+  return { found: true, fileCount: names.length, clearedByPage: el.files.length === 0 };
+}
+
 export async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFiles) {
   const expr = `((sels, items) => {
     ${FIND_FILE_INPUT_DEEP_JS}
     const el = __findFileInputDeep(sels);
     if (!el) return { found: false, fileCount: 0 };
+    if (el.disabled || el.matches?.(":disabled")) throw new Error("File input is disabled");
     const dt = new DataTransfer();
     for (const item of items) {
       const bin = atob(String(item.dataB64 || ""));
@@ -235,14 +252,9 @@ export async function injectInlineFilesOnTab(tabId, candidateSelectors, inlineFi
       }));
     }
     el.files = dt.files;
-    const count = el.files ? el.files.length : 0;
-    if (count > 0) {
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    return { found: true, fileCount: count };
+    return (${confirmUpload})(el, Array.from(dt.files, f => f.name));
   })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(inlineFiles)})`;
-  return await evalInTab(tabId, expr, false);
+  return await evalInTab(tabId, expr);
 }
 
 export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = null, inlineSkipped = "") {
@@ -329,6 +341,7 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
       ${FIND_FILE_INPUT_DEEP_JS}
       const el = __findFileInputDeep(${JSON.stringify(dispatchSels)});
       if (!el) return false;
+      if (el.matches?.(":disabled")) throw new Error("File input is disabled");
       const state = { el, changed: false };
       state.onChange = () => { state.changed = true; };
       el.addEventListener("change", state.onChange, { once: true, capture: true });
@@ -347,21 +360,9 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
       delete window[${uploadStateKey}];
       const { el, changed, onChange } = state;
       el.removeEventListener("change", onChange, true);
-      const count = el.files.length;
-      if (${assigned} && !changed && count === ${fileList.length}) {
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      return { found: true, fileCount: count, changeFiredByCdp: changed };
-    })()`, false);
-  }
-  if (checkRes && typeof checkRes === "object" && checkRes.changeFiredByCdp === true) {
-    return {
-      ok: true,
-      files: fileList,
-      via: "cdpSetFileInputFiles",
-      clearedByPage: Number(checkRes.fileCount || 0) === 0
-    };
+      if (!${assigned} || (!changed && !el.files.length)) return { found: true, fileCount: 0 };
+      return (${confirmUpload})(el, ${JSON.stringify(fileList.map(path => path.split("/").pop()))}, changed);
+    })()`);
   }
   if (
     fileList.length > 0
@@ -378,7 +379,7 @@ export async function setInputFilesOnTab(tabId, selector, files, inlineFiles = n
     }
     throw uploadFileUrlError(inlineSkipped);
   }
-  return { ok: true, files: fileList, via: "cdpSetFileInputFiles" };
+  return { ok: true, files: fileList, via: "cdpSetFileInputFiles", clearedByPage: checkRes?.clearedByPage };
 }
 
 export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
@@ -459,13 +460,16 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
             lastModified: Date.now()
           }));
         }
+        if (el.isConnected === false || el.disabled || el.matches?.(":disabled")) return { found: true, fileCount: 0 };
         el.files = dt.files;
-        const count = el.files ? el.files.length : 0;
-        if (count > 0) {
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (el.isConnected !== false && (el.matches?.(":disabled") || el.getAttribute?.("aria-invalid") === "true"
+            || el.files.length !== specs.length || specs.some((spec, i) => el.files[i].name !== spec.name))) {
+          return { found: true, fileCount: 0 };
         }
-        return { found: true, fileCount: count, totalBytes };
+        return { found: true, fileCount: specs.length, totalBytes };
       }
     });
   } catch (err) {
@@ -482,7 +486,7 @@ export async function streamFilesViaHttpOnTab(tabId, selector, fileSpecs) {
     return { ok: false, unsupported: true, error: String(first.fetchError) };
   }
   if (first.fileCount !== fileSpecs.length) {
-    throw new Error(`Streaming upload failed to bind <input type="file"> matching ${rawSel}`);
+    return { ok: false, error: "File input rejected the upload" };
   }
   return { ok: true, fileCount: Number(first.fileCount), totalBytes: Number(first.totalBytes || 0), via: "httpStreamBlob" };
 }

@@ -23,6 +23,7 @@ from fmu.platform import get_platform_backend
 from fmu.sessions import proc_info
 
 MISSING_DROP_SEC = 600.0
+DISCONNECTED_PROFILE_TTL = 24 * 3600
 
 
 def ledger_path() -> Path:
@@ -80,14 +81,14 @@ def owner_alive(pid: int, start: int | float) -> bool | None:
     return info is not None and (start <= 0 or info.start == start)
 
 
-def keep_status(entry: dict[str, Any], now: float, *, owner_dead_due: bool = False) -> str:
-    """`held` / `expired` (past `keep_expires_at`) / `released-owner-dead` (owner verified dead past grace) / ``."""
+def keep_status(entry: dict[str, Any], now: float) -> str:
+    """A keep lasts until explicit release or expiry, including after owner death."""
     if not entry.get("keep_open"):
         return ""
     expires = float(entry.get("keep_expires_at") or 0)
     if expires > 0 and now >= expires:
         return "expired"
-    return "released-owner-dead" if owner_dead_due else "held"
+    return "held"
 
 
 def tab_key(profile_id: str, tab_id: int) -> str:
@@ -295,6 +296,14 @@ class TabLedger:
             "deadOwner": dead,
         }
 
+    def replace_tab_id(self, profile_id: str, old_tab_id: int, new_tab_id: int) -> None:
+        with self._edit() as data:
+            tabs = data["tabs"]
+            entry = tabs.pop(tab_key(profile_id, old_tab_id), None)
+            if entry is not None:
+                entry["tab_id"] = new_tab_id
+                tabs[tab_key(profile_id, new_tab_id)] = entry
+
     def remove(self, keys: set[str]) -> None:
         with self._locked_data() as data:
             tabs = data["tabs"]
@@ -335,7 +344,8 @@ class TabLedger:
             return data["endedHosts"].pop(_host_key(pid, start), None) is not None
 
     def sync(
-        self, live_tabs: list[dict[str, Any]], now: float | None = None, *, swept_profiles: list[str] | None = None
+        self, live_tabs: list[dict[str, Any]], now: float | None = None, *, swept_profiles: list[str] | None = None,
+        incremental: bool = False, added: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Mirror the extension's FMU-opened claims and return ledger rows whose claim Chrome dropped.
 
@@ -392,9 +402,16 @@ class TabLedger:
                     keep_reason=str(t.get("keepReason") or ""),
                     last_used_at=used if used > entry.get("last_used_at", 0) else None,
                 )
+            if incremental:
+                return []
             for key, entry in list(tabs.items()):
+                if added and key in added and key not in live:
+                    continue
                 if entry["profile_id"] not in profiles:
-                    continue  # A disconnected profile is not evidence its tabs closed.
+                    last_seen = entry.get("last_seen_at", entry.get("last_used_at") or entry.get("opened_at", cur))
+                    if cur - last_seen >= DISCONNECTED_PROFILE_TTL:
+                        del tabs[key]
+                    continue
                 row = live.get(key)
                 if row is None:
                     # A complete profile query, even an empty one, rules out the old identity.
@@ -405,6 +422,7 @@ class TabLedger:
                     if swept_profiles is not None or cur - since >= MISSING_DROP_SEC:
                         tabs.pop(key, None)
                     continue
+                entry["last_seen_at"] = cur
                 if row.get("opened"):
                     continue
                 if (
@@ -475,7 +493,7 @@ class TabLedger:
                         status = "idle"
                     else:
                         status = "active"
-                keep_state = keep_status(entry, cur, owner_dead_due=alive is False and due)
+                keep_state = keep_status(entry, cur)
                 out.append(
                     {
                         **entry,
@@ -486,7 +504,7 @@ class TabLedger:
                         "keep_state": keep_state,
                         "keep_effective": keep_state == "held",
                         "release_touch": release_touch,
-                        "release_keep": keep_state in ("expired", "released-owner-dead"),
+                        "release_keep": keep_state == "expired",
                     }
                 )
             live_keys = {k for k, v in alive_cache.items() if v}

@@ -62,9 +62,10 @@ import {
   handleBgFetch
 } from "./lib/network.js";
 import { readRecaptchaChallengeFrame, dispatchHumanizedClick } from "./lib/cdp_input.js";
-import { buildUploadCandidateSelectors, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
+import { buildUploadCandidateSelectors, confirmUpload, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
 import {
   loadAgentTabClaims,
+  migrateTabId,
   saveAgentTabClaims,
   isAgentGroupId,
   claimTab,
@@ -94,6 +95,7 @@ import {
   reconcileActiveAgentDownloads,
   registerDownloadListeners
 } from "./lib/downloads.js";
+import { handleAutofill } from "./lib/autofill.js";
 import { handleExecuteBatch } from "./lib/execute_batch.js";
 import {
   handleCreateBrowserTab,
@@ -114,6 +116,8 @@ import {
 } from "./lib/rpc_tabs.js";
 
 registerDownloadListeners();
+
+chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => migrateTabId(removedTabId, addedTabId));
 
 chrome.tabs.onRemoved.addListener(tabId => {
   removedTabIds.add(tabId);
@@ -261,7 +265,7 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
           return;
         }
         if (createdUrl) rememberAgentTabUrl(tab.id, createdUrl);
-        await claimTab(
+        const claim = await claimTab(
           tab.id,
           inheritedOwner,
           true,
@@ -271,6 +275,11 @@ if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addList
             parentTabId: Number(tab.openerTabId) || 0
           }
         );
+        if (agentTabClaims.get(tab.id) !== claim || removedTabIds.has(tab.id)) return;
+        pushBridgeEvent({
+          type: "tabClaimed", tabId: tab.id, windowId: tab.windowId, groupId: tab.groupId,
+          url: createdUrl, ...claim
+        });
         if (tab.audible) {
           void maybeAutoMuteTab(tab.id, tab);
         }
@@ -396,11 +405,12 @@ function onTabGroupChanged(tabId, groupId) {
   const check = target instanceof Promise
     ? target.catch(() => null).then(id => id === groupId || isAgentGroupId(groupId))
     : isAgentGroupId(groupId);
-  pendingGroupChecks.set(tabId, check);
+  const move = { tabId };
+  pendingGroupChecks.set(tabId, move);
   void check.then(agentGroup => {
-    if (pendingGroupChecks.get(tabId) !== check) return;
-    pendingGroupChecks.delete(tabId);
-    if (!agentGroup) recordUserTouch(tabId, "regrouped");
+    if (pendingGroupChecks.get(move.tabId) !== move) return;
+    pendingGroupChecks.delete(move.tabId);
+    if (!agentGroup) recordUserTouch(move.tabId, "regrouped");
   });
 }
 
@@ -825,19 +835,14 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
             ${FIND_FILE_INPUT_DEEP_JS}
             const el = __findFileInputDeep(sels);
             if (!el) return { found: false, fileCount: 0 };
+            if (el.disabled || el.matches?.(":disabled")) throw new Error("File input is disabled");
             const dt = new DataTransfer();
             for (const f of st.files) {
               dt.items.add(new File(f.blobs, f.name, { type: f.type, lastModified: Date.now() }));
             }
             el.files = dt.files;
-            const count = el.files ? el.files.length : 0;
-            if (count > 0) {
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-            }
-            return { found: true, fileCount: count };
-          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`,
-          false
+            return (${confirmUpload})(el, st.files.map(f => f.name));
+          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`
         );
         if (!commitRes || !commitRes.found || Number(commitRes.fileCount || 0) === 0) {
           throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
@@ -905,6 +910,9 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
       } finally {
         if (trackDownloadAction) endAgentDownloadAction();
       }
+    }
+    if (method === "autofill") {
+      return { id, result: await handleAutofill(params) };
     }
     if (method === "executeBatch") {
       return await handleExecuteBatch(id, params);
@@ -1120,6 +1128,21 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
   }
 }
 
+// Compute once per service worker from the installed sources, even for unpacked builds.
+async function extensionBuild() {
+  const files = ["manifest.json", "background.js", ...[
+    "autofill", "cdp_input", "debugger", "downloads", "eval_upload", "execute_batch",
+    "network", "rpc_tabs", "screencast", "state", "tab_claims"
+  ].map(name => `lib/${name}.js`)];
+  const sources = await Promise.all(files.map(async file => {
+    const response = await fetch(chrome.runtime.getURL(file));
+    return response.text();
+  }));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sources.join("\n")));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+const buildFingerprint = extensionBuild().catch(() => "");
+
 function connectRelay() {
   if (extState.isConnecting || (extState.ws && (extState.ws.readyState === WebSocket.OPEN || extState.ws.readyState === WebSocket.CONNECTING))) {
     return;
@@ -1130,7 +1153,7 @@ function connectRelay() {
     extState.ws.onopen = async () => {
       extState.isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.0.2";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.0.3";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }
@@ -1161,8 +1184,9 @@ function connectRelay() {
             windowIds = [];
           }
         }
+        const extensionBuild = await buildFingerprint;
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, allowFileSchemeAccess, wantsBridgeConfig: true };
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, formTargets: true, extensionBuild, allowFileSchemeAccess, wantsBridgeConfig: true };
           if (profileId) helloMsg.profileId = profileId;
           if (windowIds.length > 0) helloMsg.windowIds = windowIds;
           extState.ws.send(JSON.stringify(helloMsg));
