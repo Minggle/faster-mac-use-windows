@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -32,6 +33,10 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from _bg_harness import run_bg_json, run_bg_node, spawn_bg_node, stop_bg_node  # noqa: E402
 
 from fmu import cli  # noqa: E402
+from fmu.browser_cdp import evaluate_page  # noqa: E402
+from fmu.browser_session import BrowserTabSession  # noqa: E402
+from fmu.ext_bridge import _ExtensionPageAdapter  # noqa: E402
+from fmu.request import listener_deadline  # noqa: E402
 from fmu.cua_runtime import FasterMacUseRuntime, format_agent_tabs_report  # noqa: E402
 from fmu.prefs import get_tab_cleanup_policy  # noqa: E402
 from fmu.sessions import CallerIdentity, proc_info  # noqa: E402
@@ -311,6 +316,28 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertEqual(restored["opened_at"], 1179)
         self.assertTrue(restored["explicit_open"])
 
+    def test_replace_tab_id_is_profile_scoped_and_preserves_metadata(self) -> None:
+        for profile in ("home", "work"):
+            self.ledger.record(20, profile_id=profile, owner=self.live_owner, window_id=91,
+                               group_id=9, session_id="task", keep_open=True, parent_tab_id=6, now=1)
+        self.ledger.user_touch("work:20", "human", 2211, 0)
+        old = self.ledger.entries()
+        with mock.patch.object(self.ledger, "_write", wraps=self.ledger._write) as write:
+            self.ledger.replace_tab_id("work", 20, 23)
+            self.ledger.replace_tab_id("work", 20, 23)
+            self.ledger.replace_tab_id("work", 26, 29)
+            write.assert_called_once()
+        self.assertEqual(self.ledger.entries(), {"home:20": old["home:20"], "work:23": {**old["work:20"], "tab_id": 23}})
+
+    def test_disconnected_profile_ttl_uses_last_observation(self) -> None:
+        row = _tab(2, "https://example.com/", opened=True, profileId="work", owner=self.live_owner, lastUsedAt=1000)
+        self.ledger.sync([row], now=1)
+        self.ledger.sync([row], now=1000)
+        self.ledger.sync([], now=1000 + 86399, swept_profiles=["home"])
+        self.assertIn("work:2", self.ledger.entries())
+        self.ledger.sync([], now=1000 + 86400, swept_profiles=[])
+        self.assertFalse(self.ledger.entries())
+
     def test_randomized_reconnect_preserves_only_matching_identities(self) -> None:
         rng = random.Random(410)
         url = "https://agent.example.com/"
@@ -373,7 +400,7 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertEqual(rows[22]["status"], "orphan-unowned")
         self.assertTrue(rows[22]["orphan_due"])
 
-    def test_keep_ttl_expiry_and_dead_owner_keep_release(self) -> None:
+    def test_keep_ttl_expiry_and_dead_owner_indefinite_hold(self) -> None:
         dead_owner = f"codex:{_dead_pid()}:5:proj"
         tabs = [
             _tab(71, "https://agent.example.com/captcha", opened=True, owner=self.live_owner, keep=True,
@@ -392,7 +419,7 @@ class LedgerUnitTests(unittest.TestCase):
         later = self._classify(1030.0 + 121.0)
         self.assertEqual((later[71]["keep_state"], later[71]["release_keep"], later[71]["keep_effective"]), ("expired", True, False))
         self.assertEqual(later[72]["keep_state"], "held", "keeps without a TTL never expire while the owner lives")
-        self.assertEqual((later[73]["keep_state"], later[73]["release_keep"]), ("released-owner-dead", True))
+        self.assertEqual((later[73]["keep_state"], later[73]["release_keep"]), ("held", False))
         self.assertTrue(later[73]["orphan_due"])
         tabs[0]["keep"] = False
         tabs[0]["keepExpiresAt"] = 0
@@ -465,13 +492,14 @@ class RuntimeCleanupTests(unittest.TestCase):
         self.rt.browser._ext_bridge_inst = bridge  # type: ignore[assignment]
         return bridge
 
-    def test_maintenance_reaps_dead_owner_tabs_releases_stale_keep_but_spares_touched_and_human(self) -> None:
+    def test_maintenance_reaps_dead_owner_tabs_but_spares_held_touched_and_human(self) -> None:
         dead_owner = f"codex:{_dead_pid()}:99:proj"
         tabs = [
             _tab(31, "https://mail.example.com/inbox"),
             _tab(32, "https://agent.example.com/a", opened=True, owner=dead_owner),
             _tab(33, "https://agent.example.com/keep", opened=True, owner=dead_owner, keep=True, bucket="C", reason="keep"),
-            _tab(34, "https://agent.example.com/touched", opened=True, owner=dead_owner, userTouched=True, bucket="C"),
+            _tab(34, "https://agent.example.com/touched", opened=True, owner=dead_owner, userTouched=True, bucket="C", reason="user-touched"),
+            _tab(35, "https://agent.example.com/probe", opened=True, owner=dead_owner, bucket="C", reason="probe-failed"),
         ]
         bridge = self._install_bridge(tabs)
         t0 = time.time()
@@ -479,13 +507,26 @@ class RuntimeCleanupTests(unittest.TestCase):
         self.assertNotIn("reapAgentTabs", [m for m, _ in bridge.calls], "first sighting of a dead owner only starts the grace timer")
         res = self.rt.run_maintenance_sweep(now_ms=int((t0 + 130) * 1000))
         reap_calls = [p for m, p in bridge.calls if m == "reapAgentTabs"]
-        self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap_calls], [[32, 33]])
+        self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap_calls], [[32]])
         self.assertEqual(reap_calls[0]["tabs"][0]["owner"], dead_owner)
         self.assertNotIn("releaseKeep", reap_calls[0]["tabs"][0])
-        self.assertTrue(reap_calls[0]["tabs"][1]["releaseKeep"], "a keep whose owner is verified dead no longer protects")
-        self.assertEqual([r["tabId"] for r in res["orphanReap"]["reapedTabs"]], [32, 33])
-        self.assertEqual(sorted(TabLedger().entries()), [":34"])
-        self.assertEqual(sorted(t["tabId"] for t in bridge.tabs), [31, 34])
+        self.assertEqual([r["tabId"] for r in res["orphanReap"]["reapedTabs"]], [32])
+        self.assertEqual(res["orphanReap"]["skippedCounts"], {"keep": 1, "user-touched": 1, "probe-failed": 1})
+        self.assertEqual(sorted(TabLedger().entries()), [":33", ":34", ":35"])
+        self.assertEqual(sorted(t["tabId"] for t in bridge.tabs), [31, 33, 34, 35])
+
+    def test_keep_tab_ids_cover_idle_pass_orphan_pass_and_close_all(self) -> None:
+        owner = f"codex:{_dead_pid()}:99:proj"
+        bridge = self._install_bridge([_tab(32, "https://agent.example.com/a", opened=True, owner=owner)])
+        t0 = int(time.time() * 1000)
+        self.rt.run_maintenance_sweep(now_ms=t0)
+        res = json.loads(self.rt.execute({"cleanupTabs": {"nowMs": t0 + 130000, "keepTabIds": [32]}, "format": "json"}))
+        self.assertEqual(bridge.calls[-1][0], "sweepTabs")
+        self.assertEqual(bridge.calls[-1][1]["keepTabIds"], [32])
+        self.assertEqual(res["orphanReap"]["skippedCounts"], {"keep": 1})
+        self.rt.execute({"closeAgentTabs": {"all": True, "force": True, "keepTabIds": [32]}})
+        self.assertEqual(bridge.calls[-1][0], "closeAgentTabs")
+        self.assertEqual(bridge.calls[-1][1]["keepTabIds"], [32])
 
     def test_only_expired_dead_owner_handoff_reaches_extension(self) -> None:
         owner = f"codex:{_dead_pid()}:99:proj"
@@ -723,6 +764,7 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         self.assertTrue(reap[0]["dryRun"])
         self.assertEqual([r["tabId"] for r in dry["reaped"]], [53])
         self.assertEqual(len(bridge.tabs), 4, "dry run closes nothing")
+        self.assertEqual(dry["skippedCounts"], {"stateful-workspace": 1})
 
         orphans = json.loads(self.rt.execute({"agentTabs": {"op": "cleanup", "orphansOnly": True, "dryRun": True, "format": "json"}}))
         self.assertEqual(orphans["reaped"], [], "orphans-only skips idle tabs of a live owner and protected orphans")
@@ -745,6 +787,201 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         reap = [p for m, p in bridge.calls if m == "reapAgentTabs"]
         self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap], [[35]], "a live owner's unexpired keep still protects")
         self.assertTrue(reap[0]["tabs"][0]["releaseKeep"])
+
+    def test_concurrent_idle_scans_claim_one_slot(self) -> None:
+        started, resume = threading.Event(), threading.Event()
+
+        def scan():
+            started.set()
+            self.assertTrue(resume.wait(3))
+            return set()
+
+        with mock.patch.object(self.rt.browser, "active_session_short_ids", side_effect=scan) as active:
+            first = self.rt._pool.submit(self.rt._prune_idle_clients, now=100)
+            try:
+                self.assertTrue(started.wait(1))
+                second = self.rt._pool.submit(self.rt._prune_idle_clients, now=100)
+                self.assertEqual(second.result(timeout=0.5), [])
+            finally:
+                resume.set()
+            self.assertEqual(first.result(timeout=1), [])
+            active.assert_called_once()
+
+    def test_bridge_moves_discarded_tab_and_records_child_before_sweep(self) -> None:
+        engine = self.rt.browser
+        bridge = engine.ensure_bridge()
+        proc = spawn_bg_node(_CHROME_FIXTURE + """
+chrome.runtime.getURL = file => "data:text/plain," + file;
+chrome.storage.local = {get: async () => ({fmuProfileId:"work"})};
+""", relay_port=bridge.port, body="""
+const base = state.tabs[1];
+state.tabs.push({...base,id:20});
+await claimTab(20,"codex:42:1:t",true);
+const query = chrome.tabs.query;
+let first = true;
+chrome.tabs.query = async () => {
+  if (first) {
+    first = false;
+    const tab = {...base,id:30,openerTabId:20,pinned:true};
+    state.tabs.push(tab);
+    for (const fn of state.listeners.onCreated) fn(tab);
+    await new Promise(setImmediate);
+  }
+  return query();
+};
+""")
+        self.addCleanup(stop_bg_node, proc)
+        self.assertTrue(bridge.wait_connected(4))
+        status = json.loads(self.rt.execute({"bridgeStatus": True, "format": "json"}))
+        self.assertRegex(status["extensionBuild"], r"^[a-f0-9]{64}$")
+        self.assertEqual(status["extensionBuild"], status["client"]["extensionBuild"])
+        ledger = TabLedger()
+        ledger.record(20, profile_id="work", owner="codex:42:1:t", window_id=90, url="https://agent.example.com")
+        page = _ExtensionPageAdapter(bridge, 20, profile_id="work")
+        engine._tabs["a"] = BrowserTabSession(engine, "a", page, None, is_extension=True)
+        bridge.call_rpc("listTabs", {})
+        self.assertEqual(ledger.entries()["work:30"]["parent_tab_id"], 20)
+        client = bridge._tab_to_client[20]
+        parked = engine.sweep_tabs(mode="park", now_ms=int(time.time()*1000)+4000000)
+        self.assertEqual(parked["chrome"]["parkedTabIds"], [23])
+        self.assertEqual(page.chrome_tab_id, 23)
+        self.assertNotIn(20, bridge._tab_to_client)
+        self.assertEqual(bridge._tab_to_client[23], client)
+        self.assertEqual(sorted(ledger.entries()), ["work:23", "work:30"])
+        result = json.loads(self.rt.execute({"closeAgentTabs": True, "force": True, "all": True, "format": "json"}))
+        self.assertEqual(result["closedCount"], 1)
+        self.assertEqual(result["skippedCounts"], {"pinned": 1, "unowned": 6})
+        self.assertEqual(list(ledger.entries()), ["work:30"])
+
+    def test_controls_finish_while_playwright_worker_is_blocked(self) -> None:
+        engine = self.rt.browser
+        bridge = self._install_bridge([])
+        bridge.get_status = lambda: {"connected": True, "port": 1, "preferredPort": 1, "wsUrl": "ws://test"}
+        page = mock.Mock()
+        engine._tabs["headless"] = BrowserTabSession(engine, "headless", page, None)
+        started, resume = threading.Event(), threading.Event()
+        blocked = self.rt._pool.submit(engine._run_sync, lambda: (started.set(), resume.wait(8)))
+        self.assertTrue(started.wait(2))
+        try:
+            with mock.patch.object(self.rt, "_prune_idle_clients", side_effect=AssertionError("control pruned")):
+                for key in ("bridgeStatus", "listTabs", "closeAgentTabs", "sweepTabs", "cleanupTabs", "agentTabs"):
+                    request = {key: {"format": "json"}, "all": True, "force": True, "format": "json"}
+                    start = time.monotonic()
+                    result = self.rt._pool.submit(self.rt.execute_for_client, request, None).result(timeout=1)
+                    self.assertLess(time.monotonic() - start, 1, key)
+                    if key == "bridgeStatus":
+                        self.assertTrue(json.loads(result)["connected"])
+                    elif key == "listTabs":
+                        self.assertIn("session=headless", result)
+                    elif key not in ("agentTabs",):
+                        self.assertEqual(json.loads(result)["skippedCounts"], {"playwright-busy": 1})
+                self.assertIn(("closeAgentTabs", {"force": True}), bridge.calls)
+                self.assertEqual({m for m, _ in bridge.calls}, {"listTabs", "closeAgentTabs", "sweepTabs"})
+                self.assertEqual(self.rt._pool.submit(engine.active_session_short_ids).result(timeout=1), set())
+        finally:
+            resume.set()
+            blocked.result(timeout=1)
+        engine._run_sync(lambda: None)
+        page.close.assert_not_called()
+
+    def test_playwright_evaluation_timeout_frees_worker(self) -> None:
+        engine = self.rt.browser
+        session = engine.create_tab("about:blank", mode="headless")
+        token = listener_deadline.set(time.monotonic() + 0.15)
+        try:
+            started = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "evaluation timed out"):
+                engine._run_sync(lambda: evaluate_page(session._raw_page, "() => new Promise(r => setTimeout(r, 3000))"))
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            listener_deadline.reset(token)
+        self.assertEqual(engine._run_sync(lambda: evaluate_page(session._raw_page, "() => 6 * 7")), 42)
+        self.assertEqual(engine._run_sync(lambda: evaluate_page(session._raw_page, "x => x * 7", 6)), 42)
+
+    def test_evaluate_page_passes_required_impl_arg_and_enforces_deadline(self) -> None:
+        from playwright.sync_api import Page as PlaywrightPage
+
+        calls: list[tuple[str, Any]] = []
+        cancelled = False
+
+        class _StrictImpl:
+            async def evaluate(self, expression: str, arg: Any) -> Any:
+                nonlocal cancelled
+                calls.append((expression, arg))
+                if expression == "hang":
+                    try:
+                        await asyncio.sleep(5)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
+                return (expression, arg)
+
+        page = object.__new__(PlaywrightPage)
+        page._impl_obj = _StrictImpl()  # type: ignore[attr-defined]
+        page._sync = asyncio.run  # type: ignore[attr-defined]
+
+        self.assertEqual(evaluate_page(page, "() => 1"), ("() => 1", None))
+        self.assertEqual(evaluate_page(page, "x => x", 0), ("x => x", 0))
+        self.assertEqual(evaluate_page(page, "x => x", {"k": "v"}), ("x => x", {"k": "v"}))
+        self.assertEqual(calls, [("() => 1", None), ("x => x", 0), ("x => x", {"k": "v"})])
+
+        token = listener_deadline.set(time.monotonic() - 1.0)
+        try:
+            with self.assertRaisesRegex(TimeoutError, "deadline expired"):
+                evaluate_page(page, "() => 2")
+        finally:
+            listener_deadline.reset(token)
+        self.assertEqual(len(calls), 3)
+
+        loop = asyncio.new_event_loop()
+        try:
+            page._sync = loop.run_until_complete  # type: ignore[attr-defined]
+            token = listener_deadline.set(time.monotonic() + 0.05)
+            try:
+                with self.assertRaisesRegex(TimeoutError, "evaluation timed out"):
+                    evaluate_page(page, "hang")
+            finally:
+                listener_deadline.reset(token)
+            self.assertFalse(cancelled)
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for t in pending:
+                t.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+        fallback_calls: list[tuple[Any, ...]] = []
+
+        class _FallbackPage:
+            def evaluate(self, *args: Any) -> tuple[Any, ...]:
+                fallback_calls.append(args)
+                return args
+
+        self.assertEqual(evaluate_page(_FallbackPage(), "() => 3"), ("() => 3",))
+        self.assertEqual(evaluate_page(_FallbackPage(), "x => x", 9), ("x => x", 9))
+        self.assertEqual(fallback_calls, [("() => 3",), ("x => x", 9)])
+
+    def test_tab_claimed_and_replaced_during_sweep_survive_stale_snapshot(self) -> None:
+        engine = self.rt.browser
+        old = _tab(20, "https://example.com/", profileId="work", opened=True, owner="fixture")
+        bridge = self._install_bridge([old])
+        ledger = TabLedger()
+        ledger.sync([old])
+        pages = [_ExtensionPageAdapter(bridge, 20, profile_id=name) for name in ("work", "home")]
+        for page in pages:
+            engine._tabs[page.profile_id] = BrowserTabSession(engine, page.profile_id, page, None, is_extension=True)
+
+        def snapshot(method, *args, **kwargs):
+            engine._on_extension_event({"type": "tabReplaced", "profileId": "work", "oldTabId": 20, "newTabId": 23})
+            engine._on_extension_event({**old, "type": "tabClaimed", "tabId": 30, "parentTabId": 23})
+            return {"tabs": [old], "sweptProfiles": ["work"]}
+
+        with mock.patch.object(bridge, "call_rpc", side_effect=snapshot):
+            engine.sweep_tabs()
+        self.assertEqual([p.chrome_tab_id for p in pages], [23, 20])
+        self.assertEqual(sorted(ledger.entries()), ["work:23", "work:30"])
+        self.assertEqual(ledger.entries()["work:30"]["parent_tab_id"], 23)
 
     def test_idle_scan_only_when_due_and_retries_after_failure(self) -> None:
         prune = self.rt._prune_idle_clients
@@ -802,6 +1039,8 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         idle.last_active = back.last_active = time.time() - 4000
         self.rt.browser.clients._last_idle_prune = 0.0
         self.rt.execute_for_client({"agentSessions": {"format": "json"}}, back_ident)
+        self.assertIs(self.rt.browser.clients.by_short(idle.short_id), idle)
+        self.rt.execute_for_client({"code": "1"}, back_ident)
         deadline = time.time() + 5
         while time.time() < deadline and not any(m == "retireOwner" for m, _ in bridge.calls):
             time.sleep(0.02)
@@ -1062,7 +1301,8 @@ const state = {
   storage: {},
   removedIds: [],
   bridgeEvents: [],
-  listeners: { onCreated: [], onUpdated: [], onActivated: [], onRemoved: [] }
+  discarded: [],
+  listeners: { onCreated: [], onUpdated: [], onActivated: [], onRemoved: [], onReplaced: [] }
 };
 const removeTab = (id) => {
   state.removedIds.push(id);
@@ -1084,6 +1324,16 @@ globalThis.chrome = {
     move: async () => ({}),
     update: async (id) => state.tabs.find(t => t.id === id),
     remove: async (id) => removeTab(id),
+    discard: async id => {
+      const index = state.tabs.findIndex(t => t.id === id);
+      const newId = id + 3;
+      if (index < 0 || state.tabs.some(t => t.id === newId)) throw Error("bad discard fixture id");
+      const tab = state.tabs[index] = { ...state.tabs[index], id: newId, discarded: true, status: "unloaded" };
+      state.discarded.push(id);
+      for (const fn of state.listeners.onReplaced) fn(newId, id);
+      return tab;
+    },
+    onReplaced: { addListener: fn => state.listeners.onReplaced.push(fn) },
     onCreated: { addListener: (fn) => state.listeners.onCreated.push(fn) },
     onUpdated: { addListener: (fn) => state.listeners.onUpdated.push(fn) },
     onActivated: { addListener: (fn) => state.listeners.onActivated.push(fn) },
@@ -1124,6 +1374,134 @@ class ExtensionCleanupTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\n{proc.stderr}\n{proc.stdout}")
         line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")][-1]
         return json.loads(line.split("RESULT:", 1)[1])
+
+    def test_discard_replacement_and_memory_saver_migrate_only_claimed_tabs(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:32:77:test";
+for (const id of [20,30,40,50]) {
+  state.tabs.push({...state.tabs[1],id,groupId:id===50 ? -1 : 9});
+}
+await claimTab(20,owner,true);
+sessionTabs.set("work",20);
+recycledAliases.set(20,new Set(["work"]));
+agentTabUrls.set(20,{url:"https://agent.example.com/"});
+agentTabClaims.get(20).lastUsedAt = Date.now() - 1800000;
+const parked = await sweepAgentTabs({mode:"park"});
+const carried = [sessionTabs.get("work"),recycledAliases.get(23)?.has("work"),agentTabUrls.has(23),
+  lastClaimTouchSavedAt.has(23),state.storage[AGENT_TAB_CLAIMS_KEY][23]?.owner];
+await claimTab(30,owner,true);
+for (const id of [30,40,50]) await chrome.tabs.discard(id);
+await new Promise(setImmediate);
+const check = await sweepAgentTabs({dryRun:true,mode:"off"});
+const reaped = await reapAgentTabs({tabs:[{tabId:23,owner},{tabId:43,owner}]});
+const {result:closed} = await handleCloseAgentTabs(1,{force:true});
+return {parked:parked.parkedTabIds,carried,
+  opened:check.tabs.filter(t=>t.opened).map(t=>t.tabId),
+  reaped:reaped.reapedTabs.map(t=>t.tabId),closed:closed.tabIds,
+  remaining:state.tabs.map(t=>t.id),events:state.bridgeEvents.filter(e=>e.type==="tabReplaced")};
+""")
+        self.assertEqual(result["parked"], [23])
+        self.assertEqual(result["carried"], [23, True, True, True, "codex:32:77:test"])
+        self.assertEqual(result["opened"], [23, 33])
+        self.assertEqual((result["reaped"], result["closed"]), ([23], [33]))
+        self.assertEqual(result["remaining"], [1, 2, 3, 4, 5, 6, 43, 53])
+        self.assertEqual(result["events"], [{"type": "tabReplaced", "oldTabId": i, "newTabId": i + 3} for i in (20, 30)])
+
+    def test_discard_result_without_event_and_regroup_during_replacement(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+state.tabs.push({...state.tabs[1],id:20});
+await claimTab(20,"owner",true);
+const handlers = state.listeners.onReplaced.splice(0);
+const parked = await sweepAgentTabs({mode:"park",nowMs:Date.now()+4000000});
+const t = await chrome.tabs.get(23);
+let finish;
+chrome.tabGroups.get = () => new Promise(r => { finish = r; });
+for(const fn of state.listeners.onUpdated) fn(23, {groupId:8}, t);
+await new Promise(setImmediate);
+state.listeners.onReplaced = handlers;
+await chrome.tabs.discard(23);
+await new Promise(setImmediate);
+const pending = pendingGroupChecks.has(26);
+finish({title:"Personal"});
+await new Promise(setImmediate);
+const check = await sweepAgentTabs({mode:"safe-reap",nowMs:Date.now()+8000000});
+return {parked:parked.parkedTabIds, pending, settled:!pendingGroupChecks.has(26),
+        reason:check.tabs.find(t=>t.tabId===26).reason, removed:state.removedIds};
+""")
+        self.assertEqual(result, {"parked": [23], "pending": True, "settled": True, "reason": "user-touched", "removed": []})
+
+    def test_orphan_and_sweep_protect_sensitive_tabs_and_report_reasons(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const owner = "codex:42:77:dead", base = state.tabs[1];
+state.tabs = [];
+const options = [{url:"https://example.com/login"},{url:"https://example.com/payment"},{title:"Sign in"},
+  {},{},{},{pinned:true},{},{},{},{active:true},{audible:true},{},
+  {url:"about:blank",pendingUrl:"https://example.com/login"},{url:"about:blank",title:"Sign in"},{},{}];
+for (const [index,opts] of options.entries()) {
+  const id = index+10;
+  state.tabs.push({...base,id,...opts});
+  if (id!==19) await claimTab(id,owner,true,"",{keep:id===17,userTouched:id===18,ephemeral:id===13});
+}
+let active = 0, peak = 0;
+chrome.scripting.executeScript = async ({target:{tabId}}) => {
+  peak=Math.max(peak,++active);
+  if(tabId===15) return new Promise(r=>setTimeout(()=>r([{result:{safe:true}}]),1000));
+  await new Promise(r=>setTimeout(r,15));
+  active--;
+  if(tabId===26) (await chrome.tabs.get(tabId)).pinned = true;
+  const reason = ({13:"dirty-input",14:"beforeunload"})[tabId];
+  return [{result:{safe:!reason,reason}}];
+};
+const sweep = await sweepAgentTabs({mode:"safe-reap",nowMs:Date.now()+4000000,dryRun:true,keepTabIds:[25]});
+(await chrome.tabs.get(26)).pinned = false;
+const reap = await reapAgentTabs({keepTabIds:[25],tabs:state.tabs.map(t=>({tabId:t.id,owner,releaseKeep:true}))});
+return {peak,sweep:sweep.skipped,reap:reap.skipped,counts:reap.skippedCounts,removed:state.removedIds};
+""")
+        reasons = {10: "auth-or-payment-url", 11: "auth-or-payment-url", 12: "auth-or-payment-title",
+                   13: "dirty-input", 14: "beforeunload", 15: "probe-failed", 16: "pinned", 17: "keep",
+                   18: "user-touched", 19: "not-fmu-opened", 20: "active-tab", 21: "audible",
+                   23: "auth-or-payment-url", 24: "auth-or-payment-title", 25: "keep", 26: "pinned"}
+        self.assertEqual({t["tabId"]: t["reason"] for t in result["reap"]}, reasons)
+        self.assertEqual({t["tabId"]: t["reason"] for t in result["sweep"]}, {**reasons, 19: "user-opened"})
+        self.assertEqual(result["removed"], [22])
+        self.assertEqual(result["counts"]["auth-or-payment-url"], 3)
+        self.assertTrue(2 <= result["peak"] <= 6)
+
+    def test_delayed_force_batch_preserves_pins_personal_tabs_and_explicit_keep(self) -> None:
+        result = run_bg_json(_EXT_PREAMBLE, """
+const base = state.tabs[1], owner = "owner";
+state.tabs=[];
+let active=0, peak=0, attached=0;
+chrome.debugger.attach=async()=>{attached++};
+chrome.tabs.remove=async id=>{
+  peak=Math.max(peak,++active);
+  await new Promise(r=>setTimeout(r,45));
+  removeTab(id);
+  active--;
+};
+for (let id=10;id<40;id++) {
+  state.tabs.push({...base,id,discarded:id%2===0,pinned:id===35,groupId:id===37?-1:id===38?8:9});
+  if(id<37) await claimTab(id,owner,true);
+}
+state.groups.push({id:8,title:"Personal"});
+const start=Date.now();
+const {result} = await handleCloseAgentTabs(1,{force:true,keepTabIds:[36]});
+const elapsed=Date.now()-start, remaining=state.tabs.map(t=>t.id);
+const {result:normal} = await handleCloseAgentTabs(2,{});
+const {result:opted} = await handleCloseAgentTabs(3,{force:true,includePinned:true});
+return {elapsed,attached,peak,remaining,skipped:result.skipped,counts:result.skippedCounts,
+        normal:normal.skippedCounts,closed:result.closedCount,opted:opted.tabIds};
+""")
+        self.assertEqual(result["remaining"], [35, 36, 37, 38, 39])
+        self.assertEqual(result["closed"], 25)
+        self.assertEqual(result["attached"], 0)
+        self.assertTrue(2 <= result["peak"] <= 6)
+        self.assertLess(result["elapsed"], 1000)
+        self.assertEqual(result["counts"], {"pinned": 1, "keep": 1, "unowned": 3})
+        self.assertEqual({t["tabId"]: t["reason"] for t in result["skipped"]},
+                         {35: "pinned", 36: "keep", 37: "unowned", 38: "unowned", 39: "unowned"})
+        self.assertEqual(result["normal"]["pinned"], 1)
+        self.assertEqual(result["opted"], [35])
 
     def test_opener_inheritance_and_no_group_title_adoption(self) -> None:
         res = self._run("""
@@ -1420,7 +1798,7 @@ process.exit(0);
         self.assertTrue(res["row4"]["keep"])
         self.assertEqual(res["row4"]["keepExpiresAt"], 0)
 
-    def test_reap_releases_expired_or_dead_owner_keep_but_spares_protected_and_human_tabs(self) -> None:
+    def test_reap_releases_only_expired_keep_and_spares_protected_and_human_tabs(self) -> None:
         res = self._run("""
 (async () => {
   const owner = "codex:4242:77:proj";
@@ -1447,17 +1825,18 @@ process.exit(0);
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
 """)
-        self.assertEqual([t["tabId"] for t in res["dry"]["reapedTabs"]], [3])
+        self.assertEqual(res["dry"]["skipped"], [{"tabId": 3, "reason": "keep:handoff"}])
         self.assertTrue(res["keepAfterDry"])
-        self.assertEqual(sorted(res["removed"]), [2, 3, 6], "expired keep, dead-owner keep, and a retired (ownerless) claim")
+        self.assertEqual(res["removed"], [2], "only the expired keep can be released")
         skipped = {s["tabId"]: s["reason"] for s in res["real"]["skipped"]}
-        self.assertEqual(skipped[4], "stateful-workspace", "Colab stays even after its keep is released")
+        for tid in (3, 4, 6):
+            self.assertEqual(skipped[tid], "keep:handoff")
         self.assertEqual(skipped[5], "not-fmu-opened", "human tab dragged into the agent group")
         self.assertEqual(skipped[1], "not-fmu-opened", "human tab")
         self.assertEqual(skipped[7], "active-tab")
         self.assertEqual(skipped[8], "owner-changed")
-        self.assertEqual(sorted(res["real"]["keepReleased"]), [2, 3, 4, 6])
-        self.assertFalse(res["c4keep"])
+        self.assertEqual(res["real"]["keepReleased"], [2])
+        self.assertTrue(res["c4keep"])
         self.assertTrue(res["c7keep"], "active tabs are skipped before their keep is touched")
         self.assertEqual({s["tabId"]: s["reason"] for s in res["noOwner"]["skipped"]}, {8: "keep:handoff"},
                          "releaseKeep without the dead owner's identity is ignored")
@@ -1926,12 +2305,11 @@ return {removed:state.removedIds, ungrouped, bound:sessionTabs.get("t2"),
 
     def test_pending_regroup_protects_automatic_reap_and_park(self) -> None:
         result = run_bg_json(_EXT_PREAMBLE, """
-const owner = "codex:42:7:test", discarded = [];
+const owner = "codex:42:7:test";
 let finish, now = 1000;
 Date.now = () => now;
 const pending = new Promise(done => { finish = done; });
 chrome.tabGroups.get = () => pending;
-chrome.tabs.discard = async id => discarded.push(id);
 for (const id of [2,3,6]) await claimTab(id, owner, true);
 const move = async id => {
   const tab = await chrome.tabs.get(id);
@@ -1949,7 +2327,7 @@ chrome.scripting.executeScript = async ({target}) => {
 await sweepAgentTabs({mode:"park", nowMs:now});
 finish({id:8,title:"Personal"});
 await new Promise(setImmediate);
-return {removed:state.removedIds, discarded, touches:[2,3].map(id => agentTabClaims.get(id)?.touchKind)};
+return {removed:state.removedIds, discarded:state.discarded, touches:[2,3].map(id => agentTabClaims.get(id)?.touchKind)};
 """)
         self.assertEqual(result, {"removed": [], "discarded": [6], "touches": ["human", "human"]})
 

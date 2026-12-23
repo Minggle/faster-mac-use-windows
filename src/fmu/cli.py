@@ -19,7 +19,8 @@ if _SRC_DIR not in sys.path:
 
 from fmu import ATTRIBUTION, __version__  # noqa: E402
 
-DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", "/tmp/fmu-runtime.sock")
+SHARED_RUNTIME_SOCK = "/tmp/fmu-runtime.sock"
+DEFAULT_RUNTIME_SOCK = os.environ.get("FMU_RUNTIME_SOCK", SHARED_RUNTIME_SOCK)
 _CODE_WAIT_MS_RE = re.compile(
     r"(?:waitFor|wait_for|waitUntil|wait)\s*\([^)]*?(\b\d{3,6}\b)|timeoutMs\s*[:=]\s*(\d{3,6})"
 )
@@ -145,7 +146,9 @@ def _condition_wait_budget(code: str) -> float:
 
 
 def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = True) -> float:
-    extra_s = 0.0
+    from fmu.request import expect_wait_s
+
+    extra_s = expect_wait_s(req)
     steps = req.get("steps")
     if isinstance(steps, list) and steps:
         from fmu.request import normalize_step_dict, step_wait_ms
@@ -155,7 +158,7 @@ def _estimate_request_wait_s(req: dict[str, Any], *, include_uploads: bool = Tru
             if not isinstance(raw, dict):
                 continue
             step = normalize_step_dict(raw)
-            extra_s += step_wait_ms(step) / 1000.0
+            extra_s += step_wait_ms(step) / 1000.0 + expect_wait_s(step)
             # Keep the existing explicit-operation handoff allowance. Required
             # waits stop on failure and never enter that pipeline.
             if (
@@ -226,7 +229,7 @@ def _boot_diagnostic(path: Path) -> str:
     return f'; startup log={path}; stderr: {summary}'
 
 
-def _daemon_handshake(socket_path: str | None, check_peer: bool) -> tuple[str | None, int | None]:
+def _daemon_handshake(socket_path: str | None, capability: str | None) -> tuple[str | None, int | None]:
     """Older daemons understand JSON bridge status but cannot enforce guarded actions."""
     from fmu.platform import get_platform_backend
     from fmu.platform.base import RuntimeNotConnectedError
@@ -238,19 +241,21 @@ def _daemon_handshake(socket_path: str | None, check_peer: bool) -> tuple[str | 
             conn.settimeout(5)
             try:
                 conn.connect(target_sock)
-            except (FileNotFoundError, ConnectionRefusedError):
-                return None, None
-            pid = None
-            if check_peer:
-                from fmu.request import peer_pid
+                pid = None
+                if capability:
+                    from fmu.request import peer_pid
 
-                pid = peer_pid(conn)
-            conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
-            with conn.makefile("r", encoding="utf-8") as response:
-                reply = response.readline()
+                    pid = peer_pid(conn)
+                conn.sendall(b'{"runtimeHandshake":true,"bridgeStatus":true,"format":"json"}\n')
+                with conn.makefile("r", encoding="utf-8") as response:
+                    reply = response.readline()
+            except (FileNotFoundError, ConnectionError):
+                return None, None
+        if not reply.endswith("\n"):
+            return None, None
     else:
         pid = None
-        if check_peer and getattr(ipc, "discovery_file", None) is not None:
+        if capability and getattr(ipc, "discovery_file", None) is not None:
             try:
                 disc = json.loads(ipc.discovery_file.read_text(encoding="utf-8"))
                 if isinstance(disc, dict) and isinstance(disc.get("pid"), int):
@@ -265,7 +270,7 @@ def _daemon_handshake(socket_path: str | None, check_peer: bool) -> tuple[str | 
     if not reply or reply.startswith("# fmu-web bridge"):
         return "", None
     info = json.loads(reply)
-    return str(info.get("runtimeVersion") or ""), pid if info.get("conditionWaits") is True else None
+    return str(info.get("runtimeVersion") or ""), pid if info.get(capability) is True else None
 
 
 def execute_via_daemon(
@@ -360,18 +365,22 @@ def execute_via_daemon(
     if req.get("statusBar") or req.get("getStatus"):
         return get_menubar_status()
 
-    check_peer = False
-    if req.get("steps") or req.get("saveMacro") or req.get("parallel"):
-        from fmu.request import requires_condition_wait
+    from fmu.request import requires_condition_wait, requires_form_target
 
-        check_peer = requires_condition_wait(req) and not req.get("shutdown_daemon")
+    capability = None
+    if requires_form_target(req):
+        capability = "formTargets"
+    elif requires_condition_wait(req):
+        capability = "conditionWaits"
     timeout_budget_s = listener_timeout_s(req)
     if req.get("shutdown_daemon"):
         version, pid = __version__, None
         if not can_connect_runtime_daemon(socket_path):
             return "# fmu daemon stopped"
     else:
-        version, pid = _daemon_handshake(socket_path, check_peer)
+        version, pid = _daemon_handshake(socket_path, capability)
+    if capability == "formTargets" and version is not None and pid is None:
+        return "Error: Runtime lacks form target binding. Update and restart when idle."
     if version != __version__:
         if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):
@@ -384,7 +393,7 @@ def execute_via_daemon(
             raise RuntimeError('DAEMON_START_LOCK: could not acquire daemon spawn lock')
         try:
             # Another CLI may have replaced it while we waited for the lock.
-            version, pid = _daemon_handshake(socket_path, check_peer)
+            version, pid = _daemon_handshake(socket_path, capability)
             if version is not None and version != __version__:
                 execute_via_daemon({"shutdown_daemon": True}, fmu_bin_path, socket_path)
                 for _ in range(200):
@@ -431,8 +440,8 @@ def execute_via_daemon(
                 finally:
                     if proc.returncode is None:
                         reap_process_in_background(proc, name="fmu-daemon-reaper")
-                if check_peer:
-                    _, pid = _daemon_handshake(socket_path, True)
+                if capability:
+                    _, pid = _daemon_handshake(socket_path, capability)
                 from fmu.telemetry import record_perf_event
 
                 record_perf_event(
@@ -448,9 +457,10 @@ def execute_via_daemon(
         finally:
             spawn_lock.release()
 
-    if check_peer and pid is None:
+    if capability and pid is None:
+        if capability == "formTargets":
+            return "Error: Runtime lacks form target binding. Update and restart when idle."
         return "Error: [WAIT_FAILED] Runtime lacks condition waits. Update and restart when idle."
-
     def _normalize_wait_error(text: str) -> str:
         if text in (
             "Error: 'TabHandle' object has no attribute 'requireWait'",
@@ -470,11 +480,12 @@ def execute_via_daemon(
                 s.settimeout(1.5)
                 s.connect(target_sock)
                 connected_to_daemon = True
-                if check_peer:
+                if capability:
                     from fmu.request import peer_pid
 
                     if peer_pid(s) != pid:
-                        return "Error: [WAIT_FAILED] Runtime changed before dispatch"
+                        prefix = "[WAIT_FAILED] " if capability == "conditionWaits" else ""
+                        return f"Error: {prefix}Runtime changed before dispatch"
                 s.sendall(payload)
                 try:
                     s.shutdown(socket.SHUT_WR)
@@ -510,14 +521,15 @@ def execute_via_daemon(
         else:
             shutdown_pid = 0
             disc_path = getattr(ipc, "discovery_file", None)
-            if disc_path is not None and (check_peer or (sys.platform == "win32" and req.get("shutdown_daemon"))):
+            if disc_path is not None and (capability or (sys.platform == "win32" and req.get("shutdown_daemon"))):
                 try:
                     disc = json.loads(disc_path.read_text(encoding="utf-8"))
                     disc_pid = int(disc.get("pid") or 0) if isinstance(disc, dict) else 0
                 except (OSError, ValueError, TypeError):
                     disc_pid = 0
-                if check_peer and disc_pid != pid:
-                    return "Error: [WAIT_FAILED] Runtime changed before dispatch"
+                if capability and disc_pid != pid:
+                    prefix = "[WAIT_FAILED] " if capability == "conditionWaits" else ""
+                    return f"Error: {prefix}Runtime changed before dispatch"
                 if req.get("shutdown_daemon"):
                     shutdown_pid = disc_pid
             abort_fn = None if is_control else (lambda: is_user_stopped() and not is_standalone_stop_control_request(req))
@@ -715,7 +727,7 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 continue
             try:
                 text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
-                is_err = any(line.startswith(("Error:", "! errors:")) for line in text.splitlines())
+                is_err = any(line.startswith(("Error:", "! errors:", "! error:")) for line in text.splitlines())
             except Exception as exc:
                 text = f"Error: {exc}"
                 is_err = True

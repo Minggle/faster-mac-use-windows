@@ -165,12 +165,12 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "1.0.2"
+_FMU_RUNTIME_VERSION = "1.0.3"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "1.0.2";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.conditionWaits) return true;
+  const FMU_RUNTIME_VERSION = "1.0.3";
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -1039,6 +1039,7 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   function getValue(el) {
+    if (store.autofilled?.has(el)) return "[redacted]";
     if (isContentEditableEl(el)) {
       return cleanStr(el.innerText || el.textContent || "", 80);
     }
@@ -1642,7 +1643,7 @@ IN_PAGE_RUNTIME_JS = r"""
     return delta;
   }
 
-  function setNativeValue(el, value, append = false) {
+  function editableTarget(el) {
     let target = el;
     if (tagOf(target) === "label" && target.control) {
       target = target.control;
@@ -1655,10 +1656,336 @@ IN_PAGE_RUNTIME_JS = r"""
       );
       if (inner) target = inner;
     }
+    return target;
+  }
 
+  function visibleTextOf(rootEl, skipControls = false, skipLive = false) {
+    if (!rootEl) return "";
+    const collect = (checkSelf, checkChildren) => {
+      const parts = [];
+      const walk = (node, visHidden, isRoot) => {
+        if (node.nodeType === 3) {
+          if (visHidden) return;
+          const t = String(node.nodeValue || "").replace(/\s+/g, " ").trim();
+          if (t) parts.push(t);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const nodeTag = tagOf(node);
+        if (skipControls && ["input", "select", "textarea", "button"].includes(nodeTag)) return;
+        if (skipLive && !isRoot) {
+          const live = String(node.getAttribute?.("aria-live") || "").trim().toLowerCase();
+          const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+          if ((live && live !== "off")
+              || ["status", "alert", "log", "progressbar", "timer"].includes(role)
+              || ["output", "progress", "meter"].includes(nodeTag)) {
+            return;
+          }
+        }
+        let nextHidden = visHidden;
+        if (isRoot ? checkSelf : checkChildren) {
+          if (node.hidden) return;
+          try {
+            const cs = window.getComputedStyle(node);
+            if (cs) {
+              if (cs.display === "none") return;
+              if (cs.visibility === "hidden" || cs.visibility === "collapse") nextHidden = true;
+              else if (cs.visibility === "visible") nextHidden = false;
+            }
+          } catch (_) {}
+        }
+        for (const child of node.childNodes) walk(child, nextHidden, false);
+      };
+      walk(rootEl, false, true);
+      return parts.join(" ").replace(/\s+/g, " ").trim();
+    };
+    return collect(true, true) || collect(false, true) || collect(false, false);
+  }
+
+  function resolveNativeLabelText(node) {
+    const root = node.getRootNode?.();
+    const parts = [];
+    if (node.labels && node.labels.length) {
+      for (const lbl of node.labels) {
+        const t = visibleTextOf(lbl, true);
+        if (t) parts.push(t);
+      }
+    } else if (node.id) {
+      try {
+        const esc = CSS.escape(node.id);
+        const lbl = (root && typeof root.querySelector === "function"
+          ? root.querySelector(`label[for="${esc}"]`)
+          : null) || document.querySelector(`label[for="${esc}"]`);
+        if (lbl) {
+          const t = visibleTextOf(lbl, true);
+          if (t) parts.push(t);
+        }
+      } catch (_) {}
+    }
+    return parts.join(" ");
+  }
+
+  function controlSignature(node) {
+    return JSON.stringify([
+      tagOf(node),
+      node.type || "",
+      node.name || "",
+      node.id || "",
+      node.getAttribute?.("autocomplete") || "",
+      node.getAttribute?.("role") || ""
+    ]);
+  }
+
+  function resolveLegendAndSection(node) {
+    let legend = "";
+    let section = "";
+    let cur = node.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (tagOf(cur) === "fieldset" && !legend) {
+        const leg = cur.querySelector("legend");
+        if (leg) legend = visibleTextOf(leg, false, true) || visibleTextOf(leg, false, false);
+      }
+      const blob = [
+        legend,
+        cur.getAttribute?.("aria-label"),
+        cur.getAttribute?.("data-section"),
+        cur.id,
+        typeof cur.className === "string" ? cur.className : ""
+      ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!section && blob) {
+        const ship = /\b(shipping|delivery|ship[-_\s]?to)\b/.test(blob);
+        const bill = /\b(billing|bill[-_\s]?to)\b/.test(blob);
+        if (ship && !bill) section = "shipping";
+        else if (bill && !ship) section = "billing";
+      }
+      cur = cur.parentElement;
+    }
+    return { legend, section };
+  }
+
+  function normalizeLegendSignature(text) {
+    return String(text || "")
+      .replace(/\b\d+\s*\/\s*\d+\b/g, " ")
+      .replace(/\b\d+\s*%/g, " ")
+      .replace(/[\(\[\{]\s*[\)\]\}]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function resolveExplicitLabelParts(node) {
+    const root = node.getRootNode?.();
+    const labelledBy = (node.getAttribute?.("aria-labelledby") || "")
+      .trim().split(/\s+/).filter(Boolean)
+      .map(id => {
+        const ref = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null)
+          || document.getElementById(id);
+        return ref ? visibleTextOf(ref, false) : "";
+      }).filter(Boolean).join(" ");
+    const ariaLabel = String(node.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+    const explicitLabel = resolveNativeLabelText(node);
+    const titleAttr = String(node.getAttribute?.("title") || "").replace(/\s+/g, " ").trim();
+    return { labelledBy, ariaLabel, explicitLabel, titleAttr };
+  }
+
+  function elementSignature(node) {
+    const { labelledBy, ariaLabel, explicitLabel, titleAttr } = resolveExplicitLabelParts(node);
+    const placeholder = String(
+      node.getAttribute?.("placeholder")
+      || node.getAttribute?.("data-placeholder")
+      || node.getAttribute?.("aria-placeholder")
+      || ""
+    ).replace(/\s+/g, " ").trim();
+    const { legend, section } = resolveLegendAndSection(node);
+    const nameAttr = String(node.getAttribute?.("name") || "").trim();
+    const idAttr = String(node.id || "").trim();
+    const effectiveLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr;
+    return [
+      tagOf(node),
+      node.type || "",
+      node.name || "",
+      node.id || "",
+      node.getAttribute?.("autocomplete") || "",
+      node.getAttribute?.("role") || "",
+      effectiveLabel,
+      normalizeLegendSignature(legend),
+      section
+    ];
+  }
+
+  // A snapshot UID can follow a replacement node. A prepared field cannot.
+  // Keep only an opaque per-document revision in plans and broker field IDs.
+  const fieldIdentities = store.fieldIdentities ||= new WeakMap();
+  function fieldIdentity(el) {
+    const target = editableTarget(el);
+    const signature = JSON.stringify(
+      target === el
+        ? elementSignature(target)
+        : [elementSignature(el), elementSignature(target)]
+    );
+    const old = fieldIdentities.get(el);
+    if (old && old.target === target && old.form === target.form && old.signature === signature) return old.token;
+    const token = String(store.nextFieldIdentity = (store.nextFieldIdentity || 0) + 1);
+    fieldIdentities.set(el, { target, form: target.form, signature, token });
+    return token;
+  }
+
+  function checkFormTarget(formTarget) {
+    if (!formTarget) return;
+    if (location.origin !== formTarget.origin) {
+      throw new Error("Form target origin mismatch");
+    }
+    if (formTarget.url) {
+      const targetUrl = new URL(formTarget.url);
+      if (!((targetUrl.pathname === "" || targetUrl.pathname === "/") && !targetUrl.search && !targetUrl.hash)
+          && location.href.replace(/\/+$/, "") !== targetUrl.href.replace(/\/+$/, "")) {
+        throw new Error("Form target URL path mismatch");
+      }
+    }
+    if (formTarget.document && formTarget.document !== store.waitDocument) {
+      throw new Error("Autofill document changed. Prepare the form again.");
+    }
+  }
+
+  async function setNativeValue(el, value, append, writes, expectedField, formTarget, focusFirst = false, targetRef = null) {
+    checkFormTarget(formTarget);
+    const target = editableTarget(el);
+
+    if (expectedField && fieldIdentity(el) !== expectedField) throw new Error("Autofill field changed");
+    const initialForm = target.form;
+    const preFocusTag = tagOf(target);
+    const preFocusId = target.id || "";
+    const preFocusName = target.name || "";
+    const preFocusElParent = el.parentNode;
+    const preFocusTargetParent = target.parentNode;
+    const preFocusGroup = resolveLegendAndSection(target);
+    const preFocusSection = preFocusGroup.section;
+    const preFocusLegend = normalizeLegendSignature(preFocusGroup.legend);
+    const preFocusLabelParts = resolveExplicitLabelParts(target);
+    const preFocusStableLabel = preFocusLabelParts.labelledBy || preFocusLabelParts.ariaLabel || preFocusLabelParts.explicitLabel || preFocusLabelParts.titleAttr;
+    const preFocusElPlaceholder = el.getAttribute?.("placeholder") ?? null;
+    const preFocusElAutocomplete = el.getAttribute?.("autocomplete") ?? null;
+    const preFocusElAcNorm = String(preFocusElAutocomplete || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const preFocusTargetAcNorm = String(target.getAttribute?.("autocomplete") || "").replace(/\s+/g, " ").trim().toLowerCase();
+    const isNonSemanticAcDisable = (v) => v === "" || v === "off" || v === "false";
+    let preFocusCssMatch = false;
+    let preFocusPwMatch = false;
+    if (focusFirst && !expectedField && typeof targetRef === "string" && targetRef.trim()) {
+      try {
+        preFocusCssMatch = Boolean(el.matches?.(targetRef) && queryOneDeep(targetRef) === el);
+      } catch (_) {}
+      if (!preFocusCssMatch) {
+        try {
+          preFocusPwMatch = Boolean(resolvePlaywrightSelector(targetRef) === el);
+        } catch (_) {}
+      }
+    }
+    if (focusFirst) {
+      el.focus({ preventScroll: true });
+      checkFormTarget(formTarget);
+      const postFocusGroup = resolveLegendAndSection(target);
+      const postFocusLegend = normalizeLegendSignature(postFocusGroup.legend);
+      const postFocusLabelParts = resolveExplicitLabelParts(target);
+      const postFocusStableLabel = postFocusLabelParts.labelledBy || postFocusLabelParts.ariaLabel || postFocusLabelParts.explicitLabel || postFocusLabelParts.titleAttr;
+      const postElAutocomplete = el.getAttribute?.("autocomplete") ?? null;
+      const postFocusElAcNorm = String(postElAutocomplete || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const postFocusTargetAcNorm = String(target.getAttribute?.("autocomplete") || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const semanticAcChanged = (postFocusTargetAcNorm !== preFocusTargetAcNorm && !isNonSemanticAcDisable(postFocusTargetAcNorm))
+        || (postFocusElAcNorm !== preFocusElAcNorm && !isNonSemanticAcDisable(postFocusElAcNorm));
+      const transientFocusAttrOk = () => {
+        if (semanticAcChanged) return false;
+        if (el.parentNode !== preFocusElParent || target.parentNode !== preFocusTargetParent) return false;
+        if (postFocusLegend !== preFocusLegend || postFocusStableLabel !== preFocusStableLabel) return false;
+        const postElPlaceholder = el.getAttribute?.("placeholder") ?? null;
+        const placeholderCleared = preFocusElPlaceholder !== null && (postElPlaceholder === null || postElPlaceholder === "");
+        const autocompleteDisabled = postElAutocomplete !== preFocusElAutocomplete && isNonSemanticAcDisable(postFocusElAcNorm);
+        return (placeholderCleared && /\bplaceholder\b/i.test(targetRef))
+          || (autocompleteDisabled && /\bautocomplete\b/i.test(targetRef));
+      };
+      let postFocusTargetOk = true;
+      if (preFocusCssMatch) {
+        try {
+          const reResolved = queryOneDeep(targetRef);
+          if (el.matches?.(targetRef) && reResolved === el) {
+            postFocusTargetOk = true;
+          } else if (reResolved && reResolved !== el) {
+            postFocusTargetOk = false;
+          } else {
+            postFocusTargetOk = !reResolved && transientFocusAttrOk();
+          }
+        } catch (_) {
+          postFocusTargetOk = false;
+        }
+      } else if (preFocusPwMatch) {
+        try {
+          const reResolved = resolvePlaywrightSelector(targetRef);
+          if (reResolved === el) {
+            postFocusTargetOk = true;
+          } else if (reResolved && reResolved !== el) {
+            postFocusTargetOk = false;
+          } else {
+            postFocusTargetOk = !reResolved && transientFocusAttrOk();
+          }
+        } catch (_) {
+          postFocusTargetOk = false;
+        }
+      }
+      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm
+          || tagOf(target) !== preFocusTag
+          || (preFocusId && (target.id || "") !== preFocusId)
+          || (target.name || "") !== preFocusName
+          || postFocusGroup.section !== preFocusSection
+          || semanticAcChanged
+          || !postFocusTargetOk) {
+        throw new Error("Autofill field changed");
+      }
+      if (expectedField && fieldIdentity(el) !== expectedField) {
+        throw new Error("Autofill field changed");
+      }
+    }
+    const initialControlSig = controlSignature(target);
+    const choice = tagOf(target) === "input" && ["checkbox", "radio"].includes(target.type);
+    const disabled = () => target.disabled || target.readOnly || target.matches?.(':disabled,[aria-disabled="true"]');
+    if (disabled() || !target.isConnected) {
+      throw new Error(choice ? `Choice is disabled: ${target.name}` : "Field is disabled or read-only");
+    }
+    const verify = async (accepted, message = "Field rejected the value") => {
+      // Let input/change listeners and their queued microtasks settle before
+      // the next step, even when that step is in the same in-page batch.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const check = () => {
+        if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm || controlSignature(target) !== initialControlSig) {
+          throw new Error("Form field changed");
+        }
+        if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
+      };
+      check();
+      writes.set(target, check);
+      store.mutationSeq++;
+      return check;
+    };
+    if (choice && typeof value === "boolean") {
+      const option = target.value;
+      if (target.checked !== value) {
+        if (target.type === "radio" && !value) {
+          target.checked = false;
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+        } else {
+          target.click();
+        }
+      }
+      return verify(() => target.checked === value && target.value === option,
+        `Form rejected choice: ${target.name}`);
+    }
+    if (tagOf(target) === "button" || (tagOf(target) === "input" &&
+        ["submit", "button", "reset", "image", "radio", "checkbox"].includes(target.type))) {
+      throw new Error("Target is not an editable field");
+    }
     const strVal = String(value ?? "");
     if (isContentEditableEl(target)) {
       target.focus({ preventScroll: true });
+      checkFormTarget(formTarget);
       const selectContents = (collapseToEnd) => {
         const sel = window.getSelection && window.getSelection();
         if (sel) {
@@ -1670,7 +1997,16 @@ IN_PAGE_RUNTIME_JS = r"""
         }
       };
       const normWs = (s) => String(s || "").replace(/\s+/g, " ").trim();
-      const prevNorm = normWs(target.innerText || target.textContent || "");
+      const editorText = () => target.innerText ?? target.textContent ?? "";
+      const previous = editorText();
+      const prevNorm = normWs(previous);
+      const expected = (append && prevNorm ? previous : "") + strVal;
+      // Rich editors can represent a single paragraph break as two line feeds.
+      const rendered = s => s.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/\n+/g, "\n");
+      const finishEdit = () => {
+        target.dispatchEvent(new Event("change", { bubbles: true }));
+        return verify(() => isContentEditableEl(target) && rendered(editorText()) === rendered(expected));
+      };
       if (prevNorm.length > 0) {
         selectContents(append);
       }
@@ -1679,12 +2015,14 @@ IN_PAGE_RUNTIME_JS = r"""
           const delBi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward", data: null });
           target.dispatchEvent(delBi);
         } catch (_) {}
+        checkFormTarget(formTarget);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           selectContents(false);
           try {
             document.execCommand("delete", false, null);
           } catch (_) {}
         }
+        checkFormTarget(formTarget);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           const leaves = target.querySelectorAll ? target.querySelectorAll("[data-text='true']") : [];
           if (leaves && leaves.length === 1) {
@@ -1696,6 +2034,7 @@ IN_PAGE_RUNTIME_JS = r"""
         }
       }
       if (strVal.length > 0) {
+        checkFormTarget(formTarget);
         const expNorm = normWs(strVal);
         const expectedFullNorm = append && prevNorm.length > 0 ? normWs(prevNorm + " " + expNorm) : expNorm;
         const baseLen = append ? prevNorm.length : 0;
@@ -1718,11 +2057,10 @@ IN_PAGE_RUNTIME_JS = r"""
             });
             pasteHandled = !target.dispatchEvent(pasteEv);
           } catch (_) {}
+          checkFormTarget(formTarget);
           const afterPasteNorm = normWs(target.innerText || target.textContent || "");
           if (pasteHandled || afterPasteNorm.length > baseLen) {
-            target.dispatchEvent(new Event("change", { bubbles: true }));
-            store.mutationSeq++;
-            return;
+            return finishEdit();
           }
         }
         let biHandled = false;
@@ -1730,6 +2068,7 @@ IN_PAGE_RUNTIME_JS = r"""
           const bi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: strVal });
           biHandled = !target.dispatchEvent(bi);
         } catch (_) {}
+        checkFormTarget(formTarget);
         const afterBiNorm = normWs(target.innerText || target.textContent || "");
         const okAfterBi = biHandled || (
           append
@@ -1745,6 +2084,7 @@ IN_PAGE_RUNTIME_JS = r"""
             inserted = Boolean(document.execCommand("insertText", false, strVal));
           } catch (_) {}
         }
+        checkFormTarget(formTarget);
         const afterExecNorm = normWs(target.innerText || target.textContent || "");
         const okAfterExec = append ? afterExecNorm.endsWith(expNorm) : (afterExecNorm === expNorm || afterExecNorm.length > 0);
         if (!inserted && !okAfterExec) {
@@ -1757,23 +2097,24 @@ IN_PAGE_RUNTIME_JS = r"""
           target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: strVal }));
         }
       }
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      store.mutationSeq++;
-      return;
+      return finishEdit();
     }
 
     const tag = tagOf(target);
     const win = (target && target.ownerDocument && target.ownerDocument.defaultView) || window;
     if (tag === "select") {
-      let matchedOptVal = strVal;
+      let matchedOption;
       if (target.options) {
         for (const opt of target.options) {
           if (opt.value === strVal || cleanStr(opt.text).toLowerCase() === strVal.toLowerCase()) {
-            matchedOptVal = opt.value;
+            matchedOption = opt;
             break;
           }
         }
       }
+      if (!matchedOption) throw new Error("Select option not found");
+      if (matchedOption.disabled || matchedOption.matches?.(":disabled")) throw new Error("Select option is disabled");
+      const matchedOptVal = matchedOption.value;
       const selProto = win.HTMLSelectElement && win.HTMLSelectElement.prototype;
       const selDesc = selProto ? Object.getOwnPropertyDescriptor(selProto, "value") : null;
       try {
@@ -1784,8 +2125,8 @@ IN_PAGE_RUNTIME_JS = r"""
       }
       target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
-      store.mutationSeq++;
-      return;
+      return verify(() => target.value === matchedOptVal && matchedOption.selected !== false
+        && !matchedOption.disabled && !matchedOption.matches?.(":disabled"), "Select rejected the option");
     }
 
     const finalVal = append ? (String(target.value || "") + strVal) : strVal;
@@ -1819,25 +2160,13 @@ IN_PAGE_RUNTIME_JS = r"""
         }
         curRoot = host.getRootNode ? host.getRootNode() : null;
       }
-      store.mutationSeq++;
-      return;
+      return verify(() => target.value === finalVal);
     }
 
-    try {
-      target.focus({ preventScroll: true });
-    } catch (_) {}
-    try {
-      target.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: finalVal }));
-    } catch (_) {}
-    if ("value" in target) {
-      try { target.value = finalVal; } catch (_) {}
-    }
-    target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: finalVal }));
-    target.dispatchEvent(new Event("change", { bubbles: true }));
-    store.mutationSeq++;
+    throw new Error("Target is not an editable field");
   }
 
-  async function waitQuietDom(quietMs = 15, maxWaitMs = 110) {
+  async function waitQuietDom(quietMs = 5, maxWaitMs = 30) {
     const start = performance.now();
     let lastSeenSeq = store.mutationSeq;
     let lastChangeTime = start;
@@ -2917,6 +3246,58 @@ ${expr}
     return null;
   }
 
+  const formProto = typeof HTMLFormElement !== "undefined" ? HTMLFormElement.prototype : null;
+  const formElementsGetter = formProto ? Object.getOwnPropertyDescriptor(formProto, "elements")?.get : null;
+  const formNoValidateGetter = formProto ? Object.getOwnPropertyDescriptor(formProto, "noValidate")?.get : null;
+  const formCheckValidity = formProto?.checkValidity || null;
+  const formRequestSubmit = formProto?.requestSubmit || null;
+  const formSubmit = formProto?.submit || null;
+
+  function formControls(form) {
+    const list = formElementsGetter
+      ? formElementsGetter.call(form)
+      : form.querySelectorAll("input[name], select[name], textarea[name]");
+    return Array.from(list || []);
+  }
+
+  function isFormNoValidate(form) {
+    return formNoValidateGetter ? Boolean(formNoValidateGetter.call(form)) : Boolean(form.noValidate);
+  }
+
+  function isSubmitterNoValidate(submitter) {
+    if (!submitter) return false;
+    const proto = submitter.constructor?.prototype;
+    const getter = proto ? Object.getOwnPropertyDescriptor(proto, "formNoValidate")?.get : null;
+    if (getter) return Boolean(getter.call(submitter));
+    return Element.prototype.hasAttribute.call(submitter, "formnovalidate");
+  }
+
+  function checkFormValidity(form) {
+    return formCheckValidity ? formCheckValidity.call(form) : form.checkValidity();
+  }
+
+  function submitFormElement(form, submitter) {
+    if (formRequestSubmit) {
+      if (submitter) formRequestSubmit.call(form, submitter);
+      else formRequestSubmit.call(form);
+      return true;
+    }
+    if (formSubmit) {
+      formSubmit.call(form);
+      return true;
+    }
+    if (typeof form.requestSubmit === "function") {
+      if (submitter) form.requestSubmit(submitter);
+      else form.requestSubmit();
+      return true;
+    }
+    if (typeof form.submit === "function") {
+      form.submit();
+      return true;
+    }
+    return false;
+  }
+
   function collectDeclarativeWebMcpForms() {
     if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
       return [];
@@ -2930,8 +3311,9 @@ ${expr}
       const autoSubmit = form.hasAttribute("toolautosubmit");
       const properties = {};
       const required = [];
-      const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
+      const controls = formControls(form);
       for (const ctrl of controls) {
+        if (!["input", "select", "textarea"].includes(tagOf(ctrl)) || ctrl.form !== form) continue;
         const fieldName = String(ctrl.getAttribute("name") || "").trim();
         if (!fieldName) continue;
         const fType = String(ctrl.getAttribute("type") || ctrl.tagName || "text").toLowerCase();
@@ -3020,49 +3402,54 @@ ${expr}
     return out;
   }
 
-  function invokeDeclarativeWebMcpForm(decl, args) {
+  class FormValidationError extends Error {}
+
+  function checkWrites(writes) {
+    for (const check of writes.values()) check();
+  }
+
+  function validateSubmission(form, submitter, writes) {
+    checkWrites(writes);
+    if (submitter && (!submitter.isConnected || submitter.matches(':disabled,[aria-disabled="true"]'))) {
+      throw new FormValidationError("Submit control is disabled");
+    }
+    if (!isFormNoValidate(form) && !isSubmitterNoValidate(submitter) && !checkFormValidity(form)) {
+      throw new FormValidationError("Form failed native validation");
+    }
+    writes.clear();
+  }
+
+  async function invokeDeclarativeWebMcpForm(decl, args, writes, formTarget) {
     const form = decl.form;
     const payload = (args && typeof args === "object") ? args : {};
     const fieldsFilled = [];
-    const controls = Array.from(form.querySelectorAll("input[name], select[name], textarea[name]"));
+    const missing = new Set(Object.keys(payload).filter(key => key !== "__submit"));
+    const controls = formControls(form);
     for (const ctrl of controls) {
+      if (!["input", "select", "textarea"].includes(tagOf(ctrl)) || ctrl.form !== form) continue;
       const fieldName = String(ctrl.getAttribute("name") || "").trim();
       if (!fieldName || !(fieldName in payload)) continue;
+      checkFormTarget(formTarget);
       const val = payload[fieldName];
-      const tag = String(ctrl.tagName || "").toUpperCase();
-      const fType = String(ctrl.getAttribute("type") || "").toLowerCase();
-      if (tag === "INPUT" && fType === "checkbox") {
-        ctrl.checked = Boolean(val);
-        ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-        ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-        fieldsFilled.push(fieldName);
-      } else if (tag === "INPUT" && fType === "radio") {
-        if (String(ctrl.value) === String(val)) {
-          ctrl.checked = true;
-          ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-          ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-          fieldsFilled.push(fieldName);
-        }
-      } else if (tag === "SELECT") {
-        ctrl.value = String(val);
-        ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-        ctrl.dispatchEvent(new Event("change", { bubbles: true }));
-        fieldsFilled.push(fieldName);
-      } else {
-        setNativeValue(ctrl, String(val ?? ""), false);
-        fieldsFilled.push(fieldName);
-      }
+      const radio = ctrl.type === "radio";
+      if (radio && String(ctrl.value) !== String(val)) continue;
+      const value = String(val ?? "");
+      const checked = !["", "false", "0", "off", "no", "unchecked"].includes(value.trim().toLowerCase());
+      await setNativeValue(ctrl, radio || (ctrl.type === "checkbox" ? checked : value), false, writes, undefined, formTarget);
+      fieldsFilled.push(fieldName);
+      missing.delete(fieldName);
     }
+    if (missing.size) throw new Error(`Unavailable form field or choice: ${[...missing].join(", ")}`);
+    // A later input or change listener can invalidate an earlier field.
+    if (writes.size) await new Promise(resolve => setTimeout(resolve, 0));
     const shouldSubmit = payload.__submit !== false;
     let submitted = false;
     if (shouldSubmit) {
-      if (typeof form.requestSubmit === "function") {
-        form.requestSubmit();
-        submitted = true;
-      } else if (typeof form.submit === "function") {
-        form.submit();
-        submitted = true;
-      }
+      checkFormTarget(formTarget);
+      validateSubmission(form, undefined, writes);
+      submitted = submitFormElement(form, undefined);
+    } else {
+      checkWrites(writes);
     }
     return {
       ok: true,
@@ -3073,7 +3460,7 @@ ${expr}
     };
   }
 
-  async function invokeWebMcp(toolName, args) {
+  async function invokeWebMcp(toolName, args, formTarget, writes = new Map()) {
     const targetName = String(toolName);
     const callArgs = args || {};
     const testCtx = getWebMcpTestingContext();
@@ -3121,7 +3508,7 @@ ${expr}
     }
     const decl = collectDeclarativeWebMcpForms().find(d => d.name === targetName);
     if (decl) {
-      return invokeDeclarativeWebMcpForm(decl, callArgs);
+      return invokeDeclarativeWebMcpForm(decl, callArgs, writes, formTarget);
     }
     const vTool = virtualTools.get(targetName);
     if (vTool) {
@@ -3129,10 +3516,11 @@ ${expr}
       const subRes = await executeBatch({
         agent: "macro",
         virtualMacro: true,
+        formTarget,
         steps: interpolatedSteps,
         skipSnapshot: true,
         settle: true
-      });
+      }, writes);
       if (subRes.errors && subRes.errors.length > 0) {
         throw new Error(`Virtual WebMCP macro '${targetName}' failed: ${subRes.errors.join("; ")}`);
       }
@@ -3414,7 +3802,57 @@ ${expr}
     return typeof out === "function" ? await out() : out;
   }
 
-  async function executeBatch(req) {
+  // A host wait can split one form into several in-page calls. Keep checks
+  // private to this runtime and consume them only in the same agent's batch.
+  const pendingWrites = new WeakMap();
+
+  // A function supplied via CDP also works on pages with a strict CSP.
+  async function verify(spec, predicate) {
+    const start = performance.now();
+    const deadline = start + (spec.timeoutMs ?? 3000);
+    const elapsed = () => Math.round(performance.now() - start);
+    const fields = Object.keys(spec).filter(k => k !== "timeoutMs");
+    let missing;
+    do {
+      missing = fields.find(k =>
+        (k === "text" && !getVisiblePageText().includes(spec.text)) ||
+        (k === "selector" && !matchSingleSelectorOrUid(spec.selector, true)) ||
+        (k === "urlContains" && !location.href.includes(spec.urlContains)));
+      if (!missing && predicate) {
+        let timer;
+        try {
+          const ok = await Promise.race([
+            Promise.resolve(predicate()).then(v => typeof v === "function" ? v() : v),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now())); })
+          ]);
+          if (!ok) missing = "js";
+        } catch (err) {
+          if (err instanceof CspCompileError) return null;
+          missing = "js";
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!missing) return { ok: true, matched: fields.join("+"), ms: elapsed() };
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await new Promise(r => setTimeout(r, Math.min(15, remaining)));
+    } while (performance.now() < deadline);
+    return { ok: false, missing, ms: elapsed() };
+  }
+
+  function visibleModals() {
+    return Array.from(document.querySelectorAll('dialog[open],[role="alertdialog"],[aria-modal="true"]')).filter(isVisible);
+  }
+
+  function modalLines(modal) {
+    const controls = modal.querySelectorAll('button,input,select,textarea,a[href],[role="button"]');
+    return [modal, ...Array.from(controls).filter(isVisible).slice(0, 12)].map(el =>
+      `+ ${getUid(el)} ${el === modal ? "dialog" : getRole(el)} ${JSON.stringify(getLabel(el))}`);
+  }
+
+  async function executeBatch(req, inheritedWrites) {
+    checkFormTarget(req.formTarget);
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
     }
@@ -3432,14 +3870,23 @@ ${expr}
     const agentId = String(req.agent || "default");
     const st = getAgentState(agentId);
     const steps = req.steps || [];
+    const formBatch = req.formBatchId || req.formTarget || steps.some(s => /^(fill|set|type|select|upload|webmcp|calltool)$/i.test(s.op || s.action));
+    const totalSteps = req.totalSteps ?? steps.length;
+    const watch = req.abortOnModal !== false && totalSteps > 1;
+    // A trusted click can return to the host and resume in another slice.
+    if (watch && (!req.batchId || st.watch?.id !== req.batchId)) {
+      st.watch = { id: req.batchId, known: new Set(visibleModals()), path: location.pathname, origin: location.origin };
+    }
+    const compact = req.observe === "header" || (req.observe === "verify" && !!req.expect);
     const query = String(req.query || "");
     const foldTables = req.fullTable !== true;
     const fullPage = req.fullPage === true;
     const viewChanged = (query !== st.lastQuery) || (foldTables !== st.lastFoldTables) || (fullPage !== st.lastFullPage);
-    const forceFull = req.diff === false || req.fullTable === true || req.fullPage === true || viewChanged;
+    const newDocument = !st.lastLinesByUid.size && (req.watchOffset > 0 || req.stepOffset > 0);
+    const forceFull = req.diff === false || req.fullTable === true || req.fullPage === true || viewChanged || newDocument;
     const hadBaseline = st.lastLinesByUid.size > 0 && !viewChanged;
 
-    if (steps.length === 0 && !req.hadPreSteps && req.diff === true && !forceFull && hadBaseline && store.mutationSeq === st.lastSnapSeq) {
+    if (steps.length === 0 && !req.expect && !req.hadPreSteps && req.diff === true && !forceFull && hadBaseline && store.mutationSeq === st.lastSnapSeq) {
       const fastMs = +(performance.now() - tBatchStart).toFixed(2);
       return {
         unchanged: true,
@@ -3454,7 +3901,7 @@ ${expr}
       };
     }
 
-    if (!hadBaseline && !forceFull && !query && steps.length > 0 && !req.skipSnapshot) {
+    if (!hadBaseline && !forceFull && !query && steps.length > 0 && !req.skipSnapshot && !compact) {
       const base = collectSnapshot("", 180, foldTables, fullPage);
       st.lastLinesByUid = base.currentMap;
       st.lastCrc = base.newCrc;
@@ -3470,6 +3917,7 @@ ${expr}
     const escalations = [];
     const stepOffset = Number(req.stepOffset || 0);
     const tExecStart = performance.now();
+    let ranMacro = false;
 
     const makeNavigatedEarlyReturn = (nextIdx) => ({
       navigated: true,
@@ -3616,8 +4064,22 @@ ${expr}
       return rawStep;
     }
 
-    if (req.virtualMacro && steps.some(step => normalizeStepInPage(step).required)) {
-      throw new Error("Required waits must run through the host");
+    if (req.virtualMacro || req.macroDocument) {
+      for (const raw of steps) {
+        const step = normalizeStepInPage(raw);
+        if (req.virtualMacro && step.required) throw new Error("Required waits must run through the host");
+        if (step.chromeTabId !== undefined && step.chromeTabId !== req.formTarget?.tabId) {
+          throw new Error("Macro form target tab mismatch");
+        }
+        if (step.formDocument !== undefined && step.formDocument !== store.waitDocument) {
+          throw new Error("Autofill document changed. Prepare the form again.");
+        }
+        for (const key of ["targetOrigin", "target_origin", "expectedOrigin", "expected_origin"]) {
+          if (key in step && new URL(step[key]).origin !== location.origin) {
+            throw new Error("Macro form target origin mismatch");
+          }
+        }
+      }
     }
 
     if (steps.length > 0) {
@@ -3627,7 +4089,28 @@ ${expr}
       }
     }
 
+    const pending = req.formBatchId && pendingWrites.get(st);
+    const writes = inheritedWrites || (pending && pending.id === req.formBatchId ? pending.writes : new Map());
+    // Trusted input returns to the host mid-loop. Register this same map
+    // before dispatch so every continuation sees writes made so far.
+    if (req.formBatchId) pendingWrites.set(st, { id: req.formBatchId, writes });
+    const checkClick = async el => {
+      const button = el?.closest?.("button,input") || el;
+      if (!button?.form || !["submit", "image"].includes(button.type)) return;
+      const form = button.form;
+      // Let the focused field's blur/change handlers run before handing
+      // the click to Chrome, while all earlier field checks still apply.
+      button.focus({ preventScroll: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (button.form !== form || !["submit", "image"].includes(button.type)) {
+        throw new FormValidationError("Submit control changed");
+      }
+      checkFormTarget(req.formTarget);
+      validateSubmission(form, button, writes);
+    };
+    let pendingFile = false;
     for (let i = 0; i < steps.length; i++) {
+      if (formBatch && errors.length) break;
       const s = normalizeStepInPage(steps[i] || {});
       let op = String(s.op || s.action || "").trim().toLowerCase();
       let targetRef = s.uid || s.ref || s.target || s.selector || s.css || s.locator || s.label || s.id || s.name;
@@ -3635,7 +4118,50 @@ ${expr}
         targetRef = s.text;
       }
       const stepValue = s.value !== undefined ? s.value : s.text;
-        const stepNum = stepOffset + i + 1;
+      const stepNum = stepOffset + i + 1;
+      if ((!op || op === "expect") && s.expect) continue;
+      if (req.formTarget) {
+        try {
+          checkFormTarget(req.formTarget);
+        } catch (err) {
+          errors.push(`step ${stepNum} (${op}): ${err.message || err}`);
+          break;
+        }
+      }
+      if (watch) {
+        const w = st.watch;
+        const checkStart = performance.now();
+        const reading = ["wait", "sleep", "delay", "settle", "waitfor", "wait_for", "waituntil", "text", "readtext", "snapshot", "diff"].includes(op);
+        let modal, reason;
+        const position = (req.watchOffset || 0) + stepNum;
+        if (position > 1 && !reading) {
+          const open = visibleModals();
+          for (const old of w.known) if (!open.includes(old)) w.known.delete(old);
+          modal = open.filter(el => !w.known.has(el)).pop();
+          if (modal) {
+            const target = s.x != null && s.y != null ? document.elementFromPoint(s.x, s.y) :
+              (targetRef ? resolveEl(targetRef) :
+               (["press", "key", "type"].includes(op) ? document.activeElement : null));
+            if (!target || !modal.contains(target)) reason = "unexpected_modal";
+          }
+          if (!reason && !w.navigation && (w.path !== location.pathname || w.origin !== location.origin)) {
+            reason = "unexpected_navigation";
+          }
+        }
+        if (reason) {
+          const lines = modal ? modalLines(modal) : [];
+          const ms = +(performance.now() - checkStart).toFixed(3);
+          return { ...makeNavigatedEarlyReturn(i), navigated: false, lines,
+            needs_replan: { reason, at_step: position, total: totalSteps, completed: position - 1, ms } };
+        }
+        if (!reading) {
+          w.path = location.pathname;
+          w.origin = location.origin;
+          w.navigation = ["goto", "open", "navigate", "submit"].includes(op) ||
+            (op === "click" && !!resolveEl(targetRef)?.closest('a[href],button[type="submit"],input[type="submit"],form button:not([type])')) ||
+            (["press", "key"].includes(op) && s.key === "Enter");
+        }
+      }
       if (!op) {
         if (!s.optional) {
           errors.push(`step ${stepNum}: missing 'op' (or 'action') field; valid ops: click, fill, set, type, select, upload, move, press, key, waitFor, wait, text, eval, callTool`);
@@ -3659,6 +4185,14 @@ ${expr}
         continue;
       }
       try {
+        checkFormTarget(req.formTarget);
+        checkWrites(writes);
+        // Implicit file fills can collect several input IDs for the host.
+        // A dependent action must wait for host confirmation of each upload.
+        const nextFile = pendingFile && targetRef && resolveEl(targetRef);
+        if (pendingFile && (!["fill", "set", "type"].includes(op) || nextFile?.type !== "file")) {
+          throw new Error("Use an upload step before dependent actions");
+        }
         const hasWaitCond = (
           s.text !== undefined || s.anyText !== undefined || s.selector !== undefined
           || s.url !== undefined || s.gone !== undefined || s.textGone !== undefined
@@ -3804,7 +4338,8 @@ ${expr}
         }
         if (op === "webmcp" || op === "calltool") {
           const tName = s.tool || s.name || s.target;
-          const res = await invokeWebMcp(tName, s.args || stepValue || {});
+          const res = await invokeWebMcp(tName, s.args || stepValue || {}, req.formTarget, writes);
+          if (res?.macro) ranMacro = true;
           store.mutationSeq++;
           if (res !== undefined) {
             evalOutputs.push(`webmcp(${tName}): ${safeStringifyEval(res)}`);
@@ -3822,7 +4357,10 @@ ${expr}
           active.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
           active.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true }));
           if (key === "Enter" && active && active.form) {
-            active.form.requestSubmit ? active.form.requestSubmit() : active.form.submit();
+            const submitter = ["submit", "image"].includes(active.type) ? active : undefined;
+            checkFormTarget(req.formTarget);
+            validateSubmission(active.form, submitter, writes);
+            submitFormElement(active.form, submitter);
             if (!store.navigating) await new Promise(r => setTimeout(r, 0));
           }
           if (store.navigating) return makeNavigatedEarlyReturn(i + 1);
@@ -3833,6 +4371,7 @@ ${expr}
           const hitEl = document.elementFromPoint(s.x, s.y);
           updateAgentCursor(st, hitEl, op, s.x, s.y);
           if (op === "click") {
+            await checkClick(hitEl);
             const vw = window.innerWidth || document.documentElement.clientWidth || 0;
             const vh = window.innerHeight || document.documentElement.clientHeight || 0;
             if (req.cdpClick && s.x >= 0 && s.y >= 0 && s.x < vw && s.y < vh) {
@@ -3846,7 +4385,7 @@ ${expr}
           continue;
         }
 
-        if (op === "type" && !targetRef && stepValue !== undefined && req.cdpClick && document.activeElement && isCrossOriginIframeEl(document.activeElement)) {
+        if (op === "type" && !targetRef && !req.formTarget && stepValue !== undefined && req.cdpClick && document.activeElement && isCrossOriginIframeEl(document.activeElement)) {
           store.mutationSeq++;
           return makeCdpInputReturn(i + 1, {
             kind: "type",
@@ -3862,7 +4401,10 @@ ${expr}
           continue;
         }
 
-        let el = resolveEl(targetRef);
+        let el = nextFile || resolveEl(targetRef);
+        if (s.formField && (!el || fieldIdentity(el) !== s.formField)) {
+          throw new Error("Autofill field changed. Prepare the form again.");
+        }
         if (!el) {
           const ocrItem = resolveOcrTarget(targetRef);
           if (ocrItem) {
@@ -3989,14 +4531,20 @@ ${expr}
               escalations.push({ step: stepNum, reason: "file_input_missing", uid: getUid(el), handled: true });
               continue;
             }
+            if (req.virtualMacro) throw new Error("File uploads must run through the host");
+            if (fileEl.disabled || fileEl.matches?.(":disabled")) throw new Error("File input is disabled");
             const fUid = getUid(fileEl);
             fileEl.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
+          if (op === "click") await checkClick(el);
           if (req.cdpClick) {
             const pt = resolveTrustedClickPoint(el);
             if (pt) {
+              // The next key is routed by document.activeElement. Transfer focus
+              // before the trusted click crosses into a different renderer.
+              if (isCrossOriginIframeEl(el)) el.focus({ preventScroll: true });
               return makeCdpClickReturn(i + 1, pt.x, pt.y);
             }
           }
@@ -4017,7 +4565,7 @@ ${expr}
               const innerTarget = innerDoc.querySelector(innerSel);
               if (innerTarget) {
                 try { innerTarget.focus({ preventScroll: true }); } catch (_) {}
-                setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append));
+                await setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append), writes, undefined, req.formTarget);
                 continue;
               }
             }
@@ -4053,58 +4601,29 @@ ${expr}
               el.dispatchEvent(new Event("change", { bubbles: true }));
               continue;
             }
+            if (req.virtualMacro) throw new Error("File uploads must run through the host");
+            if (el.disabled || el.matches?.(":disabled")) throw new Error("File input is disabled");
+            pendingFile = true;
             const fUid = getUid(el);
             el.setAttribute("data-fmu-upload-uid", fUid);
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
-          el.focus({ preventScroll: true });
-          setNativeValue(el, stepValue ?? "", Boolean(s.append));
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget, true, targetRef);
         } else if (op === "select") {
-          if (tagOf(el) !== "select") {
-            if (!s.optional) {
-              errors.push(`step ${stepNum} (${op}): target '${targetRef}' resolved to <${tagOf(el) || "unknown"}>, expected <select>`);
-            }
-            continue;
-          }
-          el.focus({ preventScroll: true });
-          const desired = String(stepValue ?? "");
-          let matched = false;
-          let selectedOptVal = "";
-          if (el.options) {
-            for (const opt of el.options) {
-              if (opt.value === desired || cleanStr(opt.text).toLowerCase() === desired.toLowerCase()) {
-                selectedOptVal = opt.value;
-                matched = true;
-                break;
-              }
-            }
-          }
-          if (!matched) {
-            if (!s.optional) {
-              errors.push(`step ${stepNum} (${op}): option '${desired}' not found in <select> (${targetRef})`);
-            }
-            continue;
-          }
-          const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-          const selProto = win.HTMLSelectElement && win.HTMLSelectElement.prototype;
-          const selDesc = selProto ? Object.getOwnPropertyDescriptor(selProto, "value") : null;
-          try {
-            if (selDesc && selDesc.set) selDesc.set.call(el, selectedOptVal);
-            else el.value = selectedOptVal;
-          } catch (_) {
-            el.value = selectedOptVal;
-          }
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
-          store.mutationSeq++;
+          if (!el.options) throw new Error("Target is not a select field");
+          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget, true, targetRef);
         }
       } catch (err) {
+        // A submit-only batch may have no preceding fill to mark it as a form.
+        if (err instanceof FormValidationError && !formBatch) throw err;
         if (req.guarded && (op === "eval" || op === "evaluate")) throw err;
         errors.push(`step ${stepNum} (${op}): ${err.message || err}`);
       }
     }
 
+    if (req.formBatchId && !req.skipSnapshot && !req.moreFormSteps) pendingWrites.delete(st);
+    if (!errors.length) checkWrites(writes);
     const execMs = +(performance.now() - tExecStart).toFixed(2);
     if (store.navigating) {
       return makeNavigatedEarlyReturn(steps.length);
@@ -4126,15 +4645,37 @@ ${expr}
     }
 
     let settleMs = 0;
-    if ((steps.length > 0 || req.hadPreSteps) && req.settle !== false) {
+    // Explicit predicates already wait for their result. Only settle a DOM snapshot.
+    if ((!compact || errors.length) && (steps.length || req.hadPreSteps) && req.settle !== false) {
       const tSettle0 = performance.now();
-      await waitQuietDom(14, 100);
+      if (ranMacro) {
+        // A virtual macro runs entirely in-page. Let its queued frame callbacks
+        // publish their changes, bounding the wait on throttled background tabs.
+        await new Promise(resolve => {
+          const frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+          const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 60);
+        });
+      } else {
+        await waitQuietDom();
+      }
+      if (!errors.length) checkWrites(writes);
       settleMs = +(performance.now() - tSettle0).toFixed(2);
     }
     if (store.navigating) {
       return makeNavigatedEarlyReturn(steps.length);
     }
 
+    // Host-side uploads and deferred evaluations must finish before verification.
+    let verdict = null;
+    if (req.expect && !errors.length && !escalations.length && !(req.expect.js && store.strictCsp)) {
+      const predicate = req.expect.js ? () => runInPageEval(req.expect.js) : null;
+      verdict = await verify(req.expect, predicate);
+    }
+    if (compact && errors.length === 0 && verdict?.ok !== false) {
+      return { verdict, url: location.href, title: document.title, errors, evalOutputs, rawEvalValues, escalations,
+        cursor: st.cursor, lines: [], seq: store.mutationSeq, captcha: captchaHandoffPayload(),
+        timings: { execMs, settleMs, snapMs: 0, totalInPageMs: +(performance.now() - tBatchStart).toFixed(2) } };
+    }
     const tSnap0 = performance.now();
     const prevMap = st.lastLinesByUid;
     const prevCrc = st.lastCrc;
@@ -4152,7 +4693,7 @@ ${expr}
 
     const webMcpTools = listWebMcpTools().map(t => t.name);
 
-    let useDiff = !forceFull && !query && (hadBaseline || steps.length > 0 || req.hadPreSteps) && (req.diff === true || ((steps.length > 0 || req.hadPreSteps) && hadBaseline));
+    let useDiff = !(compact && verdict?.ok === false) && !forceFull && !query && (hadBaseline || steps.length > 0 || req.hadPreSteps) && (req.diff === true || ((steps.length > 0 || req.hadPreSteps) && hadBaseline));
     let outLines = [];
     if (useDiff) {
       if (prevCrc === snap.newCrc) {
@@ -4192,6 +4733,7 @@ ${expr}
       webMcpTools,
       canvases: snap.canvases || [],
       layoutIssues: snap.layoutIssues || [],
+      verdict,
       useDiff,
       errors,
       evalOutputs,
@@ -4404,6 +4946,9 @@ ${expr}
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
+    formTargets: true,
+    fieldIdentity,
+    verify,
     executeBatch,
     inspectCaptchaChallenge,
     extractCaptchaSolveInfo,

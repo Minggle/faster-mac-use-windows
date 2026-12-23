@@ -15,6 +15,8 @@ MCP_TOOL_SCHEMA = {
         "declarative `steps` batching, and `+/~/-` UID diffs. Zero focus/cursor theft. "
         "Pass `code` (`tab=cua.createBrowserTab('chrome',url); tab.click('@u1').waitFor('Confirmed')`, `cua.fetch(url)` for zero-tab logged-in Chrome fetch, `cua.runSite(site,action,args)` for headlessified sites, `cua.listTabs()`, `cua.listExtensions()`, `cua.setExtensionEnabled(name,enabled)`, `tab.text()`, or `app=cua.getApp('Calculator'); app.click('@a6')`), "
         "`{app|url, steps, agent}`, or `{parallel:[...]}`. "
+        "For authorized Chrome fills request Agent Autofill delivery='fmu'. Use tab.autofillLogin(envelope, targetOrigin=origin) or "
+        "plan=tab.prepareAutofill(purpose,targetOrigin=origin) then tab.applyAutofill(plan,envelope).diff(). Confirm before submitting payment. "
         "Each agent session gets its own Chrome tab group; pass `sessionLabel` (task/project name) to title it. "
         "Call `cua.closeMyTabs({keep:[...]})` or `{closeMyTabs:true}` ONLY when the task is completely finished with no pending login, checkout, or follow-up (closes only tabs this session opened). "
         "Use `tab.keep('reason')` / `{handoff:true}` to pin pending handoff tabs, `{ephemeral:true}` for short-lived lookups, `cua.listTabs({stale:true})` to inspect lifecycle state, and `cua.cleanupTabs()` / `cua.reopenClosedTab()` to sweep or undo."
@@ -42,7 +44,8 @@ MCP_TOOL_SCHEMA = {
             "window": {"type": "string"},
             "windowId": {"type": "integer"},
             "profile": {"type": "string", "description": "Target Chrome profile label/ID (or 'default') when multiple profiles are connected"},
-            "chromeTabId": {"type": "integer"},
+            "chromeTabId": {"type": "integer", "minimum": 1, "description": "Run steps only on this Chrome tab. A conflicting session or closed tab fails."},
+            "targetOrigin": {"type": "string", "description": "Expected form origin (scheme://host[:port]). Supply with chromeTabId for fills. Otherwise the tab's last observed origin is used. A mismatch stops the batch."},
             "url": {"type": "string", "description": "Target web URL"},
             "mode": {"type": "string", "enum": ["chrome", "extension", "headless"], "description": "Browser mode ('chrome' MV3 or 'headless')"},
             "requireExtension": {"type": "boolean"},
@@ -78,7 +81,21 @@ MCP_TOOL_SCHEMA = {
             "diff": {"type": "boolean"},
             "fullTable": {"type": "boolean"},
             "fullPage": {"type": "boolean"},
-            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value}). In structured web steps only, set required:true on waitFor to stop later steps on failure."},
+            "observe": {"type": "string", "enum": ["header", "verify", "diff"],
+                        "description": "Use verify with expect for a one-line receipt, or header for a compact result."},
+            "abortOnModal": {"type": "boolean", "default": True,
+                             "description": "Stop a batch before acting outside a newly opened modal."},
+            "expect": {"type": "object", "description": "Check all conditions together after the batch or on a step. A mismatch stops subsequent steps.",
+                       "properties": {
+                           "text": {"type": "string"}, "selector": {"type": "string"},
+                           "urlContains": {"type": "string"}, "js": {"type": "string"},
+                           "axLabel": {"type": "string"}, "ocrText": {"type": "string"},
+                           "visualChange": {"const": True}, "timeoutMs": {"type": "integer", "minimum": 0},
+                       }},
+            "ocr": {"type": "boolean", "description": "Read native window text after the batch."},
+            "ocrMode": {"type": "string", "enum": ["auto", "delta", "full"], "default": "auto",
+                        "description": "Native OCR can return compact changes. Use full for all labels."},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Batched UI steps ({op, uid|target|selector, value}). Native waitForVisualChange(timeoutMs, clip, minChangedPx) and waitForVisualQuiet(quietMs, timeoutMs, clip) use window-relative {x,y,w,h} points. Native ocr accepts clip and ocrMode. In structured web steps only, set required:true on waitFor to stop later steps on failure."},
             "reset": {"type": "boolean"},
         },
     },

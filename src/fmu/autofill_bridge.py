@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
+from fmu.autofill_broker import HANDLE
 from fmu.autofill_extract import (
     LIVE_DOM_EXTRACT_JS,
     _CONSENT_TERMS as _CONSENT_TERMS,
@@ -151,7 +153,7 @@ def _is_otp_descriptor(field: dict[str, Any]) -> bool:
         if _has_term(text, _OTP_TERMS):
             return True
     max_len = field.get("maxlength")
-    inputmode = field.get("inputmode", "").lower()
+    inputmode = (field.get("inputmode") or "").lower()
     if isinstance(max_len, int) and 4 <= max_len <= 8 and inputmode in {"numeric", "decimal"}:
         combined = f"{label} {placeholder} {name}"
         if any(k in _norm_tokens(combined) for k in ("code", "verify", "digit", "pin", "token", "auth")):
@@ -165,7 +167,7 @@ def _detect_split_otp_boxes(fields: list[dict[str, Any]]) -> list[dict[str, Any]
     for f in fields:
         is_single_box = (
             f.get("maxlength") == 1
-            and f.get("type", "text").lower() in {"text", "tel", "number"}
+            and (f.get("type") or "text").lower() in {"text", "tel", "number"}
             and not f.get("consent")
         )
         if is_single_box:
@@ -228,6 +230,10 @@ def _extract_raw_from_source(
             document_url = raw.get("url")
             live_url = tab_url or document_url
             live_origin = normalize_target_origin(live_url)
+            if not live_origin:
+                raise ValueError("Live autofill requires an HTTP(S) document")
+            if not raw.get("formDocument"):
+                raise ValueError("Missing autofill document identity. Prepare the form again.")
             if tab_url and document_url and normalize_target_origin(document_url) != live_origin:
                 raise ValueError("Extracted document origin does not match the live tab origin")
             if live_url and target_origin is not None and normalize_target_origin(target_origin) != live_origin:
@@ -350,7 +356,15 @@ def prepare_autofill_plan(
         eff_purpose = None
 
     # Agent Autofill requires target_origin and purpose to be supplied together
-    match_args: dict[str, Any] = {"fields": list(fields)}
+    # The broker echoes field_id and uid, but drops other locator metadata.
+    # Scope the broker's field IDs to the document and element while keeping the DOM IDs
+    # and browser UIDs in the public plan unchanged.
+    document = raw.get("formDocument")
+    identities = raw.get("formFields", {})
+    match_args: dict[str, Any] = {"fields": [
+        {**field, "field_id": f"fmu:{document}.{identities[field['uid']]}:{field['field_id']}"} if document else field
+        for field in fields
+    ]}
     if resolved_origin and eff_purpose:
         match_args["target_origin"] = resolved_origin
         match_args["purpose"] = eff_purpose
@@ -385,7 +399,7 @@ def prepare_autofill_plan(
         "recommended_tools": credential_recommended,
     }
     if has_signup_or_change:
-        credential_handoff["tool_router"] = _build_core_router_fallback(credential_recommended)
+        credential_handoff["tool_router"] = _build_core_router_fallback(["generate_and_store_password"])
 
     financial_recommended = (
         ["match_financial_records", "request_financial_fields"] if has_financial else []
@@ -425,7 +439,10 @@ def prepare_autofill_plan(
 
     return JsonDict(
         {
+            **({"chromeTabId": source.chromeTabId, "documentToken": raw["documentToken"]}
+               if raw.get("documentToken") and getattr(source, "chromeTabId", None) is not None else {}),
             "target_origin": resolved_origin,
+            **({"formDocument": document, "formFields": identities} if document else {}),
             "purpose": eff_purpose,
             "fields": fields,
             "match_form_fields_args": match_args,
@@ -460,13 +477,15 @@ def _unwrap_autofill_value(raw_val: Any) -> str | None:
     if raw_val is None:
         return None
     if isinstance(raw_val, dict):
-        if "value" in raw_val:
-            inner = raw_val["value"]
-            return None if inner is None else str(inner)
-        if "code" in raw_val:
-            inner_c = raw_val["code"]
-            return None if inner_c is None else str(inner_c)
-    return str(raw_val)
+        if "handle" in raw_val:
+            raise ValueError("Pass the Agent Autofill envelope as values or otpCode")
+        raw_val = raw_val.get("value", raw_val.get("code", raw_val))
+    if raw_val is None:
+        return None
+    value = str(raw_val)
+    if HANDLE.search(value):
+        raise ValueError("A handle cannot be used as a literal form value")
+    return value
 
 
 def build_autofill_steps(
@@ -476,8 +495,16 @@ def build_autofill_steps(
     otp_code: str | dict[str, Any] | None = None,
     otp_uid: str | None = None,
     submit_uids: set[str] | list[str] | None = None,
+    target_origin: str | None = None,
+    field_bindings: dict[tuple[str, str], tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build batched fill/select steps from matched rows + values while refusing submit/consent clicks."""
+    # Compile a value-free field map. Never put even a one-use handle in a
+    # regular fill step (these can be recorded, replayed, or returned to a caller).
+    delivery = handle_delivery(values, otp_code)
+    if delivery:
+        return _handle_targets(rows_or_plan, delivery["fields"], otp_uid, submit_uids)
+
     raw_vals = dict(values or {})
     if (
         isinstance(raw_vals.get("fields"), dict)
@@ -486,6 +513,23 @@ def build_autofill_steps(
         val_map: dict[str, Any] = dict(raw_vals["fields"])
     else:
         val_map = raw_vals
+    plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
+    origins = {normalize_target_origin(o) for o in (
+        target_origin, plan.get("target_origin"), raw_vals.get("target_origin"),
+    ) if o is not None}
+    # The broker returns credential provenance on the result and profile
+    # provenance on individual fields. Neither may override the plan.
+    for value in (raw_vals, *val_map.values(), otp_code):
+        if isinstance(value, dict) and isinstance(value.get("provenance"), dict):
+            scoped = value["provenance"].get("target_origin")
+            if scoped and scoped != "local://agent-autofill":
+                origins.add(normalize_target_origin(scoped))
+    if None in origins or len(origins) > 1:
+        raise ValueError("Invalid or conflicting autofill target origins")
+    target = {"targetOrigin": origins.pop()} if origins else {}
+    for key in ("chromeTabId", "formDocument"):
+        if plan.get(key) is not None:
+            target[key] = plan[key]
     blocked_submit_uids: set[str] = {str(u).lower() for u in (submit_uids or ())}
 
     if isinstance(rows_or_plan, dict):
@@ -511,6 +555,15 @@ def build_autofill_steps(
 
     steps: list[dict[str, Any]] = []
     seen_uids: set[str] = set()
+    identities = dict(plan.get("formFields") or {})
+    otp_candidates: list[dict[str, Any]] = []
+
+    def add_step(uid: str, op: str, value: str | bool) -> None:
+        if "formDocument" in target and uid not in identities:
+            raise ValueError("Unrecognized autofill field. Prepare the form again.")
+        binding = {"formField": identities[uid]} if uid in identities else {}
+        steps.append({**target, **binding, "op": op, "uid": uid, "value": value})
+        seen_uids.add(uid)
 
     for row in rows:
         if not isinstance(row, dict):
@@ -520,7 +573,26 @@ def build_autofill_steps(
             row.get("field_id") if _UID_TOKEN_RE.fullmatch(str(row.get("field_id") or "")) else ""
         )
         uid = str(raw_uid or "").strip().lower()
-        if not uid or not _UID_TOKEN_RE.fullmatch(uid) or uid in seen_uids:
+        if not uid or not _UID_TOKEN_RE.fullmatch(uid):
+            continue
+        field_id = str(row.get("field_id") or "")
+        document = row.get("formDocument")
+        identity = row.get("formField")
+        scoped = re.fullmatch(r"fmu:([a-z0-9]+)\.(\d+):(.+)", field_id)
+        if scoped:
+            document, identity, field_id = scoped.groups()
+        elif field_id.startswith("fmu:") and row.get("status"):
+            raise ValueError("Missing autofill field identity. Prepare the form again.")
+        elif not document and field_bindings is not None and not plan.get("formDocument"):
+            binding = field_bindings.get((uid, field_id))
+            if not binding:
+                raise ValueError("Unrecognized autofill field. Prepare the form again.")
+            document, identity = binding
+        if document and target.setdefault("formDocument", document) != document:
+            raise ValueError("Conflicting autofill documents")
+        if identity and identities.setdefault(uid, identity) != identity:
+            raise ValueError("Conflicting autofill field identities")
+        if uid in seen_uids:
             continue
         role_low = str(row.get("role") or hints.get("role") or "").lower()
         type_low = str(row.get("type") or hints.get("type") or "").lower()
@@ -532,6 +604,7 @@ def build_autofill_steps(
             uid,
             *(str(fid) for fid in matched_ids if fid),
             str(row.get("field_id") or ""),
+            field_id,
             str(row.get("semantic") or ""),
             str(row.get("name") or hints.get("name") or ""),
         ):
@@ -554,6 +627,8 @@ def build_autofill_steps(
                 )
             continue
 
+        if otp_code is not None and type_low not in {"checkbox", "radio"} and role_low not in {"checkbox", "radio"}:
+            otp_candidates.append({**hints, **row, "uid": uid, "type": type_low})
         chosen_val: str | None = None
         for k in lookup_keys:
             if k in val_map:
@@ -565,16 +640,12 @@ def build_autofill_steps(
             continue
 
         if type_low in {"checkbox", "radio"} or role_low in {"checkbox", "radio"}:
-            norm_choice = chosen_val.strip().lower()
-            if norm_choice in {"", "false", "0", "no", "off", "unchecked"}:
-                continue
-            steps.append({"op": "click", "uid": uid})
-            seen_uids.add(uid)
+            checked = chosen_val.strip().lower() not in {"", "false", "0", "no", "off", "unchecked"}
+            add_step(uid, "fill", checked)
             continue
 
         op = "select" if (type_low == "select" or role_low in {"select", "combobox"}) else "fill"
-        steps.append({"op": op, "uid": uid, "value": chosen_val})
-        seen_uids.add(uid)
+        add_step(uid, op, chosen_val)
 
     if otp_code is not None:
         unwrapped_otp = _unwrap_autofill_value(otp_code)
@@ -585,22 +656,16 @@ def build_autofill_steps(
                 if norm_otp_uid in blocked_submit_uids:
                     raise ValueError(f"Refusing to target submit control {otp_uid!r} as otp_uid")
                 if norm_otp_uid and norm_otp_uid not in seen_uids:
-                    steps.append({"op": "fill", "uid": norm_otp_uid, "value": clean_otp})
-                    seen_uids.add(norm_otp_uid)
+                    add_step(norm_otp_uid, "fill", clean_otp)
                 return steps
             otp_fields = list((otp_info or {}).get("fields") or [])
             split_digits = bool((otp_info or {}).get("split_digits"))
             if not otp_fields:
-                merged_rows: list[dict[str, Any]] = []
-                for r in rows:
-                    if not isinstance(r, dict):
-                        continue
-                    r_hints = r.get("locator_hints") if isinstance(r.get("locator_hints"), dict) else {}
-                    merged_r = {**r_hints, **r}
-                    merged_rows.append(merged_r)
-                    if str(r.get("status") or "").lower() == "transient" or _is_otp_descriptor(merged_r):
-                        otp_fields.append(merged_r)
-                split_boxes = _detect_split_otp_boxes(otp_fields) or _detect_split_otp_boxes(merged_rows)
+                otp_fields = [
+                    field for field in otp_candidates
+                    if str(field.get("status") or "").lower() == "transient" or _is_otp_descriptor(field)
+                ]
+                split_boxes = _detect_split_otp_boxes(otp_fields) or _detect_split_otp_boxes(otp_candidates)
                 if split_boxes:
                     otp_fields = split_boxes
                     split_digits = True
@@ -608,12 +673,84 @@ def build_autofill_steps(
                 for ch, box in zip(clean_otp, otp_fields):
                     b_uid = str(box.get("uid") or "").lower()
                     if b_uid and b_uid not in seen_uids:
-                        steps.append({"op": "fill", "uid": b_uid, "value": ch})
-                        seen_uids.add(b_uid)
+                        add_step(b_uid, "fill", ch)
             elif otp_fields:
                 first_uid = str(otp_fields[0].get("uid") or "").lower()
                 if first_uid and first_uid not in seen_uids:
-                    steps.append({"op": "fill", "uid": first_uid, "value": clean_otp})
-                    seen_uids.add(first_uid)
+                    add_step(first_uid, "fill", clean_otp)
 
     return steps
+
+
+def handle_delivery(values: Any, otp: Any) -> dict[str, Any] | None:
+    for data, other in ((values, otp), (otp, values)):
+        if isinstance(data, dict) and "handle" in data:
+            fields = data.get("fields")
+            if (other or not isinstance(data["handle"], str) or not HANDLE.fullmatch(data["handle"])
+                    or not isinstance(fields, list) or not fields or not all(isinstance(f, str) and f for f in fields)
+                    or len(set(fields)) != len(fields)):
+                raise ValueError("Expected a single Agent Autofill handle and field names")
+            return data
+    return None
+
+
+_CARD_AUTOCOMPLETE = {
+    "card_number": "cc-number", "cardholder_name": "cc-name", "security_code": "cc-csc",
+    "expiration_month": "cc-exp-month", "expiration_year": "cc-exp-year",
+}
+
+
+def _handle_targets(
+    source: dict[str, Any] | list[dict[str, Any]], names: list[str],
+    otp_uid: str | None, submit_uids: set[str] | list[str] | None,
+) -> list[dict[str, str]]:
+    plan = source if isinstance(source, dict) else {"fields": source}
+    rows = plan.get("matched_rows") or plan.get("fields") or []
+    blocked = {str(uid).lower() for uid in (submit_uids or [])}
+    blocked.update(c["uid"].lower() for c in plan.get("submit_controls", []))
+    blocked.update(uid.lower() for uid in (plan.get("confirmation_gate") or {}).get("must_confirm_before_click", []))
+    candidates = []
+    for row in rows:
+        field = {**(row.get("locator_hints") or {}), **row}
+        uid = str(field.get("uid") or field.get("field_id") or "").lower()
+        if not _UID_TOKEN_RE.fullmatch(uid) or uid in blocked or field.get("consent"):
+            continue
+        if (field.get("role") in {"button", "checkbox", "radio"} or field.get("status") == "consent"
+                or field.get("type") in {"button", "submit", "checkbox", "radio", "hidden", "file"}):
+            continue
+        candidates.append({**field, "uid": uid})
+
+    targets = []
+    used = set()
+    for name in names:
+        if name == "password":
+            matches = [f for f in candidates if f.get("type") == "password"
+                       and "new-password" not in (f.get("autocomplete") or "")]
+        elif name == "username":
+            matches = [f for f in candidates if "username" in (f.get("autocomplete") or "").split()]
+            if not matches:
+                matches = [f for f in candidates if f.get("type") == "email" or
+                           (f.get("name") or f.get("field_id")) in {"email", "login", "username", "user"}]
+        elif name == "code":
+            inputs = [f for f in candidates if not _is_financial_descriptor(f)]
+            if otp_uid:
+                matches = [f for f in inputs if f["uid"] == otp_uid.lower()]
+            else:
+                matches = [f for f in inputs if _is_otp_descriptor(f)]
+                if not matches:
+                    matches = [f for f in inputs if f.get("status") == "transient"]
+                matches = _detect_split_otp_boxes(matches or inputs) or matches
+        else:
+            matches = [f for f in candidates if name in (f.get("matched_field_ids") or [])
+                       or name in (f.get("field_id"), f.get("name"), f.get("semantic"), f["uid"])
+                       or _CARD_AUTOCOMPLETE.get(name) in (f.get("autocomplete") or "").split()]
+        if len(matches) != 1 and not (name == "code" and 4 <= len(matches) <= 8
+                                     and all(f.get("maxlength") == 1 for f in matches)):
+            raise ValueError("Missing or ambiguous autofill target")
+        for field in matches:
+            uid = field["uid"]
+            if uid in used:
+                raise ValueError("Duplicate autofill target")
+            used.add(uid)
+            targets.append({"op": "autofill", "uid": uid, "field": name})
+    return targets

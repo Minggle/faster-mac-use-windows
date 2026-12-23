@@ -2,14 +2,75 @@
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """REPL command-line inputs and daemon requests."""
 
+import fcntl
 import io
 import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
-from unittest.mock import patch
+import textwrap
+from unittest.mock import Mock, patch
 
 import pytest
 
-from fmu import cli
+from fmu import cli, cua_runtime
+
+
+@pytest.fixture
+def runtime():
+    rt = cua_runtime.FasterMacUseRuntime()
+    yield rt
+    rt.shutdown()
+    rt.browser._cmd_q.put(None)
+
+
+@pytest.mark.parametrize("method", ["eval", "text"])
+def test_repl_assert_uses_returned_page_value(runtime, method):
+    tab = Mock()
+    getattr(tab, method + "Value").return_value = False
+    runtime._repl_env["tab"] = tab
+    with pytest.raises(AssertionError):
+        runtime.execute_repl_code(f'assert tab.{method}("false")')
+
+
+def test_repl_keeps_object_key_around_nested_comprehension(runtime):
+    code = "obj = {values: [i for i in range(3)]}; return obj['values']"
+    assert runtime.execute_repl_code(code) == "[0, 1, 2]"
+
+
+def test_repl_chained_assignment_evaluates_once(runtime):
+    make = Mock(return_value=42)
+    runtime._repl_env["make"] = make
+    assert runtime.execute_repl_code("a = b = make(); return a + b") == "84"
+    make.assert_called_once_with()
+
+
+def test_repl_string_literals_are_not_rewritten_twice(runtime):
+    assert runtime.execute_repl_code('return "__STR_1__" + "!"') == "__STR_1__!"
+
+
+@pytest.mark.parametrize("partial", ["", '{"runtimeVersion":', ConnectionResetError()])
+def test_daemon_exit_during_handshake(partial):
+    with patch.object(cli.socket, "socket") as sock:
+        conn = sock.return_value.__enter__.return_value
+        conn.makefile.return_value.__enter__.return_value.readline.side_effect = [partial]
+        assert cli._daemon_handshake("fixture.sock", False) == (None, None)
+
+
+def test_daemon_lock_still_excludes_newcomers_after_shutdown(tmp_path):
+    from fmu.platform.macos import ipc as macos_ipc
+
+    path = tmp_path / "daemon.sock"
+    lock = tmp_path / "daemon.sock.lock"
+    with lock.open("a") as waiter:
+        with patch.object(cua_runtime, "FasterMacUseRuntime"), patch.object(macos_ipc.socket, "socket") as sock:
+            sock.return_value.accept.side_effect = OSError("server closed")
+            cua_runtime.serve_runtime_daemon(str(path))
+        fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with lock.open("a") as newcomer, pytest.raises(BlockingIOError):
+            fcntl.flock(newcomer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.fixture
@@ -81,6 +142,7 @@ def test_required_wait_mixed_listener_counts_each_wait_once(code):
     assert cli._estimate_request_wait_s({"code": code}) == 60
     with (
         patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(cli.socket, "socket") as sock,
         patch.object(cli.time, "perf_counter", side_effect=[0, 60, 65]),
     ):
@@ -151,7 +213,8 @@ def test_required_wait_declared_total_reaches_listener_and_peer_once(body):
     req = {**body, "timeout": 90}
     assert cli.listener_timeout_s(req) == 90
     with (
-        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, None)),
+        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(cli.socket, "socket") as sock,
         patch.object(cli.time, "perf_counter", side_effect=[0, 50]),
     ):
@@ -165,7 +228,8 @@ def test_required_wait_short_listener_and_old_handle_failure():
         assert cli._estimate_request_wait_s({"code": code}) < 20
     assert cli._estimate_request_wait_s({"code": 't.waitForValue("undefined", dynamic)'}) >= 120
     with (
-        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, None)),
+        patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
+        patch("fmu.request.peer_pid", return_value=42),
         patch.object(cli.socket, "socket") as sock,
     ):
         for result in ("2", "T42", "Error: 'TabHandle' object has no attribute 'requireWait'"):
@@ -235,3 +299,111 @@ def test_invalid_script(tmp_path, monkeypatch, daemon, capsys, contents):
     expected = "code cannot be empty" if contents == b"" else str(script)
     assert expected in capsys.readouterr().err
     daemon.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [
+    "Error: No Chrome tab found with tabId=43",
+    "# web tab=t1\n! errors: step 1 (fill): target not found\n= unchanged",
+    '# web tab=t1 group="Agent" els=1 crc=7779ee07 seq=2 ms=57.0\n! errors: step 1 (click): target not found (@u1)\n= unchanged (crc=7779ee07, seq=2)',
+    "=== [agent-1] ===\n! error: RuntimeError: Form step failed",
+])
+def test_form_failures_reach_mcp(monkeypatch, daemon, capsys, reply):
+    daemon.return_value = reply
+    request = {"chromeTabId": 43, "steps": [{"fill": {"selector": "#test", "value": "dummy"}}]}
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cua", "arguments": request}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(msg) + "\n"))
+    cli._serve_mcp_loop(None)
+    assert json.loads(capsys.readouterr().out)["result"]["isError"]
+
+
+def test_cookbook_mcp_clients_recover_from_stale_click_is_error(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / "faster-mac-use"
+    launcher.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import sys
+            sys.path.insert(0, {str(root / "src")!r})
+            from unittest.mock import patch
+            from fmu import cli
+
+            if sys.argv[1:] == ["--shutdown"]:
+                print("# fmu daemon stopped")
+                raise SystemExit(0)
+            if sys.argv[1:] != ["mcp"]:
+                raise SystemExit(f"unexpected args: {{sys.argv[1:]}}")
+
+            clicked_review = False
+
+            def fake_daemon(req, _entry):
+                global clicked_review
+                code = str(req.get("code") or "")
+                if "createBrowserTab" in code:
+                    return '# web tab=t1\\n@u1 button "Review"'
+                if "tab.click('@u1')" in code:
+                    if not clicked_review:
+                        clicked_review = True
+                        return '# web tab=t1\\n- @u1 button "Review"\\n+ @u2 button "Confirm"'
+                    return (
+                        '# web tab=t1 group="Agent" els=1 crc=7779ee07 seq=2 ms=57.0\\n'
+                        '! errors: step 1 (click): target not found (@u1)\\n'
+                        '= unchanged (crc=7779ee07, seq=2)'
+                    )
+                if "tab.snapshot(full=True)" in code:
+                    return '# web tab=t1\\n@u2 button "Confirm"'
+                if "tab.click('@u2')" in code:
+                    return '# web tab=t1\\n~ @u2 button "Saved"'
+                if "tab.close()" in code:
+                    return "# web tab=t1 closed"
+                raise AssertionError(f"unexpected request: {{req!r}}")
+
+            with patch.object(cli, "execute_via_daemon", side_effect=fake_daemon):
+                cli._serve_mcp_loop(None)
+            """
+        ),
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    py_out = subprocess.check_output(
+        [sys.executable, str(root / "examples" / "cookbook" / "client.py")],
+        env=env,
+        text=True,
+        timeout=30,
+    )
+    assert "Recovered @u1 → @u2 Saved" in py_out
+    assert "# web tab=t1 closed" in py_out
+
+    node = shutil.which("node")
+    if node:
+        ver = subprocess.check_output([node, "-p", "process.versions.node"], text=True).strip()
+        parts = ver.split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() and (int(parts[0]), int(parts[1])) >= (22, 6):
+            ts_out = subprocess.check_output(
+                [node, "--experimental-strip-types", str(root / "examples" / "cookbook" / "client.mts")],
+                env=env,
+                text=True,
+                timeout=30,
+            )
+            assert "Recovered @u1 → @u2 Saved" in ts_out
+            assert "# web tab=t1 closed" in ts_out
+
+
+@pytest.mark.parametrize("request_body", [
+    {"chromeTabId": 43, "steps": [{"op": "fill", "selector": "#test", "value": "dummy"}]},
+    {"session": "t1", "steps": [{"fill": {"selector": "#test", "value": "dummy"}}]},
+    {"code": "cua.getTab(43).fill('#test', 'dummy').diff()"},
+    {"chromeTabId": 43, "prepareAutofill": True},
+    {"parallel": [{"autofillPlan": {"chromeTabId": 43}}]},
+])
+@pytest.mark.parametrize("version", ["1.0.2", cli.__version__])
+def test_form_actions_require_capable_daemon(request_body, version):
+    with patch.object(cli, "_daemon_handshake", return_value=(version, None)) as handshake, \
+            patch.object(cli.socket, "socket") as sock:
+        assert "lacks form target binding" in cli.execute_via_daemon(request_body, "fmu")
+        assert handshake.call_args.args[1] == "formTargets"
+        sock.assert_not_called()

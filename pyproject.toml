@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faster-mac-use"
-version = "1.0.2"
+version = "1.0.3"
 description = "Background Chrome, 171+ zero-tab site CLIs, and native macOS computer-use CLI & MCP server — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -13,6 +13,7 @@ requires-python = ">=3.10"
 authors = [{ name = "lifan-builds" }]
 keywords = ["mcp", "computer-use", "macos", "accessibility", "browser-automation", "cua", "ai-agents", "webmcp"]
 dependencies = [
+  "idna>=3",
   "playwright>=1.40.0",
   "pyyaml>=6.0",
   "comtypes>=1.4.0; sys_platform == 'win32'",

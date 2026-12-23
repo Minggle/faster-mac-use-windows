@@ -16,6 +16,11 @@ class FasterMacUse < Formula
     sha256 "a5876d0a60355af98d535c47f6cd6eb0f8a432396dab26845d380b92f8412422"
   end
 
+  resource "idna" do
+    url "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl", using: :nounzip
+    sha256 "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
+  end
+
   resource "playwright" do
     url "https://files.pythonhosted.org/packages/36/7e/4eee7678222104cddbc09582ac639675edac6247537554a8356ca52a08e3/playwright-1.66.0-py3-none-macosx_11_0_universal2.whl", using: :nounzip
     sha256 "48746d5da5a39902c83afb07e0cb800ce056cfcfeccf184f828114202f0e0594"
@@ -43,6 +48,10 @@ class FasterMacUse < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/fmu --version")
+    system libexec/"bin/python", "-c", <<~PYTHON
+      from fmu.autofill_extract import normalize_target_origin
+      assert normalize_target_origin("https://faß.example") == "https://xn--fa-hia.example"
+    PYTHON
     assert_match "fmu doctor", shell_output("#{bin}/faster-mac-use --help")
     system bin/"fmu", "setup", "--all", "--home", testpath
     assert_path_exists testpath/".fmu/extension/manifest.json"

@@ -293,7 +293,7 @@ class TestFasterMacUse(unittest.TestCase):
     def test_09_calculator_crash_recovery(self) -> None:
         if self._calculator_was_running:
             self.skipTest("Never force-quit a Calculator session that predates the suite")
-        # Force-kill the suite's Calculator to check @a UID persistence.
+        # A process restart invalidates its UIDs. Recover using the new controls.
         self.rt.execute({"reset": True})
         self.rt.execute({"surface": "app", "app": "Calculator", "steps": [{"action": "key", "key": "escape"}]})
         c_snap = self.rt.execute({"surface": "app", "app": "Calculator", "diff": False})
@@ -302,20 +302,33 @@ class TestFasterMacUse(unittest.TestCase):
             "",
         )
         self.assertTrue(seven_uid.startswith("@a"), f"Missing button 7 UID in: {c_snap}")
-        subprocess.run(["killall", "-9", "Calculator"], capture_output=True)
-        # Immediately click seven_uid (from the killed process) on Turn 2
-        c_after_kill = self.rt.execute({
-            "surface": "app",
-            "app": "Calculator",
-            "steps": [
-                {"op": "click", "uid": seven_uid},
-                {"op": "click", "name": "Multiply"},
-                {"op": "click", "name": "6"},
-                {"op": "click", "name": "Equals"},
-            ],
-        })
-        self.assertNotIn("! errors:", c_after_kill)
-        self.assertIn("42", c_after_kill)
+        pid = int(c_snap.split(" pid=", 1)[1].split()[0])
+        os.kill(pid, 9)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("Calculator did not exit")
+        steps = [
+            {"op": "click", "uid": seven_uid},
+            {"op": "click", "name": "Multiply"},
+            {"op": "click", "name": "6"},
+            {"op": "click", "name": "Equals"},
+        ]
+        stopped = self.rt.execute({"surface": "app", "app": "Calculator", "steps": steps})
+        self.assertIn('# replan_needed at_step=1/4 completed=0 reason="stale_target"', stopped)
+        fresh = next((line.split()[1] for line in stopped.splitlines() if 'button "7"' in line), "")
+        self.assertTrue(fresh.startswith("@a"), stopped)
+        self.assertNotEqual(fresh, seven_uid)
+        steps[0] = {"op": "click", "uid": fresh}
+        recovered = self.rt.execute({"surface": "app", "app": "Calculator", "steps": steps,
+                                     "expect": {"axLabel": "42", "timeoutMs": 1500}})
+        self.assertNotIn("! errors:", recovered)
+        self.assertIn("42", recovered)
 
     def test_10_multi_handle_repl_comments_and_cli_flags(self) -> None:
         url = f"{self.server.base_url}/pricing"
@@ -1132,7 +1145,7 @@ globalThis.chrome = {
       }
       if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
+        if (expr.includes("window.__fmu.executeBatch(")) {
           const hasUpload = expr.includes("demo_video.mp4") || expr.includes('"upload"');
           return {
             result: {
@@ -1359,7 +1372,7 @@ globalThis.chrome = {
       if (method === "Runtime.evaluate") {
         const expr = params.expression || "";
         state.evalExpressions.push(expr);
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
+        if (expr.includes("window.__fmu.executeBatch(")) {
           const isUpload = expr.includes("blocked.jpg");
           const isCspEval = expr.includes("await Promise.resolve");
           return {
@@ -1422,10 +1435,7 @@ globalThis.chrome = {
                         'let xtab = await cua.createBrowserTab({mode: "chrome", url: "https://x.com/compose/post", reuseExisting: true});\n'
                         'let cur = await cua.getTab();\n'
                         'let evalOut = await cur.eval("const r = await Promise.resolve(\'MV3_CSP_OK\'); return r;").diff();\n'
-                        'let upOut1 = await cur.upload("@u1", "/tmp/blocked.jpg").diff();\n'
-                        'await cur.eval("const x = await Promise.resolve(\'__enableFileAccess\'); return x;").diff();\n'
-                        'let upOut2 = await cur.upload("@u1", "/tmp/blocked.jpg").diff();\n'
-                        'return { url: cur.url, title: cur.title, evalOut: evalOut, upOut1: upOut1, upOut2: upOut2 };'
+                        'return { url: cur.url, title: cur.title, evalOut: evalOut };'
                     )
                 }
             )
@@ -1434,8 +1444,13 @@ globalThis.chrome = {
             self.assertIn("> MV3_CSP_OK", mv3_out)
             self.assertIn('+ @u9 status "MV3_CSP_OK"', mv3_out)
             expected_err = 'upload failed: enable "Allow access to file URLs" for the fmu extension in chrome://extensions'
-            self.assertEqual(mv3_out.count(expected_err), 2)
-            self.assertIn("or fix the inline fallback: file not found: /tmp/blocked.jpg", mv3_out)
+            for enable in (False, True):
+                if enable:
+                    self.rt.execute({"code": 'cur.eval("const x = await Promise.resolve(\'__enableFileAccess\'); return x;").diff()'})
+                with self.assertRaises(RuntimeError) as failed:
+                    self.rt.execute({"code": 'cur.upload("@u1", "/tmp/blocked.jpg").diff()'})
+                self.assertIn(expected_err, str(failed.exception))
+                self.assertIn("or fix the inline fallback: file not found: /tmp/blocked.jpg", str(failed.exception))
         finally:
             node_proc.terminate()
             try:
@@ -3053,7 +3068,9 @@ let windows = [360, 600].map { width in
     return window
 }
 app.finishLaunching()
-FileHandle.standardOutput.write(Data("ready\\n".utf8))
+DispatchQueue.main.async {
+    FileHandle.standardOutput.write(Data("ready\\n".utf8))
+}
 app.run()
 """)
             subprocess.run(["swiftc", str(source), "-o", str(app)], check=True)
@@ -3407,7 +3424,7 @@ app.run()
     <option value="Y">Economy</option>
     <option value="J">Business</option>
   </select>
-  <div id="custom-box" role="textbox" aria-label="Custom Widget" tabindex="0"></div>
+  <div id="custom-box" contenteditable="true" role="textbox" aria-label="Custom Widget" tabindex="0"></div>
   <button id="go-captcha" type="button" onclick="history.replaceState(null, '', '/captcha-v2/index.html')">Trigger Captcha</button>
 </main>
 <script>
@@ -3567,7 +3584,7 @@ globalThis.chrome = {
           state.uploadedFiles.push(expr);
           return { result: { value: { found: true, fileCount: 1 } } };
         }
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
+        if (expr.includes("window.__fmu.executeBatch(")) {
           if (expr.includes("SLOW_PARALLEL_OP")) {
             await new Promise(r => setTimeout(r, 380));
           }
@@ -3663,14 +3680,14 @@ globalThis.chrome = {
                     self.assertNotIn("! errors:", up_chunked_ok)
                     # Exceeding MAX_CHUNKED_UPLOAD_BYTES reports clear cap diagnostic
                     with mock.patch.object(_build_inline_files_payload, "__defaults__", (1024,)), mock.patch.object(_eb_mod, "MAX_CHUNKED_UPLOAD_BYTES", 1500):
-                        up_big = self.rt.execute(
-                            {
-                                "mode": "chrome",
-                                "session": "t_up",
-                                "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
-                            }
-                        )
-                    self.assertIn("chunked cap; upload in smaller batches", up_big)
+                        with self.assertRaisesRegex(RuntimeError, "chunked cap; upload in smaller batches"):
+                            self.rt.execute(
+                                {
+                                    "mode": "chrome",
+                                    "session": "t_up",
+                                    "steps": [{"op": "upload", "uid": "@u1", "files": [str(big_upload_file)]}],
+                                }
+                            )
 
                     # (d) Strict-CSP host cache: 1st eval escalates (eval_csp), 2nd eval pre-routes via CDP (eval_csp_cached)
                     csp1 = self.rt.execute(
@@ -4680,8 +4697,8 @@ globalThis.chrome = {
       }
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression || "");
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
-          const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
+        if (expr.startsWith('if (location.origin !== "https://shop.example")')) {
+          const payload = JSON.parse(expr.split("window.__fmu.executeBatch(")[1].slice(0, -1));
           const steps = payload.steps || [];
           if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {
             return {
@@ -4779,14 +4796,12 @@ globalThis.chrome = {
             self.assertIn("Input.insertText", ok_mv3)
             self.assertIn("Input.dispatchKeyEvent:keyDown", ok_mv3)
 
-            err_mv3 = self.rt.execute(
-                {
+            with self.assertRaises(RuntimeError) as failure:
+                self.rt.execute({
                     "chromeTabId": 901,
-                    "steps": [
-                        {"op": "fill", "uid": "@u41", "value": "9988"},
-                    ],
-                }
-            )
+                    "steps": [{"op": "fill", "uid": "@u41", "value": "9988"}],
+                })
+            err_mv3 = str(failure.exception)
             self.assertIn("cross-origin iframe verification failed for @u39", err_mv3)
             self.assertIn("expected_len=4, actual_len=1", err_mv3)
             self.assertNotIn("9988", err_mv3)
@@ -4891,8 +4906,8 @@ globalThis.chrome = {
           // Simulate scrolling drawer from (3489, 168) into visible viewport (320, 168)
           return { result: { value: { inViewport: true, x: 320, y: 168, frameIndex: 2, frameSrc: "https://js.verygoodvault.com/v2/vgs.html", frameName: "", uid: "@u184" } } };
         }
-        if (expr.startsWith("window.__fmu.executeBatch(")) {
-          const payload = JSON.parse(expr.slice("window.__fmu.executeBatch(".length, -1));
+        if (expr.startsWith('if (location.origin !== "https://app-signup.us.bill.com")')) {
+          const payload = JSON.parse(expr.split("window.__fmu.executeBatch(")[1].slice(0, -1));
           const steps = payload.steps || [];
           if (payload.cdpClick && steps.length > 0 && steps[0].op === "fill") {
             return {
@@ -6564,6 +6579,21 @@ globalThis.chrome = {{
             self.assertEqual([path for path in home.rglob("*") if path.is_file()],
                              [home / ".agents" / "skills" / "browser-routing" / "SKILL.md"])
 
+    def test_antigravity_reuses_shared_browser_routing(self) -> None:
+        from fmu.setup_cmd import SKILL_SOURCE, run_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            shared = home / ".agents" / "skills"
+            shared.mkdir(parents=True)
+            (home / ".gemini").mkdir()
+            (home / ".gemini" / "skills").symlink_to(shared, target_is_directory=True)
+            self.assertEqual(run_setup(["--all", "--home", tmp]), 0)
+            plugin = home / ".gemini/config/plugins/faster-mac-use"
+            self.assertTrue((plugin / "mcp_config.json").is_file())
+            self.assertEqual((shared / "browser-routing/SKILL.md").read_bytes(), SKILL_SOURCE.read_bytes())
+            self.assertFalse((plugin / "skills/browser-routing/SKILL.md").exists())
+
     def test_bundled_browser_routing_skill_and_antigravity_setup(self) -> None:
         from fmu.setup_cmd import ANTIGRAVITY_SOURCE, SKILL_SOURCE, run_setup
 
@@ -6575,7 +6605,9 @@ globalThis.chrome = {{
         self.assertNotIn("/Users/", skill_text)
         self.assertNotIn("gpt-delegate", skill_text)
         self.assertIn("name: browser-routing", skill_text)
-        self.assertIn("description:", skill_text)
+        description = next(line for line in skill_text.splitlines() if line.startswith("description:"))
+        self.assertRegex(description, r"\bextensions?\b")
+        self.assertRegex(description, r"\btabs?\b")
         self.assertLessEqual(len(skill_text.splitlines()), 60)
 
         bundled_rule = (ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md").read_text(encoding="utf-8")

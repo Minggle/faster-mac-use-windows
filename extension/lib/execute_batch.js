@@ -2,6 +2,7 @@
 // Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 import {
   attachedDebuggers,
+  currentTabNavGeneration,
   initializedRuntimeTabs,
   recycleChecks,
   strictCspHosts,
@@ -30,11 +31,32 @@ import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
 import { maybeAutoMuteTab } from "./tab_claims.js";
 
+function urlMatchesTarget(liveUrl, requestedUrl) {
+  const live = String(liveUrl || "").trim();
+  const req = String(requestedUrl || "").trim();
+  if (!live || !req) return false;
+  if (live === req) return true;
+  let liveParsed, reqParsed;
+  try {
+    liveParsed = new URL(live);
+    reqParsed = new URL(req);
+  } catch (_) {
+    return false;
+  }
+  if (liveParsed.origin !== reqParsed.origin) return false;
+  if ((reqParsed.pathname === "" || reqParsed.pathname === "/") && !reqParsed.search && !reqParsed.hash) {
+    return true;
+  }
+  return liveParsed.href.replace(/\/+$/, "") === reqParsed.href.replace(/\/+$/, "");
+}
+
 export async function handleExecuteBatch(id, params) {
   clearPendingPreview();
   const { tabId, runtimeJs, runtimeVersion, batchReq, guardedSteps, ...restParams } = params;
-  const guarded = Array.isArray(guardedSteps);
-  const reqPayload = guarded ? { ...restParams, guarded, steps: guardedSteps } : (batchReq || restParams);
+  const guarded = Array.isArray(guardedSteps) || Boolean(batchReq?.formTarget);
+  const reqPayload = batchReq || (guarded ? { ...restParams, guarded, steps: guardedSteps } : restParams);
+  const formTarget = reqPayload.formTarget;
+  if (formTarget && formTarget.tabId !== tabId) throw new Error("Form target tab mismatch");
   if (runtimeJs) {
     extState.cachedRuntimeJs = runtimeJs;
   }
@@ -47,7 +69,7 @@ export async function handleExecuteBatch(id, params) {
 
   let navWaitMs = 0;
   let curTabUrl = "";
-  const curTab = await getLiveTabOrThrow(tabId);
+  let curTab = await getLiveTabOrThrow(tabId);
   if (curTab) {
     if (curTab.audible) {
       void maybeAutoMuteTab(tabId, curTab);
@@ -70,15 +92,22 @@ export async function handleExecuteBatch(id, params) {
       const tNav0 = Date.now();
       await waitForTabLoad(tabId, 6000);
       navWaitMs += (Date.now() - tNav0);
-      const postLoadTab = await getLiveTabOrThrow(tabId);
-      if (postLoadTab) {
-        curTabUrl = String(postLoadTab.url || postLoadTab.pendingUrl || curTabUrl);
-      }
+      curTab = await getLiveTabOrThrow(tabId);
+      if (curTab) curTabUrl = String(curTab.url || curTab.pendingUrl || curTabUrl);
     }
+  }
+  if (formTarget && (curTab?.id !== tabId || curTab.pendingUrl
+      || (formTarget.windowId !== undefined && formTarget.windowId !== curTab.windowId)
+      || new URL(curTabUrl).origin !== formTarget.origin)) {
+    throw new Error("Form target tab or origin mismatch");
+  }
+  if (formTarget?.url && !urlMatchesTarget(curTabUrl, formTarget.url)) {
+    throw new Error("Form target URL path mismatch");
   }
   recycleChecks.get(tabId)?.();
   await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
 
+  const formGeneration = formTarget ? currentTabNavGeneration(tabId) : null;
   const injectAndRunBatch = async (payloadObj, forceReinit = false) => {
     const needsInit = forceReinit || initializedRuntimeTabs.get(tabId) !== effectiveRuntimeVer;
     if (needsInit && effectiveRuntimeJs) {
@@ -118,8 +147,22 @@ export async function handleExecuteBatch(id, params) {
           return acc;
         }, 0)
       : 0;
-    const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + 10000);
-    const batchExpr = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
+    const expectMs = payloadObj.expect ? Number(payloadObj.expect.timeoutMs ?? 3000) : 0;
+    const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + expectMs + 10000);
+    // Check the executing document before passing values to any page function.
+    const call = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
+    const reqUrlTarget = formTarget?.url ? new URL(formTarget.url) : null;
+    const strictTargetUrl = reqUrlTarget
+      && !((reqUrlTarget.pathname === "" || reqUrlTarget.pathname === "/") && !reqUrlTarget.search && !reqUrlTarget.hash)
+      ? reqUrlTarget.href.replace(/\/+$/, "")
+      : null;
+    const batchExpr = formTarget
+      ? `if (location.origin !== ${JSON.stringify(formTarget.origin)}) throw new Error("Form target origin mismatch");
+         ${strictTargetUrl ? `if (location.href.replace(/\\/+$/, "") !== ${JSON.stringify(strictTargetUrl)}) throw new Error("Form target URL path mismatch");` : ""}
+         if (!window.__fmu?.formTargets) throw new Error("Form runtime unavailable");
+         ${formTarget.document ? `if (window.__fmuStore?.waitDocument !== ${JSON.stringify(formTarget.document)}) throw new Error("Autofill document changed. Prepare the form again.");` : ""}
+         ${call}`
+      : call;
     try {
       return await withTimeout(
         evalInTab(tabId, batchExpr, true),
@@ -158,6 +201,7 @@ export async function handleExecuteBatch(id, params) {
   );
 
   const origSteps = Array.isArray(reqPayload.steps) ? reqPayload.steps : [];
+  const formBatch = formTarget || origSteps.some(s => /^(fill|set|type|select|upload|webmcp|calltool)$/i.test(s.op || s.action));
   rememberAgentTabUrl(tabId, curTabUrl);
   const trackDownloadAction = origSteps.length > 0;
   if (trackDownloadAction) {
@@ -172,7 +216,7 @@ export async function handleExecuteBatch(id, params) {
   const isPureEvalOnKnownCspHost = (
     tabHost
     && strictCspHosts.has(tabHost)
-    && origSteps.length > 0
+    && origSteps.length > 0 && !reqPayload.batchId
     && origSteps.every(stp => {
       const op = String((stp && (stp.op || stp.action)) || "").trim().toLowerCase();
       return op === "eval" || op === "evaluate";
@@ -254,6 +298,7 @@ export async function handleExecuteBatch(id, params) {
         cdpClick: canCdpClick
       };
       if (curDiff !== undefined) sliceReq.diff = curDiff;
+      if (tabHost && strictCspHosts.has(tabHost)) sliceReq.strictCsp = true;
 
       try {
         batchRes = await injectAndRunBatch(sliceReq, forceReinit);
@@ -314,6 +359,13 @@ export async function handleExecuteBatch(id, params) {
         }
         if (batchRes.cursor) lastCursor = batchRes.cursor;
       }
+      if (formTarget && currentTabNavGeneration(tabId) !== formGeneration) {
+        throw new Error("Form target changed during execution");
+      }
+      if (formBatch && accErrors.length) throw new Error(accErrors.join("; "));
+      if (formBatch && [batchRes, ...(batchRes?.stepResults || [])].some(
+        r => !r || r.error || r.ok === false || r.success === false || ["failed", "error"].includes(r.status)
+      )) throw new Error("Form step failed");
 
       const cdpPt = batchRes && batchRes.cdpClick;
       const cdpInp = batchRes && batchRes.cdpInput;
@@ -336,15 +388,15 @@ export async function handleExecuteBatch(id, params) {
             if (batchRes.captchaClick) {
               await dispatchHumanizedClick(tabId, cdpPt.x, cdpPt.y);
             } else {
-              await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cdpPt.x, y: cdpPt.y, button: "none" });
-              await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 1, clickCount: 1 });
-              await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 0, clickCount: 1 });
+              await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cdpPt.x, y: cdpPt.y, button: "none" }, formGeneration);
+              await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 1, clickCount: 1 }, formGeneration);
+              await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cdpPt.x, y: cdpPt.y, button: "left", buttons: 0, clickCount: 1 }, formGeneration);
             }
           } else if (cdpInp) {
             await dispatchCdpInput(tabId, cdpInp);
           }
         } catch (clickErr) {
-          if (guarded) throw clickErr;
+          if (guarded || formBatch) throw clickErr;
           if (!isNavigationError(clickErr)) {
             accErrors.push(`step ${stepOffset} (${actionLabel}): ${(clickErr && clickErr.message) || clickErr}`);
           }
@@ -360,7 +412,6 @@ export async function handleExecuteBatch(id, params) {
             if (timer && typeof timer.unref === "function") timer.unref();
           }
         }
-        await new Promise(r => setTimeout(r, 15));
         if (chrome.tabs && typeof chrome.tabs.get === "function") {
           try {
             const postTab = await chrome.tabs.get(tabId);
@@ -535,32 +586,30 @@ export async function handleExecuteBatch(id, params) {
         }
       } else if (esc.reason === "file_input" && !esc.handled && !reqPayload.skipSnapshot) {
         const stepObj = steps[(esc.step || 1) - 1] || {};
-        const files = stepObj.files || stepObj.value;
-        if (files) {
-          if (!esc.uid) {
+        const files = stepObj.files ?? stepObj.value ?? stepObj.text;
+        if (!esc.uid || !files) {
+          esc.handled = true;
+          batchRes.errors.push(!esc.uid
+            ? `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
+            : `step ${esc.step || 1} (upload): missing file path`);
+          break;
+        }
+        const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
+        try {
+          await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
+          esc.handled = true;
+          didMutate = true;
+        } catch (upErr) {
+          const upMsg = String((upErr && upErr.message) || upErr);
+          const hasInlineFiles = Array.isArray(stepObj.inlineFiles) && stepObj.inlineFiles.length > 0;
+          if (upMsg.includes("Allow access to file URLs") && !hasInlineFiles) {
+            esc.needsHostUpload = true;
+            esc.uploadError = upMsg;
+          } else {
             esc.handled = true;
             didMutate = true;
-            batchRes.errors.push(
-              `step ${esc.step || 1} (upload): no <input type="file"> uid resolved for target; refusing to fall back to an unrelated input[type="file"]`
-            );
-          } else {
-            const sel = `[data-fmu-upload-uid="${esc.uid}"]`;
-            try {
-              await setInputFilesOnTab(tabId, sel, files, stepObj.inlineFiles || null, stepObj.inlineSkipped || "");
-              esc.handled = true;
-              didMutate = true;
-            } catch (upErr) {
-              const upMsg = String((upErr && upErr.message) || upErr);
-              const hasInlineFiles = Array.isArray(stepObj.inlineFiles) && stepObj.inlineFiles.length > 0;
-              if (upMsg.includes("Allow access to file URLs") && !hasInlineFiles) {
-                esc.needsHostUpload = true;
-                esc.uploadError = upMsg;
-              } else {
-                esc.handled = true;
-                didMutate = true;
-                batchRes.errors.push(upMsg);
-              }
-            }
+            batchRes.errors.push(upMsg);
+            break;
           }
         }
       }
@@ -592,7 +641,7 @@ export async function handleExecuteBatch(id, params) {
   if (batchRes && typeof batchRes === "object" && navWaitMs > 0) {
     batchRes.navWaitMs = Math.round(navWaitMs * 100) / 100;
   }
-  if (batchRes && typeof batchRes === "object" && (!reqPayload || reqPayload.skipPreview !== true)) {
+  if (batchRes && !reqPayload.skipPreview && !reqPayload.skipSnapshot && !batchRes.needs_replan) {
     scheduleAsyncPreviewPush(tabId);
   }
   if (guarded && batchRes) {

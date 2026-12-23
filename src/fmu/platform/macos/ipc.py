@@ -224,5 +224,5 @@ class UnixSocketIPC:
         finally:
             srv.close()
             sock_file.unlink(missing_ok=True)
+            # Waiting daemons already hold descriptors for this inode; keep the lock file.
             lock.release()
-            lock.lock_path.unlink(missing_ok=True)

@@ -542,6 +542,37 @@ class TestAuditFixes169MacEngine(unittest.TestCase):
                 self.assertTrue(mac_engine.MacNativeEngine(sock).ensure_daemon())
                 self.assertEqual(spawn.call_count, 3)
 
+    def test_ax_fast_path_waits_for_in_progress_restart(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from fmu import mac_engine
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+            engine = mac_engine.MacNativeEngine(str(Path(tmp) / "test.sock"))
+            replacing = threading.Event()
+            release = threading.Event()
+
+            def stop_previous(*args, **kwargs):
+                replacing.set()
+                release.wait(2)
+
+            with (
+                mock.patch.object(mac_engine, "_resolve_ax_binary", return_value=Path(__file__)),
+                mock.patch.object(engine, "_can_connect", return_value=True),
+                mock.patch.object(mac_engine.subprocess, "run", stop_previous),
+                mock.patch.object(mac_engine.subprocess, "Popen"),
+                mock.patch.object(mac_engine, "reap_process_in_background"),
+            ):
+                restart = pool.submit(engine.ensure_daemon, force_restart=True)
+                self.assertTrue(replacing.wait(2))
+                caller = pool.submit(engine.ensure_daemon)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        caller.result(0.1)
+                finally:
+                    release.set()
+                self.assertTrue(restart.result(2))
+                self.assertFalse(caller.result(2))
+
     def test_169_ensure_daemon_uses_flock_lock_file(self) -> None:
         from fmu import mac_engine
 
@@ -1455,7 +1486,7 @@ return {
         self.assertNotIn("agent-autofill-form-memory", readme_text)
 
     def test_10_autofill_bridge_split_otp_adyen_shadow_submit_and_checkbox(self) -> None:
-        from urllib.parse import quote
+        from test_adversarial_fixtures import _start_route_server
         from fmu import autofill_bridge
         from fmu.cua_runtime import FasterMacUseRuntime
 
@@ -1485,7 +1516,7 @@ return {
         with self.assertRaises(ValueError):
             autofill_bridge.build_autofill_steps(rows_with_btn, {"@u9": "click"})
 
-        # 10e: non-consent checkboxes/radios emit click or skip (never fill)
+        # 10e: non-consent choices request a specific checked state.
         rows_checks = [
             {"uid": "@u2", "field_id": "remember_me", "type": "checkbox"},
             {"uid": "@u3", "field_id": "gift_wrap", "type": "checkbox"},
@@ -1497,7 +1528,9 @@ return {
         )
         self.assertEqual(
             steps_checks,
-            [{"op": "click", "uid": "@u2"}, {"op": "click", "uid": "@u4"}],
+            [{"op": "fill", "uid": "@u2", "value": True},
+             {"op": "fill", "uid": "@u3", "value": False},
+             {"op": "fill", "uid": "@u4", "value": True}],
         )
 
         # 10c: Shadow DOM <label for> and aria-labelledby resolution inside el.getRootNode()
@@ -1516,11 +1549,13 @@ return {
         rt = FasterMacUseRuntime()
         rt._is_mcp_stdio = False
         try:
-            data_url = "data:text/html;charset=utf-8," + quote(shadow_html)
+            server, port = _start_route_server({"/": {"body": shadow_html}})
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
             raw = rt.execute(
                 {
                     "code": (
-                        f'const tab = await cua.createBrowserTab("headless", {json.dumps(data_url)});\n'
+                        f'const tab = await cua.createBrowserTab("headless", "http://127.0.0.1:{port}/");\n'
                         'return JSON.stringify(await tab.prepareAutofill("profile"));'
                     )
                 }
