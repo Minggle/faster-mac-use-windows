@@ -40,6 +40,12 @@ def test_repl_keeps_object_key_around_nested_comprehension(runtime):
     assert runtime.execute_repl_code(code) == "[0, 1, 2]"
 
 
+def test_repl_join_preserves_generator_argument(runtime):
+    code = 'chunk = [1, 2]; return "&".join(f"post_ids[]={i}" for i in chunk)'
+    assert runtime.execute_repl_code(code) == "post_ids[]=1&post_ids[]=2"
+    assert runtime.execute_repl_code('return [1, 2].join("&")') == "1&2"
+
+
 def test_repl_chained_assignment_evaluates_once(runtime):
     make = Mock(return_value=42)
     runtime._repl_env["make"] = make

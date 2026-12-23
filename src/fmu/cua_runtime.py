@@ -3709,6 +3709,9 @@ def _rewrite_js_methods(expr: str) -> str:
         if depth != 0:
             return expr
         args_inner = _rewrite_js_methods(expr[open_paren + 1 : p - 1]).strip()
+        # Adding the receiver makes a bare generator a second argument.
+        if method_name == "join" and re.search(r"\bfor\b", args_inner):
+            args_inner = f"({args_inner.removesuffix(',')})"
         if args_inner:
             repl = f"{helper_fn}({atom}, {args_inner})"
         else:
