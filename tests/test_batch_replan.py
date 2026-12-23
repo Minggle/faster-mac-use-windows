@@ -46,6 +46,18 @@ def hits(web):
     return web.evaluate_value("window.hits", session="replan", mode="headless")
 
 
+def test_browser_probes_propagate_programming_errors(web, monkeypatch):
+    page_stub = Mock()
+    page_stub.is_closed.side_effect = TypeError("navigation bug")
+    with pytest.raises(TypeError, match="navigation bug"):
+        web._settle_playwright_navigation(SimpleNamespace(is_extension=False, _raw_page=page_stub), "", "t1")
+
+    page(web, "<canvas></canvas>")
+    monkeypatch.setattr("fmu.browser_engine.evaluate_page", Mock(side_effect=TypeError("canvas bug")))
+    with pytest.raises(TypeError, match="canvas bug"):
+        batch(web, [], ocr=True)
+
+
 def test_inline_verification_skips_snapshot_settle(web, monkeypatch):
     page(web, """<button onclick="this.innerText='Saved'">Save</button>""")
     events = []
@@ -242,6 +254,43 @@ return {slices, clicks, out};
 """)
     assert result["slices"] == [["probe", 5, i, True] for i in (0, 2)], result
     assert result["clicks"] == 1 and result["out"]["result"]["needs_replan"]["at_step"] == 3
+
+
+def test_mv3_form_batch_rechecks_document_after_history_update():
+    result = run_bg_json(r"""
+const origin = "https://fixture.test";
+let doc = "original", nextDoc = doc, onUpdate;
+const tab = {id:7, status:"complete", active:true, url:origin + "/checkout?step=2#city"};
+globalThis.chrome = {
+  tabs: { onRemoved: {addListener() {}}, onUpdated: {addListener(fn) {onUpdate = fn;}}, get: async () => tab },
+  scripting: { executeScript: async () => [{frameId:0, documentId:doc, result:origin}] },
+  alarms: { create() {}, onAlarm: {addListener() {}} },
+  debugger: {
+    async attach() {},
+    async sendCommand(_target, method, params) {
+      if (method !== "Runtime.evaluate" || !params.expression.includes("window.__fmu.executeBatch(")) {
+        return {result:{value:true}};
+      }
+      doc = nextDoc;
+      onUpdate(tab.id, {url:tab.url}, tab);
+      return {result:{value:{ok:true}}};
+    }
+  }
+};
+""", r"""
+const run = () => handleRpc({id:1, method:"executeBatch", params:{
+  tabId:7, skipPreview:true, guardedSteps:[{op:"fill", selector:"#city", value:"Boston"}],
+  formTarget:{tabId:7, origin, document:"token", documentId:"original", url:origin + "/checkout?step=1"}
+}});
+const same = await run();
+nextDoc = "replacement";
+const changed = await run();
+const stale = await run();
+return {same, changed, stale};
+""")
+    assert result["same"]["result"]["guarded"] is True
+    assert "changed during execution" in result["changed"]["error"]
+    assert "document changed" in result["stale"]["error"]
 
 
 def test_returned_dialog_controls(web):

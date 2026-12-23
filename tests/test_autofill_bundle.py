@@ -972,7 +972,7 @@ def test_prepare_and_lookup_share_mode_and_path_filters(checkout_origin: str) ->
         with pytest.raises((ValueError, RuntimeError), match="extension|Extension"):
             rt.cua.createBrowserTab(opts)
         with pytest.raises(ValueError, match="mode"):
-            tab.prepareAutofill({"require_extension": True})
+            tab.prepareAutofill({"requireExtension": True})
         for lookup in (rt.cua.getTab, rt.cua.prepareAutofill):
             with pytest.raises(ValueError, match="path"):
                 lookup({"session": tab.tab_id, "url": url + "/other"})
@@ -1127,7 +1127,7 @@ def test_declarative_webmcp_enforces_form_owner(checkout_origin: str) -> None:
         rt.shutdown()
 
 
-def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str) -> None:
+def test_prepared_fields_ignore_presentation_changes(checkout_origin: str) -> None:
     rt = FasterMacUseRuntime()
     try:
         tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
@@ -1151,292 +1151,68 @@ def test_prepared_label_retarget_and_live_counter_stability(checkout_origin: str
         rt.execute({"session": tab.tab_id, "mode": "headless", "steps": [*steps, {"op": "click", "selector": "#after"}]})
         assert tab.evalValue("[document.querySelector('#entry').value, document.querySelector('#count').textContent, nextClicks]") == ["hello", "5/100", 3]
 
-        for html, mutate in (
-            ('<label for="ret">Email address</label><input id="ret">', "document.querySelector('label[for=ret]').textContent = 'City'"),
-            ('<label><span>Email address</span><input id="ret"></label>', "document.querySelector('label span').textContent = 'City'"),
-            ('<label for="ret"><span id="m">Email address</span><span id="c" hidden>City</span></label><input id="ret">', "(() => { document.querySelector('#m').hidden = true; document.querySelector('#c').hidden = false; })()"),
-            ('<span id="hl" hidden>Email address</span><input id="ret" aria-labelledby="hl">', "document.querySelector('#hl').textContent = 'City'"),
-            ('<span id="hl" style="display:none">Email address</span><input id="ret" aria-labelledby="hl">', "document.querySelector('#hl').textContent = 'City'"),
-            ('<span id="hl" hidden>Email address</span><span id="hd" hidden>City</span><input id="ret" aria-labelledby="hl">', "document.querySelector('#ret').setAttribute('aria-labelledby', 'hd')"),
-            ('<label id="hl" for="ret" hidden>Email address</label><input id="ret">', "document.querySelector('#hl').textContent = 'City'"),
-            ('<input id="ret" placeholder="Email address">', "document.querySelector('#ret').placeholder = 'City'"),
-            ('<input id="ret" aria-label="Email address">', "document.querySelector('#ret').setAttribute('aria-label', 'City')"),
-            ('<span id="tag">Email address</span><input id="ret" aria-labelledby="tag">', "document.querySelector('#tag').textContent = 'City'"),
-        ):
-            tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = {html!r};
-              window.retWrites = 0;
-              document.querySelector('#ret').addEventListener('input', () => window.retWrites++);
-            }}""")
-            p = tab.prepareAutofill()
-            row = p["match_form_fields_args"]["fields"][0]
-            rows = [{"uid": row["uid"], "field_id": row["field_id"], "status": "matched", "matched_field_ids": ["h_email"]}]
-            exported = rt.cua.buildAutofillSteps(rows, {"h_email": "ada@example.test"})
-            tab.evalValue(mutate)
-            for source, vals in ((p, {row["uid"]: "ada@example.test"}), (rows, {"h_email": "ada@example.test"})):
-                with pytest.raises(RuntimeError, match="field changed"):
-                    tab.applyAutofill(source, vals).diff()
-            with pytest.raises(RuntimeError, match="field changed"):
-                rt.execute({"session": tab.tab_id, "mode": "headless", "steps": exported})
-            assert tab.evalValue("[document.querySelector('#ret').value, retWrites]") == ["", 0]
-            fresh = tab.prepareAutofill()
-            tab.applyAutofill(fresh, {fresh["fields"][0]["uid"]: "Boston"}).diff()
-            assert tab.evalValue("document.querySelector('#ret').value") == "Boston"
-        # Clearing an example placeholder on focus must not invalidate a labeled prepared field
-        # (including when effective label falls back to matching name/id).
-        for html, orig_ph in (
-            ('<label for="ph">Email address</label><input id="ph" name="email" type="email" autocomplete="email" placeholder="name@example.test">', "name@example.test"),
-            ('<input id="ph" name="email" type="email" autocomplete="email" aria-label="Email address" placeholder="name@example.test">', "name@example.test"),
-            ('<input id="ph" name="email" type="email" autocomplete="email" placeholder="email">', "email"),
-        ):
-            tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = {html!r};
-              const el = document.querySelector('#ph');
-              el.addEventListener('focus', () => el.removeAttribute('placeholder'));
-            }}""")
-            p = tab.prepareAutofill()
-            uid = p["fields"][0]["uid"]
-            steps_ph = rt.cua.buildAutofillSteps(p, {uid: "ada@example.test"})
-            tab.applyAutofill(p, {uid: "ada@example.test"}).diff()
-            assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
-            tab.evalValue(f"const el = document.querySelector('#ph'); el.value = ''; el.placeholder = {orig_ph!r};")
-            rt.execute({"session": tab.tab_id, "mode": "headless", "steps": steps_ph})
-            assert tab.evalValue("document.querySelector('#ph').value") == "ada@example.test"
-        # Live progress/status regions inside a fieldset legend (counter or role="status" aria-live)
-        # must not invalidate sibling prepared fields, while swapping the legend section (Billing -> Shipping),
-        # person role (Patient -> Parent / Guardian), or static passenger index (Passenger 1 of 2 -> Passenger 2 of 2)
-        # must fail before writing (both before and during focus).
-        for legend_html, kind, expect_ok in (
-            ('Billing contact <span id="count" aria-live="polite">0/2</span>', "counter", True),
-            ('Billing contact <span id="count" role="status" aria-live="polite">2 remaining</span>', "remaining", True),
-            ('Billing contact <span id="count" aria-live="polite">0/2</span>', "section", False),
-        ):
-            tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = `
-                <fieldset id="address">
-                  <legend id="caption">{legend_html}</legend>
-                  <label for="firstName">First name</label><input id="firstName" name="first_name" autocomplete="given-name">
-                  <label for="entry">Email address</label><input id="entry" type="email" name="email" autocomplete="email">
-                </fieldset>`;
-              window.lpWrites = 0;
-              const refs = [...document.querySelectorAll('#address input')];
-              for (const el of refs) el.oninput = () => {{
-                window.lpWrites++;
-                if ({kind!r} === 'section') document.querySelector('#caption').textContent = 'Shipping contact';
-                if ({kind!r} === 'counter') document.querySelector('#count').textContent = refs.filter(i => i.value).length + '/2';
-                if ({kind!r} === 'remaining') document.querySelector('#count').textContent = refs.filter(i => !i.value).length + ' remaining';
-              }};
-            }}""")
-            p = tab.prepareAutofill()
-            vals = {p["fields"][0]["uid"]: "Ada", p["fields"][1]["uid"]: "ada@example.test"}
-            if expect_ok:
-                tab.applyAutofill(p, vals).diff()
-                exp_cnt = "2/2" if kind == "counter" else "0 remaining"
-                assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, document.querySelector('#count').textContent, lpWrites]") == ["Ada", "ada@example.test", exp_cnt, 2]
-            else:
-                with pytest.raises(RuntimeError, match="field changed"):
-                    tab.applyAutofill(p, vals).diff()
-                assert tab.evalValue("[document.querySelector('#firstName').value, document.querySelector('#entry').value, lpWrites]") == ["Ada", "", 1]
-        for legend_before_html, after_legend in (
-            ('<legend id="person">Patient</legend>', "Parent / Guardian"),
-            ('<legend><span id="person" aria-live="polite">Patient</span></legend>', "Parent / Guardian"),
-            ('<legend id="person">Passenger 1 of 2</legend>', "Passenger 2 of 2"),
-        ):
-            for on_focus in (False, True):
+        tab.evalValue("""() => {
+          document.querySelector('#checkout-form').innerHTML = `
+            <fieldset><legend>Billing 1/3</legend><label for="ret">Email</label>
+              <input id="ret" name="email" autocomplete="email" placeholder="Email">
+            </fieldset>`;
+        }""")
+        plan = tab.prepareAutofill()
+        tab.evalValue("""() => {
+          document.querySelector('label').textContent = '电子邮件';
+          const e = document.querySelector('#ret');
+          e.onfocus = () => {
+            e.removeAttribute('placeholder');
+            e.setAttribute('aria-label', '邮箱');
+            document.querySelector('legend').textContent = 'Shipping 2/3';
+          };
+        }""")
+        tab.applyAutofill(plan, {"ret": "ada@example.test"}).diff()
+        assert tab.evalValue("document.querySelector('#ret').value") == "ada@example.test"
+    finally:
+        rt.shutdown()
+
+
+def test_plain_focus_keeps_the_original_control_and_prepared_focus_checks_identity(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        tab = rt.cua.createBrowserTab("headless", checkout_origin + "/checkout.html")
+        for control in ('<input>', '<select><option></option><option>Boston</option></select>'):
+            for prepared in (False, True):
                 tab.evalValue(f"""() => {{
-                  document.querySelector('#checkout-form').innerHTML = `
-                    <fieldset id="contact">{legend_before_html}
-                    <label for="entry">Email</label><input id="entry" type="email" name="email" autocomplete="email"></fieldset>`;
-                  window.personWrites = 0;
-                  document.querySelector('#entry').oninput = () => window.personWrites++;
-                }}""")
-                p = tab.prepareAutofill()
-                uid = p["fields"][0]["uid"]
-                if on_focus:
-                    tab.evalValue(f"document.querySelector('#entry').onfocus = () => {{ document.querySelector('#person').textContent = {after_legend!r}; }}")
-                else:
-                    tab.evalValue(f"document.querySelector('#person').textContent = {after_legend!r}")
-                with pytest.raises(RuntimeError, match="field changed"):
-                    tab.applyAutofill(p, {uid: "patient@example.test"}).diff()
-                assert tab.evalValue("[document.querySelector('#entry').value, personWrites]") == ["", 0]
-        # Focus-time label retargeting must fail before writing for prepared fields.
-        for html, on_focus in (
-            ('<label id="fl" for="ret">Email address</label><input id="ret">', "document.querySelector('#fl').textContent = 'City'"),
-            ('<input id="ret" aria-label="Email address">', "e.setAttribute('aria-label', 'City')"),
-            ('<input id="ret" placeholder="Email address">', "e.placeholder = 'City'"),
-            ('<span id="fl">Email address</span><input id="ret" aria-labelledby="fl">', "document.querySelector('#fl').textContent = 'City'"),
-            ('<fieldset><legend id="fl">Billing email</legend><fieldset><input id="ret" type="email" name="email" autocomplete="email" placeholder="email"></fieldset></fieldset>', "e.removeAttribute('placeholder'); document.querySelector('#fl').textContent = 'Shipping email'"),
-        ):
-            tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = {html!r};
-              window.retWrites = 0;
-              const e = document.querySelector('#ret');
-              e.addEventListener('input', () => window.retWrites++);
-              e.onfocus = () => {{ {on_focus}; }};
-            }}""")
-            p = tab.prepareAutofill()
-            uid = p["fields"][0]["uid"]
-            with pytest.raises(RuntimeError, match="field changed"):
-                tab.applyAutofill(p, {uid: "ada@example.test"}).diff()
-            assert tab.evalValue("[document.querySelector('#ret').value, retWrites]") == ["", 0]
-        # Plain (unprepared) fill/select must still allow harmless onfocus attribute updates.
-        for html, on_focus, op_fn, expected in (
-            ('<input id="pf" type="email" name="email">', "e.autocomplete = 'off'", lambda: tab.fill("#pf", "ada@example.test").diff(), "ada@example.test"),
-            ('<input id="pf" name="arrival">', "e.type = 'date'", lambda: tab.fill("#pf", "2026-12-24").diff(), "2026-12-24"),
-            ('<select id="pf" name="city"><option value=""></option><option value="Boston">Boston</option></select>', "e.autocomplete = 'off'", lambda: tab.select("#pf", "Boston").diff(), "Boston"),
-            ('<input name="email" aria-label="Email address">', "e.id = 'form-control-email'", lambda: tab.fill('[name="email"]', "ada@example.test").diff(), "ada@example.test"),
-            ('<select name="billing" aria-label="Billing city"><option value=""></option><option value="Boston">Boston</option></select>', "e.id = 'form-control-billing'", lambda: tab.select('[name="billing"]', "Boston").diff(), "Boston"),
-        ):
-            tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = {html!r};
-              const e = document.querySelector('#checkout-form input, #checkout-form select');
-              e.onfocus = () => {{ {on_focus}; }};
-            }}""")
-            op_fn()
-            assert tab.evalValue("document.querySelector('#checkout-form input, #checkout-form select').value") == expected
-        # Plain fill/select must reject focus-time id/name retargeting before writing.
-        for html, on_focus, op_fn in (
-            ('<input id="pf" name="email">', "e.id = 'city'; e.name = 'city'", lambda: tab.fill("#pf", "ada@example.test").diff()),
-            ('<input id="pf" name="email">', "e.name = 'city'", lambda: tab.fill('[name="email"]', "ada@example.test").diff()),
-            ('<select id="pf" name="billing"><option value=""></option><option value="Boston">Boston</option></select>', "e.id = 'shipping'; e.name = 'shipping'", lambda: tab.select("#pf", "Boston").diff()),
-            ('<select id="pf" name="billing"><option value=""></option><option value="Boston">Boston</option></select>', "e.name = 'shipping'", lambda: tab.select('[name="billing"]', "Boston").diff()),
-        ):
-            tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = {html!r};
-              window.pfWrites = 0;
-              const e = document.querySelector('#pf');
-              e.addEventListener('input', () => window.pfWrites++);
-              e.onfocus = () => {{ {on_focus}; }};
-            }}""")
-            with pytest.raises(RuntimeError, match="field changed"):
-                op_fn()
-            assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, pfWrites]") == ["", 0]
-        # Plain fill/select must reject focus-time cross-section moves while allowing in-place id addition.
-        for ctrl_html, target_sel, value, is_select in (
-            ('<input name="email" type="email" aria-label="Email address">', '#billing [name="email"]', "ada@example.test", False),
-            ('<select name="city" aria-label="City"><option value=""></option><option value="Boston">Boston</option></select>', '#billing [name="city"]', "Boston", True),
-        ):
-            for keep in (False, True):
-                tab.evalValue(f"""() => {{
-                  document.querySelector('#checkout-form').innerHTML =
-                    '<fieldset id="billing"><legend>Billing</legend>' + {ctrl_html!r} + '</fieldset>' +
-                    '<fieldset id="shipping"><legend>Shipping</legend></fieldset>';
-                  window.spWrites = 0;
-                  const f = document.querySelector('#checkout-form');
-                  const el = f.querySelector('input, select');
-                  f.oninput = () => window.spWrites++;
-                  el.onfocus = () => {{
-                    if ({str(keep).lower()}) {{ el.id = 'billing-' + el.name; return; }}
-                    const clone = el.cloneNode(true);
-                    clone.id = 'billing-' + el.name;
-                    el.before(clone);
-                    el.id = 'shipping-' + el.name;
-                    f.querySelector('#shipping').append(el);
+                  const form = document.querySelector('#checkout-form');
+                  form.innerHTML = {control!r};
+                  const e = form.firstElementChild;
+                  e.id = 'city';
+                  e.name = 'city';
+                  e.autocomplete = 'billing address-level2';
+                  e.onfocus = () => {{
+                    e.after(e.cloneNode(true));
+                    e.id = e.name = 'destination';
+                    e.autocomplete = 'shipping address-level2';
                   }};
                 }}""")
-                action = (
-                    (lambda: tab.select(target_sel, value).diff())
-                    if is_select
-                    else (lambda: tab.fill(target_sel, value).diff())
-                )
-                if keep:
-                    action()
-                    assert tab.evalValue(f"[document.querySelector({target_sel!r}).value, spWrites]") == [value, 1]
-                else:
+                if prepared:
+                    plan = tab.prepareAutofill()
                     with pytest.raises(RuntimeError, match="field changed"):
-                        action()
-                    assert tab.evalValue(f"[document.querySelector({target_sel!r}).value, document.querySelector('#shipping [name]').value, spWrites]") == ["", "", 0]
-        # Plain fill/select targeted by transient placeholder/autocomplete selectors must allow clearing
-        # placeholder or toggling autocomplete on the same unchanged control, while rejecting if a replacement
-        # control matches the selector after focus.
-        for ctrl_html, target_sel, value, is_select, focus_js, swap_js in (
-            (
-                '<input id="em" name="email" type="email" placeholder="name@example.test" autocomplete="email" aria-label="Email address">',
-                'input[placeholder="name@example.test"]',
-                "ada@example.test",
-                False,
-                "el.removeAttribute('placeholder');",
-                "const c = el.cloneNode(true); c.id = 'other'; c.name = 'other'; c.placeholder = 'name@example.test'; el.after(c);",
-            ),
-            (
-                '<input id="em" name="email" type="email" autocomplete="email" aria-label="Email address">',
-                '[autocomplete="email"]',
-                "ada@example.test",
-                False,
-                "el.autocomplete = 'off';",
-                "const c = el.cloneNode(true); c.id = 'other'; c.name = 'other'; c.autocomplete = 'email'; el.after(c);",
-            ),
-            (
-                '<select id="ct" name="city" autocomplete="address-level2" aria-label="City"><option value=""></option><option value="Boston">Boston</option></select>',
-                '[autocomplete="address-level2"]',
-                "Boston",
-                True,
-                "el.autocomplete = 'off';",
-                "const c = el.cloneNode(true); c.id = 'other'; c.name = 'other'; c.autocomplete = 'address-level2'; el.after(c);",
-            ),
-        ):
-            for swap in (False, True):
-                tab.evalValue(f"""() => {{
-                  document.querySelector('#checkout-form').innerHTML = {ctrl_html!r};
-                  window.trWrites = 0;
-                  const f = document.querySelector('#checkout-form');
-                  const el = f.querySelector('input, select');
-                  f.oninput = () => window.trWrites++;
-                  el.onfocus = () => {{ {focus_js} {swap_js if swap else ''} }};
-                }}""")
-                action = (
-                    (lambda: tab.select(target_sel, value).diff())
-                    if is_select
-                    else (lambda: tab.fill(target_sel, value).diff())
-                )
-                if swap:
-                    with pytest.raises(RuntimeError, match="field changed"):
-                        action()
-                    assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, trWrites]") == ["", 0]
+                        tab.applyAutofill(plan, {"city": "Boston"}).diff()
                 else:
-                    action()
-                    assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, trWrites]") == [value, 1]
-        # Plain fill/select must reject focus-time semantic autocomplete switches (e.g. billing -> shipping),
-        # even when placeholder is also cleared on focus.
-        for ctrl_html, target_sel, value, is_select, focus_js in (
-            (
-                '<input id="em" name="email" type="email" placeholder="name@example.test" autocomplete="billing email" aria-label="Email address">',
-                '[autocomplete="billing email"]',
-                "ada@example.test",
-                False,
-                "el.autocomplete = 'shipping email';",
-            ),
-            (
-                '<input id="em" name="email" type="email" placeholder="name@example.test" autocomplete="billing email" aria-label="Email address">',
-                'input[placeholder="name@example.test"]',
-                "ada@example.test",
-                False,
-                "el.removeAttribute('placeholder'); el.autocomplete = 'shipping email';",
-            ),
-            (
-                '<select id="ct" name="city" autocomplete="billing address-level2" aria-label="City"><option value=""></option><option value="Boston">Boston</option></select>',
-                '[autocomplete="billing address-level2"]',
-                "Boston",
-                True,
-                "el.autocomplete = 'shipping address-level2';",
-            ),
-        ):
+                    action = tab.fill if control == '<input>' else tab.select
+                    action("#city", "Boston").diff()
+                assert tab.evalValue("[document.querySelector('#destination').value, document.querySelector('#city').value]") == [
+                    "" if prepared else "Boston", ""
+                ]
+
+        for change in ("e.replaceWith(e.cloneNode())", "document.body.append(e)",
+                       "e.setAttribute('form', 'other')"):
             tab.evalValue(f"""() => {{
-              document.querySelector('#checkout-form').innerHTML = {ctrl_html!r};
-              window.acWrites = 0;
-              const f = document.querySelector('#checkout-form');
-              const el = f.querySelector('input, select');
-              f.oninput = () => window.acWrites++;
-              el.onfocus = () => {{ {focus_js} }};
+              document.body.innerHTML = '<form><input id=field></form><form id=other></form>';
+              const e = document.querySelector('#field');
+              e.onfocus = () => {{ {change}; }};
             }}""")
-            action = (
-                (lambda: tab.select(target_sel, value).diff())
-                if is_select
-                else (lambda: tab.fill(target_sel, value).diff())
-            )
             with pytest.raises(RuntimeError, match="field changed"):
-                action()
-            assert tab.evalValue("[document.querySelector('#checkout-form input, #checkout-form select').value, acWrites]") == ["", 0]
+                tab.fill("#field", "blocked").diff()
+            assert tab.evalValue("document.querySelector('#field').value") == ""
     finally:
         rt.shutdown()
 
@@ -1475,17 +1251,25 @@ def test_native_validation_survives_clobbered_novalidate_input(checkout_origin: 
         rt.shutdown()
 
 
-def test_form_target_url_path_rechecked_after_focus_and_between_writes(checkout_origin: str) -> None:
+def test_form_target_allows_same_document_spa_steps(checkout_origin: str) -> None:
     rt = FasterMacUseRuntime()
     try:
         url = checkout_origin + "/checkout.html"
         tab = rt.cua.createBrowserTab("headless", url)
+        plan = tab.prepareAutofill()
+        token = plan["documentToken"]
+        tab.evalValue("history.replaceState({}, '', '/address?step=2#city')")
+        tab.applyAutofill(plan, {"fn": "Ada"}).diff()
+        fresh = tab.prepareAutofill()
+        assert fresh["documentToken"] == token and not fresh["cacheHit"]
+        assert fresh["formFingerprint"] == plan["formFingerprint"]
         for mode in ("change", "focus", "webmcp"):
             tab.evalValue(f"""() => {{
               history.replaceState({{}}, '', '/checkout.html');
               const f = document.querySelector('#checkout-form');
               f.setAttribute('toolname', 'checkout');
               const fn = document.querySelector('#fn');
+              fn.blur();
               fn.value = '';
               fn.removeAttribute('required');
               let zip = document.querySelector('#zip');
@@ -1510,15 +1294,15 @@ def test_form_target_url_path_rechecked_after_focus_and_between_writes(checkout_
             )
             payload = {
                 "agent": "default",
-                "formTarget": {"tabId": None, "origin": checkout_origin, "url": url},
+                "formTarget": {"tabId": None, "origin": checkout_origin, "document": token},
                 "steps": steps,
                 "skipSnapshot": True,
                 "settle": False,
             }
             res = tab.evalValue(f"window.__fmu.executeBatch({json.dumps(payload)})")
-            assert any("URL path mismatch" in e for e in res.get("errors", [])), (mode, res)
-            assert tab.evalValue("[location.pathname, document.querySelector('#fn').value, fnWrites]") == ["/address", "", 0]
-        # Contenteditable beforeinput (insert or delete) moving the URL path must stop before mutating the editor.
+            assert not res.get("errors"), (mode, res)
+            assert tab.evalValue("[location.pathname, document.querySelector('#fn').value, fnWrites]") == ["/address", "Ada", 1]
+        # A rich editor can update the URL from its beforeinput handler.
         for phase, seed in (("insertText", ""), ("deleteContentBackward", "seed")):
             tab.evalValue(f"""() => {{
               history.replaceState({{}}, '', '/checkout.html');
@@ -1529,8 +1313,6 @@ def test_form_target_url_path_rechecked_after_focus_and_between_writes(checkout_
                 ed = document.querySelector('#ed');
               }}
               ed.textContent = {seed!r};
-              window.edWrites = 0;
-              ed.oninput = () => window.edWrites++;
               ed.onbeforeinput = ev => {{
                 if (ev.inputType === {phase!r} && location.pathname === '/checkout.html') {{
                   history.replaceState({{}}, '', '/address');
@@ -1539,14 +1321,14 @@ def test_form_target_url_path_rechecked_after_focus_and_between_writes(checkout_
             }}""")
             payload = {
                 "agent": "default",
-                "formTarget": {"tabId": None, "origin": checkout_origin, "url": url},
+                "formTarget": {"tabId": None, "origin": checkout_origin, "document": token},
                 "steps": [{"op": "fill", "selector": "#ed", "value": "blue"}],
                 "skipSnapshot": True,
                 "settle": False,
             }
             res = tab.evalValue(f"window.__fmu.executeBatch({json.dumps(payload)})")
-            assert any("URL path mismatch" in e for e in res.get("errors", [])), (phase, res)
-            assert tab.evalValue("[location.pathname, document.querySelector('#ed').innerText, edWrites]") == ["/address", seed, 0]
+            assert not res.get("errors"), (phase, res)
+            assert tab.evalValue("[location.pathname, document.querySelector('#ed').innerText]") == ["/address", "blue"]
     finally:
         rt.shutdown()
 
@@ -2325,3 +2107,142 @@ def test_handle_targets_keep_capabilities_and_values_out_of_steps():
         autofill_bridge.build_autofill_steps(plan, ref, submit_uids=["@u2"])
     with pytest.raises(ValueError):
         autofill_bridge.build_autofill_steps([*plan["fields"], {"type": "password", "uid": "@u5"}], ref)
+
+
+def test_form_fingerprint_cache_hit_invalidation_and_value_isolation(checkout_origin: str) -> None:
+    rt = FasterMacUseRuntime()
+    try:
+        url = checkout_origin + "/checkout.html"
+        tab = rt.cua.createBrowserTab("headless", url)
+        page = rt.browser._tabs[tab.tab_id]._raw_page
+        # Instrument document.querySelectorAll directly on the page so evalValue's
+        # own executeBatch scaffolding does not pollute prepareAutofill's scan count.
+        rt.browser._run_sync(lambda: page.evaluate("""() => {
+          window.__qsaCount = 0;
+          const orig = Document.prototype.querySelectorAll;
+          Document.prototype.querySelectorAll = function(...args) {
+            window.__qsaCount++;
+            return orig.apply(this, args);
+          };
+        }"""))
+        def qsa_count() -> int:
+            return rt.browser._run_sync(lambda: page.evaluate("window.__qsaCount"))
+
+        def reset_qsa() -> None:
+            rt.browser._run_sync(lambda: page.evaluate("window.__qsaCount = 0"))
+
+        cold = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        cold_qsa = qsa_count()
+        assert cold["cacheHit"] is False and cold["structureUnchanged"] is False
+        assert isinstance(cold["formFingerprint"], str) and len(cold["formFingerprint"]) == 16
+        assert cold_qsa > 0
+
+        # Repeat prepareAutofill without form mutations must hit cache with 0 DOM scans.
+        reset_qsa()
+        warm = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert qsa_count() == 0
+        assert warm["cacheHit"] is True and warm["structureUnchanged"] is True
+        for key in ("formFingerprint", "formDocument", "documentToken", "formFields", "fields"):
+            assert warm[key] == cold[key]
+
+        # Unrelated DOM mutation outside forms/labels keeps cache valid (0 DOM scans).
+        rt.browser._run_sync(lambda: page.evaluate("""() => {
+          const d = document.createElement('div');
+          d.textContent = 'Live banner update';
+          document.body.appendChild(d);
+          window.__qsaCount = 0;
+        }"""))
+        still_warm = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert qsa_count() == 0
+        assert still_warm["cacheHit"] is True and still_warm["formFingerprint"] == cold["formFingerprint"]
+
+        # Typing secret values into inputs / wrapped controls / contenteditable must NOT leak into fingerprint.
+        secret = "TOP_SECRET_VALUE_987654321"
+        rt.browser._run_sync(lambda: page.evaluate(f"""() => {{
+          document.querySelector('#fn').value = {json.dumps(secret)};
+          document.querySelector('#fn').setAttribute('value', {json.dumps(secret)});
+          window.__qsaCount = 0;
+        }}"""))
+        after_type = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert qsa_count() == 0
+        assert after_type["cacheHit"] is True
+        assert after_type["formFingerprint"] == cold["formFingerprint"]
+        assert secret not in json.dumps(after_type)
+        assert after_type["fields"][0].get("value_state") == "page_default"
+
+        # Force a fresh scan while secret value is populated: fingerprint must remain identical to empty form!
+        rt.browser._run_sync(lambda: page.evaluate("window.dispatchEvent(new Event('resize')); window.__qsaCount = 0;"))
+        rescanned_with_value = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert rescanned_with_value["cacheHit"] is False
+        assert qsa_count() > 0
+        assert rescanned_with_value["formFingerprint"] == cold["formFingerprint"]
+        assert secret not in json.dumps(rescanned_with_value)
+
+        # Attribute mutation (name/required/visibility) invalidates cache and changes formFingerprint.
+        tab.evalValue("document.querySelector('#fn').required = !document.querySelector('#fn').required")
+        mut_attr = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert mut_attr["cacheHit"] is False and mut_attr["structureUnchanged"] is False
+        assert mut_attr["formFingerprint"] != cold["formFingerprint"]
+
+        # Label text mutation invalidates cache and changes formFingerprint.
+        tab.evalValue("document.querySelector('label[for=\"fn\"]').textContent = 'Given Name'")
+        mut_label = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert mut_label["cacheHit"] is False and mut_label["structureUnchanged"] is False
+        assert mut_label["formFingerprint"] != mut_attr["formFingerprint"]
+
+        # Multi-step wizard mutation (adding a field + input[type=submit] caption) invalidates cache.
+        tab.evalValue("""() => {
+          const f = document.querySelector('form');
+          const wrap = document.createElement('div');
+          wrap.innerHTML = '<label for="step2_zip">Postal Code</label><input id="step2_zip" name="postal_code">'
+            + '<input type="submit" value="Continue Step 2">'
+            + '<div contenteditable="true" aria-label="Notes">Editable secret note</div>';
+          f.appendChild(wrap);
+        }""")
+        step2 = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert step2["cacheHit"] is False and step2["structureUnchanged"] is False
+        assert step2["formFingerprint"] != mut_label["formFingerprint"]
+        assert any(c["label"] == "Continue Step 2" for c in step2["submit_controls"])
+        assert "Editable secret note" not in json.dumps(step2)
+
+        # Typing into contenteditable does NOT change fingerprint even after rescan.
+        tab.evalValue("""() => {
+          document.querySelector('[contenteditable]').textContent = 'ANOTHER_SECRET_NOTE';
+          window.dispatchEvent(new Event('resize'));
+        }""")
+        step2_rescan = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert step2_rescan["cacheHit"] is False
+        assert step2_rescan["formFingerprint"] == step2["formFingerprint"]
+        assert "ANOTHER_SECRET_NOTE" not in json.dumps(step2_rescan)
+
+        # Same-task synchronous mutation (via takeRecords) invalidates cache immediately.
+        sync_hit = tab.evalValue("""() => {
+          window.__fmu.prepareAutofill({selector: ""});
+          const inp = document.createElement("input");
+          inp.name = "sync_added";
+          document.querySelector("form").appendChild(inp);
+          return window.__fmu.prepareAutofill({selector: ""}).cacheHit;
+        }""")
+        assert sync_hit is False
+
+        # SPA history.pushState invalidates cache and rotates documentToken so stale plans fail fast.
+        pre_spa = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        tab.evalValue("history.pushState({}, '', '/checkout.html?wizard=2')")
+        with pytest.raises(RuntimeError, match="document changed"):
+            tab.applyAutofill(pre_spa, {pre_spa["fields"][0]["uid"]: "Ada"}).diff()
+        post_spa = tab.prepareAutofill("checkout", targetOrigin=checkout_origin)
+        assert post_spa["cacheHit"] is False and post_spa["structureUnchanged"] is False
+        assert post_spa["documentToken"] != pre_spa["documentToken"]
+
+        # Cross-origin navigation to identical HTML yields a DIFFERENT formFingerprint (origin is hashed).
+        other_origin = checkout_origin.replace("127.0.0.1", "localhost")
+        tab.goto(other_origin + "/checkout.html").diff()
+        other_plan = tab.prepareAutofill("checkout", targetOrigin=other_origin)
+        assert other_plan["cacheHit"] is False and other_plan["structureUnchanged"] is False
+        assert other_plan["formFingerprint"] != cold["formFingerprint"]
+        with pytest.raises(ValueError, match="target origins"):
+            tab.applyAutofill(cold, {cold["fields"][0]["uid"]: "Ada"}, targetOrigin=other_origin).diff()
+        with pytest.raises(ValueError, match="target origins"):
+            tab.applyAutofill(cold, {cold["fields"][0]["uid"]: "Ada"}).diff()
+    finally:
+        rt.shutdown()

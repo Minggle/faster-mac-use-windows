@@ -247,7 +247,7 @@ class E2EEnv:
     def _shutdown_daemon_if_running(self) -> None:
         sock_val = os.environ.get("FMU_RUNTIME_SOCK", "").strip()
         addr_val = os.environ.get("FMU_RUNTIME_ADDR", "").strip()
-        payload = b'{"shutdown_daemon": true}\n'
+        payload = b'{"shutdown_daemon": true, "force": true}\n'
 
         if sock_val and sys.platform != "win32" and hasattr(socket, "AF_UNIX"):
             sock_path = Path(sock_val)
@@ -301,7 +301,7 @@ class E2EEnv:
                     port = 0
 
             if port > 0:
-                wire_obj: dict[str, Any] = {"shutdown_daemon": True}
+                wire_obj: dict[str, Any] = {"shutdown_daemon": True, "force": True}
                 if token:
                     wire_obj["_fmu_token"] = token
                 tcp_payload = (json.dumps(wire_obj) + "\n").encode("utf-8")

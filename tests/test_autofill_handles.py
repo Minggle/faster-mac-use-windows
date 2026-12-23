@@ -76,7 +76,8 @@ def client(monkeypatch):
     rt.browser._tabs["t1"] = SimpleNamespace(_raw_page=page, _exec_lock=RLock(), is_extension=True)
     state = SimpleNamespace(
         page=page, tab=tab, rt=rt, writes=0, origin=ORIGIN, document="first", reject=False,
-        plan={"target_origin": ORIGIN, "chromeTabId": 10, "documentToken": "first",
+        plan={"target_origin": ORIGIN, "chromeTabId": 10, "documentToken": "first", "formDocument": "first",
+              "documentId": "doc", "formFields": {f"@u{i}": str(i) for i in range(6)},
               "fields": [{"uid": "@u1", "type": "email"}, {"uid": "@u2", "type": "password"}]},
     )
 
@@ -103,7 +104,8 @@ def client(monkeypatch):
         rt.shutdown()
 
 
-@pytest.mark.parametrize("fault", ["tab", "origin", "closed", "navigated", "reloaded", "replaced", "missing", "options"])
+@pytest.mark.parametrize("fault", ["tab", "origin", "closed", "navigated", "reloaded", "replaced", "missing", "options",
+                                  "documentId", "documentToken", "missingId"])
 def test_invalid_target_never_consumes(broker, client, fault):
     options = {}
     if fault == "tab":
@@ -120,6 +122,10 @@ def test_invalid_target_never_consumes(broker, client, fault):
         client.page.chrome_tab_id = 11
     if fault == "missing":
         client.reject = True
+    if fault in ("documentId", "documentToken"):
+        client.plan[fault] = "stale"
+    if fault == "missingId":
+        del client.plan["documentId"]
     if fault == "options":
         options["chromeTabId"] = 12
     with pytest.raises((ValueError, RuntimeError)):
@@ -171,17 +177,31 @@ def test_split_code(broker, client):
 
 def test_mv3_document_pinning_and_no_retarget():
     script = r"""
-import {handleAutofill} from "./extension/lib/autofill.js";
+import {handleAutofill, prepareAutofill} from "./extension/lib/autofill.js";
 import assert from "node:assert/strict";
 const origin = "http://127.0.0.1:8971";
 globalThis.self = globalThis.top = globalThis.window = globalThis;
 globalThis.document = {};
 globalThis.location = {origin};
 globalThis.origin = origin;
+let preparedCalls = 0, badPlan = null;
+globalThis.__fmu = {
+  fieldIdentity: () => "field",
+  prepareAutofill: ({selector, chromeTabId, documentId}) => {
+    preparedCalls++;
+    const hit = preparedCalls > 1;
+    return badPlan || {
+      url: origin + "/login", chromeTabId, documentId, formDocument: "current", documentToken: "current",
+      formFingerprint: "0123456789abcdef", cacheHit: hit, structureUnchanged: hit,
+      fields: [], formFields: {}, payment_iframes: [], submit_controls: [], selector
+    };
+  }
+};
+globalThis.getComputedStyle = () => ({visibility:"visible",opacity:"1"});
 let writes = 0, tab = {id: 10, url: origin+"/login"}, doc = "original";
 globalThis.HTMLInputElement = class {
   type = "password"; autocomplete="current-password"; isConnected=true; ownerDocument=document;
-  getClientRects(){return [{}]} getAttribute(){return null} dispatchEvent(){}
+  matches(){return false} getClientRects(){return [{}]} getAttribute(){return null} dispatchEvent(){}
   set value(v){this.v=v;writes++} get value(){return this.v}
 };
 const input = new HTMLInputElement();
@@ -191,9 +211,28 @@ globalThis.chrome={tabs:{get: async()=>tab}, scripting:{executeScript:async ({ta
   if(target.documentIds && target.documentIds[0]!==doc) throw Error("gone");
   return [{frameId:0,documentId:doc,result:func(...(args||[]))}];
 }}};
-const p={origin,tabId:10,token:"current",targets:[{uid:"@u1",field:"password"}]};
+const prep1 = await prepareAutofill(10, origin + "/login", "");
+assert.equal(prep1.rawEvalValues[0].documentId, doc);
+assert.equal(prep1.rawEvalValues[0].cacheHit, false);
+assert.equal(prep1.rawEvalValues[0].formFingerprint, "0123456789abcdef");
+const prep2 = await prepareAutofill(10, origin + "/login", "");
+assert.equal(prep2.rawEvalValues[0].cacheHit, true);
+assert.equal(prep2.rawEvalValues[0].structureUnchanged, true);
+for (const bad of [
+  {url: "http://localhost:8971/login", chromeTabId: 10, documentId: doc},
+  {url: origin + "/login", chromeTabId: 11, documentId: doc},
+  {url: origin + "/login", chromeTabId: 10, documentId: "stale"},
+]) {
+  badPlan = bad;
+  await assert.rejects(() => prepareAutofill(10, origin + "/login", ""), /mismatch/);
+}
+badPlan = null;
+await assert.rejects(() => prepareAutofill(10, "http://localhost:8971/login", ""), /mismatch/);
+const p={origin,tabId:10,token:"current",documentId:doc,targets:[{uid:"@u1",field:"password",formField:"field"}]};
 const check=await handleAutofill(p);
 assert.equal(check.documentId,doc);
+assert.equal(await handleAutofill({...p,documentId:"stale"}),null);
+assert.equal(await handleAutofill({...p,targets:[{...p.targets[0],formField:"old"}]}),null);
 const q={...p,documentId:doc,values:[crypto.randomUUID()]};
 for(const bad of [{id:11},{pendingUrl:origin+"/next"},{url:origin+".other"},{discarded:true}]) {
   const orig=tab; tab={...tab,...bad}; assert.equal(await handleAutofill(p),null); tab=orig;

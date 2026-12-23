@@ -150,7 +150,7 @@ class WindowsStatusNotifier:
                 ipc = get_platform_backend().make_runtime_ipc()
                 try:
                     if ipc.is_daemon_running():
-                        result = str(ipc.request({'shutdown_daemon':True},timeout=5).get('text', ''))
+                        result = str(ipc.request({'shutdown_daemon':True,'force':True},timeout=5).get('text', ''))
                         if result.startswith('Error:'):
                             return result
                 finally:
