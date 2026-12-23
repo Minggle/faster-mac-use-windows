@@ -1,6 +1,6 @@
 ---
 name: browser-routing
-description: Include tab, extension and headless tasks. Route web research, video transcripts, background browser interaction, logged-in Chrome sessions, and native macOS apps through Faster Mac Use (FMU).
+description: Route tab, extension, headless browser, web research, video transcript, logged-in Chrome and native macOS desktop tasks through Faster Mac Use (FMU) in the background.
 license: MIT
 ---
 

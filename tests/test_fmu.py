@@ -6574,6 +6574,7 @@ globalThis.chrome = {{
         description = next(line for line in skill_text.splitlines() if line.startswith("description:"))
         self.assertRegex(description, r"\bextensions?\b")
         self.assertRegex(description, r"\btabs?\b")
+        self.assertRegex(description, r"\bdesktop\b")
         self.assertLessEqual(len(skill_text.splitlines()), 60)
 
         bundled_rule = (ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md").read_text(encoding="utf-8")
