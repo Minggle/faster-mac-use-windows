@@ -98,7 +98,7 @@ def check(rt, origin, home):
     deadline = time.monotonic() + 61
     label = "Fill-" + secrets.token_hex(6)
     for name in ("a", "b"):
-        run(f'{name}=cua.createBrowserTab("extension","{origin}/{name}",sessionName="{label}",recycle=False)')
+        run(f'{name}=cua.createBrowserTab("extension","{origin}/{name}",sessionLabel="{label}",recycle=False)')
     run(f'plan=a.prepareAutofill("login", targetOrigin="{origin}")')
     first = json.loads(run("plan"))
     warm = json.loads(run(f'a.prepareAutofill("login", targetOrigin="{origin}")'))

@@ -32,25 +32,6 @@ import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
 import { maybeAutoMuteTab } from "./tab_claims.js";
 
-function urlMatchesTarget(liveUrl, requestedUrl) {
-  const live = String(liveUrl || "").trim();
-  const req = String(requestedUrl || "").trim();
-  if (!live || !req) return false;
-  if (live === req) return true;
-  let liveParsed, reqParsed;
-  try {
-    liveParsed = new URL(live);
-    reqParsed = new URL(req);
-  } catch (_) {
-    return false;
-  }
-  if (liveParsed.origin !== reqParsed.origin) return false;
-  if ((reqParsed.pathname === "" || reqParsed.pathname === "/") && !reqParsed.search && !reqParsed.hash) {
-    return true;
-  }
-  return liveParsed.href.replace(/\/+$/, "") === reqParsed.href.replace(/\/+$/, "");
-}
-
 export async function handleExecuteBatch(id, params) {
   clearPendingPreview();
   const { tabId, runtimeJs, runtimeVersion, batchReq, guardedSteps, ...restParams } = params;
@@ -105,13 +86,10 @@ export async function handleExecuteBatch(id, params) {
   if (formTarget?.documentId && await topDocument(tabId, formTarget.origin) !== formTarget.documentId) {
     throw new Error("Autofill document changed. Prepare the form again.");
   }
-  if (formTarget?.url && !urlMatchesTarget(curTabUrl, formTarget.url)) {
-    throw new Error("Form target URL path mismatch");
-  }
   recycleChecks.get(tabId)?.();
   await ensureResponsiveTabDebugger(tabId, curTabUrl, 3000);
 
-  const formGeneration = formTarget ? currentTabNavGeneration(tabId) : null;
+  let formGeneration = formTarget ? currentTabNavGeneration(tabId) : null;
   const injectAndRunBatch = async (payloadObj, forceReinit = false) => {
     const needsInit = forceReinit || initializedRuntimeTabs.get(tabId) !== effectiveRuntimeVer;
     if (needsInit && effectiveRuntimeJs) {
@@ -159,14 +137,8 @@ export async function handleExecuteBatch(id, params) {
     const batchEvalTimeoutMs = Math.max(15000, stepBudgetMs + expectMs + 10000);
     // Check the executing document before passing values to any page function.
     const call = `window.__fmu.executeBatch(${JSON.stringify(payloadObj || {})})`;
-    const reqUrlTarget = formTarget?.url ? new URL(formTarget.url) : null;
-    const strictTargetUrl = reqUrlTarget
-      && !((reqUrlTarget.pathname === "" || reqUrlTarget.pathname === "/") && !reqUrlTarget.search && !reqUrlTarget.hash)
-      ? reqUrlTarget.href.replace(/\/+$/, "")
-      : null;
     const batchExpr = formTarget
       ? `if (location.origin !== ${JSON.stringify(formTarget.origin)}) throw new Error("Form target origin mismatch");
-         ${strictTargetUrl ? `if (location.href.replace(/\\/+$/, "") !== ${JSON.stringify(strictTargetUrl)}) throw new Error("Form target URL path mismatch");` : ""}
          if (!window.__fmu?.formTargets) throw new Error("Form runtime unavailable");
          ${formTarget.document ? `if (window.__fmuStore?.waitDocument !== ${JSON.stringify(formTarget.document)}) throw new Error("Autofill document changed. Prepare the form again.");` : ""}
          ${call}`
@@ -368,7 +340,11 @@ export async function handleExecuteBatch(id, params) {
         if (batchRes.cursor) lastCursor = batchRes.cursor;
       }
       if (formTarget && currentTabNavGeneration(tabId) !== formGeneration) {
-        throw new Error("Form target changed during execution");
+        // tabs.onUpdated also fires for history.replaceState in the same document.
+        formGeneration = currentTabNavGeneration(tabId);
+        if (!formTarget.documentId || await topDocument(tabId, formTarget.origin) !== formTarget.documentId) {
+          throw new Error("Form target changed during execution");
+        }
       }
       if (formBatch && accErrors.length) throw new Error(accErrors.join("; "));
       if (formBatch && [batchRes, ...(batchRes?.stepResults || [])].some(

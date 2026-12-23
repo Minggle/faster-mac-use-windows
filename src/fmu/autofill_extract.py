@@ -381,7 +381,7 @@ LIVE_DOM_EXTRACT_JS = r"""
     const placeholder = clean(
       (el.getAttribute && (el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || el.getAttribute("aria-placeholder"))) || ""
     );
-    const { legend, section } = resolveLegendAndSection(el);
+    const legend = visibleTextOf(el.closest("fieldset")?.querySelector(":scope > legend"), true, true);
     const nameAttr = clean(el.getAttribute && el.getAttribute("name"), 128);
     const idAttr = clean(el.id || "", 128);
     const explicitRole = clean(el.getAttribute && el.getAttribute("role"), 64).toLowerCase();
@@ -408,7 +408,6 @@ LIVE_DOM_EXTRACT_JS = r"""
     if (im) item.inputmode = im;
     const maxLen = el.maxLength;
     if (typeof maxLen === "number" && maxLen >= 1 && maxLen <= 10000) item.maxlength = maxLen;
-    if (section) item.section = section;
     if (legend) item.group_legend = clean(legend);
     if (el.getAttribute && el.getAttribute("aria-invalid") === "true") {
       item.validation_error = true;
@@ -419,7 +418,7 @@ LIVE_DOM_EXTRACT_JS = r"""
     // Exclude per-document IDs, UID fallbacks, validation and all value state.
     structure.push([tag, idAttr, nameAttr, inputType, role, ac, preLabel, labelled,
       ariaLabel, placeholder, im, item.maxlength, item.required, !!el.readOnly,
-      el.getAttribute("contenteditable"), el.form?.id, section, legend, !!item.obscured]);
+      el.getAttribute("contenteditable"), el.form?.id, legend, !!item.obscured]);
     fields.push(item);
   }
 

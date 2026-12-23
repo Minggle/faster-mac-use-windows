@@ -39,11 +39,16 @@ class TestFasterMacUse(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        # The offline pytest fixtures disable the menu bar. This suite drives it.
+        menu = mock.patch.dict(os.environ, {"FMU_MENUBAR": "1"})
+        menu.start()
+        cls.addClassCleanup(menu.stop)
         cls._calculator_was_running = (
             subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True, check=False).returncode == 0
         )
         cls.server = BenchWebServer().start()
         cls.rt = FasterMacUseRuntime()
+        cls.rt.mac.ensure_daemon(force_restart=True)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -59,7 +64,7 @@ class TestFasterMacUse(unittest.TestCase):
         browser = self.rt.browser
         url = f"{self.server.base_url}/orders"
         caller = self.rt._get_agent_session("audit.worker").cua
-        tab = caller.createBrowserTab("headless", url, tabId="custom-tab")
+        tab = caller.createBrowserTab("headless", url, session="custom-tab")
         with (
             mock.patch.object(browser, "evaluate_value", wraps=browser.evaluate_value) as watchdog,
             mock.patch.object(browser, "_eval_batch_handling_navigation", wraps=browser._eval_batch_handling_navigation) as batches,
@@ -116,7 +121,7 @@ class TestFasterMacUse(unittest.TestCase):
         pricing_url = f"{self.server.base_url}/pricing"
         out1 = self.rt.execute({
             "code": (
-                f'let p = await cua.createBrowserTab({{url: "{pricing_url}", group: "Agent", active: false}});\n'
+                f'let p = await cua.createBrowserTab({{url: "{pricing_url}", sessionLabel: "Agent", active: false}});\n'
                 'await p.click("Generate Quote Token");'
             )
         })
@@ -142,7 +147,7 @@ class TestFasterMacUse(unittest.TestCase):
     def test_04_repl_print_and_readme_syntax_aliases(self) -> None:
         url = f"{self.server.base_url}/pricing"
         out = self.rt.execute({
-            "code": f'tab = await cua.createBrowserTab({{url: "{url}", group: "Agent", active: false}})\nprint(await tab.snapshot())'
+            "code": f'tab = await cua.createBrowserTab({{url: "{url}", sessionLabel: "Agent", active: false}})\nprint(await tab.snapshot())'
         })
         self.assertIn("Generate Quote Token", out)
         state = self.rt.execute({"code": "return await cua.getState();"})
@@ -192,7 +197,13 @@ class TestFasterMacUse(unittest.TestCase):
             })
             self.assertIn("42", calc_out)
 
-            unchanged = self.rt.execute({"surface": "app", "app": "Calculator", "diff": True})
+            # Calculator can publish its expression and result in separate AX updates.
+            deadline = time.monotonic() + 2
+            while True:
+                unchanged = self.rt.execute({"surface": "app", "app": "Calculator", "diff": True})
+                if "= unchanged (crc=" in unchanged or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
             self.assertIn("= unchanged (crc=", unchanged)
 
             # OCR fallback & coordinate extraction check on Calculator
@@ -1465,16 +1476,15 @@ globalThis.chrome = {
                         "session": "t1",
                     }
                 )
-                self.rt.execute(
-                    {
+                with self.assertRaisesRegex(RuntimeError, "target not found"):
+                    self.rt.execute({
                         "surface": "web",
                         "session": "t1",
                         "steps": [
                             {"op": "fill", "target": "Search orders", "value": "SUPER_SECRET_PASSWORD_999"},
                             {"op": "click", "target": "NonExistentButton"},
                         ],
-                    }
-                )
+                    })
                 self.rt.execute({"surface": "web", "session": "t1", "steps": [{"op": "wait", "ms": 900}]})
                 self.rt.execute({"app": "Calculator", "steps": [{"op": "key", "name": "escape"}]})
                 flush_telemetry()
@@ -2010,7 +2020,7 @@ globalThis.chrome = {
         snap_out = self.rt.execute(
             {
                 "code": (
-                    f'const tab = await cua.createBrowserTab("headless", "{checkout_url}", sessionName="Checkout", windowId=42);\n'
+                    f'const tab = await cua.createBrowserTab("headless", "{checkout_url}", sessionLabel="Checkout", windowId=42);\n'
                     "return await tab.snapshot();"
                 )
             }
@@ -2046,11 +2056,11 @@ globalThis.chrome = {
             snap_out.index("Shipping Address"),
         )
 
-        # Also verify First Data HTTPS origin reporting, cua.getTab(sessionName=...) reuse, and display:contents click
+        # Also verify First Data HTTPS origin reporting, cua.getTab(sessionLabel=...) reuse, and display:contents click
         fd_snap = self.rt.execute(
             {
                 "code": (
-                    'const tab = await cua.getTab(sessionName="Checkout");\n'
+                    'const tab = await cua.getTab(sessionLabel="Checkout");\n'
                     "await tab.click('Recent search card').eval(\"(() => { document.getElementById('first-data-payment-field-card').setAttribute('src', 'https://lib.paymentjs.firstdata.com/v2/card'); return 'SWAPPED'; })()\").snapshot();"
                 )
             }
@@ -2064,7 +2074,7 @@ globalThis.chrome = {
         repl_val_out = self.rt.execute(
             {
                 "code": (
-                    'const tab = await cua.getTab(sessionName="Checkout");\n'
+                    'const tab = await cua.getTab(sessionLabel="Checkout");\n'
                     "const fields = await tab.eval(\"Array.from(document.querySelectorAll('input')).map(el => el.id)\");\n"
                     "const iframes = await tab.eval(\"(() => { const n = document.querySelectorAll('iframe.pci-frame').length; return n; })()\");\n"
                     'return { url: await tab.eval("location.href"), fields, fieldCount: fields.length, strLen: "abcd".length, iframes };'
@@ -2260,7 +2270,7 @@ globalThis.chrome = {
             mv3_nav_out = self.rt.execute(
                 {
                     "code": (
-                        'const sTab = await cua.createBrowserTab("chrome", "https://shop.example.com/checkout", sessionName="Checkout", windowId=77, reuseExisting=true);\n'
+                        'const sTab = await cua.createBrowserTab("chrome", "https://shop.example.com/checkout", sessionLabel="Checkout", windowId=77, reuseExisting=true);\n'
                         'return await sTab.click("@u1").wait(40).eval("location.href").snapshot();'
                     )
                 }
@@ -4607,8 +4617,14 @@ globalThis.chrome = {
                 }
             )
             self.assertNotIn("! errors:", clear_out)
-            ev_after = self.rt.browser.evaluate_value("return window.__events;", mode="headless")
-            card_vals = [x.get("val") for x in (ev_after or []) if isinstance(x, dict) and x.get("field") == "card"]
+            card_vals: list[object] = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                ev_after = self.rt.browser.evaluate_value("return window.__events;", mode="headless")
+                card_vals = [x.get("val") for x in (ev_after or []) if isinstance(x, dict) and x.get("field") == "card"]
+                if card_vals and card_vals[-1] == "":
+                    break
+                time.sleep(0.025)
             self.assertEqual(card_vals[-1], "")
 
             # Multi-sibling identical-origin/identical-src OOPIFs (no name attr) inside a wide horizontally-scrolled drawer
@@ -5799,7 +5815,7 @@ precondition(empty[0].contains("Vision returned no text") && !empty[0].contains(
             self.assertEqual(h1.id, "t1")
             self.assertIsNone(h1.chromeTabId)
 
-            h_custom = rt.cua.createBrowserTab({"tabId": "custom-tab", "url": "https://example.com"})
+            h_custom = rt.cua.createBrowserTab({"session": "custom-tab", "url": "https://example.com"})
             self.assertEqual(h_custom.id, "custom-tab")
 
             h_chrome = rt.cua.createBrowserTab({"chromeTabId": 501})
@@ -5810,7 +5826,7 @@ precondition(empty[0].contains("Vision returned no text") && !empty[0].contains(
             ext_sess.is_extension = True
             ext_sess._raw_page = mock.Mock(chrome_tab_id=777)
             rt.browser._tabs["ext-live"] = ext_sess
-            h_ext = rt.cua.createBrowserTab({"tabId": "ext-live", "mode": "extension", "url": "https://example.com"})
+            h_ext = rt.cua.createBrowserTab({"session": "ext-live", "mode": "extension", "url": "https://example.com"})
             self.assertEqual(h_ext.id, 777)
             self.assertEqual(h_ext.chromeTabId, 777)
             with self.assertRaisesRegex(SyntaxError, "Python control flow"):
@@ -5849,11 +5865,12 @@ precondition(empty[0].contains("Vision returned no text") && !empty[0].contains(
         try:
             h1 = rt.cua.createBrowserTab("headless", "https://example.com", sessionLabel="Billing Flow")
             self.assertEqual(h1.session_name, "Billing Flow")
-            self.assertEqual(rt.browser.execute_batch.call_args[0][0]["sessionName"], "Billing Flow")
+            self.assertEqual(rt.browser.execute_batch.call_args[0][0]["sessionLabel"], "Billing Flow")
 
-            h2 = rt.cua.createBrowserTab({"url": "https://example.org", "session_label": "Snake Group"})
-            self.assertEqual(h2.session_name, "Snake Group")
-            self.assertEqual(rt.browser.execute_batch.call_args[0][0]["sessionName"], "Snake Group")
+            h2 = rt.cua.createBrowserTab({"url": "https://example.org", "handoff": True,
+                                          "keepReason": "Login", "audio": False})
+            self.assertEqual(h2.keep_reason, "Login")
+            self.assertIs(rt.browser.execute_batch.call_args[0][0]["audio"], False)
 
             rt.cua.listTabs(sessionLabel="Billing Flow")
             self.assertEqual(rt.browser.list_tabs.call_args.kwargs["session_name"], "Billing Flow")

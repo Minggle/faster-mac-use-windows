@@ -34,6 +34,7 @@ MCP_TOOL_SCHEMA = {
             "reopenClosedTab": {"type": ["boolean", "integer", "object"], "description": "Reopen a recently auto-reaped agent tab"},
             "closedTabs": {"type": ["boolean", "object"], "description": "List recently auto-reaped agent tabs"},
             "handoff": {"type": "boolean", "description": "Mark tab as human handoff (never auto-closed)"},
+            "keepReason": {"type": "string", "description": "Reason for keeping a handoff tab open"},
             "ephemeral": {"type": "boolean", "description": "Mark tab as short-TTL ephemeral lookup"},
             "audio": {"type": "boolean", "description": "Allow tab audio (agent tabs auto-mute when audible by default)"},
             "keep": {"type": "array", "items": {"type": ["integer", "string"]}},

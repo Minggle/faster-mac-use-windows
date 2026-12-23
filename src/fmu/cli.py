@@ -913,7 +913,10 @@ def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> 
     if args.url:
         spec["url"] = args.url
     if args.tab:
-        spec["tab"] = int(args.tab) if args.tab.strip().isdigit() else args.tab
+        if args.tab.strip().isdigit():
+            spec["chromeTabId"] = int(args.tab)
+        else:
+            spec["session"] = args.tab
     if args.purpose:
         spec["purpose"] = args.purpose
     if args.target_origin:

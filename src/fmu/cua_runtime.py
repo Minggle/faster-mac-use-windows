@@ -44,26 +44,20 @@ except Exception:
     _ENC = None
 
 
-_TAB_ALIASES = {
-    "chrome_tab_id": "chromeTabId", "window_id": "windowId", "tab_id": "tabId",
-    "tab": "session", "sessionId": "session", "browser": "mode",
-    "session_label": "sessionLabel", "sessionName": "sessionLabel", "session_name": "sessionLabel",
-    "group": "sessionLabel", "require_extension": "requireExtension", "reuse_existing": "reuseExisting",
+_TAB_FILTERS = {
+    "chromeTabId", "windowId", "session", "mode", "sessionLabel", "requireExtension",
+    "reuseExisting", "url", "profile", "window",
 }
-_TAB_FILTERS = set(_TAB_ALIASES.values()) | {"url", "profile", "window"}
 
 
 def _tab_options(*sources: dict[str, Any]) -> dict[str, Any]:
-    """Resolve target aliases and requirements before opening or looking up a tab."""
+    """Resolve target requirements before opening or looking up a tab."""
     opts: dict[str, Any] = {}
     for source in sources:
         for key, value in source.items():
-            key = _TAB_ALIASES.get(key, key)
             if key in _TAB_FILTERS:
                 if value is None:
                     continue
-                if key == "mode" and value in ("live", "chrome-extension"):
-                    value = "extension"
                 if key in opts and str(opts[key]) != str(value):
                     raise ValueError(f"Conflicting tab {key}")
             opts[key] = value
@@ -75,7 +69,7 @@ def _tab_options(*sources: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tab_filters(options: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in options.items() if _TAB_ALIASES.get(k, k) in _TAB_FILTERS}
+    return {k: v for k, v in options.items() if k in _TAB_FILTERS}
 
 
 def _autofill_target_origin(*sources: Any) -> str | None:
@@ -711,7 +705,7 @@ class TabHandle(_AnnotationActions):
             "session": tab_id,
             "url": url,
             "mode": mode,
-            "sessionName": session_name,
+            "sessionLabel": session_name,
         }
         if window:
             init_req["window"] = window
@@ -732,7 +726,7 @@ class TabHandle(_AnnotationActions):
         if not recycle:
             init_req["recycle"] = False
         if allow_audio is not None:
-            init_req["allowAudio"] = bool(allow_audio)
+            init_req["audio"] = bool(allow_audio)
         if profile:
             init_req["profile"] = str(profile)
         self._init_req = init_req
@@ -1826,7 +1820,7 @@ class TabHandle(_AnnotationActions):
             "agent": self.agent_id,
             "session": self.tab_id,
             "mode": self.mode,
-            "sessionName": self.session_name,
+            "sessionLabel": self.session_name,
             "diff": False if (was_uninit and not self._pending_steps and diff) else diff,
         }
         if was_uninit:
@@ -1843,7 +1837,7 @@ class TabHandle(_AnnotationActions):
             if not self.recycle:
                 payload["recycle"] = False
             if self.allow_audio is not None:
-                payload["allowAudio"] = bool(self.allow_audio)
+                payload["audio"] = bool(self.allow_audio)
         if self.profile:
             payload["profile"] = str(self.profile)
         if self.window:
@@ -2000,7 +1994,7 @@ class CuaNamespace:
         elif browser_id and (
             browser_id.startswith(("http://", "https://", "file://", "about:"))
             or (url == "about:blank" and self._looks_like_url_or_domain(browser_id)
-                and browser_id not in ("chrome", "headless", "extension", "chrome-extension", "live"))
+                and browser_id not in ("chrome", "headless", "extension"))
         ):
             first = {"url": browser_id}
         else:
@@ -2011,10 +2005,8 @@ class CuaNamespace:
         if mode not in ("extension", "chrome"):
             mode = "headless"
         session_name = str(opts.get("sessionLabel") or self.runtime.browser.group_title(self.agent_id))
-        explicit_tid = opts.get("tabId") or opts.get("session")
+        explicit_tid = opts.get("session")
         chrome_tid = int(opts["chromeTabId"]) if "chromeTabId" in opts else None
-        if "tabId" in opts and "session" in opts and str(opts["tabId"]) != str(opts["session"]):
-            raise ValueError("Conflicting tab session")
         if chrome_tid is not None and explicit_tid and str(explicit_tid).isdigit() and int(explicit_tid) != chrome_tid:
             raise ValueError("Conflicting tab chromeTabId")
         reuse_existing = bool(opts.get("reuseExisting"))
@@ -2065,23 +2057,10 @@ class CuaNamespace:
         defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
         handoff_opt = bool(opts.get("handoff"))
         keep_opt = bool(opts.get("keep")) or handoff_opt
-        keep_reason_opt = str(
-            opts.get("keepReason")
-            or opts.get("keep_reason")
-            or ("handoff" if handoff_opt else "")
-        )
+        keep_reason_opt = str(opts.get("keepReason") or ("handoff" if handoff_opt else ""))
         ephemeral_opt = bool(opts.get("ephemeral"))
         recycle_raw = opts.get("recycle")
         recycle_opt = True if recycle_raw is None else bool(recycle_raw)
-        allow_audio_opt: bool | None = None
-        if opts.get("allowAudio") is not None:
-            allow_audio_opt = bool(opts.get("allowAudio"))
-        elif opts.get("allow_audio") is not None:
-            allow_audio_opt = bool(opts.get("allow_audio"))
-        elif opts.get("audio") is not None:
-            allow_audio_opt = bool(opts.get("audio"))
-        elif opts.get("mute") is not None:
-            allow_audio_opt = not bool(opts.get("mute"))
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -2098,7 +2077,7 @@ class CuaNamespace:
             keep=keep_opt,
             keep_reason=keep_reason_opt,
             recycle=recycle_opt,
-            allow_audio=allow_audio_opt,
+            allow_audio=opts.get("audio"),
             profile=profile_opt,
             defer_init=defer_init,
         )
@@ -2125,21 +2104,13 @@ class CuaNamespace:
             opts.update(kwargs)
             if not q_str and (opts.get("query") or opts.get("url")):
                 q_str = str(opts.get("query") or opts.get("url") or "")
-        raw_win_id = opts.get("windowId") if opts.get("windowId") is not None else opts.get("window_id")
+        raw_win_id = opts.get("windowId")
         return _TabListStr(
             self.runtime.browser.list_tabs(
                 query=q_str,
                 window=str(opts["window"]) if opts.get("window") else None,
                 window_id=int(raw_win_id) if raw_win_id is not None else None,
-                session_name=str(
-                    opts.get("sessionName")
-                    or opts.get("session_name")
-                    or opts.get("sessionLabel")
-                    or opts.get("session_label")
-                    or opts.get("group")
-                    or ""
-                )
-                or None,
+                session_name=opts.get("sessionLabel"),
                 profile=str(opts["profile"]).strip() if opts.get("profile") else None,
                 include_internal=bool(opts.get("includeInternal") or opts.get("include_internal")),
                 mode=str(opts.get("mode") or "chrome"),
@@ -2390,8 +2361,7 @@ class CuaNamespace:
         if isinstance(criteria, dict):
             criteria = _tab_options(criteria)
             want_url = criteria.get("url")
-            id_keys = ("tabId", "session")
-            tid = next((str(criteria[k]).strip() for k in id_keys if criteria.get(k) is not None), None)
+            tid = str(criteria["session"]).strip() if "session" in criteria else None
             raw_ctid = criteria.get("chromeTabId")
             if raw_ctid is None and tid and tid.isdigit():
                 raw_ctid = int(tid)
@@ -2436,11 +2406,8 @@ class CuaNamespace:
                 )
                 if sess is not None:
                     self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id)
-                    for key in id_keys:
-                        if key in criteria and str(criteria[key]) not in (
-                            str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:"),
-                        ):
-                            raise ValueError(f"Conflicting {key} for chromeTabId={raw_ctid}")
+                    if tid is not None and tid not in (str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
+                        raise ValueError(f"Conflicting session for chromeTabId={raw_ctid}")
                     return selected(self._bind_existing_session(sess))
                 raise RuntimeError(
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
@@ -2454,9 +2421,6 @@ class CuaNamespace:
                     )
                 sess = self.runtime.browser._tabs[found_h.tab_id]
                 self.runtime.browser._check_chrome_target(sess, None, profile, win_id)
-                for key in id_keys:
-                    if key in criteria and str(criteria[key]) not in (sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
-                        raise ValueError(f"Conflicting {key} for session={tid}")
                 return selected(found_h)
 
             if _TAB_FILTERS.intersection(criteria):
@@ -2996,7 +2960,7 @@ class CuaNamespace:
             if "fields" in source:
                 return source
             source = _tab_options(source)
-            if any(k in source for k in ("chromeTabId", "tabId", "session", "window")):
+            if any(k in source for k in ("chromeTabId", "session", "window")):
                 return self.getTab(source)
             if source.get("url") and "snapshot" not in source and "html" not in source:
                 if source.get("reuseExisting"):

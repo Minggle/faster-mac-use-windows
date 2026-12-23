@@ -14,6 +14,7 @@ import tempfile
 import time
 from typing import Any
 import unittest
+from unittest import mock
 
 os.environ.setdefault("FMU_RUNTIME_SOCK", "/tmp/fmu-test-tab-lifecycle.sock")
 os.environ.setdefault("FMU_TAB_LEDGER", str(Path(tempfile.mkdtemp(prefix="fmu-test-ledger-")) / "agent-tabs.json"))
@@ -964,28 +965,31 @@ run().catch(e => { console.error(e); process.exit(1); });
 
     def test_close_agent_tabs_forwards_force_flag(self) -> None:
         """Runtime closeAgentTabs forwards force=True to the MV3 extension RPC."""
-        rt = FasterMacUseRuntime()
         calls: list[tuple[str, dict[str, Any]]] = []
-        try:
-            class _StubBridge:
-                def ensure_preferred_port(self) -> None:
-                    pass
-                def is_connected(self) -> bool:
-                    return True
-                def wait_connected(self, timeout: float = 2.0) -> bool:
-                    return True
-                def call_rpc(self, method: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
-                    calls.append((method, dict(params)))
-                    return {"tabIds": [501], "closedCount": 1, "closedTabs": []}
-                def shutdown(self) -> None:
-                    pass
+        with tempfile.TemporaryDirectory(prefix="fmu-close-force-") as tmp, mock.patch.dict(
+            os.environ, {"FMU_TAB_LEDGER": str(Path(tmp) / "agent-tabs.json")}
+        ):
+            rt = FasterMacUseRuntime()
+            try:
+                class _StubBridge:
+                    def ensure_preferred_port(self) -> None:
+                        pass
+                    def is_connected(self) -> bool:
+                        return True
+                    def wait_connected(self, timeout: float = 2.0) -> bool:
+                        return True
+                    def call_rpc(self, method: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+                        calls.append((method, dict(params)))
+                        return {"tabIds": [501], "closedCount": 1, "closedTabs": []}
+                    def shutdown(self) -> None:
+                        pass
 
-            rt.browser._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
-            out = rt.execute({"closeAgentTabs": True, "all": True, "force": True})
-            self.assertIn("chrome=1", out)
-            self.assertEqual(calls, [("closeAgentTabs", {"force": True})])
-        finally:
-            rt.shutdown()
+                rt.browser._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
+                out = rt.execute({"closeAgentTabs": True, "all": True, "force": True})
+                self.assertIn("chrome=1", out)
+                self.assertEqual(calls, [("closeAgentTabs", {"force": True})])
+            finally:
+                rt.shutdown()
 
     def test_mv3_auto_mute_audio_policy(self) -> None:
         """MV3 auto-mutes audible background agent tabs by default, respects audio opt-out, user tabs, active/touched tabs, manual unmute, and setTabMuted."""

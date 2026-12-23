@@ -203,7 +203,7 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
     rt_wmcp.execute({"reset": True})
     with BackgroundIntrusionGuard() as guard_wmcp:
         t0 = time.perf_counter()
-        wc1 = f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionName: "Agent"}});'
+        wc1 = f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionLabel: "Agent"}});'
         wo1 = rt_wmcp.execute({"code": wc1})
         wc2 = (
             'await tab.callTool("approveOrder", '
@@ -262,7 +262,7 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
             )
             with BackgroundIntrusionGuard() as guard_vmcp:
                 t0 = time.perf_counter()
-                vc1 = f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionName: "Agent"}});'
+                vc1 = f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionLabel: "Agent"}});'
                 vo1 = rt_wmcp.execute({"code": vc1})
                 vc2 = (
                     'await tab.callTool("virtualApproveOrder", '
@@ -306,7 +306,7 @@ def run_workload_a_web(base_url: str) -> list[CompetitorResult]:
     rt_wmcp.execute({"reset": True})
     with BackgroundIntrusionGuard() as guard:
         t0 = time.perf_counter()
-        c1 = f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionName: "Agent"}});'
+        c1 = f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionLabel: "Agent"}});'
         o1 = rt_wmcp.execute({"code": c1})
 
         # Turn 2: Batch filter search + select status + check priority + apply filters + open #ORD-409 drawer (5 actions)
@@ -991,7 +991,7 @@ def run_workload_c_hybrid(base_url: str) -> list[CompetitorResult]:
         t0 = time.perf_counter()
         # Turn 1: Open /pricing in unfocused 'Agent' tab & trigger rAF Focus-Emulated promo quote
         c1 = (
-            f'let pricing = await cua.createBrowserTab("chrome", "{base_url}/pricing", {{sessionName: "Agent"}}); '
+            f'let pricing = await cua.createBrowserTab("chrome", "{base_url}/pricing", {{sessionLabel: "Agent"}}); '
             'await pricing.click("Generate Quote Token");'
         )
         o1 = rt.execute({"code": c1})
@@ -1008,7 +1008,7 @@ def run_workload_c_hybrid(base_url: str) -> list[CompetitorResult]:
 
         # Turn 3: Open /orders in same 'Agent' group, inspect #ORD-409, upload PO via background CDP, fill $15,133 + quote token, approve!
         c3 = (
-            f'let orders = await cua.createBrowserTab("chrome", "{base_url}/orders", {{sessionName: "Agent"}}); '
+            f'let orders = await cua.createBrowserTab("chrome", "{base_url}/orders", {{sessionLabel: "Agent"}}); '
             'await orders.click("Inspect #ORD-409"); '
             f'await orders.upload("Attach signed PO", "{po_path}"); '
             'await orders.fill("Approval note", "Quote ENT-1000-OK | Verified $15,133"); '
@@ -1136,7 +1136,7 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
                 {
                     "agent": "agent-1",
                     "code": (
-                        f'let t=await cua.createBrowserTab("chrome","{orders_url}",{{sessionName:"Agent 1"}});'
+                        f'let t=await cua.createBrowserTab("chrome","{orders_url}",{{sessionLabel:"Agent 1"}});'
                         'await t.move("Search orders");await t.fill("Search orders","Enterprise");'
                         'await t.select("Order status","pending");await t.click("Priority Only");'
                         'await t.click("Apply Filters");await t.click("Inspect #ORD-409");'
@@ -1145,7 +1145,7 @@ def run_workload_d_multi_cursor(base_url: str) -> list[CompetitorResult]:
                 {
                     "agent": "agent-2",
                     "code": (
-                        f'let t=await cua.createBrowserTab("chrome","{pricing_url}",{{sessionName:"Agent 2"}});'
+                        f'let t=await cua.createBrowserTab("chrome","{pricing_url}",{{sessionLabel:"Agent 2"}});'
                         'await t.move("Generate Quote Token");await t.click("Generate Quote Token");'
                     ),
                 },
@@ -1379,7 +1379,7 @@ def run_workload_e_long_horizon_ocr(base_url: str) -> list[CompetitorResult]:
         t0 = time.perf_counter()
         # Turn 1 (9 UI ops): Open /orders, filter pending priority Enterprise, inspect & approve #ORD-402
         c1 = (
-            f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionName: "Agent"}}); '
+            f'let tab = await cua.createBrowserTab("chrome", "{orders_url}", {{sessionLabel: "Agent"}}); '
             'await tab.fill("Search orders", "Enterprise"); '
             'await tab.select("Order status", "pending"); '
             'await tab.click("Priority Only"); '
@@ -1415,7 +1415,7 @@ def run_workload_e_long_horizon_ocr(base_url: str) -> list[CompetitorResult]:
 
         # Turn 4 (8 UI ops): Open /pricing rAF promo quote + compute 415 * 37 = 15355 on macOS Calculator
         c4 = (
-            f'let pricing = await cua.createBrowserTab("chrome", "{pricing_url}", {{sessionName: "Agent"}}); '
+            f'let pricing = await cua.createBrowserTab("chrome", "{pricing_url}", {{sessionLabel: "Agent"}}); '
             'await pricing.click("Generate Quote Token"); '
             'let calc = await cua.getApp("Calculator"); '
             'await calc.pressKey("escape"); '

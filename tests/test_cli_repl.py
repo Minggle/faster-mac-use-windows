@@ -63,7 +63,8 @@ def test_daemon_lock_still_excludes_newcomers_after_shutdown(tmp_path):
     path = tmp_path / "daemon.sock"
     lock = tmp_path / "daemon.sock.lock"
     with lock.open("a") as waiter:
-        with patch.object(cua_runtime, "FasterMacUseRuntime"), patch.object(cua_runtime.socket, "socket") as sock:
+        # serve_runtime_daemon sets FMU_RUNTIME_SOCK for its child processes.
+        with patch.dict(os.environ), patch.object(cua_runtime, "FasterMacUseRuntime"), patch.object(cua_runtime.socket, "socket") as sock:
             sock.return_value.accept.side_effect = OSError("server closed")
             cua_runtime.serve_runtime_daemon(str(path))
         fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
