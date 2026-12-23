@@ -303,7 +303,7 @@ class TestAdversarialRedirectsAndStrictCsp(unittest.TestCase):
             tab.saveMacro("apply", [{"waitFor": {"required": True, "js": "true"}}, {"eval": "window.n=(window.n||0)+1"}])
             for target in ("data:text/html,<p>Other</p>", origin + "/redirect"):
                 tab.goto(origin + "/").diff()
-                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                with self.assertRaisesRegex(RuntimeError, "origin mismatch"):
                     tab.goto(target).callTool("apply").eval("window.suffix=1").diff()
                 self.assertEqual(tab.evalValue("[window.n,window.suffix]"), [None, None])
             tab.goto(origin + "/local").callTool("apply").diff()
@@ -1086,6 +1086,42 @@ class TestAdversarialReplTranspiler(unittest.TestCase):
 class TestAdversarialOopifAndDiscardedTabs(unittest.TestCase):
     def _run_mv3_node_harness(self, harness_body: str) -> dict[str, Any]:
         return run_bg_json(harness_body, "return await runScenario();", timeout=15)
+
+    def test_full_url_lookup_ignores_active_tab_title_and_return_url(self) -> None:
+        result = self._run_mv3_node_harness(r"""
+const urlPattern = "http://127.0.0.1:8001";
+const tabs = [
+  {id: 1, active: false, url: urlPattern + "/form"},
+  {id: 2, active: true, title: urlPattern, url: "http://127.0.0.1:8002/?returnTo=" + urlPattern}
+];
+globalThis.chrome = {
+  alarms: {create(){}, onAlarm: {addListener(){}}},
+  tabs: {query: async () => tabs, onRemoved: {addListener(){}}}
+};
+async function runScenario() {
+  const params = {urlPattern, focusEmulation: false, allowMissing: true};
+  const lookup = async () => (await handleRpc({id: 1, method: "getTab", params})).result;
+  const first = await lookup();
+  tabs.shift();
+  return {tabId: first.tabId, missing: !(await lookup()).found};
+}
+""")
+        self.assertEqual(result, {"tabId": 1, "missing": True})
+
+    def test_missing_explicit_chrome_tab_never_selects_active_tab(self) -> None:
+        result = self._run_mv3_node_harness(r"""
+const active = {id: 1, windowId: 10, active: true, url: "http://127.0.0.1:8080"};
+globalThis.chrome = {
+  alarms: {create(){}, onAlarm: {addListener(){}}},
+  tabs: {query: async () => [active], get: async () => { throw Error("closed"); },
+         onRemoved: {addListener(){}}},
+};
+async function runScenario() {
+  const params = {chromeTabId: 2, allowMissing: true, urlPattern: "127.0.0.1"};
+  return (await handleRpc({id: 1, method: "getTab", params})).result;
+}
+""")
+        self.assertEqual(result, {"found": False})
 
     def test_required_wait_mv3_eval_syntax_and_runtime_errors(self) -> None:
         result = self._run_mv3_node_harness(r"""

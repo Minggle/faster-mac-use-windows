@@ -18,8 +18,9 @@ import time
 from urllib.parse import urlparse
 from typing import Any, Callable, Iterator
 
+from fmu.autofill_extract import normalize_target_origin
 from fmu.prefs import get_tab_cleanup_policy
-from fmu.request import listener_deadline, step_wait_ms, validate_execution, visual_request
+from fmu.request import FORM_ORIGIN_KEYS, has_form_steps, listener_deadline, requires_form_target, step_wait_ms, upload_paths, validate_execution, visual_request
 from fmu.sessions import SessionRegistry
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.mac_engine import (
@@ -132,6 +133,78 @@ def _batch_target(req: dict[str, Any]) -> tuple[str, str]:
 
 def _required_wait(step: dict[str, Any]) -> bool:
     return isinstance(step, dict) and bool(step.get("required")) and step.get("op") == "waitFor"
+
+
+def _check_form_result(out: Any) -> None:
+    if not isinstance(out, dict):
+        raise RuntimeError("Missing form batch result")
+    if out.get("errors"):
+        raise RuntimeError("Form batch failed: " + "; ".join(map(str, out["errors"])))
+    for result in (out, *(out.get("stepResults") or [])):
+        if (result.get("error") or result.get("ok") is False or result.get("success") is False
+                or result.get("status") in ("error", "failed")):
+            raise RuntimeError("Form step failed")
+
+
+def _upload_files(sess: BrowserTabSession, uid: str, files: Any) -> None:
+    items = [files] if isinstance(files, (str, Path)) else files
+    paths = [os.path.abspath(os.path.expanduser(str(f))) for f in items]
+    selector = f'[data-fmu-upload-uid="{uid}"]'
+    try:
+        if sess.is_extension:
+            _check_form_result(sess._raw_page.set_input_files(selector, paths))
+            return
+        field = sess._raw_page.query_selector(selector)
+        if not field or not field.is_enabled():
+            raise RuntimeError("File input is missing or disabled")
+        if not all(Path(path).is_file() for path in paths):
+            raise RuntimeError("Upload file not found")
+        # Keep the original element across change handlers. Some applications
+        # consume the attachment and immediately unmount their file picker.
+        field.set_input_files(paths)
+        accepted = field.evaluate("""async (el, names) => {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            return !el.isConnected || (!el.matches(":disabled") && el.getAttribute("aria-invalid") !== "true"
+                && el.files.length === names.length && names.every((name, i) => el.files[i].name === name));
+        }""", [Path(path).name for path in paths])
+        if not accepted:
+            raise RuntimeError("File input rejected the upload")
+    except Exception as exc:
+        raise RuntimeError(f"File operation failed: {exc}") from exc
+
+
+def _form_target(
+    req: dict[str, Any], steps: list[dict[str, Any]], mode: str, session_url: str | None,
+) -> dict[str, Any] | None:
+    if not steps:
+        return None
+    origins = {
+        normalize_target_origin(source[key])
+        for source in (req, *steps)
+        for key in FORM_ORIGIN_KEYS
+        if key in source
+    }
+    chrome_id = req.get("chromeTabId")
+    documents = {source["formDocument"] for source in (req, *steps) if "formDocument" in source}
+    if len(documents) > 1 or (documents and not all(documents)):
+        raise ValueError("Invalid or conflicting autofill documents")
+    if not origins and not documents and not req.get("_form_tool"):
+        # A page form takes precedence over a virtual macro, even if a macro
+        # with the same name is registered. Only host-run waits bypass the page.
+        page_tools = {_tool_name(s) for s in steps} - {""} - req.get("_guarded_tools", set())
+        web_tool = page_tools and (mode != "headless" or normalize_target_origin(req.get("url") or session_url))
+        if not web_tool and (not has_form_steps(steps) or (chrome_id is None and mode == "headless")):
+            return None
+    if req.get("url"):
+        origins.add(normalize_target_origin(_normalize_nav_url(req["url"])))
+    if None in origins or len(origins) > 1:
+        raise ValueError("Invalid or conflicting form target origins")
+    target = {"tabId": chrome_id, "origin": next(iter(origins), None)}
+    if req.get("windowId") is not None:
+        target["windowId"] = int(req["windowId"])
+    if documents:
+        target["document"] = documents.pop()
+    return target
 
 
 def _check_guard_budget(steps: list[dict[str, Any]]) -> None:
@@ -640,7 +713,7 @@ class BrowserEngine:
         guarded = bool(normalized)
         if guarded:
             _validate_guarded_macro(normalized)
-        elif self._guarded_tools(steps):
+        elif self._tool_guards(steps)[0]:
             raise ValueError("[WAIT_FAILED] cannot nest guarded tools")
         if not domain:
             ref_url = self._tab_last_urls.get(target_tid)
@@ -941,6 +1014,36 @@ class BrowserEngine:
             )
         return bool(self._raw_browser.is_connected())
 
+    def _matches_chrome_filters(
+        self, sess: BrowserTabSession, profile: str | None, window_id: int | None,
+    ) -> bool:
+        if window_id is not None and (not sess.is_extension or sess._raw_page.window_id != window_id):
+            return False
+        if not profile:
+            return True
+        if not sess.is_extension:
+            return False
+        if profile == sess._raw_page.profile_id:
+            return True
+        owner = self._ext_bridge._resolve_client_for_profile(profile)
+        return owner is not None and owner.profile_id == sess._raw_page.profile_id
+
+    def _check_chrome_target(
+        self, sess: BrowserTabSession, chrome_tab_id: int | None, profile: str | None = None,
+        window_id: int | None = None, reuse_url: str | None = None,
+    ) -> None:
+        if chrome_tab_id is not None and (not sess.is_extension or sess._raw_page.chrome_tab_id != chrome_tab_id):
+            raise ValueError(f"Session {sess.tab_id} does not match chromeTabId={chrome_tab_id}")
+        if not self._matches_chrome_filters(sess, profile, window_id):
+            raise ValueError(f"Session {sess.tab_id} does not match Chrome profile={profile}, windowId={window_id}")
+        if reuse_url and reuse_url != "about:blank":
+            origin = normalize_target_origin(_normalize_nav_url(reuse_url))
+            live_url = self.get_live_tab_url(sess.tab_id) if sess.tab_id in self._tabs else sess.last_url
+            if origin and not _url_matches_target(live_url, reuse_url):
+                if origin != normalize_target_origin(live_url):
+                    raise ValueError("Requested Chrome tab has a different origin")
+                raise ValueError("Requested Chrome tab has a different URL path")
+
     def _is_session_alive(self, sess: BrowserTabSession) -> bool:
         if sess.is_extension:
             return self._ext_bridge.is_connected() and not bool(sess._raw_page.is_closed())
@@ -1208,6 +1311,7 @@ class BrowserEngine:
         recycle: bool = True,
         allow_audio: bool | None = None,
         profile: str | None = None,
+        reuse_url: str | None = None,
     ) -> BrowserTabSession:
         self._cancel_pending_preview()
         with self._state_lock:
@@ -1237,6 +1341,10 @@ class BrowserEngine:
         )
         if tid in self._tabs:
             sess = self._tabs[tid]
+            self._check_chrome_target(
+                sess, chrome_tab_id, profile, window_id,
+                reuse_url if reuse_url is not None else (url if reuse_existing else None),
+            )
             if (
                 self._is_session_alive(sess)
                 and (not must_use_ext or sess.is_extension)
@@ -1317,7 +1425,8 @@ class BrowserEngine:
                 if record_open and recycle:
                     rpc_params["deferRecycleBinding"] = True
                 create_timeout = 15.0
-                if isinstance(initial_batch_req, dict):
+                # Verify the returned Chrome ID before sending any explicit-tab steps.
+                if isinstance(initial_batch_req, dict) and chrome_tab_id is None:
                     b_req, step_wait_s = _prepare_extension_batch(initial_batch_req)
                     if effective_url and effective_url != "about:blank":
                         b_req["intendedUrl"] = _normalize_nav_url(effective_url)
@@ -1333,10 +1442,12 @@ class BrowserEngine:
                 t_create_rpc0 = time.perf_counter()
                 ext_res = self._ext_bridge.call_rpc("createBrowserTab", rpc_params, timeout=create_timeout)
                 create_rpc_ms = (time.perf_counter() - t_create_rpc0) * 1000.0
-                if isinstance(ext_res.get("batchError"), str) and "No runtimeJs available" in ext_res["batchError"]:
-                    ext_res.pop("batchError", None)
-                ext_chrome_tid = int(ext_res.get("tabId", chrome_tab_id or 1))
+                if chrome_tab_id is not None and ext_res.get("tabId") != chrome_tab_id:
+                    raise RuntimeError(f"Chrome attachment does not match chromeTabId={chrome_tab_id}")
+                ext_chrome_tid = int(ext_res["tabId"])
                 chrome_win_id = ext_res.get("windowId")
+                if window_id is not None and chrome_win_id != window_id:
+                    raise ValueError("Chrome tab does not match windowId")
                 actual_url = str(ext_res.get("url") or effective_url)
                 actual_title = str(ext_res.get("title") or "")
                 self._next_tab_num += 1
@@ -1374,6 +1485,11 @@ class BrowserEngine:
                 sess.keep_reason = str(keep_reason or ("handoff" if keep else ""))
                 sess.allow_audio = bool(allow_audio) if allow_audio is not None else False
                 sess_holder.append(sess)
+                if chrome_tab_id is not None:
+                    self._check_chrome_target(
+                        sess, chrome_tab_id, profile, window_id,
+                        reuse_url if reuse_url is not None else (url if reuse_existing else None),
+                    )
                 if record_open and not ext_res.get("reused"):
                     accepted = False
                     try:
@@ -1427,7 +1543,9 @@ class BrowserEngine:
                     self._apply_inline_preview(sess, ext_res["preview"], url_hint=actual_url, push_frame=True)
                 if isinstance(ext_res.get("batchResult"), dict):
                     sess._prefetched_batch = (ext_res["batchResult"], create_rpc_ms)
-                elif isinstance(ext_res.get("batchError"), str) and ext_res["batchError"]:
+                elif rpc_params.get("batchReq", {}).get("formTarget"):
+                    sess._prefetched_batch_error = ext_res.get("batchError") or "Missing form batch result"
+                elif ext_res.get("batchError") and "No runtimeJs available" not in ext_res["batchError"]:
                     sess._prefetched_batch_error = ext_res["batchError"]
                 sess.ensure_runtime()
                 return sess
@@ -1435,6 +1553,7 @@ class BrowserEngine:
                 if (
                     str(exc).startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN))
                     or USER_STOPPED_ERROR in str(exc) or is_user_stopped() or must_use_ext
+                    or (initial_batch_req and initial_batch_req.get("formTarget"))
                 ):
                     raise
 
@@ -1505,6 +1624,7 @@ class BrowserEngine:
         *,
         tab_id: str | None = None,
         chrome_tab_id: int | None = None,
+        profile: str | None = None,
         url_pattern: str | None = None,
         window: str | None = None,
         window_id: int | None = None,
@@ -1516,6 +1636,7 @@ class BrowserEngine:
             return self._attach_existing_tab_inner(
                 tab_id=tab_id,
                 chrome_tab_id=chrome_tab_id,
+                profile=profile,
                 url_pattern=url_pattern,
                 window=window,
                 window_id=window_id,
@@ -1533,6 +1654,7 @@ class BrowserEngine:
         *,
         tab_id: str | None = None,
         chrome_tab_id: int | None = None,
+        profile: str | None = None,
         url_pattern: str | None = None,
         window: str | None = None,
         window_id: int | None = None,
@@ -1540,12 +1662,13 @@ class BrowserEngine:
         group_color: str = "blue",
         scope: str | None = None,
     ) -> BrowserTabSession | None:
-        if chrome_tab_id is not None:
+        if chrome_tab_id is not None and not profile:
             for existing in list(self._tabs.values()):
                 if (
                     existing.is_extension
                     and self._is_session_alive(existing)
                     and getattr(existing._raw_page, "chrome_tab_id", None) == int(chrome_tab_id)
+                    and self._matches_chrome_filters(existing, None, window_id)
                 ):
                     return existing
         if os.environ.get("FMU_USE_EXTENSION", "1") == "0":
@@ -1566,6 +1689,8 @@ class BrowserEngine:
         }
         if chrome_tab_id is not None:
             rpc_params["chromeTabId"] = int(chrome_tab_id)
+        if profile:
+            rpc_params["profile"] = profile
         if url_pattern:
             rpc_params["urlPattern"] = str(url_pattern)
         if window:
@@ -1589,18 +1714,25 @@ class BrowserEngine:
             return None
 
         if not isinstance(ext_res, dict) or not ext_res.get("found") or not ext_res.get("tabId"):
+            if chrome_tab_id is not None and window_id is not None:
+                raise ValueError("Chrome tab not found in requested windowId")
             return None
 
         matched_chrome_tid = int(ext_res["tabId"])
+        if chrome_tab_id is not None and matched_chrome_tid != chrome_tab_id:
+            raise RuntimeError(f"Chrome attachment does not match chromeTabId={chrome_tab_id}")
         actual_url = str(ext_res.get("url") or "about:blank")
         actual_title = str(ext_res.get("title") or "")
         chrome_win_id = ext_res.get("windowId")
+        if window_id is not None and chrome_win_id != window_id:
+            raise ValueError("Chrome tab does not match windowId")
 
         for existing in list(self._tabs.values()):
             if (
                 existing.is_extension
                 and self._is_session_alive(existing)
                 and getattr(existing._raw_page, "chrome_tab_id", None) == matched_chrome_tid
+                and existing._raw_page.profile_id == str(ext_res.get("profileId") or "")
             ):
                 if actual_url:
                     existing.last_url = actual_url
@@ -1671,16 +1803,16 @@ class BrowserEngine:
             if ctid is not None and self._ext_bridge is not None and self._ext_bridge.is_connected():
                 info: Any = None
                 try:
-                    info = self._ext_bridge.call_rpc(
+                    info = sess._raw_page._rpc(
                         "getTabInfo",
-                        {"tabId": int(ctid)},
+                        {},
                         timeout=2.0,
                         check_stopped=False,
                     )
                 except Exception as exc:
                     if "Unknown extension RPC method" in str(exc):
                         try:
-                            info = self._ext_bridge.call_rpc(
+                            info = sess._raw_page._rpc(
                                 "getTab",
                                 {"chromeTabId": int(ctid), "allowMissing": True, "focusEmulation": False},
                                 timeout=2.0,
@@ -3647,9 +3779,11 @@ class BrowserEngine:
         *,
         tab_id: str,
     ) -> dict[str, Any]:
-        guarded = payload.get("guarded", False)
+        form_target = payload.get("formTarget")
+        guarded = payload.get("guarded", False) or bool(form_target)
         prev_url = str(getattr(sess._raw_page, "url", "") or sess.last_url or "")
         orig_steps = list(payload.get("steps") or [])
+        form_batch = bool(payload.get("formBatchId") or form_target) or has_form_steps(orig_steps)
         can_cdp_click = (not sess.is_extension) and (sess._raw_cdp is not None)
         post_nav_safe_ops = {
             "wait",
@@ -3701,6 +3835,8 @@ class BrowserEngine:
             try:
                 out = evaluate_page(sess._raw_page, "req => window.__fmu.executeBatch(req)", p)
             except Exception as inner_exc:
+                if form_target:
+                    raise RuntimeError(f"Form batch failed: {inner_exc}") from inner_exc
                 if guarded:
                     sess._runtime_ensured = False
                     if USER_STOPPED_ERROR in str(inner_exc):
@@ -3721,7 +3857,20 @@ class BrowserEngine:
                     return _sync_out_meta(out)
                 raise
             if guarded and (not isinstance(out, dict) or out.get("didNavigate") or out.get("navigated")):
-                raise RuntimeError("[WAIT_FAILED] guarded batch interrupted, completion uncertain")
+                kind = "Form" if form_target else "[WAIT_FAILED] guarded"
+                raise RuntimeError(f"{kind} batch interrupted, completion uncertain")
+            if form_batch:
+                _check_form_result(out)
+                # Intermediate chunks omit host file handling except for an
+                # explicit upload boundary. Never discard an implicit upload.
+                if p.get("skipSnapshot"):
+                    for esc in out.get("escalations") or []:
+                        if esc.get("reason") != "file_input" or esc.get("handled"):
+                            continue
+                        index = int(esc["step"]) - 1 - int(p.get("stepOffset") or 0)
+                        step = p["steps"][index]
+                        if not step.get("files") and (step.get("op") or step.get("action")) != "upload":
+                            raise RuntimeError("Use an upload step before dependent actions")
             return _sync_out_meta(out)
 
         if sess.is_extension:
@@ -3879,6 +4028,8 @@ class BrowserEngine:
                     elif isinstance(cdp_input, dict):
                         self._dispatch_cdp_input(sess, cdp_input)
                 except Exception as click_exc:
+                    if form_batch:
+                        raise RuntimeError(f"Form step {step_offset} ({action_label}) failed: {click_exc}") from click_exc
                     if guarded or not _is_navigation_error(click_exc):
                         acc_errors.append(f"step {step_offset} ({action_label}): {click_exc}")
                 if not sess._raw_page.is_closed():
@@ -4071,6 +4222,7 @@ class BrowserEngine:
                 )
             else:
                 sess = self._tabs[tab_id]
+                self._check_chrome_target(sess, chrome_tab_id, reuse_url=url if reuse_existing else None)
                 if (
                     url
                     and url != "about:blank"
@@ -4703,24 +4855,42 @@ class BrowserEngine:
                 return self._execute_batch_with_retry(req)
         return self._run_sync(lambda: self._execute_batch_with_retry(req))
 
-    def _guarded_tools(self, steps: list[dict[str, Any]]) -> set[str]:
+    def _tool_guards(self, steps: list[dict[str, Any]]) -> tuple[set[str], bool]:
         # The domain can change while the prefix runs. Identify possible host
         # boundaries by name, but never select a macro body from a cached URL.
         names = {_tool_name(s) for s in steps} - {""}
         if not names:
-            return set()
+            return set(), False
         macros = self.list_macros()
-        guarded = {m["name"] for m in macros if _guarded_macro_steps(m)}
-        while guarded:
-            parents = {m["name"] for m in macros if any(_tool_name(s) in guarded for s in m.get("steps", []))}
-            if parents <= guarded:
-                break
-            guarded.update(parents)
-        return names & guarded
+
+        def callers(guarded: set[str]) -> set[str]:
+            while guarded:
+                parents = {m["name"] for m in macros if any(_tool_name(s) in guarded for s in m.get("steps", []))}
+                if parents <= guarded:
+                    break
+                guarded.update(parents)
+            return names & guarded
+
+        waits = callers({m["name"] for m in macros if _guarded_macro_steps(m)})
+        forms = callers({m["name"] for m in macros if has_form_steps(
+            [normalize_step_dict(s) for s in m.get("guardedSteps") or m.get("steps") or []]
+        )})
+        return waits, bool(forms or names.difference(m["name"] for m in macros))
 
     def _execute_batch_with_retry(self, req: dict[str, Any]) -> str:
         t0 = time.perf_counter()
-        guarded_tools = self._guarded_tools(req["steps"]) if req.get("steps") else None
+        # A prepared autofill plan can be run directly as a list of steps.
+        for step in req.get("steps") or []:
+            step = normalize_step_dict(step)
+            for key in ("chromeTabId", "profile", "windowId"):
+                if key in step:
+                    if key in req and req[key] != step[key]:
+                        raise ValueError(f"Conflicting {key} in steps")
+                    if key not in req:
+                        req = {**req, key: step[key]}
+        guarded_tools, form_tool = self._tool_guards(req.get("steps") or [])
+        if form_tool:
+            req = {**req, "_form_tool": True}
         if guarded_tools:
             req = {**req, "_guarded": True, "_guarded_tools": guarded_tools}
         try:
@@ -4766,6 +4936,8 @@ class BrowserEngine:
                     "No MV3 extension connected",
                 )
             ) or pw_dead:
+                if req.get("chromeTabId") is not None or requires_form_target(req):
+                    raise
                 if recycled:
                     raise RuntimeError(f"Tab reuse interrupted: {msg}") from exc
                 _, tab_id = _batch_target(req)
@@ -4801,7 +4973,7 @@ class BrowserEngine:
             if req.get("format") == "json":
                 from fmu import __version__
 
-                return json.dumps({"runtimeVersion": __version__, **st, "agentTabs": agent_tabs})
+                return json.dumps({"runtimeVersion": __version__, "formTargets": True, **st, "agentTabs": agent_tabs})
             fb = f' fallbackReason="{st["portFallbackReason"]}"' if st.get("portFallbackReason") else ""
             cli_info = st.get("client") if isinstance(st.get("client"), dict) else {}
             ver = f' version="{cli_info.get("version")}"' if cli_info.get("version") else ""
@@ -5037,32 +5209,83 @@ class BrowserEngine:
         group_name = str(req.get("sessionName") or req.get("group") or default_group)
         group_color = self._get_agent_color(agent_id)
         mode = str(req.get("mode") or "chrome")
-        require_ext = bool(req.get("requireExtension")) or mode in ("extension", "chrome-extension", "live")
+        require_ext = bool(req.get("requireExtension") or req.get("require_extension")) or mode in ("extension", "chrome-extension", "live")
         window_filter = str(req["window"]) if req.get("window") else None
         window_id = int(req["windowId"]) if req.get("windowId") is not None else None
-        chrome_tab_id = int(req["chromeTabId"]) if req.get("chromeTabId") is not None else None
+        chrome_tab_id = req.get("chromeTabId")
         reuse_existing = bool(req.get("reuseExisting"))
         url = req.get("url")
         steps = [
             normalize_step_dict(s) if isinstance(s, dict) else s
             for s in (req.get("steps") or [])
         ]
+        for step in steps:
+            if str(step.get("op") or step.get("action")).strip().lower() == "upload" or "files" in step:
+                files = upload_paths(step)
+                if not files or (isinstance(files, list) and not all(files)):
+                    raise ValueError("File operation failed: upload requires at least one file")
 
-        if any((s.get("op") or s.get("action")) == "close" for s in steps) and len(steps) == 1:
-            return self._close_tab_inner(tab_id)
+        if "chromeTabId" in req:
+            if type(chrome_tab_id) is not int or chrome_tab_id <= 0 or mode == "headless":
+                raise ValueError("chromeTabId requires a positive integer and Chrome mode")
+            if not req.get("session") and not req.get("tab"):
+                # Prefer this caller's handle. Never reuse t1 on the strength of its name.
+                prefix = "" if agent_id == "default" else f"{agent_id}:"
+                for tid, s in list(self._tabs.items()):
+                    if ((tid.startswith(prefix) if prefix else ":" not in tid)
+                            and s.is_extension and s._raw_page.chrome_tab_id == chrome_tab_id
+                            and self._matches_chrome_filters(s, req.get("profile"), window_id)):
+                        tab_id = tid
+                        break
+                else:
+                    base = tab_id = f"{prefix}chrome-{chrome_tab_id}"
+                    index = 1
+                    while tab_id in self._tabs:
+                        index += 1
+                        tab_id = f"{base}-{index}"
+            existing = self._tabs.get(tab_id)
+            if existing:
+                self._check_chrome_target(existing, chrome_tab_id, req.get("profile"), window_id)
+            for source in (req, *steps):
+                for key in ("chromeTabId", "tabId", "tab", "session", "sessionId"):
+                    if key in source and str(source[key]) != str(chrome_tab_id):
+                        if key in ("tab", "session") and not tab_id.isdigit() and source[key] == tab_id:
+                            continue
+                        raise ValueError(f"Conflicting {key} for chromeTabId={chrome_tab_id}")
 
         if mode == "current":
             if tab_id not in self._tabs:
                 return "Error: No open shell tab. Run fmu open URL first."
             mode = "extension" if self._tabs[tab_id].is_extension else "headless"
 
-        while steps and not steps[0].get("expect") and (steps[0].get("op") or steps[0].get("action")) in ("open", "goto", "navigate"):
+        existing_sess = self._tabs.get(tab_id)
+        explicit_session = req.get("session") or req.get("tab")
+        if require_ext and (mode == "headless" or (explicit_session and existing_sess and not existing_sess.is_extension)):
+            raise ValueError("Requested tab has a different mode")
+        form_target = _form_target(req, steps, mode, existing_sess.last_url if existing_sess else None)
+        reuse_url = str(url) if url and (reuse_existing or (form_target and chrome_tab_id is not None)) else None
+        if form_target and chrome_tab_id is not None:
+            # On an existing tab, URL is an expectation, never a recovery navigation.
+            if not form_target["origin"] and existing:
+                form_target["origin"] = normalize_target_origin(existing.last_url)
+            if reuse_url and reuse_url != "about:blank":
+                form_target["url"] = _normalize_nav_url(reuse_url)
+            url = None
+
+        if len(steps) == 1 and (steps[0].get("op") or steps[0].get("action")) == "close":
+            if chrome_tab_id is not None and tab_id not in self._tabs:
+                return self._close_chrome_tab_inner(chrome_tab_id)
+            return self._close_tab_inner(tab_id)
+
+        while not form_target and steps and not steps[0].get("expect") and (steps[0].get("op") or steps[0].get("action")) in ("open", "goto", "navigate"):
             step_url = str(steps[0].get("url") or steps[0].get("value") or "").strip()
             if step_url:
                 url = step_url
             steps = steps[1:]
+        if reuse_existing and url and not reuse_url:
+            reuse_url = str(url)
 
-        restore_url = url or self._tab_last_urls.get(tab_id) or "about:blank"
+        restore_url = url or (self._tab_last_urls.get(tab_id) if chrome_tab_id is None else None) or "about:blank"
         if is_user_stopped():
             return USER_STOPPED_ERROR
         mb_target = _short_menubar_target(restore_url)
@@ -5071,7 +5294,6 @@ class BrowserEngine:
             if steps and isinstance(steps[0], dict)
             else ("diff" if req.get("diff") else "snap")
         ) or "work"
-        existing_sess = self._tabs.get(tab_id)
         initial_prev = existing_sess.last_preview_path if existing_sess is not None else None
         initial_vw = existing_sess.last_vw if existing_sess is not None else None
         initial_vh = existing_sess.last_vh if existing_sess is not None else None
@@ -5116,7 +5338,9 @@ class BrowserEngine:
                 window_filter=window_filter,
                 window_id=window_id,
                 chrome_tab_id=chrome_tab_id,
+                form_target=form_target,
                 reuse_existing=reuse_existing,
+                reuse_url=reuse_url,
                 url=url,
                 steps=steps,
                 restore_url=restore_url,
@@ -5146,7 +5370,9 @@ class BrowserEngine:
         window_filter: str | None,
         window_id: int | None,
         chrome_tab_id: int | None,
+        form_target: dict[str, Any] | None,
         reuse_existing: bool,
+        reuse_url: str | None,
         url: Any,
         steps: list[dict[str, Any]],
         restore_url: str,
@@ -5223,10 +5449,12 @@ class BrowserEngine:
                 for s in active_for_pipe
             )
             pipe_req: dict[str, Any] | None = None
-            if not has_pipe_boundaries and req.get("ocr") is not True:
+            if not has_pipe_boundaries and (not form_target or (url and chrome_tab_id is None)) and req.get("ocr") is not True:
                 pipe_req = {
                     **options,
                     **({"expect": req["expect"]} if req.get("expect") else {}),
+                    **({"formTarget": form_target} if form_target else {}),
+                    **({"formBatchId": t0} if form_target or has_form_steps(active_for_pipe) else {}),
                     "agent": agent_id,
                     "steps": active_for_pipe,
                     "virtualTools": self.get_macros_for_url(restore_url),
@@ -5270,9 +5498,11 @@ class BrowserEngine:
                 recycle=eff_recycle,
                 allow_audio=eff_allow_audio,
                 profile=str(req["profile"]).strip() if req.get("profile") else None,
+                reuse_url=reuse_url,
             )
         else:
             sess = self._tabs[tab_id]
+            self._check_chrome_target(sess, chrome_tab_id, req.get("profile"), window_id, reuse_url)
 
             def _prepare_existing_session() -> None:
                 sess.start_playwright_screencast()
@@ -5301,6 +5531,15 @@ class BrowserEngine:
             else:
                 _prepare_existing_session()
 
+        if form_target:
+            if sess.is_extension:
+                if form_target["tabId"] is None:
+                    form_target["tabId"] = sess._raw_page.chrome_tab_id
+            if not form_target["origin"]:
+                form_target["origin"] = normalize_target_origin(sess.last_url)
+            if not form_target["origin"]:
+                raise ValueError("An HTTP(S) targetOrigin is required for this form")
+
         guarded = bool(req.get("_guarded")) or any(_required_wait(step) for step in steps)
         guarded_tools = req.get("_guarded_tools") or ()
 
@@ -5311,7 +5550,7 @@ class BrowserEngine:
                 return outputs[-1]
             return "\n".join(outputs)
 
-        def _run_steps(chunk: list[dict[str, Any]], document: str | None) -> str:
+        def _run_steps(chunk: list[dict[str, Any]], document: str | None, *, more: bool = False) -> str:
             if guarded:
                 _check_guard_budget(chunk)
             # Verify before sending a dependent suffix, even across uploads,
@@ -5332,7 +5571,8 @@ class BrowserEngine:
                 outputs.append(self._execute_batch_session(
                     sess=sess, req=req, t0=t0, agent_id=agent_id, tab_id=tab_id, mode=mode,
                     require_ext=require_ext, steps=part, mb_op=mb_op, done_payload=done_payload,
-                    guarded=guarded, macro_document=document, options=part_opts, checks=checks,
+                    guarded=guarded, macro_document=document, form_target=form_target,
+                    more_form_steps=more or (not final), options=part_opts, checks=checks,
                 ))
                 start = end
             return _join_outputs(outputs)
@@ -5355,13 +5595,13 @@ class BrowserEngine:
                     if guarded or options.get("batchId"):
                         is_eval = str(step.get("op") or step.get("action")).strip().lower() in ("eval", "evaluate")
                         if after_eval and ((options.get("batchId") and not guarded) or not is_eval):
-                            outputs.append(_run_steps(batch[start:i], document))
+                            outputs.append(_run_steps(batch[start:i], document, more=True))
                             start = i
                         after_eval = is_eval
                     continue
                 after_eval = False
                 if i > start:
-                    outputs.append(_run_steps(batch[start:i], document))
+                    outputs.append(_run_steps(batch[start:i], document, more=True))
                 if is_user_stopped():
                     raise RuntimeError(USER_STOPPED_ERROR)
                 if name:
@@ -5457,12 +5697,19 @@ class BrowserEngine:
         done_payload: dict[str, Any],
         guarded: bool = False,
         macro_document: str | None = None,
+        form_target: dict[str, Any] | None = None,
+        more_form_steps: bool = False,
         options: dict[str, Any] | None = None,
         checks: list[dict[str, Any]] | None = None,
     ) -> str:
         guard_options = dict(options or {})
         if guarded:
             guard_options["guarded"] = True
+        if form_target or has_form_steps(req.get("steps") or []):
+            guard_options["formBatchId"] = t0
+            guard_options["moreFormSteps"] = more_form_steps
+        if form_target:
+            guard_options["formTarget"] = form_target
         if macro_document:
             guard_options["macroDocument"] = macro_document
         sess.touch()
@@ -5863,56 +6110,18 @@ class BrowserEngine:
                     )
                     combined_errors.extend(res.get("errors") or [])
                     combined_evals.extend(res.get("evalOutputs") or [])
-                    files = b_step.get("files") or b_step.get("value")
-                    if files:
-                        file_list = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([files] if isinstance(files, (str, Path)) else list(files))
-                        ]
-                        file_escs = [
-                            e
-                            for e in (res.get("escalations") or [])
-                            if isinstance(e, dict) and e.get("reason") == "file_input"
-                        ]
-                        missing_escs = [
-                            e
-                            for e in (res.get("escalations") or [])
-                            if isinstance(e, dict) and e.get("reason") == "file_input_missing"
-                        ]
-                        if missing_escs or res.get("errors"):
-                            pass
-                        elif not file_escs:
-                            target_hint = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
-                            combined_errors.append(
-                                f'step {b_idx + 1} (upload): no <input type="file"> resolved for target '
-                                f'{target_hint!r}; refusing to fall back to an unrelated input[type="file"]'
-                            )
-                        else:
-                            last_esc = file_escs[-1]
-                            esc_uid = str(last_esc.get("uid") or "").strip()
-                            already_handled = bool(last_esc.get("handled"))
-                            if not already_handled:
-                                if not esc_uid:
-                                    target_hint = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
-                                    combined_errors.append(
-                                        f'step {b_idx + 1} (upload): target {target_hint!r} has no associated '
-                                        '<input type="file"> (likely a detached JS file input); refusing to fall back '
-                                        'to an unrelated input[type="file"]'
-                                    )
-                                else:
-                                    sel = f'[data-fmu-upload-uid="{esc_uid}"]'
-                                    try:
-                                        if sess.is_extension:
-                                            sess._raw_page.set_input_files(sel, file_list)
-                                        else:
-                                            if sess._raw_page.locator(sel).count() == 0:
-                                                raise RuntimeError(
-                                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
-                                                    'refusing to fall back to an unrelated input[type="file"]'
-                                                )
-                                            sess._raw_page.set_input_files(sel, file_list)
-                                    except Exception as upload_exc:
-                                        combined_errors.append(str(upload_exc))
+                    if combined_errors:
+                        raise RuntimeError("File operation failed: " + "; ".join(map(str, combined_errors)))
+                    file_esc = next((e for e in reversed(res.get("escalations") or [])
+                                     if e.get("reason") == "file_input"), None)
+                    if not file_esc or not file_esc.get("uid"):
+                        target = b_step.get("target") or b_step.get("uid") or b_step.get("selector") or ""
+                        raise RuntimeError(
+                            f'File operation failed: no <input type="file"> resolved for target {target!r}; '
+                            'refusing to fall back to an unrelated input[type="file"]'
+                        )
+                    if not file_esc.get("handled"):
+                        _upload_files(sess, file_esc["uid"], upload_paths(b_step))
                     escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
                     had_pre_on_current_page = True
                 last_idx = b_idx + 1
@@ -5969,31 +6178,6 @@ class BrowserEngine:
                 full_page=full_page,
                 skip_snapshot=False,
             )
-            if not sess.is_extension:
-                for f_esc in (res.get("escalations") or []):
-                    if not isinstance(f_esc, dict) or f_esc.get("reason") != "file_input" or f_esc.get("handled"):
-                        continue
-                    f_uid = str(f_esc.get("uid") or "").strip()
-                    st_idx = int(f_esc.get("step") or 1) - 1
-                    st_obj = post_steps[st_idx] if 0 <= st_idx < len(post_steps) and isinstance(post_steps[st_idx], dict) else {}
-                    raw_f = st_obj.get("files") or st_obj.get("value")
-                    if f_uid and raw_f:
-                        flist = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([raw_f] if isinstance(raw_f, (str, Path)) else list(raw_f))
-                        ]
-                        sel = f'[data-fmu-upload-uid="{f_uid}"]'
-                        try:
-                            if sess._raw_page.locator(sel).count() == 0:
-                                raise RuntimeError(
-                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
-                                    'refusing to fall back to an unrelated input[type="file"]'
-                                )
-                            sess._raw_page.set_input_files(sel, flist)
-                            f_esc["handled"] = True
-                        except Exception as up_exc:
-                            res["errors"] = list(res.get("errors") or []) + [str(up_exc)]
-            escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
             res["errors"] = combined_errors + (res.get("errors") or [])
             res["evalOutputs"] = combined_evals + (res.get("evalOutputs") or [])
         else:
@@ -6007,6 +6191,8 @@ class BrowserEngine:
                 raise RuntimeError(str(prefetched_err))
             if isinstance(prefetched, tuple) and len(prefetched) == 2 and isinstance(prefetched[0], dict):
                 res, pref_rpc_ms = prefetched
+                if form_target or has_form_steps(active_steps):
+                    _check_form_result(res)
                 if res.get("url"):
                     sess._raw_page.url = str(res["url"])
                 if "title" in res:
@@ -6084,31 +6270,20 @@ class BrowserEngine:
                 full_page=full_page,
                 skip_snapshot=False,
             )
-            if not sess.is_extension:
-                for f_esc in (res.get("escalations") or []):
-                    if not isinstance(f_esc, dict) or f_esc.get("reason") != "file_input" or f_esc.get("handled"):
-                        continue
-                    f_uid = str(f_esc.get("uid") or "").strip()
-                    st_idx = int(f_esc.get("step") or 1) - 1
-                    st_obj = active_steps[st_idx] if 0 <= st_idx < len(active_steps) and isinstance(active_steps[st_idx], dict) else {}
-                    raw_f = st_obj.get("files") or st_obj.get("value")
-                    if f_uid and raw_f:
-                        flist = [
-                            os.path.abspath(os.path.expanduser(str(f)))
-                            for f in ([raw_f] if isinstance(raw_f, (str, Path)) else list(raw_f))
-                        ]
-                        sel = f'[data-fmu-upload-uid="{f_uid}"]'
-                        try:
-                            if sess._raw_page.locator(sel).count() == 0:
-                                raise RuntimeError(
-                                    f'upload failed: target <input type="file"> ({sel}) not found in DOM; '
-                                    'refusing to fall back to an unrelated input[type="file"]'
-                                )
-                            sess._raw_page.set_input_files(sel, flist)
-                            f_esc["handled"] = True
-                        except Exception as up_exc:
-                            res["errors"] = list(res.get("errors") or []) + [str(up_exc)]
-            escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
+            post_steps = active_steps
+
+        if not sess.is_extension:
+            for esc in res.get("escalations") or []:
+                if not isinstance(esc, dict) or esc.get("reason") != "file_input" or esc.get("handled"):
+                    continue
+                uid = str(esc.get("uid") or "").strip()
+                index = int(esc.get("step") or 1) - 1
+                files = upload_paths(post_steps[index]) if 0 <= index < len(post_steps) else None
+                if not uid or not files:
+                    raise RuntimeError("File operation failed: missing input or file path")
+                _upload_files(sess, uid, files)
+                esc["handled"] = True
+        escalation_ms += (time.perf_counter() - t_esc0) * 1000.0
 
         if is_user_stopped():
             return USER_STOPPED_ERROR

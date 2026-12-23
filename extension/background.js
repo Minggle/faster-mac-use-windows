@@ -62,7 +62,7 @@ import {
   handleBgFetch
 } from "./lib/network.js";
 import { readRecaptchaChallengeFrame, dispatchHumanizedClick } from "./lib/cdp_input.js";
-import { buildUploadCandidateSelectors, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
+import { buildUploadCandidateSelectors, confirmUpload, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
 import {
   loadAgentTabClaims,
   migrateTabId,
@@ -835,19 +835,14 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
             ${FIND_FILE_INPUT_DEEP_JS}
             const el = __findFileInputDeep(sels);
             if (!el) return { found: false, fileCount: 0 };
+            if (el.disabled || el.matches?.(":disabled")) throw new Error("File input is disabled");
             const dt = new DataTransfer();
             for (const f of st.files) {
               dt.items.add(new File(f.blobs, f.name, { type: f.type, lastModified: Date.now() }));
             }
             el.files = dt.files;
-            const count = el.files ? el.files.length : 0;
-            if (count > 0) {
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-            }
-            return { found: true, fileCount: count };
-          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`,
-          false
+            return (${confirmUpload})(el, st.files.map(f => f.name));
+          })(${JSON.stringify(candidateSelectors)}, ${JSON.stringify(String(uploadId))})`
         );
         if (!commitRes || !commitRes.found || Number(commitRes.fileCount || 0) === 0) {
           throw new Error(`Chunked upload failed to bind <input type="file"> matching ${rawSel}; refusing to fall back to an unrelated input[type="file"]`);
@@ -1158,7 +1153,7 @@ function connectRelay() {
     extState.ws.onopen = async () => {
       extState.isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.0.2";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.0.3";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }
@@ -1191,7 +1186,7 @@ function connectRelay() {
         }
         const extensionBuild = await buildFingerprint;
         if (extState.ws && extState.ws.readyState === WebSocket.OPEN) {
-          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, extensionBuild, allowFileSchemeAccess, wantsBridgeConfig: true };
+          const helloMsg = { type: "hello", client: "fmu-mv3-extension", version: extVer, formTargets: true, extensionBuild, allowFileSchemeAccess, wantsBridgeConfig: true };
           if (profileId) helloMsg.profileId = profileId;
           if (windowIds.length > 0) helloMsg.windowIds = windowIds;
           extState.ws.send(JSON.stringify(helloMsg));

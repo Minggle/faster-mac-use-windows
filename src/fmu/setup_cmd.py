@@ -177,15 +177,20 @@ def install_antigravity_plugin(
     home: Path,
     dry_run: bool = False,
     use_installed_bin: bool = False,
+    installing_shared: bool = False,
 ) -> list[str]:
     plugin_dir = home / ".gemini" / "config" / "plugins" / "faster-mac-use"
-    return [
+    written = [
         _copy_file(ANTIGRAVITY_SOURCE / "plugin.json", plugin_dir / "plugin.json", dry_run),
         _write_json(_build_mcp_config(use_installed_bin), plugin_dir / "mcp_config.json", dry_run),
-        _copy_file(SKILL_SOURCE, plugin_dir / "skills" / "browser-routing" / "SKILL.md", dry_run),
         _copy_file(ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md", plugin_dir / "rules" / "AGENTS.md", dry_run),
         _copy_file(ANTIGRAVITY_SOURCE / "assets" / "logo.svg", plugin_dir / "assets" / "logo.svg", dry_run),
     ]
+    gemini = home / ".gemini" / "skills"
+    shared = home / ".agents" / "skills"
+    if gemini.resolve() != shared.resolve() or not (installing_shared or (shared / "browser-routing/SKILL.md").is_file()):
+        written.append(install_skill(plugin_dir / "skills", dry_run))
+    return written
 
 
 def install_autofill_skill_if_missing(dest_root: Path, dry_run: bool = False) -> str | None:
@@ -436,7 +441,8 @@ def run_setup(
 
     if do_antigravity:
         written.extend(
-            install_antigravity_plugin(home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin)
+            install_antigravity_plugin(home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin,
+                                       installing_shared=do_shared)
         )
         plugin_dir = home / ".gemini" / "config" / "plugins" / "faster-mac-use"
         if args.dry_run:

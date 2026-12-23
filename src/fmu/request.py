@@ -287,6 +287,38 @@ def peer_pid(conn: socket.socket) -> int:
     return struct.unpack("i", conn.getsockopt(0, 0x002, 4))[0]
 
 
+FORM_ORIGIN_KEYS = ("targetOrigin", "target_origin", "expectedOrigin", "expected_origin")
+
+
+def upload_paths(step: dict[str, Any]) -> Any:
+    """Read paths only for an explicit upload or a resolved file input."""
+    return step.get("files", step.get("value", step.get("text")))
+
+
+def has_form_steps(steps: list[dict[str, Any]]) -> bool:
+    return any(
+        step.get("files") or str(step.get("op") or step.get("action")).strip().lower()
+        in ("fill", "set", "type", "select", "upload")
+        for step in steps
+    )
+
+
+def requires_form_target(req: dict[str, Any]) -> bool:
+    # REPL calls can run a previously bound method or flush a pending form.
+    # The current code string alone cannot identify that operation.
+    if req.get("code") or req.get("prepareAutofill") is not None or req.get("autofillPlan") is not None:
+        return True
+    if req.get("steps"):
+        steps = [normalize_step_dict(s) for s in req["steps"] if isinstance(s, dict)]
+        if has_form_steps(steps):
+            return True
+        for source in (req, *steps):
+            if ("chromeTabId" in source or "formDocument" in source or any(k in source for k in FORM_ORIGIN_KEYS)
+                    or str(source.get("op") or source.get("action")).strip().lower() in ("webmcp", "calltool")):
+                return True
+    return any(requires_form_target(sub) for sub in req.get("parallel") or [] if isinstance(sub, dict))
+
+
 def requires_condition_wait(req: dict[str, Any]) -> bool:
     # Handle methods fail at attribute lookup on an older interpreter.
     # Structured steps instead need a capable peer before dispatch.

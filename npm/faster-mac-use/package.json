@@ -1,6 +1,6 @@
 {
   "name": "faster-mac-use",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Thin npx launcher for Faster Mac Use (fmu) — background Chrome and native macOS computer-use CLI & MCP server.",
   "license": "MIT",
   "homepage": "https://clifan.com/faster-mac-use/",

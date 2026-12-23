@@ -25,11 +25,13 @@ from fmu.autofill_broker import Reflections
 from fmu.browser_cdp import (
     _BROWSER_OPS_ERRORS,
     _preview_enabled,
+    _url_matches_target,
     normalize_step_dict,
 )
 from fmu.browser_runtime_js import IN_PAGE_RUNTIME_JS, _FMU_RUNTIME_VERSION
 from fmu.cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK
 from fmu.prefs import get_profile_prefs
+from fmu.request import has_form_steps, upload_paths
 from fmu.sessions import peer_pid
 from fmu.mac_engine import USER_STOPPED_ERROR, is_user_stopped
 
@@ -113,7 +115,7 @@ def _prepare_extension_batch(
             wait_s += max(0.2, float(ms) / 1000.0)
         elif op in ("wait", "sleep", "delay", "settle"):
             wait_s += max(0.0, float(step.get("ms") or 30) / 1000.0)
-        files = step.get("files") or (step.get("value") if op == "upload" else None)
+        files = upload_paths(step) if op == "upload" else step.get("files")
         if (
             page is not None and files and "inlineFiles" not in step and not batch.get("skipSnapshot")
             and page._bridge.allow_file_scheme_access_for_tab(page.chrome_tab_id) is not True
@@ -1327,6 +1329,11 @@ class ExtensionWebSocketBridge:
             send_params["ledgerClaims"] = [
                 row for row in send_params["ledgerClaims"] if (row.get("profileId") or "") == client.profile_id
             ]
+        if method in ("executeBatch", "createBrowserTab"):
+            batch = send_params if method == "executeBatch" else send_params.get("batchReq") or {}
+            steps = batch.get("guardedSteps") or batch.get("steps") or []
+            if (batch.get("formTarget") or has_form_steps(steps)) and not client.hello_info.get("formTargets"):
+                raise RuntimeError("Extension lacks form target binding. Refresh and reload when idle.")
         rt_ver = str(send_params.get("runtimeVersion") or "")
         wants_rt = (
             bool(rt_ver)
@@ -1572,20 +1579,6 @@ class ExtensionWebSocketBridge:
                         return client
         return None
 
-    @staticmethod
-    def _hostname_from_url(url: str) -> str:
-        raw = str(url or "").strip()
-        if not raw or raw == "about:blank":
-            return ""
-        if "://" not in raw:
-            raw = "https://" + raw
-        try:
-            from urllib.parse import urlparse
-
-            return (urlparse(raw).hostname or "").lower()
-        except ValueError:
-            return ""
-
     def _pick_client_for_create_tab(
         self,
         clients: list[_BridgeClient],
@@ -1593,15 +1586,8 @@ class ExtensionWebSocketBridge:
         *,
         timeout: float,
         check_stopped: bool,
-        profile_sel: str = "",
     ) -> _BridgeClient:
-        explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
-        if explicit_tid is not None:
-            found = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
-            if found is not None:
-                return found
-            raise RuntimeError(f"No Chrome tab found with tabId={explicit_tid}")
-
+        # Different profiles can have the same numeric Chrome tab ID.
         explicit_wid = self._as_int_or_none(params.get("windowId"))
         if explicit_wid is not None:
             found = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
@@ -1609,11 +1595,12 @@ class ExtensionWebSocketBridge:
                 return found
             raise RuntimeError(f"No connected Chrome profile owns windowId={explicit_wid}")
 
-        if profile_sel:
-            found = self._resolve_client_for_profile(profile_sel)
+        explicit_tid = self._as_int_or_none(params.get("chromeTabId"))
+        if explicit_tid is not None:
+            found = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
             if found is not None:
                 return found
-            raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+            raise RuntimeError(f"No Chrome tab found with tabId={explicit_tid}")
 
         ordered, default_client, _ = self._order_clients_default_first(clients)
         if default_client is None:
@@ -1635,16 +1622,8 @@ class ExtensionWebSocketBridge:
                     if wf in tu or wf in tt:
                         return client
             if reuse and url and url != "about:blank":
-                url_low = url.lower()
-                want_host = self._hostname_from_url(url)
-                has_scheme = "://" in url
                 for client, t in discovered:
-                    if t.get("discarded"):
-                        continue
-                    tu = str(t.get("url") or "")
-                    if tu.startswith(url) or url_low in tu.lower():
-                        return client
-                    if not has_scheme and want_host and self._hostname_from_url(tu) == want_host:
+                    if not t.get("discarded") and _url_matches_target(t.get("url"), url):
                         return client
             if (reattach or reuse) and session_name:
                 for client, t in discovered:
@@ -1718,6 +1697,19 @@ class ExtensionWebSocketBridge:
                         merged.setdefault(key, []).extend(values)
             return {**merged, **_skip_summary(merged["skipped"])}
 
+        # Tab IDs can collide across profiles. A page adapter keeps its exact
+        # profile even when another client's listTabs refresh changes the cache.
+        pinned_profile = p.pop("targetProfileId", None)
+        if pinned_profile:
+            owner = next((c for c in self._snapshot_clients() if c.profile_id == pinned_profile), None)
+            if owner is None or (client_id is not None and client_id != owner.client_id):
+                raise RuntimeError("Target Chrome profile disconnected or changed")
+            client_id = owner.client_id
+        elif profile_sel and method in ("createBrowserTab", "getTab"):
+            owner = self._resolve_client_for_profile(profile_sel)
+            if owner is None:
+                raise RuntimeError(f"No connected Chrome profile matches profile={profile_sel!r}")
+            client_id = owner.client_id
         if client_id is not None:
             target = self._get_client(client_id)
             if target is None:
@@ -1875,6 +1867,8 @@ class ExtensionWebSocketBridge:
                 if target is None:
                     if method == "getTabInfo":
                         return {"found": False}
+                    if method == "executeBatch":
+                        raise RuntimeError(f"No Chrome tab found with tabId={tid_i}")
                     target = default_client
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
@@ -1917,7 +1911,8 @@ class ExtensionWebSocketBridge:
             explicit_tid = self._as_int_or_none(
                 p.get("chromeTabId") if p.get("chromeTabId") is not None else p.get("tabId")
             )
-            if explicit_tid is not None:
+            explicit_wid = self._as_int_or_none(p.get("windowId"))
+            if explicit_tid is not None and explicit_wid is None:
                 target = self._resolve_client_for_tab(explicit_tid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
                 if target is None:
                     if p.get("allowMissing"):
@@ -1926,7 +1921,6 @@ class ExtensionWebSocketBridge:
                 res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
                 self._record_result_routes(target.client_id, method, res)
                 return res
-            explicit_wid = self._as_int_or_none(p.get("windowId"))
             if explicit_wid is not None:
                 target = self._resolve_client_for_window(explicit_wid, timeout=min(timeout, 3.0), check_stopped=check_stopped)
                 if target is None:
@@ -1966,7 +1960,7 @@ class ExtensionWebSocketBridge:
 
         if method == "createBrowserTab":
             target = self._pick_client_for_create_tab(
-                ordered_clients, p, timeout=timeout, check_stopped=check_stopped, profile_sel=profile_sel
+                ordered_clients, p, timeout=timeout, check_stopped=check_stopped
             )
             res = self._call_rpc_on_client(target, method, p, timeout, check_stopped=check_stopped)
             self._record_result_routes(target.client_id, method, res)
@@ -2382,6 +2376,8 @@ class _ExtensionPageAdapter:
 
     def _rpc(self, method: str, params: dict[str, Any], *, connected_only: bool = False, **options: Any) -> Any:
         params = {**params, "tabId": self.chrome_tab_id}
+        if self.profile_id:
+            params["targetProfileId"] = self.profile_id
         targets = _recycle_targets.get()
         if not targets or self not in targets:
             # Disconnected handles retain local preferences. A recycled page
@@ -2614,7 +2610,7 @@ class _ExtensionPageAdapter:
             }
             # A stale extension must receive no executable steps. Only a peer
             # that disables replay can unwrap and acknowledge this batch.
-            guarded = rpc_payload.pop("guarded", False)
+            guarded = rpc_payload.pop("guarded", False) or bool(rpc_payload.get("formTarget"))
             if guarded:
                 rpc_payload["guardedSteps"] = rpc_payload.pop("steps", [])
             if self._bridge.needs_runtime_js(tab_id=self.chrome_tab_id, runtime_version=_FMU_RUNTIME_VERSION):
@@ -2629,6 +2625,8 @@ class _ExtensionPageAdapter:
                 else:
                     raise
             if guarded and (not isinstance(res, dict) or res.get("guarded") is not True):
+                if batch_arg.get("formTarget"):
+                    raise RuntimeError("Extension lacks form target binding. Refresh and reload when idle.")
                 raise RuntimeError("Extension lacks condition waits. Refresh and reload when idle.")
             if isinstance(res, dict):
                 if not batch_arg.get("skipSnapshot"):
@@ -2651,22 +2649,24 @@ class _ExtensionPageAdapter:
                                 if 0 <= step_idx < len(steps_for_esc) and isinstance(steps_for_esc[step_idx], dict)
                                 else {}
                             )
-                            raw_files = step_obj.get("files") or step_obj.get("value")
-                            if esc_uid and raw_files:
-                                flist = [
-                                    os.path.abspath(os.path.expanduser(str(f)))
-                                    for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
-                                ]
-                                sel = f'[data-fmu-upload-uid="{esc_uid}"]'
-                                try:
-                                    self.set_input_files(sel, flist)
-                                    esc["handled"] = True
-                                    did_host_upload = True
-                                except Exception as up_exc:
-                                    esc["handled"] = True
-                                    errs_list = list(res.get("errors") or [])
-                                    errs_list.append(str(up_exc))
-                                    res["errors"] = errs_list
+                            raw_files = upload_paths(step_obj)
+                            if not esc_uid or not raw_files:
+                                raise RuntimeError("File operation failed: missing input or file path")
+                            flist = [
+                                os.path.abspath(os.path.expanduser(str(f)))
+                                for f in ([raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files))
+                            ]
+                            sel = f'[data-fmu-upload-uid="{esc_uid}"]'
+                            try:
+                                self.set_input_files(sel, flist)
+                                esc["handled"] = True
+                                did_host_upload = True
+                            except Exception as up_exc:
+                                esc["handled"] = True
+                                errs_list = list(res.get("errors") or [])
+                                errs_list.append(str(up_exc))
+                                res["errors"] = errs_list
+                                break
                         if did_host_upload:
                             try:
                                 refresh_opts = {

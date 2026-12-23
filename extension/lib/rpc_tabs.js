@@ -173,7 +173,11 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
           tabId: baseRes.tabId,
           runtimeJs: params.runtimeJs,
           runtimeVersion: params.runtimeVersion,
-          batchReq: params.batchReq
+          batchReq: params.batchReq.formTarget
+            ? { ...params.batchReq, formTarget: {
+                ...params.batchReq.formTarget, tabId: params.batchReq.formTarget.tabId ?? baseRes.tabId
+              } }
+            : params.batchReq
         }
       }, baseRes.recycled, requireCurrent);
       requireCurrent?.();
@@ -200,6 +204,18 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
 
   const previous = sessionTabs.get(sessionId);
   const foreign = await foreignTabIds(owner);
+  const hasTarget = url && url !== "about:blank";
+  const target = hasTarget && reuseExisting ? new URL(normalizeNavUrl(url)) : null;
+  const matchesReuseUrl = tab => {
+    if (!target) return true;
+    const live = new URL(tab.url || tab.pendingUrl || "about:blank");
+    if (live.origin === "null") return live.href === target.href;
+    if (live.origin !== target.origin) {
+      if (hasUrlScheme(url) || url.includes("/") || live.protocol !== target.protocol
+          || live.host !== "www." + target.host) return false;
+    }
+    return (target.pathname === "/" && !target.search && !target.hash) || live.href.startsWith(target.href);
+  };
   if (explicitChromeTabId !== undefined && explicitChromeTabId !== null) {
     const targetCid = Number(explicitChromeTabId);
     let directTab = null;
@@ -210,8 +226,11 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       const queried = (await chrome.tabs.query({})) || [];
       directTab = queried.find(t => t.id === targetCid && !foreign.has(t.id)) || null;
     }
-    if (!directTab || directTab.id === undefined) {
+    if (!directTab || directTab.id !== targetCid || (explicitWindowId !== undefined && directTab.windowId !== explicitWindowId)) {
       throw new Error(`No Chrome tab found with tabId=${targetCid}`);
+    }
+    if (target && new URL(directTab.url || directTab.pendingUrl || "about:blank").origin !== target.origin) {
+      throw new Error("Requested Chrome tab has a different origin");
     }
     const prevGroupId = directTab.groupId;
     const groupId = params.assignGroup === false
@@ -324,33 +343,17 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     if (wfTabs.length > 0) {
       filterMatchedWindowId = wfTabs[0].windowId;
       if (reuseExisting) {
-        const liveWfTabs = wfTabs.filter(t => !isDiscardedTab(t));
-        const urlStr = String(url || "").trim();
-        const urlLower = urlStr.toLowerCase();
-        const exactUrlMatch = (urlStr && urlStr !== "about:blank")
-          ? liveWfTabs.find(t => {
-              const tu = String(t.url || t.pendingUrl || "");
-              return tu.startsWith(urlStr) || tu.toLowerCase().includes(urlLower);
-            })
-          : null;
-        const match = exactUrlMatch || liveWfTabs[0];
+        const match = wfTabs.find(t => !isDiscardedTab(t) && matchesReuseUrl(t));
         if (match && match.id !== undefined) {
           const prevGroupId = match.groupId;
           const groupId = await ensureAgentGroup(match.id, sessionName, color, match.windowId);
           await bindSessionTab(sessionId, match.id, owner, prevGroupId, agent, hasClaimMeta ? claimMeta : null);
           const curMatchUrl = String(match.url || match.pendingUrl || "");
-          const alreadyMatchesUrl = !urlStr
-            || urlStr === "about:blank"
-            || !hasUrlScheme(urlStr)
-            || curMatchUrl === urlStr
-            || curMatchUrl.startsWith(urlStr)
-            || curMatchUrl.toLowerCase().includes(urlLower)
-            || (getHostname(curMatchUrl) && getHostname(curMatchUrl) === getHostname(urlStr) && !navigateIfReused);
-          let finalReusedUrl = curMatchUrl || urlStr;
+          let finalReusedUrl = curMatchUrl || url;
           let finalReusedTitle = match.title || "";
           let latestMatchTab = match;
-          if (navigateIfReused || (!alreadyMatchesUrl && hasUrlScheme(urlStr))) {
-            const targetNavUrl = normalizeNavUrl(urlStr);
+          if (navigateIfReused) {
+            const targetNavUrl = normalizeNavUrl(url);
             initializedRuntimeTabs.delete(match.id);
             await chrome.tabs.update(match.id, { url: targetNavUrl, active: false });
             await waitForTabLoad(match.id, timeoutMs, targetNavUrl, curMatchUrl);
@@ -385,15 +388,10 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
       }
     }
   } else if (reuseExisting && url && url !== "about:blank") {
-    const urlLower = String(url).toLowerCase();
-    const wantHost = getHostname(url);
     const match = allTabs.find(t => {
       if (isDiscardedTab(t)) return false;
       if (explicitWindowId !== undefined && t.windowId !== explicitWindowId) return false;
-      const tUrl = String(t.url || t.pendingUrl || "");
-      if (tUrl.startsWith(url) || tUrl.toLowerCase().includes(urlLower)) return true;
-      if (!hasUrlScheme(url) && wantHost && getHostname(tUrl) === wantHost) return true;
-      return false;
+      return matchesReuseUrl(t);
     });
     if (match && match.id !== undefined) {
       const prevGroupId = match.groupId;
@@ -805,13 +803,27 @@ export async function handleGetTab(id, params) {
     : []).filter(t => !foreign.has(t.id));
   const explicitId = chromeTabId !== undefined ? Number(chromeTabId) : (tabId !== undefined ? Number(tabId) : undefined);
   let match = null;
-  if (explicitId !== undefined && !Number.isNaN(explicitId)) {
+  if (explicitId !== undefined) {
     match = allTabs.find(t => t.id === explicitId) || null;
     if (!match && chrome.tabs && typeof chrome.tabs.get === "function") {
       try { match = await chrome.tabs.get(explicitId); } catch (_) { match = null; }
     }
+    if (!match || match.id !== explicitId || (explicitWindowId !== undefined && match.windowId !== explicitWindowId)) {
+      if (allowMissing) return { id, result: { found: false } };
+      throw new Error(`No Chrome tab found with tabId=${explicitId}`);
+    }
   }
   const pat = String(urlPattern || queryFilter || windowFilter || "").trim().toLowerCase();
+  const target = /^https?:\/\//i.test(urlPattern) ? new URL(urlPattern) : null;
+  const matchesPattern = t => {
+    const url = String(t.url || t.pendingUrl || "");
+    if (!target) return url.toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat);
+    const live = new URL(url || "about:blank");
+    return live.origin === target.origin && (
+      (target.pathname === "/" && !target.search && !target.hash)
+      || live.href.replace(/\/+$/, "") === target.href.replace(/\/+$/, "")
+    );
+  };
   if (!match && !pat && explicitWindowId === undefined && !sessionName && sessionTabs.has(sessionId)) {
     const savedId = sessionTabs.get(sessionId);
     const cand = allTabs.find(t => t.id === savedId) || null;
@@ -824,7 +836,7 @@ export async function handleGetTab(id, params) {
     if (gid !== undefined) {
       const gTabs = allTabs.filter(t => t.groupId === gid && (explicitWindowId === undefined || t.windowId === explicitWindowId));
       const filtered = pat
-        ? gTabs.filter(t => String(t.url || t.pendingUrl || "").toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat))
+        ? gTabs.filter(matchesPattern)
         : gTabs.filter(t => {
             const u = String(t.url || t.pendingUrl || "");
             return u && u !== "about:blank" && !u.startsWith("chrome://newtab");
@@ -845,7 +857,7 @@ export async function handleGetTab(id, params) {
         return false;
       }
       if (!pat) return u !== "" && u !== "about:blank";
-      return u.toLowerCase().includes(pat) || String(t.title || "").toLowerCase().includes(pat);
+      return matchesPattern(t);
     });
     if (candidates.length > 0) {
       const liveCandidates = candidates.filter(t => !isDiscardedTab(t));

@@ -84,8 +84,15 @@ def demo():
                     old = re.search(r'(@u\d+) button "Review"', snapshot)[1]
                     run(f"return tab.click('{old}').diff()")
                     # Exercise a stale reference only on this deliberately harmless page.
-                    stale = run(f"return tab.click('{old}').diff()")
-                    assert "target not found" in stale
+                    try:
+                        run(f"return tab.click('{old}').diff()")
+                    except RuntimeError as exc:
+                        if "target not found" not in str(exc):
+                            raise AssertionError(
+                                f"unexpected stale-click error: {exc}"
+                            ) from exc
+                    else:
+                        raise AssertionError("expected stale click to fail with isError")
                     current = run("return tab.snapshot(full=True)")
                     new = re.search(r'(@u\d+) button "Confirm"', current)[1]
                     assert old != new and "Saved" in run(
