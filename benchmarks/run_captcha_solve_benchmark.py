@@ -115,7 +115,7 @@ def run_trial(rt: Any, url: str, wait_text: str, timeout_ms: int, agent: str, tr
             "mode": "chrome",
             "session": tab_id,
             "url": url,
-            "sessionName": "SolveBench",
+            "sessionLabel": "SolveBench",
             "agent": "solvebench",
             "steps": [{"op": "wait", "ms": 1500}],
         })
@@ -192,7 +192,7 @@ def scenario_demo(rt: Any, trials: int) -> dict[str, Any]:
                 "mode": "chrome",
                 "session": tab_id,
                 "url": url,
-                "sessionName": "SolveBench",
+                "sessionLabel": "SolveBench",
                 "agent": "solvebench",
                 "steps": [{"op": "wait", "ms": 1500}],
             })

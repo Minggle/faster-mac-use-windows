@@ -15,6 +15,8 @@ var lazy = false
 var waits: [Int] = []
 var onWait: () -> Void = {}
 var posted = 0
+var writes = 0
+var fixtureBounds: CGRect? = frame
 var hid: [String] = []
 
 func node(_ role: String, _ label: String, _ action: String? = nil, parent: AXUIElement = root) -> AXUIElement {
@@ -28,7 +30,7 @@ func node(_ role: String, _ label: String, _ action: String? = nil, parent: AXUI
 func AXIsProcessTrusted() -> Bool { true }
 var preflights = 0
 func CGPreflightScreenCaptureAccess() -> Bool { preflights += 1; return true }
-func findApp(nameOrBundle: String) -> TargetApp? { TargetApp(pid: pid, name: nameOrBundle) }
+func findApp(nameOrBundle: String, launchIfNeeded: Bool = true) -> TargetApp? { TargetApp(pid: pid, name: nameOrBundle) }
 func isProcessAndAXAlive(_ pid: pid_t) -> Bool { true }
 func isWindowMain(_ pid: pid_t, _ window: AXUIElement) -> Bool { true }
 func ensureAXObserver(_ pid: pid_t, appElement: AXUIElement) {}
@@ -63,7 +65,8 @@ func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ key: CFString, _ value: 
     return .success
 }
 func AXUIElementSetAttributeValue(_ el: AXUIElement, _ key: CFString, _ value: CFTypeRef) -> AXError {
-    lazy ? .success : .attributeUnsupported
+    writes += 1
+    return lazy ? .success : .attributeUnsupported
 }
 func AXUIElementCopyActionNames(_ el: AXUIElement, _ result: inout CFArray?) -> AXError {
     result = actions[CFHash(el)] as CFArray?
@@ -132,7 +135,7 @@ var hitLevel: Bool? = true
 var windowQueries = 0
 func quartzWindowInfo(pid: pid_t, windowID: CGWindowID) -> (onscreen: Bool, bounds: CGRect?) {
     windowQueries += 1
-    return (true, frame)
+    return (fixtureBounds != nil, fixtureBounds)
 }
 struct SCWindow {
     struct Owner { let processID: pid_t }
@@ -238,6 +241,118 @@ func run(_ options: [String: Any] = [:]) -> String {
 
 let scenario = CommandLine.arguments[1]
 switch scenario {
+case "annotations", "preview":
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let controller = FMUAnnotationController.shared
+    let save = node("button", "Save", kAXPressAction)
+    attrs[CFHash(root)]?.x = 100
+    attrs[CFHash(save)]?.x = 130
+    fixtureBounds = CGRect(x: 100, y: 50, width: 400, height: 240)
+    let initial = run(["full": true])
+    precondition(initial.contains("@a1 button"), initial)
+    let before = writes
+    if scenario == "preview" {
+        let steps: [[String: Any]] = [
+            ["op": "click", "uid": "@a1"], ["op": "fill", "name": "Save", "value": "secret"],
+            ["op": "longPress", "selector": "Save", "allowForegroundFallback": true],
+            ["op": "click", "rx": 0.5, "ry": 0.5], ["op": "click", "x": 160, "y": 80],
+            ["op": "key", "key": "escape"], ["op": "click", "uid": "@a99", "name": "Save"],
+            ["op": "screenshot", "value": "unexpected.png"], ["op": "click", "x": -800, "y": 42]
+        ]
+        let out = run(["dryRun": true, "steps": steps, "ttlMs": 0])
+        precondition(out.hasPrefix("# dry_run resolved=5/9"), out)
+        precondition(out.contains("box=[130,80,40,20] @a1 button Save") && !out.contains("secret"), out)
+        precondition(controller.marks.compactMap { $0.spec.step } == [1,2,3,4,5])
+        precondition(!FileManager.default.fileExists(atPath: "unexpected.png"))
+        precondition(pressCount == 0 && posted == 0 && writes == before && hid.isEmpty && captures == 0)
+        precondition(EngineState.shared.agentCursors.isEmpty)
+        let state = EngineState.shared
+        let key = state.snapshots.keys.first!
+        let token = state.snapshots[key]!.ax!.token
+        let rec = NodeRecord(uid: "@o7", structKey: "", role: "text", label: "Print", value: "",
+                             enabled: true, x: 170, y: 100, w: 50, h: 15)
+        state.snapshots[key]?.ocr = OCRSnapshot(token: token, records: [rec])
+        let request: [String: Any] = ["dryRun": true, "previewSteps": [["click": "@ocr7"], ["click": "@o7"]]]
+        let ocr = run(request)
+        precondition(ocr.contains("resolved=2/2") && ocr.contains("box=[170,100,50,15]"), ocr)
+        state.pidMutationSeq[pid, default: 0] += 1
+        precondition(run(request).contains("resolved=0/2") && controller.marks.isEmpty)
+        precondition(pressCount == 0 && posted == 0 && writes == before && hid.isEmpty && captures == 0)
+    } else {
+        let items: [[String: Any]] = ["box","circle","arrow","step","label","card"].map {
+            ["kind": $0, "id": $0, "target": ["uid": "@a1"], "step": 5, "text": "Choose Save", "ttlMs": 0]
+        }
+        let out = run(["annotate": items])
+        precondition(out.contains("resolved=6/6"), out)
+        precondition(controller.panels.count == NSScreen.screens.count && !controller.panels.isEmpty)
+        for panel in controller.panels {
+            precondition(panel.ignoresMouseEvents && panel.sharingType == .none && !panel.canBecomeKey &&
+                         !panel.canBecomeMain && panel.isFloatingPanel && panel.becomesKeyOnlyIfNeeded)
+        }
+        precondition(controller.panels.contains { $0.isVisible })
+        let token = SnapshotToken(windowId: windowID, frame: fixtureBounds!, generation: 0)
+        let ctx = CGContext(data: nil, width: 400, height: 240, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let cap = WindowCapture(image: ctx.makeImage()!, token: token)
+        precondition(controller.screenshot(cap, pid: pid) === cap.image)
+        precondition(run(["clearAnnotations": ["box", "step"]]).contains("cleared=2"))
+        precondition(controller.marks.count == 4)
+        precondition(run(["annotate": [items.last!], "includeInCapture": true]).contains("resolved=1/1"))
+        let copy = controller.screenshot(cap, pid: pid)
+        precondition(copy.dataProvider!.data! as Data != cap.image.dataProvider!.data! as Data)
+        precondition(controller.marks.count == 4 && run(["agent":"other", "clearAnnotations": true]).contains("cleared=0"))
+        fixtureBounds = fixtureBounds!.offsetBy(dx: 84, dy: 33)
+        controller.tick()
+        precondition(controller.marks.allSatisfy { $0.box.origin == CGPoint(x: 214, y: 113) })
+        fixtureBounds = nil
+        controller.tick()
+        precondition(controller.marks.isEmpty && controller.panels.allSatisfy { !$0.isVisible })
+        precondition(controller.timer == nil)
+        precondition(run(["annotate": items]).contains("window unavailable"))
+    }
+case "duplicateLabels":
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let controller = FMUAnnotationController.shared
+    attrs[CFHash(root)]?.x = 100
+    fixtureBounds = CGRect(x: 100, y: 50, width: 400, height: 240)
+    let saveBtn = node("button", "", kAXPressAction)
+    attrs[CFHash(saveBtn)]?.title = "Save draft"
+    attrs[CFHash(saveBtn)]?.x = 120
+    let cancelBtn = node("button", "", kAXPressAction)
+    attrs[CFHash(cancelBtn)]?.title = "Cancel"
+    attrs[CFHash(cancelBtn)]?.x = 170
+    let iconBtn = node("button", "Settings", kAXPressAction)
+    attrs[CFHash(iconBtn)]?.title = ""
+    attrs[CFHash(iconBtn)]?.x = 220
+    let blankInput = node("textfield", "Description")
+    attrs[CFHash(blankInput)]?.title = ""
+    attrs[CFHash(blankInput)]?.value = ""
+    attrs[CFHash(blankInput)]?.x = 270
+    let heading = node("statictext", "")
+    attrs[CFHash(heading)]?.value = "Order details"
+    attrs[CFHash(heading)]?.x = 320
+    _ = run(["full": true])
+    let guideOut = run(["dryRun": true, "ttlMs": 0, "previewSteps": [
+        ["uid": "@a1", "caption": "Save draft"],
+        ["uid": "@a2", "caption": "  cancel  "],
+        ["uid": "@a3", "caption": "Settings"],
+        ["uid": "@a4", "caption": "Description"],
+        ["uid": "@a1", "caption": "Confirm before sending"],
+        ["uid": "@a5", "caption": "Order details"],
+    ]])
+    precondition(guideOut.hasPrefix("# dry_run resolved=6/6"), guideOut)
+    precondition(controller.marks.map(\.spec.text) == [nil, nil, "Settings", "Description", "Confirm before sending", nil],
+                 "unexpected texts: \(controller.marks.map(\.spec.text))")
+    precondition(controller.marks.compactMap(\.spec.step) == [1, 2, 3, 4, 5, 6])
+    // Explicit card preserves text; numbered step suppresses duplicate.
+    let cardOut = run(["annotate": [
+        ["kind": "card", "id": "c1", "target": ["uid": "@a1"], "text": "Save draft", "ttlMs": 0],
+        ["kind": "label", "id": "l1", "target": ["uid": "@a2"], "text": "Cancel", "ttlMs": 0],
+    ]])
+    precondition(cardOut.hasPrefix("# annotations resolved=2/2"), cardOut)
+    let byId = Dictionary(uniqueKeysWithValues: controller.marks.map { ($0.id, $0.spec.text) })
+    precondition(byId["c1"] == "Save draft" && byId["l1"] == "Cancel", "unexpected card/label texts: \(byId)")
+    _ = controller.clear()
 case "restart":
     _ = node("button", "Press", kAXPressAction)
     EngineState.shared.appPidByKey["fixture"] = pid - 1

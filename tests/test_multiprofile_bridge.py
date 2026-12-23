@@ -602,7 +602,7 @@ class TestMultiProfileBridge(unittest.TestCase):
         for conflict in ({"profile": second.profile_id}, {"windowId": second.window_id}):
             with self.assertRaises((ValueError, RuntimeError)):
                 cua.createBrowserTab({**reuse, "chromeTabId": 101, **conflict})
-            for selector in ({"tabId": 101}, {"tabId": "101"}, {"session": tab.tab_id}):
+            for selector in ({"chromeTabId": 101}, {"session": "101"}, {"session": tab.tab_id}):
                 with self.assertRaises((ValueError, RuntimeError)):
                     cua.getTab({**selector, **conflict})
             with self.assertRaises((ValueError, RuntimeError)):
@@ -612,23 +612,23 @@ class TestMultiProfileBridge(unittest.TestCase):
         for criteria, kwargs in (
             (101, {"chromeTabId": 201}),
             ({"profile": first.profile_id, "url": url}, {"profile": second.profile_id}),
-            ({"chromeTabId": 101, "chrome_tab_id": 201}, {}),
-            ({"chromeTabId": 101, **same}, {"window_id": second.window_id}),
+            ({"chromeTabId": 101}, {"chromeTabId": 201}),
+            ({"chromeTabId": 101, **same}, {"windowId": second.window_id}),
         ):
             with self.assertRaisesRegex(ValueError, "Conflicting"):
                 cua.getTab(criteria, **kwargs)
         self.assertIs(cua.getTab(101, chromeTabId=101, **same), tab)
-        self.assertIs(cua.getTab({"chromeTabId": 101, **same}, chrome_tab_id=101, window_id=first.window_id), tab)
-        self.assertIs(cua.getTab({"tabId": 101, **same}), tab)
+        self.assertIs(cua.getTab({"chromeTabId": 101, **same}, chromeTabId=101, windowId=first.window_id), tab)
+        self.assertIs(cua.getTab({"session": "101", **same}), tab)
         self.assertIs(cua.createBrowserTab({**reuse, "chromeTabId": 101, **same}), tab)
         target = {**reuse, "chromeTabId": 101, **same}
         for direct in (False, True):
             opts = {**target, "reuseExisting": not direct}
-            for conflicting in ({"chrome_tab_id": 201}, {"window_id": second.window_id},
-                                {"profile": second.profile_id}, {"browser": "headless"}):
+            for conflicting in ({"chromeTabId": 201}, {"windowId": second.window_id},
+                                {"profile": second.profile_id}, {"mode": "headless"}):
                 with self.assertRaisesRegex(ValueError, "Conflicting"):
                     cua.createBrowserTab(opts, **conflicting)
-        self.assertIs(cua.createBrowserTab(target, chrome_tab_id=101, window_id=first.window_id), tab)
+        self.assertIs(cua.createBrowserTab(target, chromeTabId=101, windowId=first.window_id), tab)
         with self.assertRaisesRegex(ValueError, "path"):
             cua.getTab({"session": tab.tab_id, "url": url + "/other"})
         other = cua.getTab({"url": url, "profile": second.profile_id})
@@ -681,7 +681,7 @@ class TestMultiProfileBridge(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile"):
             rt.execute({**request, "profile": first.profile_id, "steps": [{**fill, "profile": second.profile_id}]})
 
-    def test_chrome_batch_validates_requested_url_path(self) -> None:
+    def test_chrome_form_batch_pins_origin_and_document_across_spa_steps(self) -> None:
         first, second = self._make_two_profiles()
         url = "http://127.0.0.1:8011"
         first.tabs[0]["url"] = url
@@ -694,48 +694,24 @@ class TestMultiProfileBridge(unittest.TestCase):
         self.addCleanup(rt.shutdown)
         rt.execute({"session": "t1", "chromeTabId": 101, "ocr": False})
         fill = {"op": "fill", "selector": "#field", "value": "blue"}
-        for extra, pattern in (
-            ({"chromeTabId": 101, "url": url + "/checkout", "reuseExisting": True}, "path"),
-            ({"chromeTabId": 101, "session": "t1", "url": url + "/checkout", "reuseExisting": True}, "path"),
-            ({"chromeTabId": 201, "url": url + "/checkout", "reuseExisting": True}, "path"),
-            ({"chromeTabId": 101, "url": url + "/checkout"}, "path"),
-            ({"chromeTabId": 101, "url": "http://127.0.0.1:8012/checkout", "reuseExisting": True}, "origin"),
-        ):
-            first.calls.clear()
-            second.calls.clear()
-            with self.assertRaisesRegex(ValueError, pattern):
-                rt.execute({"mode": "extension", "steps": [fill], "ocr": False, **extra})
-            self.assertEqual(
-                [(c.name, p["tabId"]) for c in (first, second)
-                 for method, p in c.calls if method == "executeBatch" and (p.get("steps") or p.get("guardedSteps"))],
-                [],
-            )
+        request = {"mode": "extension", "steps": [fill], "ocr": False, "chromeTabId": 101}
         first.calls.clear()
-        rt.execute({"mode": "extension", "chromeTabId": 101, "url": url + "/", "reuseExisting": True, "steps": [fill], "ocr": False})
-        self.assertEqual(
-            [p["tabId"] for method, p in first.calls if method == "executeBatch" and p.get("guardedSteps")],
-            [101],
-        )
-        # Live in-place URL change (e.g. history.replaceState) overrides stale cached last_url.
-        first.tabs[0]["url"] = url + "/checkout"
-        rt.execute({"session": "t_live", "chromeTabId": 101, "ocr": False})
-        first.tabs[0]["url"] = url + "/address"
-        for extra in (
-            {"chromeTabId": 101, "url": url + "/checkout", "reuseExisting": True},
-            {"chromeTabId": 101, "url": url + "/checkout"},
+        with self.assertRaisesRegex(ValueError, "origin"):
+            rt.execute({**request, "url": "http://127.0.0.1:8012/checkout", "reuseExisting": True})
+        self.assertFalse(any(m == "executeBatch" for m, _ in first.calls))
+
+        first.tabs[0]["url"] = url + "/address?step=2#city"
+        for client, extra in (
+            (first, {}), (first, {"session": "t1", "reuseExisting": True}),
+            (second, {"chromeTabId": 201, "reuseExisting": True}),
         ):
-            first.calls.clear()
-            with self.assertRaisesRegex(ValueError, "path"):
-                rt.execute({"mode": "extension", "steps": [fill], "ocr": False, **extra})
-            self.assertEqual(
-                [p["tabId"] for method, p in first.calls if method == "executeBatch" and (p.get("steps") or p.get("guardedSteps"))],
-                [],
-            )
-        first.calls.clear()
-        rt.execute({"mode": "extension", "chromeTabId": 101, "url": url + "/address", "steps": [fill], "ocr": False})
-        sent = [p for method, p in first.calls if method == "executeBatch" and p.get("guardedSteps")]
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["formTarget"].get("url"), url + "/address")
+            client.calls.clear()
+            rt.execute({**request, "url": url + "/checkout", "formDocument": "doc", **extra})
+            sent = [p for m, p in client.calls if m == "executeBatch" and p.get("guardedSteps")]
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["formTarget"], {
+                "tabId": extra.get("chromeTabId", 101), "origin": url, "document": "doc",
+            })
 
     def test_simultaneous_clients_list_tabs_and_route_rpcs(self) -> None:
         default_prof, profile5 = self._make_two_profiles()

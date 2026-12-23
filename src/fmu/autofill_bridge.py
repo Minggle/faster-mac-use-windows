@@ -10,7 +10,6 @@ from typing import Any
 
 from fmu.autofill_broker import HANDLE
 from fmu.autofill_extract import (
-    LIVE_DOM_EXTRACT_JS,
     _CONSENT_TERMS as _CONSENT_TERMS,
     _MATCH_FORM_FIELD_KEYS as _MATCH_FORM_FIELD_KEYS,
     _ORIGIN_ATTR_RE as _ORIGIN_ATTR_RE,
@@ -218,11 +217,8 @@ def _extract_raw_from_source(
     target_origin: str | None = None,
     selector: str = "",
 ) -> dict[str, Any]:
-    if hasattr(source, "evalValue") and callable(source.evalValue):
-        js_arg = json.dumps({"selector": selector or ""})
-        raw = source.evalValue(f"({LIVE_DOM_EXTRACT_JS})({js_arg})", maxChars=0)
-        if isinstance(raw, str):
-            raw = json.loads(raw)
+    if hasattr(source, "_read_value"):
+        raw = source._read_value("", 0, {"op": "prepareAutofill", "selector": selector.strip()})
         if isinstance(raw, dict):
             tab_url = getattr(source, "url", None)
             if callable(tab_url):
@@ -232,8 +228,10 @@ def _extract_raw_from_source(
             live_origin = normalize_target_origin(live_url)
             if not live_origin:
                 raise ValueError("Live autofill requires an HTTP(S) document")
-            if not raw.get("formDocument"):
+            if not raw.get("formDocument") or raw["formDocument"] != raw.get("documentToken"):
                 raise ValueError("Missing autofill document identity. Prepare the form again.")
+            if raw.get("chromeTabId") != source.chromeTabId or (source.chromeTabId and not raw.get("documentId")):
+                raise ValueError("Autofill tab or document mismatch")
             if tab_url and document_url and normalize_target_origin(document_url) != live_origin:
                 raise ValueError("Extracted document origin does not match the live tab origin")
             if live_url and target_origin is not None and normalize_target_origin(target_origin) != live_origin:
@@ -439,8 +437,8 @@ def prepare_autofill_plan(
 
     return JsonDict(
         {
-            **({"chromeTabId": source.chromeTabId, "documentToken": raw["documentToken"]}
-               if raw.get("documentToken") and getattr(source, "chromeTabId", None) is not None else {}),
+            **{k: raw[k] for k in ("chromeTabId", "documentId", "documentToken", "formFingerprint",
+                                   "cacheHit", "structureUnchanged") if document and raw.get(k) is not None},
             "target_origin": resolved_origin,
             **({"formDocument": document, "formFields": identities} if document else {}),
             "purpose": eff_purpose,
@@ -527,7 +525,7 @@ def build_autofill_steps(
     if None in origins or len(origins) > 1:
         raise ValueError("Invalid or conflicting autofill target origins")
     target = {"targetOrigin": origins.pop()} if origins else {}
-    for key in ("chromeTabId", "formDocument"):
+    for key in ("chromeTabId", "formDocument", "documentId"):
         if plan.get(key) is not None:
             target[key] = plan[key]
     blocked_submit_uids: set[str] = {str(u).lower() for u in (submit_uids or ())}

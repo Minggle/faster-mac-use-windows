@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator
 from fmu.autofill_extract import normalize_target_origin
 from fmu.platform import PlatformBackend, get_platform_backend
 from fmu.prefs import get_tab_cleanup_policy, load_prefs
-from fmu.request import FORM_ORIGIN_KEYS, has_form_steps, listener_deadline, requires_form_target, step_wait_ms, upload_paths, validate_execution
+from fmu.request import FORM_ORIGIN_KEYS, has_form_steps, listener_deadline, requires_form_target, step_wait_ms, upload_paths, validate_execution, visual_request
 from fmu.sessions import SessionRegistry
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.stop_control import (
@@ -125,7 +125,7 @@ def headless_executable(backend: PlatformBackend | None = None) -> str | None:
 def _batch_target(req: dict[str, Any]) -> tuple[str, str]:
     agent = str(req.get("agent") or req.get("cursor") or "default").strip() or "default"
     default_tab = "t1" if agent == "default" else f"{agent}:t1"
-    return agent, str(req.get("session") or req.get("tab") or default_tab)
+    return agent, str(req.get("session") or default_tab)
 
 
 def _required_wait(step: dict[str, Any]) -> bool:
@@ -201,6 +201,11 @@ def _form_target(
         target["windowId"] = int(req["windowId"])
     if documents:
         target["document"] = documents.pop()
+        ids = {step["documentId"] for step in steps if "documentId" in step}
+        if len(ids) > 1 or (ids and not all(ids)):
+            raise ValueError("Invalid or conflicting Chrome document IDs")
+        if ids:
+            target["documentId"] = ids.pop()
     return target
 
 
@@ -1306,7 +1311,7 @@ class BrowserEngine:
         reattach: bool = False,
     ) -> bool:
         explicit_ext = (
-            mode in ("extension", "chrome-extension", "live")
+            mode == "extension"
             or require_extension
             or chrome_tab_id is not None
         )
@@ -1376,7 +1381,7 @@ class BrowserEngine:
                 self._next_tab_num += 1
             effective_url = url or self._tab_last_urls.get(tid) or "about:blank"
         must_use_ext = (
-            mode in ("extension", "chrome-extension", "live")
+            mode == "extension"
             or require_extension
             or chrome_tab_id is not None
             or (
@@ -3407,7 +3412,9 @@ class BrowserEngine:
                     return
                 if prev_url and sess._raw_page.url != prev_url:
                     break
-            except Exception:
+            except (TypeError, AttributeError, KeyError):
+                raise
+            except _BROWSER_OPS_ERRORS:
                 break
             time.sleep(0.015)
         try:
@@ -4244,7 +4251,7 @@ class BrowserEngine:
             restore_url = url if url is not None else (self._tab_last_urls.get(tab_id) or "about:blank")
             req_ext = (
                 bool(require_extension)
-                or mode in ("extension", "chrome-extension", "live")
+                or mode == "extension"
                 or chrome_tab_id is not None
             )
             needs_ext = req_ext or (
@@ -4783,7 +4790,7 @@ class BrowserEngine:
         return self._run_sync(_audit)
 
     def autofill(
-        self, session: str, tab_id: int, origin: str, token: str,
+        self, session: str, tab_id: int, origin: str, token: str, document_id: str,
         targets: list[dict[str, str]], handle: str,
     ) -> str:
         """One attempt on an existing MV3 document, outside batch replay and recording."""
@@ -4804,13 +4811,13 @@ class BrowserEngine:
                     raise RuntimeError("Autofill tab closed or replaced")
 
             check_tab()
-            params = dict(tabId=tab_id, origin=origin, token=token, targets=targets, profile=page.profile_id)
+            params = dict(tabId=tab_id, origin=origin, token=token, documentId=document_id, targets=targets, profile=page.profile_id)
             try:
                 probe = page._rpc("autofill", params)
             except (RuntimeError, OSError):
                 probe = None
             if (not probe or probe.get("tabId") != tab_id or probe.get("origin") != origin
-                    or not probe.get("documentId") or not probe.get("clientId") or probe.get("filled") is not False):
+                    or probe.get("documentId") != document_id or not probe.get("clientId") or probe.get("filled") is not False):
                 raise RuntimeError("Autofill tab, document, origin or fields changed")
             check_tab()
             fields = redeem(handle, origin, probe["origin"])
@@ -4825,7 +4832,7 @@ class BrowserEngine:
             values = [next(digits) if split and name == "code" else fields[name] for name in names]
             try:
                 result = self._ext_bridge.call_rpc(
-                    "autofill", {**params, "documentId": probe["documentId"], "values": values},
+                    "autofill", {**params, "values": values},
                     client_id=probe["clientId"],
                 )
             except (RuntimeError, OSError):
@@ -4834,7 +4841,46 @@ class BrowserEngine:
                 raise RuntimeError("Autofill not confirmed. Check the form before requesting a new handle.")
             return f"# autofill filled={len(values)} [redacted]"
 
+    def _visual_batch(self, req: dict[str, Any]) -> str:
+        # Use an existing page. Normal batch setup can navigate, close or recycle a tab,
+        # expand a macro, attach files, or dispatch trusted clicks outside the renderer.
+        agent, tab_id = _batch_target(req)
+        client, _ = self.clients.lookup(agent)
+        scope = client.short_id if client else None
+        sess = self._tabs.get(tab_id)
+        chrome_id = req.get("chromeTabId")
+        if chrome_id is not None:
+            matches = [s for s in list(self._tabs.values()) if s.is_extension and self.in_scope(s.tab_id, scope)
+                       and s._raw_page.chrome_tab_id == int(chrome_id)
+                       and (not req.get("profile") or s._raw_page.profile_id == req["profile"])]
+            if len(matches) > 1:
+                return "Error: ambiguous Chrome tab ID. Specify a profile."
+            sess = matches[0] if matches else None
+        if sess is None or not self.in_scope(sess.tab_id, scope):
+            return "Error: preview needs an open tab. Use cua.getTab or fmu open first."
+
+        def render() -> str:
+            with sess._exec_lock:
+                if sess.is_extension:
+                    # Normal MV3 evaluate starts download interception and may mute
+                    # an audible tab. Only evaluate the renderer through the bridge.
+                    expression = f"window.__fmu?.visualBatch?.({json.dumps(req)})"
+                    for js in (expression, IN_PAGE_RUNTIME_JS + "\n" + expression):
+                        reply = sess._raw_cdp.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+                        if "exceptionDetails" in reply:
+                            raise RuntimeError(reply["result"].get("description", "Annotation failed"))
+                        if "value" in reply["result"]:
+                            return reply["result"]["value"]
+                    return "Error: annotation runtime unavailable"
+                sess.ensure_runtime()
+                return evaluate_page(sess._raw_page, "req => window.__fmu.visualBatch(req)", req)
+
+        return render() if sess.is_extension else self._run_sync(render)
+
     def execute_batch(self, req: dict[str, Any]) -> str:
+        visual = visual_request(req)
+        if visual:
+            return USER_STOPPED_ERROR if is_user_stopped() else self._visual_batch(visual)
         validate_execution(req, native=False)
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
@@ -5196,7 +5242,7 @@ class BrowserEngine:
                     query=str(lt_spec.get("query") or req.get("query") or ""),
                     window=str(lt_spec["window"]) if lt_spec.get("window") else (str(req["window"]) if req.get("window") else None),
                     window_id=int(lt_spec["windowId"]) if lt_spec.get("windowId") is not None else (int(req["windowId"]) if req.get("windowId") is not None else None),
-                    session_name=str(lt_spec["sessionName"]) if lt_spec.get("sessionName") else (str(req["sessionName"]) if req.get("sessionName") else None),
+                    session_name=str(lt_spec["sessionLabel"]) if lt_spec.get("sessionLabel") else (str(req["sessionLabel"]) if req.get("sessionLabel") else None),
                     profile=str(lt_spec["profile"]) if lt_spec.get("profile") else (str(req["profile"]) if req.get("profile") else None),
                     include_internal=bool(lt_spec.get("includeInternal", False)),
                     mode=str(lt_spec.get("mode") or req.get("mode") or "chrome"),
@@ -5207,7 +5253,7 @@ class BrowserEngine:
                 query=q_val,
                 window=str(req["window"]) if req.get("window") else None,
                 window_id=int(req["windowId"]) if req.get("windowId") is not None else None,
-                session_name=str(req["sessionName"]) if req.get("sessionName") else None,
+                session_name=str(req["sessionLabel"]) if req.get("sessionLabel") else None,
                 profile=str(req["profile"]) if req.get("profile") else None,
                 include_internal=bool(req.get("includeInternal", False)),
                 mode=str(req.get("mode") or "chrome"),
@@ -5224,7 +5270,7 @@ class BrowserEngine:
                     steps=m_spec.get("steps"),
                     domain=m_spec.get("domain"),
                     description=m_spec.get("description", ""),
-                    tab_id=req.get("session") or req.get("tab"),
+                    tab_id=req.get("session"),
                 )
             else:
                 raise ValueError("Invalid saveMacro specification")
@@ -5232,10 +5278,10 @@ class BrowserEngine:
 
         agent_id, tab_id = _batch_target(req)
         default_group = self.group_title(agent_id)
-        group_name = str(req.get("sessionName") or req.get("group") or default_group)
+        group_name = str(req.get("sessionLabel") or default_group)
         group_color = self._get_agent_color(agent_id)
         mode = str(req.get("mode") or "chrome")
-        require_ext = bool(req.get("requireExtension") or req.get("require_extension")) or mode in ("extension", "chrome-extension", "live")
+        require_ext = bool(req.get("requireExtension")) or mode == "extension"
         window_filter = str(req["window"]) if req.get("window") else None
         window_id = int(req["windowId"]) if req.get("windowId") is not None else None
         chrome_tab_id = req.get("chromeTabId")
@@ -5261,7 +5307,7 @@ class BrowserEngine:
         if "chromeTabId" in req:
             if type(chrome_tab_id) is not int or chrome_tab_id <= 0 or mode == "headless":
                 raise ValueError("chromeTabId requires a positive integer and Chrome mode")
-            if not req.get("session") and not req.get("tab"):
+            if not req.get("session"):
                 # Prefer this caller's handle. Never reuse t1 on the strength of its name.
                 prefix = "" if agent_id == "default" else f"{agent_id}:"
                 for tid, s in list(self._tabs.items()):
@@ -5292,17 +5338,16 @@ class BrowserEngine:
             mode = "extension" if self._tabs[tab_id].is_extension else "headless"
 
         existing_sess = self._tabs.get(tab_id)
-        explicit_session = req.get("session") or req.get("tab")
+        explicit_session = req.get("session")
         if require_ext and (mode == "headless" or (explicit_session and existing_sess and not existing_sess.is_extension)):
             raise ValueError("Requested tab has a different mode")
         form_target = _form_target(req, steps, mode, existing_sess.last_url if existing_sess else None)
-        reuse_url = str(url) if url and (reuse_existing or (form_target and chrome_tab_id is not None)) else None
+        reuse_url = str(url) if url and reuse_existing else None
         if form_target and chrome_tab_id is not None:
-            # On an existing tab, URL is an expectation, never a recovery navigation.
+            # An explicit form tab is pinned by origin and document. Never navigate it.
             if not form_target["origin"] and existing:
                 form_target["origin"] = normalize_target_origin(existing.last_url)
-            if reuse_url and reuse_url != "about:blank":
-                form_target["url"] = _normalize_nav_url(reuse_url)
+            reuse_url = form_target["origin"] if url else None
             url = None
 
         if len(steps) == 1 and (steps[0].get("op") or steps[0].get("action")) == "close":
@@ -5499,18 +5544,9 @@ class BrowserEngine:
                 }
             eff_handoff = bool(req.get("handoff"))
             eff_keep = bool(req.get("keep")) or eff_handoff
-            eff_keep_reason = str(req.get("keepReason") or req.get("keep_reason") or ("handoff" if eff_handoff else ""))
+            eff_keep_reason = str(req.get("keepReason") or ("handoff" if eff_handoff else ""))
             eff_ephemeral = bool(req.get("ephemeral"))
             eff_recycle = req.get("recycle") is not False
-            eff_allow_audio: bool | None = None
-            if req.get("allowAudio") is not None:
-                eff_allow_audio = bool(req.get("allowAudio"))
-            elif req.get("allow_audio") is not None:
-                eff_allow_audio = bool(req.get("allow_audio"))
-            elif req.get("audio") is not None:
-                eff_allow_audio = bool(req.get("audio"))
-            elif req.get("mute") is not None:
-                eff_allow_audio = not bool(req.get("mute"))
             sess = self._create_tab_inner(
                 url=restore_url,
                 mode=mode,
@@ -5529,7 +5565,7 @@ class BrowserEngine:
                 keep=eff_keep,
                 keep_reason=eff_keep_reason,
                 recycle=eff_recycle,
-                allow_audio=eff_allow_audio,
+                allow_audio=req.get("audio"),
                 profile=str(req["profile"]).strip() if req.get("profile") else None,
                 reuse_url=reuse_url,
             )
@@ -5867,7 +5903,9 @@ class BrowserEngine:
                             "() => document.querySelectorAll('canvas').length > 0 && document.querySelectorAll(\"button, a[href], input, select, textarea, [role='button'], [role='link']\").length <= 8"
                         )
                     )
-            except Exception:
+            except (TypeError, AttributeError, KeyError):
+                raise
+            except _BROWSER_OPS_ERRORS:
                 has_canvas = False
             if has_canvas:
                 self._sync_canvas_ocr(sess, explicit_ocr=(req.get("ocr") is True))

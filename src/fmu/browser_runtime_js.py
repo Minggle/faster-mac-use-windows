@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from .autofill_extract import LIVE_DOM_EXTRACT_JS
+
 _UID_BOXES_JS = """uids => {
   const out = {};
   const store = window.__fmuStore;
@@ -170,7 +172,7 @@ _FMU_RUNTIME_VERSION = "1.0.3"
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
   const FMU_RUNTIME_VERSION = "1.0.3";
-  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify) return true;
+  if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify && window.__fmu.visualBatch && window.__fmu.prepareAutofill) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
     elToUid: new WeakMap(),
@@ -212,7 +214,7 @@ IN_PAGE_RUNTIME_JS = r"""
 
   function getShadowRoot(el) {
     const sr = el && (el.shadowRoot || el._sr || el._shadowRoot || el.__shadowRoot);
-    return (sr && typeof sr.querySelectorAll === "function" && (sr.nodeType === 11 || sr.nodeType === 1)) ? sr : null;
+    return (sr && !isOverlay(el) && typeof sr.querySelectorAll === "function" && (sr.nodeType === 11 || sr.nodeType === 1)) ? sr : null;
   }
 
   function queryAllDeep(sel, root = document) {
@@ -371,7 +373,9 @@ IN_PAGE_RUNTIME_JS = r"""
   }
 
   if (!store.observerAttached) {
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver(records => {
+      if (!pageChanged(records)) return;
+      if (marks.size) positionMarks();
       store.mutationSeq++;
       notifyWaiters();
     });
@@ -388,7 +392,7 @@ IN_PAGE_RUNTIME_JS = r"""
     store.observerAttached = true;
     store.waiterObserverAttached = true;
   } else if (!store.waiterObserverAttached) {
-    const wObs = new MutationObserver(() => { notifyWaiters(); });
+    const wObs = new MutationObserver(records => { if (pageChanged(records)) notifyWaiters(); });
     if (document.documentElement) {
       wObs.observe(document.documentElement, {
         subtree: true,
@@ -706,7 +710,7 @@ IN_PAGE_RUNTIME_JS = r"""
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
-    if (el.hasAttribute && el.hasAttribute("data-fmu-cursor")) return false;
+    if (isOverlay(el) || (el.hasAttribute && el.hasAttribute("data-fmu-cursor"))) return false;
     if (isInClosedDetails(el)) return false;
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
@@ -1240,7 +1244,7 @@ IN_PAGE_RUNTIME_JS = r"""
     const navPreCount = new Map();
     const maxVisibleNavItems = 8;
     const sel = "button, a[href], input, select, textarea, canvas, iframe, summary, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='option'], [role='textbox'], [role='searchbox'], [role='combobox'], [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], h1, h2, h3, [data-status], [role='status'], [role='alert'], output, .result, #result, #status";
-    const semNodes = Array.from(queryAllDeep(sel));
+    const semNodes = Array.from(queryAllDeep(sel)).filter(el => !isOverlay(el));
     const semanticSet = new Set(semNodes);
     const pointerExtras = collectInteractivePointerElements(semanticSet, 60);
     const pointerSet = new Set(pointerExtras);
@@ -1672,7 +1676,8 @@ IN_PAGE_RUNTIME_JS = r"""
         }
         if (node.nodeType !== 1) return;
         const nodeTag = tagOf(node);
-        if (skipControls && ["input", "select", "textarea", "button"].includes(nodeTag)) return;
+        if (skipControls && (["input", "select", "textarea", "button", "output"].includes(nodeTag)
+            || isContentEditableEl(node) || node.getAttribute("role") === "textbox")) return;
         if (skipLive && !isRoot) {
           const live = String(node.getAttribute?.("aria-live") || "").trim().toLowerCase();
           const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
@@ -1725,54 +1730,6 @@ IN_PAGE_RUNTIME_JS = r"""
     return parts.join(" ");
   }
 
-  function controlSignature(node) {
-    return JSON.stringify([
-      tagOf(node),
-      node.type || "",
-      node.name || "",
-      node.id || "",
-      node.getAttribute?.("autocomplete") || "",
-      node.getAttribute?.("role") || ""
-    ]);
-  }
-
-  function resolveLegendAndSection(node) {
-    let legend = "";
-    let section = "";
-    let cur = node.parentElement;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      if (tagOf(cur) === "fieldset" && !legend) {
-        const leg = cur.querySelector("legend");
-        if (leg) legend = visibleTextOf(leg, false, true) || visibleTextOf(leg, false, false);
-      }
-      const blob = [
-        legend,
-        cur.getAttribute?.("aria-label"),
-        cur.getAttribute?.("data-section"),
-        cur.id,
-        typeof cur.className === "string" ? cur.className : ""
-      ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().toLowerCase();
-      if (!section && blob) {
-        const ship = /\b(shipping|delivery|ship[-_\s]?to)\b/.test(blob);
-        const bill = /\b(billing|bill[-_\s]?to)\b/.test(blob);
-        if (ship && !bill) section = "shipping";
-        else if (bill && !ship) section = "billing";
-      }
-      cur = cur.parentElement;
-    }
-    return { legend, section };
-  }
-
-  function normalizeLegendSignature(text) {
-    return String(text || "")
-      .replace(/\b\d+\s*\/\s*\d+\b/g, " ")
-      .replace(/\b\d+\s*%/g, " ")
-      .replace(/[\(\[\{]\s*[\)\]\}]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
-  }
-
   function resolveExplicitLabelParts(node) {
     const root = node.getRootNode?.();
     const labelledBy = (node.getAttribute?.("aria-labelledby") || "")
@@ -1780,7 +1737,7 @@ IN_PAGE_RUNTIME_JS = r"""
       .map(id => {
         const ref = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null)
           || document.getElementById(id);
-        return ref ? visibleTextOf(ref, false) : "";
+        return ref ? visibleTextOf(ref, true) : "";
       }).filter(Boolean).join(" ");
     const ariaLabel = String(node.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
     const explicitLabel = resolveNativeLabelText(node);
@@ -1788,29 +1745,8 @@ IN_PAGE_RUNTIME_JS = r"""
     return { labelledBy, ariaLabel, explicitLabel, titleAttr };
   }
 
-  function elementSignature(node) {
-    const { labelledBy, ariaLabel, explicitLabel, titleAttr } = resolveExplicitLabelParts(node);
-    const placeholder = String(
-      node.getAttribute?.("placeholder")
-      || node.getAttribute?.("data-placeholder")
-      || node.getAttribute?.("aria-placeholder")
-      || ""
-    ).replace(/\s+/g, " ").trim();
-    const { legend, section } = resolveLegendAndSection(node);
-    const nameAttr = String(node.getAttribute?.("name") || "").trim();
-    const idAttr = String(node.id || "").trim();
-    const effectiveLabel = labelledBy || ariaLabel || explicitLabel || placeholder || titleAttr || legend || nameAttr || idAttr;
-    return [
-      tagOf(node),
-      node.type || "",
-      node.name || "",
-      node.id || "",
-      node.getAttribute?.("autocomplete") || "",
-      node.getAttribute?.("role") || "",
-      effectiveLabel,
-      normalizeLegendSignature(legend),
-      section
-    ];
+  function controlSignature(node) {
+    return [tagOf(node), node.type, node.name, node.id, node.getAttribute("autocomplete")];
   }
 
   // A snapshot UID can follow a replacement node. A prepared field cannot.
@@ -1820,8 +1756,8 @@ IN_PAGE_RUNTIME_JS = r"""
     const target = editableTarget(el);
     const signature = JSON.stringify(
       target === el
-        ? elementSignature(target)
-        : [elementSignature(el), elementSignature(target)]
+        ? controlSignature(target)
+        : [controlSignature(el), controlSignature(target)]
     );
     const old = fieldIdentities.get(el);
     if (old && old.target === target && old.form === target.form && old.signature === signature) return old.token;
@@ -1830,120 +1766,134 @@ IN_PAGE_RUNTIME_JS = r"""
     return token;
   }
 
+  // One entry per live document. Keep output state (values, validation policy,
+  // purpose) out of the fingerprint and never use it to authorize a write.
+  const scanForm = """ + LIVE_DOM_EXTRACT_JS + r""";
+  const formNodes = "form,input,textarea,select,button,iframe,fieldset,label,legend,dialog,style,link,[contenteditable],[role]";
+  const formAttrs = [
+    "name", "id", "type", "form", "for", "autocomplete", "role", "contenteditable",
+    "required", "disabled", "readonly", "hidden", "open", "style", "class", "src",
+    "title", "inputmode", "maxlength", "data-section", "data-placeholder", "placeholder",
+    "aria-placeholder", "aria-label", "aria-labelledby", "aria-hidden", "aria-disabled",
+    "aria-required", "aria-invalid", "aria-modal", "aria-live"
+  ];
+  let cachedForm, formObserver;
+  function clearForm() {
+    cachedForm = null;
+    formObserver.disconnect();
+  }
+
+  function formChanged(records, labelIds) {
+    for (const r of records) {
+      if (r.type === "attributes") return true;
+      const parent = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      if (parent?.closest("label,legend,button,[role=button],style")) return true;
+      if (labelIds.size) {
+        for (let el = parent; el; el = el.parentElement) if (labelIds.has(el.id)) return true;
+      }
+      if (r.type !== "childList") continue;
+      for (const node of [...r.addedNodes, ...r.removedNodes]) {
+        if (node.nodeType !== 1) continue;
+        if (node.shadowRoot || node.matches(formNodes) || node.querySelector(formNodes)) return true;
+        if (labelIds.size && (labelIds.has(node.id) || [...node.querySelectorAll("[id]")].some(el => labelIds.has(el.id)))) return true;
+      }
+    }
+    return false;
+  }
+
+  function watchForm(root) {
+    formObserver.observe(root, { subtree: true, childList: true, characterData: true, attributeFilter: formAttrs });
+  }
+
+  function formFingerprint(structure) {
+    const bytes = new TextEncoder().encode(JSON.stringify([location.origin, structure]));
+    let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+    for (const byte of bytes) {
+      h1 = Math.imul(h1 ^ byte, 0x01000193);
+      h2 = Math.imul(h2 ^ byte, 0x85ebca6b);
+    }
+    return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+  }
+
+  const emptyChoices = new Set(["", "select", "select...", "choose", "choose...", "--", "none", "please select"]);
+  function withDefault(field) {
+    const el = uidToRef.get(field.uid).deref();
+    const tag = tagOf(el);
+    if (tag === "select") {
+      if (el.selectedIndex <= 0 || emptyChoices.has(el.value.trim().toLowerCase()) ||
+          emptyChoices.has((el.selectedOptions[0]?.textContent || "").trim().toLowerCase())) return field;
+    } else if ((tag !== "input" && tag !== "textarea") || ["checkbox", "radio"].includes(field.type) ||
+               !el.value.trim()) return field;
+    return { ...field, page_default: true, value_state: "page_default" };
+  }
+
+  function prepareAutofill({ selector = "", chromeTabId, documentId } = {}) {
+    if (!formObserver) {
+      formObserver = new MutationObserver(records => {
+        if (cachedForm && formChanged(records, cachedForm.labelIds)) clearForm();
+      });
+      const leave = () => {
+        clearForm();
+        store.waitDocument = Math.random().toString(36).slice(2);
+      };
+      window.addEventListener("pagehide", leave, true);
+      // Replacing the current history entry invalidates the scan, not the live fields.
+      window.navigation?.addEventListener("currententrychange", event => {
+        if (event.navigationType === "replace") clearForm();
+        else leave();
+      });
+      window.addEventListener("resize", clearForm);
+    }
+    const sel = String(selector || "").trim();
+    const scope = sel ? document.querySelector(sel) || document : document;
+    const { href, origin } = location;
+    const token = store.waitDocument;
+    // takeRecords also covers synchronous reads in the same task as a mutation.
+    const hit = !!cachedForm && cachedForm.doc === document && cachedForm.href === href &&
+      cachedForm.origin === origin && cachedForm.token === token && cachedForm.scope === scope &&
+      cachedForm.selector === sel && cachedForm.chromeTabId === chromeTabId &&
+      cachedForm.documentId === documentId && !formChanged(formObserver.takeRecords(), cachedForm.labelIds);
+    if (!hit) {
+      clearForm();
+      watchForm(document);
+      const { data, structure, labelIds } = scanForm(scope, watchForm);
+      cachedForm = { doc: document, href, origin, token, scope, selector: sel, chromeTabId, documentId,
+        data, labelIds, fingerprint: formFingerprint(structure) };
+    }
+    const { data, fingerprint } = cachedForm;
+    return {
+      ...data, fields: data.fields.map(withDefault), url: href, formDocument: token, documentToken: token,
+      chromeTabId, documentId, formFingerprint: fingerprint, cacheHit: hit, structureUnchanged: hit
+    };
+  }
+
   function checkFormTarget(formTarget) {
     if (!formTarget) return;
     if (location.origin !== formTarget.origin) {
       throw new Error("Form target origin mismatch");
-    }
-    if (formTarget.url) {
-      const targetUrl = new URL(formTarget.url);
-      if (!((targetUrl.pathname === "" || targetUrl.pathname === "/") && !targetUrl.search && !targetUrl.hash)
-          && location.href.replace(/\/+$/, "") !== targetUrl.href.replace(/\/+$/, "")) {
-        throw new Error("Form target URL path mismatch");
-      }
     }
     if (formTarget.document && formTarget.document !== store.waitDocument) {
       throw new Error("Autofill document changed. Prepare the form again.");
     }
   }
 
-  async function setNativeValue(el, value, append, writes, expectedField, formTarget, focusFirst = false, targetRef = null) {
+  async function setNativeValue(el, value, append, writes, expectedField, formTarget, focusFirst = false) {
     checkFormTarget(formTarget);
     const target = editableTarget(el);
 
     if (expectedField && fieldIdentity(el) !== expectedField) throw new Error("Autofill field changed");
     const initialForm = target.form;
-    const preFocusTag = tagOf(target);
-    const preFocusId = target.id || "";
-    const preFocusName = target.name || "";
-    const preFocusElParent = el.parentNode;
-    const preFocusTargetParent = target.parentNode;
-    const preFocusGroup = resolveLegendAndSection(target);
-    const preFocusSection = preFocusGroup.section;
-    const preFocusLegend = normalizeLegendSignature(preFocusGroup.legend);
-    const preFocusLabelParts = resolveExplicitLabelParts(target);
-    const preFocusStableLabel = preFocusLabelParts.labelledBy || preFocusLabelParts.ariaLabel || preFocusLabelParts.explicitLabel || preFocusLabelParts.titleAttr;
-    const preFocusElPlaceholder = el.getAttribute?.("placeholder") ?? null;
-    const preFocusElAutocomplete = el.getAttribute?.("autocomplete") ?? null;
-    const preFocusElAcNorm = String(preFocusElAutocomplete || "").replace(/\s+/g, " ").trim().toLowerCase();
-    const preFocusTargetAcNorm = String(target.getAttribute?.("autocomplete") || "").replace(/\s+/g, " ").trim().toLowerCase();
-    const isNonSemanticAcDisable = (v) => v === "" || v === "off" || v === "false";
-    let preFocusCssMatch = false;
-    let preFocusPwMatch = false;
-    if (focusFirst && !expectedField && typeof targetRef === "string" && targetRef.trim()) {
-      try {
-        preFocusCssMatch = Boolean(el.matches?.(targetRef) && queryOneDeep(targetRef) === el);
-      } catch (_) {}
-      if (!preFocusCssMatch) {
-        try {
-          preFocusPwMatch = Boolean(resolvePlaywrightSelector(targetRef) === el);
-        } catch (_) {}
+    const checkField = () => {
+      if (!el.isConnected || editableTarget(el) !== target || target.form !== initialForm
+          || (expectedField && fieldIdentity(el) !== expectedField)) {
+        throw new Error("Autofill field changed");
       }
-    }
-    if (focusFirst) {
-      el.focus({ preventScroll: true });
+    };
+    if (focusFirst || isContentEditableEl(target)) {
+      (isContentEditableEl(target) ? target : el).focus({ preventScroll: true });
       checkFormTarget(formTarget);
-      const postFocusGroup = resolveLegendAndSection(target);
-      const postFocusLegend = normalizeLegendSignature(postFocusGroup.legend);
-      const postFocusLabelParts = resolveExplicitLabelParts(target);
-      const postFocusStableLabel = postFocusLabelParts.labelledBy || postFocusLabelParts.ariaLabel || postFocusLabelParts.explicitLabel || postFocusLabelParts.titleAttr;
-      const postElAutocomplete = el.getAttribute?.("autocomplete") ?? null;
-      const postFocusElAcNorm = String(postElAutocomplete || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const postFocusTargetAcNorm = String(target.getAttribute?.("autocomplete") || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const semanticAcChanged = (postFocusTargetAcNorm !== preFocusTargetAcNorm && !isNonSemanticAcDisable(postFocusTargetAcNorm))
-        || (postFocusElAcNorm !== preFocusElAcNorm && !isNonSemanticAcDisable(postFocusElAcNorm));
-      const transientFocusAttrOk = () => {
-        if (semanticAcChanged) return false;
-        if (el.parentNode !== preFocusElParent || target.parentNode !== preFocusTargetParent) return false;
-        if (postFocusLegend !== preFocusLegend || postFocusStableLabel !== preFocusStableLabel) return false;
-        const postElPlaceholder = el.getAttribute?.("placeholder") ?? null;
-        const placeholderCleared = preFocusElPlaceholder !== null && (postElPlaceholder === null || postElPlaceholder === "");
-        const autocompleteDisabled = postElAutocomplete !== preFocusElAutocomplete && isNonSemanticAcDisable(postFocusElAcNorm);
-        return (placeholderCleared && /\bplaceholder\b/i.test(targetRef))
-          || (autocompleteDisabled && /\bautocomplete\b/i.test(targetRef));
-      };
-      let postFocusTargetOk = true;
-      if (preFocusCssMatch) {
-        try {
-          const reResolved = queryOneDeep(targetRef);
-          if (el.matches?.(targetRef) && reResolved === el) {
-            postFocusTargetOk = true;
-          } else if (reResolved && reResolved !== el) {
-            postFocusTargetOk = false;
-          } else {
-            postFocusTargetOk = !reResolved && transientFocusAttrOk();
-          }
-        } catch (_) {
-          postFocusTargetOk = false;
-        }
-      } else if (preFocusPwMatch) {
-        try {
-          const reResolved = resolvePlaywrightSelector(targetRef);
-          if (reResolved === el) {
-            postFocusTargetOk = true;
-          } else if (reResolved && reResolved !== el) {
-            postFocusTargetOk = false;
-          } else {
-            postFocusTargetOk = !reResolved && transientFocusAttrOk();
-          }
-        } catch (_) {
-          postFocusTargetOk = false;
-        }
-      }
-      if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm
-          || tagOf(target) !== preFocusTag
-          || (preFocusId && (target.id || "") !== preFocusId)
-          || (target.name || "") !== preFocusName
-          || postFocusGroup.section !== preFocusSection
-          || semanticAcChanged
-          || !postFocusTargetOk) {
-        throw new Error("Autofill field changed");
-      }
-      if (expectedField && fieldIdentity(el) !== expectedField) {
-        throw new Error("Autofill field changed");
-      }
+      checkField();
     }
-    const initialControlSig = controlSignature(target);
     const choice = tagOf(target) === "input" && ["checkbox", "radio"].includes(target.type);
     const disabled = () => target.disabled || target.readOnly || target.matches?.(':disabled,[aria-disabled="true"]');
     if (disabled() || !target.isConnected) {
@@ -1953,10 +1903,9 @@ IN_PAGE_RUNTIME_JS = r"""
       // Let input/change listeners and their queued microtasks settle before
       // the next step, even when that step is in the same in-page batch.
       await new Promise(resolve => setTimeout(resolve, 0));
+      checkFormTarget(formTarget);
       const check = () => {
-        if (el.isConnected === false || editableTarget(el) !== target || target.form !== initialForm || controlSignature(target) !== initialControlSig) {
-          throw new Error("Form field changed");
-        }
+        checkField();
         if (target.isConnected === false || disabled() || !accepted()) throw new Error(message);
       };
       check();
@@ -1984,8 +1933,6 @@ IN_PAGE_RUNTIME_JS = r"""
     }
     const strVal = String(value ?? "");
     if (isContentEditableEl(target)) {
-      target.focus({ preventScroll: true });
-      checkFormTarget(formTarget);
       const selectContents = (collapseToEnd) => {
         const sel = window.getSelection && window.getSelection();
         if (sel) {
@@ -2015,14 +1962,12 @@ IN_PAGE_RUNTIME_JS = r"""
           const delBi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward", data: null });
           target.dispatchEvent(delBi);
         } catch (_) {}
-        checkFormTarget(formTarget);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           selectContents(false);
           try {
             document.execCommand("delete", false, null);
           } catch (_) {}
         }
-        checkFormTarget(formTarget);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           const leaves = target.querySelectorAll ? target.querySelectorAll("[data-text='true']") : [];
           if (leaves && leaves.length === 1) {
@@ -2034,7 +1979,6 @@ IN_PAGE_RUNTIME_JS = r"""
         }
       }
       if (strVal.length > 0) {
-        checkFormTarget(formTarget);
         const expNorm = normWs(strVal);
         const expectedFullNorm = append && prevNorm.length > 0 ? normWs(prevNorm + " " + expNorm) : expNorm;
         const baseLen = append ? prevNorm.length : 0;
@@ -2057,7 +2001,6 @@ IN_PAGE_RUNTIME_JS = r"""
             });
             pasteHandled = !target.dispatchEvent(pasteEv);
           } catch (_) {}
-          checkFormTarget(formTarget);
           const afterPasteNorm = normWs(target.innerText || target.textContent || "");
           if (pasteHandled || afterPasteNorm.length > baseLen) {
             return finishEdit();
@@ -2068,7 +2011,6 @@ IN_PAGE_RUNTIME_JS = r"""
           const bi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: strVal });
           biHandled = !target.dispatchEvent(bi);
         } catch (_) {}
-        checkFormTarget(formTarget);
         const afterBiNorm = normWs(target.innerText || target.textContent || "");
         const okAfterBi = biHandled || (
           append
@@ -2084,7 +2026,6 @@ IN_PAGE_RUNTIME_JS = r"""
             inserted = Boolean(document.execCommand("insertText", false, strVal));
           } catch (_) {}
         }
-        checkFormTarget(formTarget);
         const afterExecNorm = normWs(target.innerText || target.textContent || "");
         const okAfterExec = append ? afterExecNorm.endsWith(expNorm) : (afterExecNorm === expNorm || afterExecNorm.length > 0);
         if (!inserted && !okAfterExec) {
@@ -3436,12 +3377,15 @@ ${expr}
       const value = String(val ?? "");
       const checked = !["", "false", "0", "off", "no", "unchecked"].includes(value.trim().toLowerCase());
       await setNativeValue(ctrl, radio || (ctrl.type === "checkbox" ? checked : value), false, writes, undefined, formTarget);
-      fieldsFilled.push(fieldName);
+      fieldsFilled.push([ctrl, fieldName]);
       missing.delete(fieldName);
     }
     if (missing.size) throw new Error(`Unavailable form field or choice: ${[...missing].join(", ")}`);
     // A later input or change listener can invalidate an earlier field.
     if (writes.size) await new Promise(resolve => setTimeout(resolve, 0));
+    for (const [ctrl, name] of fieldsFilled) {
+      if (ctrl.name.trim() !== name) throw new Error("Form field changed");
+    }
     const shouldSubmit = payload.__submit !== false;
     let submitted = false;
     if (shouldSubmit) {
@@ -3455,7 +3399,7 @@ ${expr}
       ok: true,
       declarative: true,
       tool: decl.name,
-      fieldsFilled,
+      fieldsFilled: fieldsFilled.map(([, name]) => name),
       submitted
     };
   }
@@ -3851,7 +3795,333 @@ ${expr}
       `+ ${getUid(el)} ${el === modal ? "dialog" : getRole(el)} ${JSON.stringify(getLabel(el))}`);
   }
 
+  const SHORTHAND_VERBS = [
+    ["click", "target"], ["tap", "target"], ["fill", "value"], ["set", "value"],
+    ["type", "text"], ["select", "value"], ["upload", "files"], ["move", "target"],
+    ["hover", "target"], ["press", "key"], ["key", "key"], ["waitFor", "target"],
+    ["wait_for", "target"], ["waitUntil", "target"], ["waitForCaptchaClear", "timeoutMs"], ["wait", "ms"], ["sleep", "ms"],
+    ["captchaStatus", ""], ["detectCaptcha", ""], ["delay", "ms"], ["settle", "ms"], ["eval", "code"], ["evaluate", "code"],
+    ["screenshot", "path"], ["ocr", ""], ["errors", ""], ["clearErrors", ""]
+  ];
+  function normalizeStepInPage(rawStep) {
+    if (!rawStep || typeof rawStep !== "object" || rawStep.op || rawStep.action) return rawStep || {};
+    for (let v = 0; v < SHORTHAND_VERBS.length; v++) {
+      const [verb, paramKey] = SHORTHAND_VERBS[v];
+      const mk = Object.prototype.hasOwnProperty.call(rawStep, verb)
+        ? verb
+        : (Object.prototype.hasOwnProperty.call(rawStep, verb.toLowerCase()) ? verb.toLowerCase() : null);
+      if (!mk) continue;
+      const val = rawStep[mk];
+      const out = { ...rawStep, op: verb };
+      delete out[mk];
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        for (const [rk, rv] of Object.entries(val)) {
+          if (out[rk] === undefined) out[rk] = rv;
+        }
+      } else if (paramKey && typeof val !== "boolean" && val !== undefined && val !== null && out[paramKey] === undefined) {
+        out[paramKey] = val;
+      }
+      return out;
+    }
+    return rawStep;
+  }
+  // The only light-DOM change is mounting/unmounting this empty host. Neither
+  // its lifetime nor the contents of its shadow tree count as page activity.
+  const marks = new Map();
+  let overlay, resizeObserver, markId = 0;
+  const palette = {accent: "#095c49", ocean: "#0b6bcb", signal: "#b53f15"};
+
+  function isOverlay(node) {
+    return node?.nodeType === 1 && Element.prototype.getAttribute.call(node, "data-fmu-overlay") === "1";
+  }
+
+  function pageChanged(records) {
+    return records.some(r => {
+      if (isOverlay(r.target)) return false;
+      if (r.type !== "childList" || r.target !== document.documentElement) return true;
+      return [...r.addedNodes, ...r.removedNodes].some(n => !isOverlay(n));
+    });
+  }
+
+  function normAnnotationLabel(s) {
+    return cleanStr(s, 200).toLowerCase();
+  }
+
+  function isVisiblySized(el) {
+    if (!el || !el.isConnected || !isVisible(el)) return false;
+    const st = window.getComputedStyle(el);
+    if (st.clip === "rect(0px, 0px, 0px, 0px)" || st.clipPath === "inset(50%)") return false;
+    const r = getEffectiveRect(el);
+    return r.width > 1 && r.height > 1;
+  }
+
+  function visibleElementLabel(el) {
+    if (!el || !el.isConnected) return "";
+    const tag = tagOf(el);
+    if (tag === "input") {
+      const type = String((el.getAttribute && el.getAttribute("type")) || "text").toLowerCase();
+      if (type === "submit" || type === "button" || type === "reset") {
+        return cleanStr(el.value || "", 200);
+      }
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
+        } catch (_) {}
+      }
+      return "";
+    }
+    if (tag === "textarea" || isContentEditableEl(el)) {
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
+        } catch (_) {}
+      }
+      return "";
+    }
+    if (tag === "select") {
+      const opt = el.selectedOptions && el.selectedOptions[0];
+      if (opt) {
+        const optTxt = cleanStr(opt.textContent || "", 200);
+        if (optTxt) return optTxt;
+      }
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
+        } catch (_) {}
+      }
+      return "";
+    }
+    const parts = [];
+    const stack = [el];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const raw = (node.nodeValue || "").trim();
+        if (!raw) continue;
+        const parent = node.parentElement;
+        if (parent && isVisiblySized(parent)) parts.push(raw);
+      } else if (node.nodeType === 1) {
+        const t = tagOf(node);
+        if (t === "svg" || t === "script" || t === "style" || t === "noscript" || t === "template") continue;
+        if (!isVisible(node)) continue;
+        const children = node.childNodes;
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
+    return cleanStr(parts.join(" "), 200);
+  }
+
+  function resolveAnnotationCaption(kind, step, rawText, visibleLabel) {
+    const caption = cleanStr(rawText, 120);
+    if (!caption) return "";
+    if (kind === "card" || (kind === "label" && step == null)) return caption;
+    const vis = normAnnotationLabel(visibleLabel);
+    if (vis && normAnnotationLabel(caption) === vis) return "";
+    return caption;
+  }
+
+  function anchorFor(target) {
+    const t = typeof target === "string" ? {uid: target} : target;
+    if (!t) return null;
+    const ref = t.uid || t.ref || t.target || t.selector || t.css || t.locator || t.label || t.id || t.name;
+    if (ref) {
+      const ocr = String(ref).startsWith("@ocr") && resolveOcrTarget(ref);
+      const uid = ocr ? ocr.canvasUid : ref;
+      // Never rebind a detached UID by fuzzy label during a preview.
+      const el = String(uid).startsWith("@") ? uidToRef.get(uid)?.deref() : resolveEl(uid);
+      if (!el || !isVisible(el) || el.checkVisibility?.({checkOpacity: true}) === false) return null;
+      const r = getEffectiveRect(el);
+      if (ocr && !(ocr.x >= r.left && ocr.x < r.right && ocr.y >= r.top && ocr.y < r.bottom)) return null;
+      return {
+        el,
+        description: ocr ? ocr.uid + " " + ocr.label : [getUid(el), getRole(el), getLabel(el)].join(" ").trim(),
+        visibleLabel: ocr ? ocr.label : visibleElementLabel(el),
+        measure() {
+          const b = getEffectiveRect(el);
+          return ocr ? [b.x - r.x + ocr.x - ocr.w / 2, b.y - r.y + ocr.y - ocr.h / 2, ocr.w, ocr.h]
+                     : [b.left, b.top, b.width, b.height];
+        }
+      };
+    }
+    const relative = Number.isFinite(t.rx) && Number.isFinite(t.ry);
+    if (relative && (t.rx < 0 || t.rx > 1 || t.ry < 0 || t.ry > 1)) return null;
+    if (!relative && !(Number.isFinite(t.x) && Number.isFinite(t.y))) return null;
+    return {description: "point", visibleLabel: "", measure() {
+      const x = relative ? t.rx * innerWidth : t.x, y = relative ? t.ry * innerHeight : t.y;
+      return [x - (t.w == null ? 10 : 0), y - (t.h == null ? 10 : 0), t.w ?? 20, t.h ?? 20];
+    }};
+  }
+
+  function markNode(kind, step, caption, color) {
+    const node = document.createElement("div");
+    let arrow;
+    Object.assign(node.style, {position: "absolute", pointerEvents: "none", boxSizing: "border-box",
+      color, font: "600 13px -apple-system, BlinkMacSystemFont, sans-serif", fontVariantNumeric: "tabular-nums"});
+    if (kind === "arrow") {
+      arrow = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      const path = document.createElementNS(arrow.namespaceURI, "path");
+      path.setAttribute("d", "M2 2 L31 31 M19 31 H31 V19");
+      path.setAttribute("stroke-width", "2");
+      path.setAttribute("stroke", color);
+      path.setAttribute("fill", "none");
+      Object.assign(arrow.style, {position: "absolute", width: "32px", height: "32px"});
+      arrow.append(path);
+      node.append(arrow);
+    } else if (kind !== "label") {
+      node.style.border = "1px solid currentColor";
+      node.style.borderRadius = kind === "circle" ? "50%" : "6px";
+    }
+    const tag = document.createElement("div");
+    Object.assign(tag.style, {position: "absolute", display: "flex", alignItems: "center", width: "max-content",
+      borderRadius: "6px", overflow: "hidden", maxWidth: "min(320px, 95vw)", background: color, color: "#fff"});
+    if (step) {
+      const badge = document.createElement("span");
+      badge.textContent = String(step);
+      Object.assign(badge.style, {minWidth: "24px", textAlign: "center", lineHeight: "24px"});
+      tag.append(badge);
+    }
+    if (caption) {
+      const text = document.createElement("span");
+      text.textContent = caption;
+      Object.assign(text.style, {padding: kind === "card" ? "10px 12px" : "5px 8px", background: "#f7fafc",
+        color: "#0c1720", border: "1px solid #c4d1dc", borderRadius: step ? "0 6px 6px 0" : "6px",
+        whiteSpace: kind === "card" ? "normal" : "nowrap", overflowWrap: "anywhere", textOverflow: "ellipsis", overflow: "hidden"});
+      tag.append(text);
+    }
+    if (tag.childElementCount) node.append(tag);
+    return {node, tag, arrow};
+  }
+
+  function positionMarks() {
+    if (overlay && !overlay.isConnected) { clearAnnotations(); return; }
+    const gone = [];
+    for (const [id, mark] of marks) {
+      const {node, tag, anchor} = mark;
+      if (anchor.el && !anchor.el.isConnected) { gone.push(id); continue; }
+      const [x, y, w, h] = anchor.measure();
+      node.hidden = (anchor.el && !isVisible(anchor.el)) || !w || !h || x >= innerWidth || y >= innerHeight || x + w <= 0 || y + h <= 0;
+      Object.assign(node.style, {left: x+"px", top: y+"px", width: w+"px", height: h+"px"});
+      if (mark.arrow) Object.assign(mark.arrow.style, {
+        left: x < 34 ? "100%" : "-32px", top: y < 34 ? "100%" : "-32px",
+        transform: "scale(" + (x < 34 ? -1 : 1) + "," + (y < 34 ? -1 : 1) + ")"
+      });
+      // Leave room for a form's own label above the left edge of wide fields.
+      const tw = tag.offsetWidth, th = tag.offsetHeight;
+      const left = w >= 200 && w > tw + 80 ? w - tw - 2 : 0;
+      tag.style.left = Math.max(2-x, Math.min(left, innerWidth-x-tw-3)) + "px";
+      tag.style.top = (y >= th+5 ? -th-4 : Math.min(h+3, innerHeight-y-th-3)) + "px";
+    }
+    if (gone.length) clearAnnotations(gone);
+  }
+
+  function escapeMarks(e) { if (e.key === "Escape") clearAnnotations(); }
+
+  function mountOverlay() {
+    overlay = document.createElement("div");
+    overlay.dataset.fmuOverlay = "1";
+    overlay.setAttribute("aria-hidden", "true");
+    const style = overlay.style;
+    for (const [key, val] of Object.entries({position: "fixed", inset: "0", margin: "0", padding: "0", border: "0", background: "transparent", "pointer-events": "none",
+        "z-index": "2147483647", overflow: "hidden", display: "block"})) style.setProperty(key, val, "important");
+    overlay.attachShadow({mode: "open"});
+    document.documentElement.append(overlay);
+    resizeObserver = new ResizeObserver(positionMarks);
+    window.addEventListener("scroll", positionMarks, true);
+    window.addEventListener("resize", positionMarks);
+    window.addEventListener("keydown", escapeMarks, true);
+  }
+
+  function clearAnnotations(ids, reuse = false) {
+    const before = marks.size;
+    for (const id of ids ?? marks.keys()) {
+      const mark = marks.get(id);
+      if (!mark) continue;
+      clearTimeout(mark.timer);
+      mark.node.remove();
+      marks.delete(id);
+      const el = mark.anchor.el;
+      if (el && !Array.from(marks.values()).some(m => m.anchor.el === el)) resizeObserver.unobserve(el);
+    }
+    if (!marks.size && overlay && !reuse) {
+      resizeObserver.disconnect();
+      window.removeEventListener("scroll", positionMarks, true);
+      window.removeEventListener("resize", positionMarks);
+      window.removeEventListener("keydown", escapeMarks, true);
+      overlay.remove();
+      overlay = null;
+    }
+    return before - marks.size;
+  }
+
+  function annotate(items, preview = false) {
+    if (preview && items.length > 99) throw new Error("preview supports up to 99 steps");
+    const plan = items.map((item, i) => {
+      const kind = preview ? "step" : item.kind ?? "box";
+      const step = preview ? i + 1 : item.step ?? (kind === "step" ? i+1 : null);
+      const ttl = item.ttlMs ?? 8000;
+      const color = item.color ?? "accent";
+      if (!["box","circle","arrow","step","label","card"].includes(kind)
+          || (step != null && (!Number.isInteger(step) || step < 1 || step > 99))
+          || !Number.isInteger(ttl) || ttl < 0
+          || !(Object.hasOwn(palette, color) || /^#[0-9a-f]{6}$/i.test(color))) throw new Error("Invalid annotation");
+      const anchor = anchorFor(item.target ?? item);
+      const box = anchor?.measure();
+      const [x, y, w, h] = box || [];
+      const id = String(item.id ?? "@mark" + (++markId));
+      if ((preview && anchor?.el && !resolveTrustedClickPoint(anchor.el))
+          || !box || !box.every(Number.isFinite) || w <= 0 || h <= 0 || x+w <= 0 || y+h <= 0 || x >= innerWidth || y >= innerHeight)
+        return {id, error: "target missing, stale or hidden"};
+      const caption = resolveAnnotationCaption(kind, step, item.text, anchor.visibleLabel);
+      return {id, box, description: anchor.description, mark: {anchor, preview, ttl,
+        ...markNode(kind, step, caption, palette[color] || color)}};
+    });
+    const replace = new Set(plan.map(p => p.id));
+    if (replace.size !== plan.length) throw new Error("Duplicate annotation ID");
+    if (preview) for (const [id, m] of marks) if (m.preview) replace.add(id);
+    clearAnnotations(replace, plan.some(p => p.mark));
+    for (const {id, mark} of plan) {
+      if (!mark) continue;
+      if (!overlay) mountOverlay();
+      mark.node.dataset.id = id;
+      overlay.shadowRoot.append(mark.node);
+      marks.set(id, mark);
+      if (mark.anchor.el) resizeObserver.observe(mark.anchor.el);
+      if (mark.ttl) mark.timer = setTimeout(() => clearAnnotations([id]), mark.ttl);
+    }
+    positionMarks();
+    return plan.map(({mark, ...result}) => result);
+  }
+
+  function visualBatch(req) {
+    if (req.url && new URL(req.url, location.href).href !== location.href)
+      return "Error: preview URL differs from the open tab";
+    if (req.clearAnnotations) {
+      return "# annotations cleared=" + clearAnnotations(req.clearAnnotations === true ? null : req.clearAnnotations);
+    }
+    const dry = !!req.dryRun;
+    const items = dry ? (req.previewSteps || req.steps || []).map(raw => {
+      const s = normalizeStepInPage(raw);
+      return {target: s, text: s.caption ?? (s.op || s.action || s.text), ttlMs: req.ttlMs};
+    }) : req.annotate;
+    const plan = annotate(items, dry);
+    const count = plan.filter(p => !p.error).length;
+    return ["# " + (dry ? "dry_run" : "annotations") + " resolved=" + count + "/" + items.length,
+      ...plan.map((p, i) => (i+1) + " " + p.id + " " + (p.error ? "error=" + p.error :
+        "box=" + JSON.stringify(p.box) + " " + p.description))].join("\n");
+  }
+
   async function executeBatch(req, inheritedWrites) {
+    if (req.dryRun || req.annotate || req.clearAnnotations) {
+      return {lines: visualBatch(req).split("\n"), errors: [], seq: store.mutationSeq};
+    }
+    if (req.steps?.length === 1 && req.steps[0].op === "prepareAutofill") {
+      const plan = prepareAutofill(req.steps[0]);
+      return { url: location.href, title: document.title, rawEvalValues: [plan], errors: [], lines: [] };
+    }
     checkFormTarget(req.formTarget);
     if (req.macroDocument && req.macroDocument !== store.waitDocument) {
       throw new Error("Guarded macro interrupted by navigation");
@@ -4032,38 +4302,6 @@ ${expr}
 
     if (store.navigating) return makeNavigatedEarlyReturn(0);
 
-    const SHORTHAND_VERBS = [
-      ["click", "target"], ["tap", "target"], ["fill", "value"], ["set", "value"],
-      ["type", "text"], ["select", "value"], ["upload", "files"], ["move", "target"],
-      ["hover", "target"], ["press", "key"], ["key", "key"], ["waitFor", "target"],
-      ["wait_for", "target"], ["waitUntil", "target"], ["waitForCaptchaClear", "timeoutMs"], ["wait", "ms"], ["sleep", "ms"],
-      ["captchaStatus", ""], ["detectCaptcha", ""], ["delay", "ms"], ["settle", "ms"], ["eval", "code"], ["evaluate", "code"],
-      ["screenshot", "path"], ["ocr", ""], ["errors", ""], ["clearErrors", ""]
-    ];
-
-    function normalizeStepInPage(rawStep) {
-      if (!rawStep || typeof rawStep !== "object" || rawStep.op || rawStep.action) return rawStep || {};
-      for (let v = 0; v < SHORTHAND_VERBS.length; v++) {
-        const [verb, paramKey] = SHORTHAND_VERBS[v];
-        const mk = Object.prototype.hasOwnProperty.call(rawStep, verb)
-          ? verb
-          : (Object.prototype.hasOwnProperty.call(rawStep, verb.toLowerCase()) ? verb.toLowerCase() : null);
-        if (!mk) continue;
-        const val = rawStep[mk];
-        const out = { ...rawStep, op: verb };
-        delete out[mk];
-        if (val && typeof val === "object" && !Array.isArray(val)) {
-          for (const [rk, rv] of Object.entries(val)) {
-            if (out[rk] === undefined) out[rk] = rv;
-          }
-        } else if (paramKey && typeof val !== "boolean" && val !== undefined && val !== null && out[paramKey] === undefined) {
-          out[paramKey] = val;
-        }
-        return out;
-      }
-      return rawStep;
-    }
-
     if (req.virtualMacro || req.macroDocument) {
       for (const raw of steps) {
         const step = normalizeStepInPage(raw);
@@ -4144,7 +4382,7 @@ ${expr}
                (["press", "key", "type"].includes(op) ? document.activeElement : null));
             if (!target || !modal.contains(target)) reason = "unexpected_modal";
           }
-          if (!reason && !w.navigation && (w.path !== location.pathname || w.origin !== location.origin)) {
+          if (!reason && !w.navigation && (w.origin !== location.origin || (!req.formTarget?.document && w.path !== location.pathname))) {
             reason = "unexpected_navigation";
           }
         }
@@ -4609,10 +4847,10 @@ ${expr}
             escalations.push({ step: stepNum, reason: "file_input", uid: fUid });
             continue;
           }
-          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget, true, targetRef);
+          await setNativeValue(el, stepValue ?? "", Boolean(s.append), writes, s.formField, req.formTarget, true);
         } else if (op === "select") {
           if (!el.options) throw new Error("Target is not a select field");
-          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget, true, targetRef);
+          await setNativeValue(el, stepValue ?? "", false, writes, s.formField, req.formTarget, true);
         }
       } catch (err) {
         // A submit-only batch may have no preceding fill to mark it as a form.
@@ -4946,8 +5184,9 @@ ${expr}
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
+    annotate, clearAnnotations, visualBatch,
     formTargets: true,
-    fieldIdentity,
+    fieldIdentity, prepareAutofill,
     verify,
     executeBatch,
     inspectCaptchaChallenge,

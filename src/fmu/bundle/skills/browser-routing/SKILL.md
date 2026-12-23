@@ -1,6 +1,6 @@
 ---
 name: browser-routing
-description: Include tab, extension and headless tasks. Route web research, video transcripts, background browser interaction, logged-in Chrome sessions, and native Windows/macOS apps through Faster Mac Use (fmu) instead of slow built-in browser subagents or screenshot loops.
+description: Include tab, extension and headless tasks. Route web research, video transcripts, background browser interaction, logged-in Chrome sessions, and native Windows/macOS desktop apps through Faster Mac Use (fmu) instead of slow built-in browser subagents or screenshot loops.
 license: MIT
 ---
 

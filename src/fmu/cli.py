@@ -229,6 +229,49 @@ def _boot_diagnostic(path: Path) -> str:
     return f'; startup log={path}; stderr: {summary}'
 
 
+def _parse_version_tuple(raw: Any) -> tuple[int, ...] | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().lstrip("vV")
+    if not text:
+        return None
+    parts: list[int] = []
+    for seg in text.split("."):
+        match = re.match(r"^(\d+)", seg)
+        if not match:
+            break
+        parts.append(int(match.group(1)))
+    return tuple(parts) if parts else None
+
+
+def _version_is_older(candidate: Any, current: Any) -> bool:
+    cand = _parse_version_tuple(candidate)
+    cur = _parse_version_tuple(current)
+    if cur is None:
+        return False
+    if cand is None:
+        return True
+    width = max(len(cand), len(cur))
+    return cand + (0,) * (width - len(cand)) < cur + (0,) * (width - len(cur))
+
+
+def allow_daemon_shutdown(req: dict[str, Any], running_version: str) -> tuple[bool, str | None]:
+    """Allow explicit force shutdowns or same/newer client upgrades; refuse older/unversioned downgrades."""
+    if req.get("force") is True:
+        return True, None
+    client_ver = req.get("clientVersion")
+    cand = _parse_version_tuple(client_ver)
+    cur = _parse_version_tuple(running_version)
+    if cand is not None and (cur is None or not _version_is_older(client_ver, running_version)):
+        return True, None
+    shown = str(client_ver) if client_ver else "unversioned"
+    return (
+        False,
+        f"Error: refused shutdown_daemon from {shown} client against running daemon v{running_version}; "
+        "use `fmu --shutdown` (force=true) or a newer client.",
+    )
+
+
 def _daemon_handshake(socket_path: str | None, capability: str | None) -> tuple[str | None, int | None]:
     """Older daemons understand JSON bridge status but cannot enforce guarded actions."""
     from fmu.platform import get_platform_backend
@@ -292,9 +335,11 @@ def execute_via_daemon(
         reap_process_in_background,
     )
 
+    from fmu.request import visual_request
+
+    req = visual_request(req) or req
     backend = get_platform_backend()
     ipc = backend.make_runtime_ipc(socket_path)
-
     has_action_payload = bool(
         req.get("steps")
         or req.get("parallel")
@@ -381,7 +426,7 @@ def execute_via_daemon(
         version, pid = _daemon_handshake(socket_path, capability)
     if capability == "formTargets" and version is not None and pid is None:
         return "Error: Runtime lacks form target binding. Update and restart when idle."
-    if version != __version__:
+    if version != __version__ and not (version and _version_is_older(__version__, version)):
         if version is None and req.get("reset") and set(req) <= {"reset", "resume"}:
             if req.get("resume"):
                 clear_user_stop()
@@ -394,15 +439,21 @@ def execute_via_daemon(
         try:
             # Another CLI may have replaced it while we waited for the lock.
             version, pid = _daemon_handshake(socket_path, capability)
-            if version is not None and version != __version__:
-                execute_via_daemon({"shutdown_daemon": True}, fmu_bin_path, socket_path)
+            if version is not None and version != __version__ and not (
+                version and _version_is_older(__version__, version)
+            ):
+                execute_via_daemon(
+                    {"shutdown_daemon": True, "clientVersion": __version__},
+                    fmu_bin_path,
+                    socket_path,
+                )
                 for _ in range(200):
                     if not can_connect_runtime_daemon(socket_path):
                         break
                     time.sleep(0.025)
                 else:
                     raise TimeoutError("Stale fmu daemon did not shut down")
-            if version != __version__:
+            if version != __version__ and not (version and _version_is_older(__version__, version)):
                 t_spawn0 = time.perf_counter()
                 log_dir = ipc.spawn_lock_path().parent / 'daemon-boot'
                 log_dir.mkdir(parents=True, exist_ok=True)
@@ -749,6 +800,7 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
 
 
 USAGE_TEXT = """Usage:
+  fmu annotate --clear [--app NAME | --session ID]   Clear marks on the native HUD or an open tab
   fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
   fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
   fmu click TARGET        Click an @uid or label
@@ -975,7 +1027,10 @@ def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> 
     if args.url:
         spec["url"] = args.url
     if args.tab:
-        spec["tab"] = int(args.tab) if args.tab.strip().isdigit() else args.tab
+        if args.tab.strip().isdigit():
+            spec["chromeTabId"] = int(args.tab)
+        else:
+            spec["session"] = args.tab
     if args.purpose:
         spec["purpose"] = args.purpose
     if args.target_origin:
@@ -1569,7 +1624,7 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
     return 2
 
 
-_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close", "repl")
+_SHELL_VERBS = ("open", "snap", "snapshot", "diff", "click", "fill", "app", "close", "repl", "annotate")
 
 
 def _run_shell(command: str, args: list[str], entry: Path) -> int:
@@ -1577,7 +1632,18 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
 
     parser = argparse.ArgumentParser(prog=f"fmu {command}", allow_abbrev=False)
     req: dict[str, Any] = {"session": "shell", "mode": "current"}
-    if command == "open":
+    if command == "annotate":
+        parser.add_argument("--clear", action="store_true", required=True)
+        target = parser.add_mutually_exclusive_group()
+        target.add_argument("--app")
+        target.add_argument("--session", help="Open browser session, e.g. shell")
+        opts = parser.parse_args(args)
+        req = {"clearAnnotations": True, "surface": "app"}
+        if opts.app:
+            req["app"] = opts.app
+        elif opts.session:
+            req = {"clearAnnotations": True, "session": opts.session}
+    elif command == "open":
         parser.add_argument("url")
         target = parser.add_mutually_exclusive_group()
         target.add_argument("--chrome", action="store_true", help="Use logged-in Chrome via the extension")
@@ -1797,7 +1863,7 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         idx = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0
         req = {"reopenClosedTab": {"index": idx, "active": True}}
     elif len(sys.argv) >= 2 and sys.argv[1] in ("--shutdown", "shutdown"):
-        req = {"shutdown_daemon": True}
+        req = {"shutdown_daemon": True, "force": True, "clientVersion": __version__}
     elif len(sys.argv) >= 2:
         try:
             req = json.loads(sys.argv[1])

@@ -102,12 +102,101 @@ def test_older_release_daemon_is_replaced_before_first_request():
             first = json.loads(cli.execute_via_daemon(status, binary, path))
             thread.join(timeout=2)
             assert not thread.is_alive()
-            assert received[-1] == {"shutdown_daemon": True}
+            assert received[-1] == {"shutdown_daemon": True, "clientVersion": __version__}
             assert all(req.get("runtimeHandshake") for req in received[:-1])
             assert first["runtimeVersion"] == __version__
             assert json.loads(cli.execute_via_daemon(status, binary, path))["port"] == first["port"]
         finally:
-            cli.execute_via_daemon({"shutdown_daemon": True}, binary, path)
+            cli.execute_via_daemon({"shutdown_daemon": True, "force": True}, binary, path)
+
+
+def test_daemon_downgrade_refused_and_force_shutdown_honored():
+    import socket
+    import threading
+
+    binary = Path(__file__).resolve().parents[1] / "bin" / "fmu"
+    # Pure policy checks
+    assert cli.allow_daemon_shutdown({"shutdown_daemon": True}, "1.0.3")[0] is False
+    assert cli.allow_daemon_shutdown({"shutdown_daemon": True, "clientVersion": "1.0.2"}, "1.0.3")[0] is False
+    assert cli.allow_daemon_shutdown({"shutdown_daemon": True, "clientVersion": "1.0.3"}, "1.0.3") == (True, None)
+    assert cli.allow_daemon_shutdown({"shutdown_daemon": True, "clientVersion": "1.0.4"}, "1.0.3") == (True, None)
+    assert cli.allow_daemon_shutdown({"shutdown_daemon": True, "force": True}, "1.0.3") == (True, None)
+
+    # Live daemon socket must refuse unversioned/older shutdown and stay alive until force=True
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        path = str(Path(tmp) / "live.sock")
+        status = {"bridgeStatus": True, "format": "json"}
+        try:
+            first = json.loads(cli.execute_via_daemon(status, binary, path))
+            assert first["runtimeVersion"] == __version__
+            refused_unver = cli.execute_via_daemon({"shutdown_daemon": True}, binary, path)
+            assert "refused shutdown_daemon" in refused_unver
+            refused_old = cli.execute_via_daemon({"shutdown_daemon": True, "clientVersion": "0.9.0"}, binary, path)
+            assert "refused shutdown_daemon" in refused_old
+            # Daemon is still alive on the exact same port!
+            second = json.loads(cli.execute_via_daemon(status, binary, path))
+            assert second["port"] == first["port"]
+        finally:
+            stopped = cli.execute_via_daemon({"shutdown_daemon": True, "force": True}, binary, path)
+            assert "stopped" in stopped
+
+    # Older client must NOT attempt to shut down a newer running daemon
+    seen: list[dict] = []
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        path = str(Path(tmp) / "newer.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen()
+        server.settimeout(10)
+
+        def newer_daemon():
+            with server:
+                for _ in range(2):
+                    conn, _ = server.accept()
+                    with conn:
+                        raw = conn.recv(4096)
+                        if not raw:
+                            continue
+                        req = json.loads(raw)
+                        seen.append(req)
+                        if req.get("runtimeHandshake"):
+                            conn.sendall(json.dumps({"runtimeVersion": "9.9.9", "conditionWaits": True, "formTargets": True}).encode() + b"\n")
+                        else:
+                            conn.sendall(json.dumps({"runtimeVersion": "9.9.9", "connected": False}).encode() + b"\n")
+
+        thread = threading.Thread(target=newer_daemon, daemon=True)
+        thread.start()
+        reply = json.loads(cli.execute_via_daemon({"bridgeStatus": True, "format": "json"}, binary, path))
+        thread.join(timeout=2)
+        assert reply["runtimeVersion"] == "9.9.9"
+        assert not any(req.get("shutdown_daemon") for req in seen), seen
+
+
+def test_setup_preserves_installed_bin_and_skips_duplicate_gemini_skill(tmp_path):
+    # 1. Existing installed-binary mcp_config.json is preserved even when use_installed_bin=False
+    plugin_dir = tmp_path / ".gemini" / "config" / "plugins" / "faster-mac-use"
+    mcp_cfg = plugin_dir / "mcp_config.json"
+    mcp_cfg.parent.mkdir(parents=True, exist_ok=True)
+    mcp_cfg.write_text(json.dumps({
+        "mcpServers": {"faster-mac-use": {"command": "/Users/lfan/.local/bin/fmu", "args": ["mcp"]}}
+    }), encoding="utf-8")
+
+    # 2. Separate ~/.gemini/skills/browser-routing (distinct from ~/.agents/skills) prevents duplicate plugin skill
+    gemini_skill = tmp_path / ".gemini" / "skills" / "browser-routing" / "SKILL.md"
+    gemini_skill.parent.mkdir(parents=True, exist_ok=True)
+    gemini_skill.write_text("# existing\n", encoding="utf-8")
+
+    assert setup_cmd.run_setup(["--antigravity", "--home", str(tmp_path)]) == 0
+    preserved = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+    assert preserved["mcpServers"]["faster-mac-use"] == {"command": "/Users/lfan/.local/bin/fmu", "args": ["mcp"]}
+    assert not (plugin_dir / "skills" / "browser-routing" / "SKILL.md").exists()
+
+    # 3. _running_from_installed_fmu_bin returns True for installed binary outside uvx cache, False for uvx cache
+    fake_bin = tmp_path / ".local" / "bin" / "fmu"
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert setup_cmd._running_from_installed_fmu_bin(str(fake_bin), "/usr/bin/python3") is True
+    assert setup_cmd._running_from_installed_fmu_bin(str(fake_bin), "/Users/demo/Library/Caches/uv/archive-v0/abc/bin/python") is False
 
 
 def test_shell_native_batch_and_chrome():

@@ -1,6 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 
+// Pin the top frame in Chrome's isolated world before touching the page registry.
+export async function topDocument(tabId, origin) {
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [0] },
+    func: () => self.origin
+  });
+  if (frame?.frameId !== 0 || frame.result !== origin || !frame.documentId) {
+    throw new Error("Autofill document or origin mismatch");
+  }
+  return frame.documentId;
+}
+
+export async function prepareAutofill(tabId, url, selector) {
+  const origin = new URL(url).origin;
+  const documentId = await topDocument(tabId, origin);
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId, documentIds: [documentId] }, world: "MAIN",
+    func: options => window.__fmu.prepareAutofill(options),
+    args: [{ selector, chromeTabId: tabId, documentId }]
+  });
+  const plan = frame?.result;
+  if (frame?.frameId !== 0 || frame.documentId !== documentId ||
+      plan?.chromeTabId !== tabId || plan.documentId !== documentId || new URL(plan.url).origin !== origin) {
+    throw new Error("Autofill tab, document or origin mismatch");
+  }
+  return { url: plan.url, rawEvalValues: [plan], errors: [], lines: [] };
+}
+
 // Runs synchronously in the document that owns FMU's WeakRef registry.
 // Resolve the entire batch before writing. Never search by label or retarget.
 function fillDocument(origin, token, targets, values) {
@@ -8,10 +36,13 @@ function fillDocument(origin, token, targets, values) {
   if (window !== top || location.origin !== origin || !token ||
       store?.waitDocument !== token || store.navigating) return false;
   const nodes = [];
-  for (const { uid, field } of targets) {
+  for (const { uid, field, formField } of targets) {
     const el = store.uidToRef.get(uid)?.deref();
     if (!el?.isConnected || el.ownerDocument !== document || el.disabled || el.readOnly ||
-        !el.getClientRects().length || el.getAttribute("role") === "button") return false;
+        !el.getClientRects().length || el.getAttribute("role") === "button" ||
+        el.matches(":disabled, [aria-disabled=true], [aria-hidden=true]") ||
+        getComputedStyle(el).visibility !== "visible" || getComputedStyle(el).opacity === "0" ||
+        !formField || window.__fmu.fieldIdentity(el) !== formField) return false;
     if (!(el instanceof HTMLInputElement && ["text", "email", "tel", "number", "password", "url"].includes(el.type))
         && !(el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)) return false;
     if (field === "password" && (el.type !== "password" || el.autocomplete.includes("new-password"))) return false;
@@ -40,17 +71,7 @@ export async function handleAutofill({ tabId, origin, token, targets, documentId
     const tab = await chrome.tabs.get(tabId);
     if (tab.id !== tabId || tab.pendingUrl || tab.discarded ||
         !/^https?:\/\//.test(tab.url) || new URL(tab.url).origin !== origin) return null;
-    // Browser-provided documentId binds both phases to the top document, even
-    // across a same-origin reload. Check the real security origin in isolation.
-    if (!values) {
-      const [frame] = await chrome.scripting.executeScript({
-        target: { tabId, frameIds: [0] },
-        func: () => self.origin
-      });
-      if (frame?.frameId !== 0 || frame.result !== origin) return null;
-      documentId = frame.documentId;
-    }
-    if (!documentId) return null;
+    if (!documentId || (!values && await topDocument(tabId, origin) !== documentId)) return null;
     const [result] = await chrome.scripting.executeScript({
       target: { tabId, documentIds: [documentId] },
       world: "MAIN", func: fillDocument, args: [origin, token, targets, values || null]

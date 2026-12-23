@@ -190,6 +190,13 @@ class UnixSocketIPC:
                     return
                 req = json.loads(raw)
                 if req.get("shutdown_daemon"):
+                    from fmu import __version__
+                    from fmu.cli import allow_daemon_shutdown
+
+                    allowed, reason = allow_daemon_shutdown(req, __version__)
+                    if not allowed:
+                        conn.sendall(((reason or "Error: refused shutdown_daemon") + "\n").encode("utf-8"))
+                        return
                     conn.sendall(b"# fmu daemon stopped\n")
                     stop_event.set()
                     try:

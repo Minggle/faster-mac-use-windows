@@ -81,7 +81,7 @@ class WindowsDesktopSafety(unittest.TestCase):
                 entry=ROOT/'src/fmu/cli.py'
                 execute_via_daemon({'bridgeStatus': True},entry)
                 ipc=get_platform_backend().make_runtime_ipc()
-                self.assertEqual(ipc.request({'shutdown_daemon': True})['text'],'# fmu daemon stopped')
+                self.assertEqual(ipc.request({'shutdown_daemon': True, 'force': True})['text'],'# fmu daemon stopped')
                 deadline=time.monotonic()+8
                 while ipc.is_daemon_running() and time.monotonic()<deadline:
                     time.sleep(.05)
@@ -175,7 +175,7 @@ class WindowsDesktopSafety(unittest.TestCase):
             finally:
                 stop_ev.set()
                 try:
-                    ipc.request({"shutdown_daemon": True}, timeout=2.0)
+                    ipc.request({"shutdown_daemon": True, "force": True}, timeout=2.0)
                 except Exception:
                     pass
                 t.join(timeout=5.0)

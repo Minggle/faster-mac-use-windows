@@ -43,26 +43,20 @@ except Exception:
     _ENC = None
 
 
-_TAB_ALIASES = {
-    "chrome_tab_id": "chromeTabId", "window_id": "windowId", "tab_id": "tabId",
-    "tab": "session", "sessionId": "session", "browser": "mode",
-    "session_label": "sessionLabel", "sessionName": "sessionLabel", "session_name": "sessionLabel",
-    "group": "sessionLabel", "require_extension": "requireExtension", "reuse_existing": "reuseExisting",
+_TAB_FILTERS = {
+    "chromeTabId", "windowId", "session", "mode", "sessionLabel", "requireExtension",
+    "reuseExisting", "url", "profile", "window",
 }
-_TAB_FILTERS = set(_TAB_ALIASES.values()) | {"url", "profile", "window"}
 
 
 def _tab_options(*sources: dict[str, Any]) -> dict[str, Any]:
-    """Resolve target aliases and requirements before opening or looking up a tab."""
+    """Resolve target requirements before opening or looking up a tab."""
     opts: dict[str, Any] = {}
     for source in sources:
         for key, value in source.items():
-            key = _TAB_ALIASES.get(key, key)
             if key in _TAB_FILTERS:
                 if value is None:
                     continue
-                if key == "mode" and value in ("live", "chrome-extension"):
-                    value = "extension"
                 if key in opts and str(opts[key]) != str(value):
                     raise ValueError(f"Conflicting tab {key}")
             opts[key] = value
@@ -74,7 +68,7 @@ def _tab_options(*sources: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tab_filters(options: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in options.items() if _TAB_ALIASES.get(k, k) in _TAB_FILTERS}
+    return {k: v for k, v in options.items() if k in _TAB_FILTERS}
 
 
 def _autofill_target_origin(*sources: Any) -> str | None:
@@ -176,7 +170,41 @@ def _runtime_desktop(runtime: Any) -> Any:
     return getattr(runtime, "desktop", None) or runtime.mac
 
 
-class AppHandle:
+class _AnnotationActions:
+    _pending_steps: list[dict[str, Any]]
+
+    def annotate(self, items: list[dict[str, Any]], *, includeInCapture: bool = False) -> str:
+        return self._visual(annotate=items, includeInCapture=includeInCapture)
+
+    def clearAnnotations(self, ids: list[str] | None = None) -> str:
+        return self._visual(clearAnnotations=True if ids is None else ids)
+
+    def dryRun(
+        self,
+        steps: list[dict[str, Any]] | None = None,
+        *,
+        ttlMs: int = 8000,
+        includeInCapture: bool = False,
+    ) -> str:
+        """Consume queued actions so REPL end-of-turn flush cannot execute them."""
+        queued, self._pending_steps = self._pending_steps, []
+        opts: dict[str, Any] = {"dryRun": True, "steps": queued + (steps or []), "ttlMs": ttlMs}
+        if includeInCapture:
+            opts["includeInCapture"] = True
+        return self._visual(**opts)
+
+    def guide(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        ttlMs: int = 8000,
+        includeInCapture: bool = False,
+    ) -> str:
+        """Show numbered targets; redundant captions matching visible target labels collapse to the step badge."""
+        return self.dryRun(steps, ttlMs=ttlMs, includeInCapture=includeInCapture)
+
+
+class AppHandle(_AnnotationActions):
     def __init__(
         self,
         runtime: FasterMacUseRuntime,
@@ -202,6 +230,10 @@ class AppHandle:
         self._initial_state = ""
         if not defer_init:
             self._ensure_initialized()
+
+    def _visual(self, **options: Any) -> str:
+        self._uninitialized = self._fresh = False
+        return _runtime_desktop(self.runtime).execute({**self._target, **options})
 
     def _ensure_initialized(self) -> None:
         if self._uninitialized:
@@ -624,7 +656,7 @@ class _TabListStr(str):
         return iter(self.splitlines())
 
 
-class TabHandle:
+class TabHandle(_AnnotationActions):
     def __init__(
         self,
         runtime: FasterMacUseRuntime,
@@ -676,7 +708,7 @@ class TabHandle:
             "session": tab_id,
             "url": url,
             "mode": mode,
-            "sessionName": session_name,
+            "sessionLabel": session_name,
         }
         if window:
             init_req["window"] = window
@@ -697,7 +729,7 @@ class TabHandle:
         if not recycle:
             init_req["recycle"] = False
         if allow_audio is not None:
-            init_req["allowAudio"] = bool(allow_audio)
+            init_req["audio"] = bool(allow_audio)
         if profile:
             init_req["profile"] = str(profile)
         self._init_req = init_req
@@ -747,6 +779,16 @@ class TabHandle:
                 self.chrome_tab_id = int(ctid)
                 return self.chrome_tab_id
         return None
+
+    def _visual(self, **options: Any) -> str:
+        if options.get("dryRun"):
+            self._pending_macros.clear()
+            self._guarded_next = self._force_ocr = False
+        self._ensure_initialized()
+        self._fresh = False
+        return self.runtime.browser.execute_batch({
+            "session": self.tab_id, "agent": self.agent_id, "mode": self.mode, **options,
+        })
 
     def _flush_pending_for_read(self) -> None:
         if self.has_pending():
@@ -1198,25 +1240,6 @@ class TabHandle:
         return True
 
     def textValue(self, selector: str | dict[str, Any] = "", maxChars: int = 4000, **kwargs: Any) -> str:
-        self._fresh = False
-        sess_cur = self.runtime._agents.get(self.agent_id)
-        if sess_cur is not None:
-            sess_cur.cua._materialize_deferred_handles(exclude=self)
-        init_url: str | None = None
-        fused_pre: list[dict[str, Any]] | None = None
-        if self._can_fuse_into_value_eval():
-            if self._uninitialized:
-                self._uninitialized = False
-                raw_u = self._init_req.get("url")
-                init_url = str(raw_u) if raw_u is not None else None
-            if self._pending_steps:
-                fused_pre = list(self._pending_steps)
-                self._pending_steps.clear()
-        elif self.has_pending() or self._uninitialized:
-            flushed = self.flush(diff=True)
-            sess = self.runtime._get_agent_session(self.agent_id)
-            if sess.active_outputs is not None and flushed:
-                sess.active_outputs.append(flushed)
         sel_str = ""
         cap = int(kwargs.get("max_chars") or kwargs.get("maxChars") or maxChars or 4000)
         if isinstance(selector, dict):
@@ -1224,28 +1247,7 @@ class TabHandle:
             cap = int(selector.get("maxChars") or selector.get("max_chars") or cap)
         elif selector:
             sel_str = str(selector)
-        eval_kwargs: dict[str, Any] = {
-            "code": "",
-            "agent": self.agent_id,
-            "session": self.tab_id,
-            "mode": self.mode,
-            "session_name": self.session_name,
-            "window": self.window,
-            "window_id": self.window_id,
-            "chrome_tab_id": self.chrome_tab_id,
-            "require_extension": self.require_extension,
-            "step_override": {"op": "text", "selector": sel_str, "maxChars": cap},
-        }
-        if init_url is not None:
-            eval_kwargs["url"] = init_url
-        if self.reuse_existing:
-            eval_kwargs["reuse_existing"] = True
-        if fused_pre:
-            eval_kwargs["pre_steps"] = fused_pre
-        if self._guarded_next:
-            eval_kwargs["guarded"] = True
-            self._guarded_next = False
-        val = self.runtime.browser.evaluate_value(**eval_kwargs)
+        val = self._read_value("", None, {"op": "text", "selector": sel_str, "maxChars": cap})
         return "" if val is None else str(val)
 
     def eval(self, code: str, options: int | dict[str, Any] | None = None) -> TabHandle:
@@ -1270,6 +1272,18 @@ class TabHandle:
         maxChars: int | None = None,
         max_chars: int | None = None,
     ) -> Any:
+        cap: int | None = maxChars if maxChars is not None else max_chars
+        if cap is None:
+            if isinstance(options, int) and not isinstance(options, bool):
+                cap = options
+            elif isinstance(options, dict) and (
+                options.get("maxChars") is not None or options.get("max_chars") is not None
+            ):
+                raw_cap = options.get("maxChars") if options.get("maxChars") is not None else options.get("max_chars")
+                cap = int(raw_cap)
+        return self._read_value(code, cap)
+
+    def _read_value(self, code: str, cap: int | None, step: dict[str, Any] | None = None) -> Any:
         self._fresh = False
         sess_cur = self.runtime._agents.get(self.agent_id)
         if sess_cur is not None:
@@ -1277,7 +1291,7 @@ class TabHandle:
         init_url: str | None = None
         fused_pre: list[dict[str, Any]] | None = None
         guarded = self._guarded_next
-        if self._can_fuse_into_value_eval():
+        if self._can_fuse_into_value_eval() and not (step and step["op"] == "prepareAutofill" and self._pending_steps):
             if self._uninitialized:
                 self._uninitialized = False
                 raw_u = self._init_req.get("url")
@@ -1290,15 +1304,6 @@ class TabHandle:
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
-        cap: int | None = maxChars if maxChars is not None else max_chars
-        if cap is None:
-            if isinstance(options, int) and not isinstance(options, bool):
-                cap = options
-            elif isinstance(options, dict) and (
-                options.get("maxChars") is not None or options.get("max_chars") is not None
-            ):
-                raw_cap = options.get("maxChars") if options.get("maxChars") is not None else options.get("max_chars")
-                cap = int(raw_cap)
         eval_kwargs: dict[str, Any] = {
             "code": str(code),
             "agent": self.agent_id,
@@ -1310,6 +1315,8 @@ class TabHandle:
             "chrome_tab_id": self.chrome_tab_id,
             "require_extension": self.require_extension,
         }
+        if step:
+            eval_kwargs["step_override"] = step
         if init_url is not None:
             eval_kwargs["url"] = init_url
         if self.reuse_existing:
@@ -1586,12 +1593,9 @@ class TabHandle:
         self._autofill_document = plan["formDocument"]
         # A bare row cannot distinguish two documents with identical locators.
         # Never transfer such a locator to a later document on this handle.
-        for field in plan["fields"]:
-            uid = field["uid"]
-            self._field_bindings.setdefault((uid, field["field_id"]), (plan["formDocument"], plan["formFields"][uid]))
-        self.chrome_tab_id = self.chromeTabId
-        if self.chrome_tab_id is not None:
-            plan["chromeTabId"] = self.chrome_tab_id
+        for item in plan["fields"]:
+            uid = item["uid"]
+            self._field_bindings.setdefault((uid, item["field_id"]), (plan["formDocument"], plan["formFields"][uid]))
         return plan
 
     prepare_autofill = prepareAutofill
@@ -1649,6 +1653,13 @@ class TabHandle:
                 eff_otp_uid = str(options.get("otpUid") if options.get("otpUid") is not None else options.get("otp_uid"))
             if options.get("submitUids") or options.get("submit_uids"):
                 eff_submit_uids = list(options.get("submitUids") or options.get("submit_uids") or [])
+        plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
+        if plan.get("formDocument") and plan.get("documentToken") != plan["formDocument"]:
+            raise ValueError("Autofill document changed. Prepare the form again.")
+        for source in (plan, options or {}, {"chromeTabId": chromeTabId}):
+            for key in ("chromeTabId", "chrome_tab_id"):
+                if source.get(key) is not None and source[key] != self.chromeTabId:
+                    raise ValueError("Autofill tab mismatch")
         steps = build_autofill_steps(
             rows_or_plan,
             values,
@@ -1660,22 +1671,23 @@ class TabHandle:
         )
         if steps and steps[0]["op"] == "autofill":
             delivery = values or eff_otp
-            plan = rows_or_plan if isinstance(rows_or_plan, dict) else {}
             target = plan.get("target_origin")
             tab = plan.get("chromeTabId")
-            if not target or not tab or not plan.get("documentToken"):
+            if not target or not tab or not plan.get("documentToken") or not plan.get("documentId"):
                 raise ValueError("Use the live prepareAutofill plan for handle delivery")
             for source in (plan, options or {}, delivery, dict(targetOrigin=targetOrigin, chromeTabId=chromeTabId)):
                 if any(source.get(k) not in (None, target) for k in ("targetOrigin", "target_origin")):
                     raise ValueError("Autofill origin mismatch")
                 if any(source.get(k) not in (None, tab) for k in ("chromeTabId", "chrome_tab_id")):
                     raise ValueError("Autofill tab mismatch")
-            if self.chromeTabId != tab or self._uninitialized:
+            if self._uninitialized:
                 raise ValueError("Autofill tab mismatch")
+            for step in steps:
+                step["formField"] = plan["formFields"][step["uid"]]
             self._flush_pending_for_read()
             self._fresh = False
             self._autofill_receipt = self.runtime.browser.autofill(
-                self.tab_id, tab, target, plan["documentToken"], steps, delivery["handle"]
+                self.tab_id, tab, target, plan["documentToken"], plan["documentId"], steps, delivery["handle"]
             )
             return self
         if self._autofill_document and not (isinstance(rows_or_plan, dict) and rows_or_plan.get("formDocument")):
@@ -1811,7 +1823,7 @@ class TabHandle:
             "agent": self.agent_id,
             "session": self.tab_id,
             "mode": self.mode,
-            "sessionName": self.session_name,
+            "sessionLabel": self.session_name,
             "diff": False if (was_uninit and not self._pending_steps and diff) else diff,
         }
         if was_uninit:
@@ -1828,7 +1840,7 @@ class TabHandle:
             if not self.recycle:
                 payload["recycle"] = False
             if self.allow_audio is not None:
-                payload["allowAudio"] = bool(self.allow_audio)
+                payload["audio"] = bool(self.allow_audio)
         if self.profile:
             payload["profile"] = str(self.profile)
         if self.window:
@@ -1985,7 +1997,7 @@ class CuaNamespace:
         elif browser_id and (
             browser_id.startswith(("http://", "https://", "file://", "about:"))
             or (url == "about:blank" and self._looks_like_url_or_domain(browser_id)
-                and browser_id not in ("chrome", "headless", "extension", "chrome-extension", "live"))
+                and browser_id not in ("chrome", "headless", "extension"))
         ):
             first = {"url": browser_id}
         else:
@@ -1996,10 +2008,8 @@ class CuaNamespace:
         if mode not in ("extension", "chrome"):
             mode = "headless"
         session_name = str(opts.get("sessionLabel") or self.runtime.browser.group_title(self.agent_id))
-        explicit_tid = opts.get("tabId") or opts.get("session")
+        explicit_tid = opts.get("session")
         chrome_tid = int(opts["chromeTabId"]) if "chromeTabId" in opts else None
-        if "tabId" in opts and "session" in opts and str(opts["tabId"]) != str(opts["session"]):
-            raise ValueError("Conflicting tab session")
         if chrome_tid is not None and explicit_tid and str(explicit_tid).isdigit() and int(explicit_tid) != chrome_tid:
             raise ValueError("Conflicting tab chromeTabId")
         reuse_existing = bool(opts.get("reuseExisting"))
@@ -2050,23 +2060,10 @@ class CuaNamespace:
         defer_init = bool(sess_obj is not None and getattr(sess_obj, "defer_handle_init", False))
         handoff_opt = bool(opts.get("handoff"))
         keep_opt = bool(opts.get("keep")) or handoff_opt
-        keep_reason_opt = str(
-            opts.get("keepReason")
-            or opts.get("keep_reason")
-            or ("handoff" if handoff_opt else "")
-        )
+        keep_reason_opt = str(opts.get("keepReason") or ("handoff" if handoff_opt else ""))
         ephemeral_opt = bool(opts.get("ephemeral"))
         recycle_raw = opts.get("recycle")
         recycle_opt = True if recycle_raw is None else bool(recycle_raw)
-        allow_audio_opt: bool | None = None
-        if opts.get("allowAudio") is not None:
-            allow_audio_opt = bool(opts.get("allowAudio"))
-        elif opts.get("allow_audio") is not None:
-            allow_audio_opt = bool(opts.get("allow_audio"))
-        elif opts.get("audio") is not None:
-            allow_audio_opt = bool(opts.get("audio"))
-        elif opts.get("mute") is not None:
-            allow_audio_opt = not bool(opts.get("mute"))
         h = TabHandle(
             self.runtime,
             tab_id=tab_id,
@@ -2083,7 +2080,7 @@ class CuaNamespace:
             keep=keep_opt,
             keep_reason=keep_reason_opt,
             recycle=recycle_opt,
-            allow_audio=allow_audio_opt,
+            allow_audio=opts.get("audio"),
             profile=profile_opt,
             defer_init=defer_init,
         )
@@ -2110,21 +2107,13 @@ class CuaNamespace:
             opts.update(kwargs)
             if not q_str and (opts.get("query") or opts.get("url")):
                 q_str = str(opts.get("query") or opts.get("url") or "")
-        raw_win_id = opts.get("windowId") if opts.get("windowId") is not None else opts.get("window_id")
+        raw_win_id = opts.get("windowId")
         return _TabListStr(
             self.runtime.browser.list_tabs(
                 query=q_str,
                 window=str(opts["window"]) if opts.get("window") else None,
                 window_id=int(raw_win_id) if raw_win_id is not None else None,
-                session_name=str(
-                    opts.get("sessionName")
-                    or opts.get("session_name")
-                    or opts.get("sessionLabel")
-                    or opts.get("session_label")
-                    or opts.get("group")
-                    or ""
-                )
-                or None,
+                session_name=opts.get("sessionLabel"),
                 profile=str(opts["profile"]).strip() if opts.get("profile") else None,
                 include_internal=bool(opts.get("includeInternal") or opts.get("include_internal")),
                 mode=str(opts.get("mode") or "chrome"),
@@ -2377,8 +2366,7 @@ class CuaNamespace:
         if isinstance(criteria, dict):
             criteria = _tab_options(criteria)
             want_url = criteria.get("url")
-            id_keys = ("tabId", "session")
-            tid = next((str(criteria[k]).strip() for k in id_keys if criteria.get(k) is not None), None)
+            tid = str(criteria["session"]).strip() if "session" in criteria else None
             raw_ctid = criteria.get("chromeTabId")
             if raw_ctid is None and tid and tid.isdigit():
                 raw_ctid = int(tid)
@@ -2423,11 +2411,8 @@ class CuaNamespace:
                 )
                 if sess is not None:
                     self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id)
-                    for key in id_keys:
-                        if key in criteria and str(criteria[key]) not in (
-                            str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:"),
-                        ):
-                            raise ValueError(f"Conflicting {key} for chromeTabId={raw_ctid}")
+                    if tid is not None and tid not in (str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
+                        raise ValueError(f"Conflicting session for chromeTabId={raw_ctid}")
                     return selected(self._bind_existing_session(sess))
                 self.runtime._prune_closed_tab_handles()
                 raise RuntimeError(
@@ -2442,9 +2427,6 @@ class CuaNamespace:
                     )
                 sess = self.runtime.browser._tabs[found_h.tab_id]
                 self.runtime.browser._check_chrome_target(sess, None, profile, win_id)
-                for key in id_keys:
-                    if key in criteria and str(criteria[key]) not in (sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
-                        raise ValueError(f"Conflicting {key} for session={tid}")
                 return selected(found_h)
 
             if _TAB_FILTERS.intersection(criteria):
@@ -2615,6 +2597,21 @@ class CuaNamespace:
 
         removed = clear_perf_logs()
         return f'# fmu-perf cleared={removed} logs="{get_log_dir()}"'
+
+    def guide(
+        self,
+        target: TabHandle | AppHandle,
+        steps: list[dict[str, Any]],
+        *,
+        ttlMs: int = 8000,
+        includeInCapture: bool = False,
+    ) -> str:
+        """Show numbered targets with optional captions and leave the user in control.
+
+        Captions duplicating the target's visible label collapse to the compact number badge;
+        distinct instructions and unlabeled/icon-only targets keep their caption text.
+        """
+        return target.dryRun(steps, ttlMs=ttlMs, includeInCapture=includeInCapture)
 
     def getApp(
         self,
@@ -2975,7 +2972,7 @@ class CuaNamespace:
             if "fields" in source:
                 return source
             source = _tab_options(source)
-            if any(k in source for k in ("chromeTabId", "tabId", "session", "window")):
+            if any(k in source for k in ("chromeTabId", "session", "window")):
                 return self.getTab(source)
             if source.get("url") and "snapshot" not in source and "html" not in source:
                 if source.get("reuseExisting"):
@@ -3724,6 +3721,9 @@ def _rewrite_js_methods(expr: str) -> str:
         if depth != 0:
             return expr
         args_inner = _rewrite_js_methods(expr[open_paren + 1 : p - 1]).strip()
+        # Adding the receiver makes a bare generator a second argument.
+        if method_name == "join" and re.search(r"\bfor\b", args_inner):
+            args_inner = f"({args_inner.removesuffix(',')})"
         if args_inner:
             repl = f"{helper_fn}({atom}, {args_inner})"
         else:
@@ -4880,7 +4880,7 @@ class FasterMacUseRuntime:
                 if isinstance(h, (AppHandle, TabHandle))
             }
             _consumes_pending_re = re.compile(
-                r"\.(?:evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata)\s*\("
+                r"\.(?:dryRun|guide|evalValue|evaluateValue|evaluate_value|textValue|prepareAutofill|prepare_autofill|autofillPlan|autofill_plan|extractFormMetadata|extract_form_metadata)\s*\("
             )
 
             def _emit_expr_val(val: Any) -> None:
@@ -5373,6 +5373,14 @@ class FasterMacUseRuntime:
     def execute(self, req: dict[str, Any]) -> str:
         if getattr(self, "_is_mcp_stdio", False):
             return execute_via_daemon(req, Path(__file__).resolve().parent / "cli.py")
+
+        from fmu.request import visual_request
+
+        visual = visual_request(req)
+        if visual:
+            if visual.get("surface", "app" if "app" in visual else "web") == "app":
+                return self.mac.execute(visual)
+            return self.browser.execute_batch(visual)
 
         if req.get("clickStatusBar"):
             return self.desktop.execute({"clickStatusBar": True})
