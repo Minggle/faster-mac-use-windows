@@ -31,3 +31,4 @@ Graduate repeated browser tasks off DOM scraping into fast, zero-tab, structured
 - Read-only adapters auto-learn safely; banking, auth, and checkout hosts are skipped.
 - Write actions default to dry-run preview and require explicit user confirmation before passing write confirmation.
 - On `# headlessify_skill_suggest`, ask the user before scaffolding a skill with `fmu headlessify skill <domain>`.
+- To report FMU adapter or CLI issues, draft via `report_issue` (or `fmu report-issue ... --json`) with `confirmedByUser: false`, confirm the draft with the user before submitting (`confirmedByUser: true`), and never include secrets, cookies, PII, or raw home paths.

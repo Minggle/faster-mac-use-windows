@@ -19,7 +19,8 @@ Automate logged-in Chrome and native macOS apps while the user keeps typing. Nev
 - Open or reuse an unfocused tab via MV3 (`ws://127.0.0.1:19222/ext`):
   `tab = cua.createBrowserTab("chrome", url, sessionLabel="Task")`
 - Prefer `tab.snapshot()` once, then `tab.click("@u1").fill("@u2", "val").waitFor("Saved").diff()` so only `+/~/-` changes enter context.
-- For CAPTCHA/login gates, let `waitFor` soft-solve in-page or pin with `tab.keep("human verification")` and wait via `tab.waitForCaptchaClear(120000)`.
+- Submit authorized, matched logins and 2FA via Agent Autofill handles (`browser-routing`) and resume.
+- Unresolved CAPTCHA after `waitFor`? Use `tab.keep("human verification")` and `tab.waitForCaptchaClear(120000)`.
 - Clean up agent-opened tabs with `cua.closeMyTabs()`; user tabs are never closed unless explicitly forced.
 
 ## Native macOS apps (`fmu-ax` Swift daemon)
@@ -32,7 +33,8 @@ Automate logged-in Chrome and native macOS apps while the user keeps typing. Nev
 ## Safety rules
 
 - Never focus-steal, move the OS pointer, or read Chrome's remote debugging port file.
-- Stop before irreversible writes, form submissions, or payments unless explicitly approved.
+- Confirm other submissions, irreversible writes and payments first.
+- **Issue reporting:** Draft FMU bugs via `report_issue` (or `fmu report-issue ... --json`) with `confirmedByUser: false`, confirm the draft with the user before setting `confirmedByUser: true`, and never include secrets, PII, or raw home paths.
 - `[USER_STOPPED]` stops everything immediately, including retries, handoff and checks. Never relax `bg_policy_violation` or bypass it via handoff.
 - On `bg_click_noop`, read the control state first with `app.snapshot()` or scoped OCR. The click may have landed. Never replay it.
 - **Visual handoff** — Try FMU background AX and scoped OCR first. Pause at the last confirmed state if the target remains unclear (`# ax_blind`, opaque canvas) or FMU cannot drag or align it precisely.

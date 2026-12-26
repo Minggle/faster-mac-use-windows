@@ -40,6 +40,12 @@ def test_repl_keeps_object_key_around_nested_comprehension(runtime):
     assert runtime.execute_repl_code(code) == "[0, 1, 2]"
 
 
+def test_repl_prebinds_json_without_overwriting_session_variables(runtime):
+    assert runtime.execute_repl_code('json.dumps({"dy": 320})') == '{"dy": 320}'
+    runtime.execute_repl_code('json = "local"')
+    assert runtime.execute_repl_code("json") == "local"
+
+
 def test_repl_join_preserves_generator_argument(runtime):
     code = 'chunk = [1, 2]; return "&".join(f"post_ids[]={i}" for i in chunk)'
     assert runtime.execute_repl_code(code) == "post_ids[]=1&post_ids[]=2"
@@ -414,3 +420,157 @@ def test_form_actions_require_capable_daemon(request_body, version):
         assert "lacks form target binding" in cli.execute_via_daemon(request_body, "fmu")
         assert handshake.call_args.args[1] == "formTargets"
         sock.assert_not_called()
+
+
+def _make_stub_tab(runtime: cua_runtime.FasterMacUseRuntime, tab_id: str = "t1") -> cua_runtime.TabHandle:
+    tab = cua_runtime.TabHandle(runtime, tab_id, defer_init=True)
+    tab._uninitialized = False
+    tab._fresh = False
+    runtime.browser._tabs[tab_id] = Mock(is_extension=False, last_url="https://example.test/form")
+    return tab
+
+
+def test_cua_fetch_kwargs_json_and_opts_merging(runtime):
+    with patch.object(runtime.browser, "bg_fetch", return_value={"ok": True, "status": 200}) as bg_fetch:
+        # Exact existing behavior with no opts or plain opts dict
+        assert runtime.cua.fetch("https://example.test/plain")["ok"] is True
+        bg_fetch.assert_called_with("https://example.test/plain", {})
+
+        assert runtime.cua.fetch("https://example.test/dict", {"method": "DELETE"})["ok"] is True
+        bg_fetch.assert_called_with("https://example.test/dict", {"method": "DELETE"})
+
+        # Python kwargs with json= serialized to body + Content-Type added
+        runtime.cua.fetch(
+            "https://example.test/api",
+            method="POST",
+            headers={"X-Token": "abc"},
+            json={"hello": "world"},
+        )
+        url, spec = bg_fetch.call_args.args
+        assert url == "https://example.test/api"
+        assert "json" not in spec
+        assert spec["method"] == "POST"
+        assert spec["body"] == json.dumps({"hello": "world"})
+        assert spec["headers"] == {"X-Token": "abc", "Content-Type": "application/json"}
+
+        # kwargs override opts, preserve case-insensitive content-type, do not mutate caller opts
+        orig_headers = {"content-type": "application/merge-patch+json"}
+        orig_opts = {"method": "GET", "headers": orig_headers}
+        runtime.cua.fetch("https://example.test/patch", orig_opts, method="PATCH", json={"n": 1})
+        _, patch_spec = bg_fetch.call_args.args
+        assert patch_spec["method"] == "PATCH"
+        assert patch_spec["headers"] == {"content-type": "application/merge-patch+json"}
+        assert patch_spec["body"] == json.dumps({"n": 1})
+        assert "json" not in patch_spec
+        assert orig_opts == {"method": "GET", "headers": {"content-type": "application/merge-patch+json"}}
+
+        # Explicit body takes precedence over json
+        runtime.cua.fetch("https://example.test/raw", method="POST", body="raw=1", json={"ignored": True})
+        _, raw_spec = bg_fetch.call_args.args
+        assert raw_spec["body"] == "raw=1"
+        assert "json" not in raw_spec
+        assert "headers" not in raw_spec
+
+    # Tier 1 http fetch also honors kwargs + json serialization
+    with patch("fmu.headlessify.execute_http_tier1", return_value={"ok": True, "status": 201}) as http_t1:
+        res = runtime.execute_repl_code(
+            'return cua.fetch("https://example.test/t1", tier="http", method="POST", json={"k": "v"})["status"]'
+        )
+        assert res == "201"
+        http_t1.assert_called_once_with(
+            "https://example.test/t1",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"k": "v"}),
+        )
+
+
+def test_tab_fetch_kwargs_json_and_existing_behavior(runtime):
+    tab = _make_stub_tab(runtime)
+    runtime._repl_env["tab"] = tab
+    with patch.object(runtime.browser, "tab_fetch", return_value={"ok": True, "status": 200}) as tab_fetch:
+        # Exact existing behavior
+        tab.fetch("https://example.test/a")
+        tab_fetch.assert_called_with("t1", "https://example.test/a", None, agent="default")
+
+        tab.fetch("https://example.test/b", {"method": "GET"})
+        tab_fetch.assert_called_with("t1", "https://example.test/b", {"method": "GET"}, agent="default")
+
+        # Via cua_repl with Python kwargs + json=
+        out = runtime.execute_repl_code(
+            'res = tab.fetch("https://example.test/post", method="POST", headers={"X-Csrf": "tok"}, json={"a": 1})\n'
+            'return res["status"]'
+        )
+        assert out == "200"
+        tab_id, url, spec = tab_fetch.call_args.args
+        assert tab_id == "t1"
+        assert url == "https://example.test/post"
+        assert "json" not in spec
+        assert spec["method"] == "POST"
+        assert spec["body"] == json.dumps({"a": 1})
+        assert spec["headers"] == {"X-Csrf": "tok", "Content-Type": "application/json"}
+
+
+def test_repl_print_supports_sep_end_and_extra_kwargs(runtime):
+    assert runtime.execute_repl_code('print("a", "b", "c", sep=",")') == "a,b,c"
+    assert runtime.execute_repl_code('print("a", "b", sep=",", end="")\nprint("c")') == "a,bc"
+    assert runtime.execute_repl_code('for i in range(3):\n    print(i, end=",")') == "0,1,2,"
+    assert runtime.execute_repl_code('print("hi", end="!\\n")\nprint("there")') == "hi!\nthere"
+    assert runtime.execute_repl_code('print("x", "y", sep="|", flush=True)') == "x|y"
+
+
+def test_repl_safe_dir_hides_private_attributes(runtime):
+    tab = _make_stub_tab(runtime)
+    runtime._repl_env["tab"] = tab
+
+    tab_attrs = json.loads(runtime.execute_repl_code("dir(tab)"))
+    assert tab_attrs == sorted(tab_attrs)
+    assert all(not a.startswith("_") for a in tab_attrs)
+    assert {"fill", "type", "fetch", "click"}.issubset(tab_attrs)
+
+    cua_attrs = json.loads(runtime.execute_repl_code("dir(cua)"))
+    assert cua_attrs == sorted(cua_attrs)
+    assert all(not a.startswith("_") for a in cua_attrs)
+    assert {"fetch", "createBrowserTab", "getTab", "getApp"}.issubset(cua_attrs)
+
+    assert json.loads(runtime.execute_repl_code("dir(None)")) == []
+    assert json.loads(runtime.execute_repl_code("dir()")) == []
+
+
+def test_tab_handle_scroll_batches_relative_deltas_in_repl(runtime):
+    runtime._repl_env["t"] = _make_stub_tab(runtime)
+    with patch.object(runtime.browser, "execute_batch", return_value="# web tab=t1 ok") as batch:
+        out = runtime.execute_repl_code(
+            't.scroll(0, 320).scroll(-40).scroll(12, -30).scroll(dx=7, dy=8)'
+            '.scroll(x=-5, y=9).scroll({"dx": 4, "dy": 6}).scroll(dx=10)'
+        )
+    assert out == "# web tab=t1 ok"
+    batch.assert_called_once()
+    assert batch.call_args.args[0]["steps"] == [
+        {"op": "eval", "code": f"window.scrollBy({dx}, {dy})"}
+        for dx, dy in [(0, 320), (0, -40), (12, -30), (7, 8), (-5, 9), (4, 6), (10, 0)]
+    ]
+
+
+def test_tab_handle_type_delegates_and_chains_in_repl(runtime):
+    assert "type" in cua_runtime._TAB_CHAIN_METHODS
+    tab = _make_stub_tab(runtime)
+    runtime._repl_env["tab"] = tab
+
+    returned = tab.type("@e1", "hello").type("@e2", " world", append=True).press("Enter")
+    assert returned is tab
+    assert tab._pending_steps == [
+        {"op": "fill", "uid": "@e1", "value": "hello", "targetOrigin": "https://example.test"},
+        {"op": "fill", "uid": "@e2", "value": " world", "append": True, "targetOrigin": "https://example.test"},
+        {"op": "press", "key": "Enter"},
+    ]
+    tab._pending_steps.clear()
+
+    with patch.object(runtime.browser, "execute_batch", return_value="# web tab=t1 ok") as exec_batch:
+        out = runtime.execute_repl_code('tab.type("@e5", "query").press("Enter")')
+        assert out == "# web tab=t1 ok"
+        req = exec_batch.call_args.args[0]
+        assert req["steps"] == [
+            {"op": "fill", "uid": "@e5", "value": "query", "targetOrigin": "https://example.test"},
+            {"op": "press", "key": "Enter"},
+        ]
