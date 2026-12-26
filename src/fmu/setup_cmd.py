@@ -26,50 +26,34 @@ AUTOFILL_ANTIGRAVITY_PLUGIN: dict[str, Any] = {
     "repository": "https://github.com/lifan-builds/agent-autofill",
     "suggestedPrompts": [
         "Seed Agent Autofill from my Chrome Default profile and review Home vs Work address bundles",
-        "Match this form's fields with tab.prepareAutofill() and pause before submitting",
+        "Prepare this checkout with tab.prepareAutofill() and pause before payment",
         "Show what profile fields, logins, and sources are currently configured in Agent Autofill",
     ],
 }
 
 AUTOFILL_ANTIGRAVITY_RULE = """# Agent Autofill + Form Memory
 
-Use the local `agent-autofill` MCP broker alongside `faster-mac-use` whenever a task needs saved personal profile fields, addresses, logins, payment cards, or email/Messages 2FA verification codes:
+Use local `agent-autofill` with `faster-mac-use`. Request only needed fields for the exact `target_origin` and `purpose`. Never expose passwords, OTPs or handles.
 
-1. Extract form metadata in 1 turn via `tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) and pass `match_form_fields_args` to `match_form_fields` (`@uid` preserved on every row) — never pass raw form values.
-2. Request only approved fields needed for the current `target_origin` and `purpose` (`request_profile_fields`, `request_credential`, or `match_financial_records` -> `request_financial_fields`), and fetch 2FA codes via `request_messages_auth_code` or `request_auth_code_for_recipient`.
-3. The default Core MCP profile exposes `write_records` directly. For operations missing from the direct tool list, such as `match_financial_records`, `request_financial_fields`, `record_form_mapping_feedback`, or `generate_and_store_password`, use `autofill_tools`. Start with `{"action":"list"}`, then `{"action":"describe","name":"<operation>"}`. After the same grants and confirmation checks, use `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments. The `--profile full` option exposes all operations directly.
-4. Batch-fill matched controls with `tab.applyAutofill(matchedRows, values).diff()` without clicking submit.
-5. Always pause for explicit user confirmation before any external form submission, account change, or payment (routine saved sign-in excepted).
+1. Prepare each step with `plan = tab.prepareAutofill(purpose, targetOrigin=origin)` (metadata only via `fmu autofill-plan`).
+2. **Authorized access:** Use purpose `login` through 2FA. Match the account with `match_credentials`, then `request_credential`. Call `request_otp` once for a sign-in code (email: `request_auth_code_for_recipient` or `request_auth_code`, Messages: `request_messages_auth_code`). Request `delivery="fmu"`, fill with `tab.applyAutofill(plan, envelope).diff()`, submit without another prompt and resume the task. Ask if the account is unclear or credentials or codes are unavailable.
+3. **Other forms:** Pass `plan.match_form_fields_args` to `match_form_fields`, preserve `@uid`, choose one address `group_id` and call `request_profile_fields`. For cards use `match_financial_records` then `request_financial_fields`. For authorized signup or password changes use `generate_and_store_password` or `write_records`. Never store secrets as profile fields.
+4. Fill other forms with `tab.applyAutofill(matchedRows, values).diff()`. Confirm external submissions beyond login, account changes and payments before clicking. Show origin, purpose, field names, masked summary and effect.
+
+For missing tools such as `record_form_mapping_feedback`, use `autofill_tools` with `{"action":"list"}`, then `{"action":"describe","name":"<operation>"}`. After grants and confirmation checks, use `{"action":"call","name":"<operation>","arguments":{...}}` with schema-valid, approved, scoped arguments. `--profile full` exposes all operations directly.
 """
 
 AUTOFILL_FORM_MEMORY_SKILL = """---
 name: agent-autofill
-description: "Suggest and retrieve reusable Agent Autofill records while preparing or reviewing a form, then let the acting agent complete and submit it through its browser after the required confirmation gate. Do not use for unrelated email search, account administration, or generic profile writing."
+description: "Use Agent Autofill for saved logins, 2FA and form filling in Faster Mac Use."
 triggers: [user]
 ---
 
-# Agent Autofill form memory
-
-Prepare, fill, and gate external form submissions using Agent Autofill's local metadata and scoped reads alongside `faster-mac-use`.
-
-The default Core profile includes `autofill_tools` for operations missing from the direct MCP tool list. Use `{"action":"list"}` to list operations and `{"action":"describe","name":"<operation>"}` to inspect a schema. After the same grants and confirmation checks, use `{"action":"call","name":"<operation>","arguments":{...}}` with only schema-valid, approved, scoped arguments. The `--profile full` option exposes all operations directly.
-
-## 1. Atomic form-field preflight & retrieval
-
-1. **1-turn metadata extraction:** Call `const plan = await tab.prepareAutofill(purpose)` (or `fmu autofill-plan`) to extract value-free field descriptors + `@uid`s (`plan.match_form_fields_args`), `otp_handoff`, `credential_handoff`, `financial_handoff`, and `submit_controls` without multi-turn DOM inspection.
-2. **Vault match & scoped read:** Pass `plan.match_form_fields_args` to `match_form_fields` (which preserves `uid: "@uN"` on every returned row). Pick the clearest `group_id` from `candidate_rows` without mixing address groups, then call `request_profile_fields(field_ids=..., target_origin=..., purpose=..., group_id=...)`.
-3. **Logins, cards & 2FA OTPs:** Route saved logins through `match_credentials` -> `request_credential`, signup/password-change credentials through `generate_and_store_password` or `write_records` (via `autofill_tools` if not direct), `financial` rows through `match_financial_records` -> `request_financial_fields` (via `autofill_tools` if not direct), and `otp_handoff` fields through `request_messages_auth_code` (zero-FDA Mac Messages AX) or `request_auth_code_for_recipient`.
-4. **Preparation fill:** Call `tab.applyAutofill(matchedRows, values).diff()` to fill matched `@uid` controls in one batch. Never save passwords, payment numbers, or OTPs into ordinary profile records.
-
-## 2. Missing fields & learned mappings
+""" + AUTOFILL_ANTIGRAVITY_RULE + """
+## Missing fields & learned mappings
 
 - Ask once for missing ordinary fields offering **use once**, **save to Agent Autofill** (`write_records` with `confirmed: true`, via `autofill_tools` if not direct), or **skip**.
-- When the user chooses to remember a mapping for a site/purpose, call `record_form_mapping_feedback` with `confirmed: true` (via `autofill_tools` if not direct; stores IDs and scope only, never values).
-
-## 3. External submission gate
-
-- **Routine saved sign-in:** Authorized by the user's task — submit without an extra prompt.
-- **All other forms:** Stop immediately before clicking `plan.confirmation_gate.must_confirm_before_click` and display exact `target_origin`, `purpose`, selected field names, masked credential/financial summary, and side effect. Financial forms always require explicit confirmation.
+- To remember a user-approved mapping, call `record_form_mapping_feedback` with `confirmed: true` (IDs and scope only).
 """
 
 

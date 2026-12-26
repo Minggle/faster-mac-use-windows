@@ -40,3 +40,4 @@ fmu close
 - Prefer `layoutAudit()`, `errors()`, and `tab.diff()` before taking full-page screenshots.
 - When a click or submit produces no change, inspect `tab.errors()` and `elementFromPoint` before retrying.
 - Always close headless tabs (`tab.close()` or `cua.closeMyTabs()`) after capturing proof.
+- To report FMU QA or replay bugs, draft via `report_issue` (or `fmu report-issue ... --json`) with `confirmedByUser: false`, confirm the draft with the user before submitting (`confirmedByUser: true`), and never include secrets, PII, or raw home paths.

@@ -6614,10 +6614,8 @@ globalThis.chrome = {{
     def test_bundled_browser_routing_skill_and_antigravity_setup(self) -> None:
         from fmu.setup_cmd import ANTIGRAVITY_SOURCE, SKILL_SOURCE, run_setup
 
-        repo_skill = ROOT / ".agents" / "skills" / "browser-routing" / "SKILL.md"
-        self.assertTrue(repo_skill.is_file())
-        self.assertTrue(SKILL_SOURCE.is_file())
-        self.assertEqual(repo_skill.read_text(encoding="utf-8"), SKILL_SOURCE.read_text(encoding="utf-8"))
+        for root in (ROOT, ROOT / ".agents"):
+            self.assertEqual((root / "skills/browser-routing/SKILL.md").read_bytes(), SKILL_SOURCE.read_bytes())
         skill_text = SKILL_SOURCE.read_text(encoding="utf-8")
         self.assertNotIn("/Users/", skill_text)
         self.assertNotIn("gpt-delegate", skill_text)

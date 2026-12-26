@@ -299,29 +299,39 @@ def test_routine_login_vs_signup_gate_and_split_otp_digits() -> None:
     assert signup_plan["confirmation_gate"]["must_confirm_before_click"] == ["@u3"]
 
     # 6-box split OTP verification form
-    otp_html = """
-    <form>
-      <input id="d1" maxlength="1" inputmode="numeric">
-      <input id="d2" maxlength="1" inputmode="numeric">
-      <input id="d3" maxlength="1" inputmode="numeric">
-      <input id="d4" maxlength="1" inputmode="numeric">
-      <input id="d5" maxlength="1" inputmode="numeric">
-      <input id="d6" maxlength="1" inputmode="numeric">
-      <button type="submit">Verify</button>
-    </form>
-    """
-    otp_plan = autofill_bridge.prepare_autofill_plan(
-        otp_html,
-        target_origin="https://auth.example.com",
-    )
+    boxes = "".join(f'<input id="d{i}" maxlength="1" inputmode="numeric">' for i in range(1, 7))
+    otp_html = f'<form>{boxes}<button type="submit">Verify</button></form>'
+    origin = "https://auth.example.com"
+    otp_plan = autofill_bridge.prepare_autofill_plan(otp_html, target_origin=origin)
     assert otp_plan["purpose"] == "2fa_verification"
     assert otp_plan["otp_handoff"]["detected"] is True
     assert otp_plan["otp_handoff"]["split_digits"] is True
+    assert otp_plan["confirmation_gate"]["required"]  # A code alone does not establish sign-in intent.
+    login_otp = autofill_bridge.prepare_autofill_plan(otp_html, target_origin=origin, purpose="login")
+    assert not login_otp["confirmation_gate"]["required"]
     steps = autofill_bridge.build_autofill_steps(otp_plan, {}, otp_code="591024")
     assert steps == [
         {"op": "fill", "uid": f"@u{i}", "value": ch, "targetOrigin": "https://auth.example.com"}
         for i, ch in enumerate("591024", start=1)
     ]
+
+
+@pytest.mark.parametrize("fields,purpose,confirm", [
+    ('<input type=email>', "login", False),
+    ('<input type=email><input type=password>', "login", False),
+    ('<input autocomplete=one-time-code>', "login", False),
+    ('<input autocomplete=one-time-code>', "payment", True),
+    ('<input autocomplete=one-time-code>', "account_change", True),
+    ('<input autocomplete=one-time-code><input autocomplete=cc-number>', "login", True),
+])
+def test_login_steps_and_other_verification(fields, purpose, confirm):
+    plan = autofill_bridge.prepare_autofill_plan(
+        f'<form>{fields}<button type="submit">Continue</button></form>',
+        target_origin="https://app.example.test", purpose=purpose,
+    )
+    gate = plan["confirmation_gate"]
+    assert gate["required"] is confirm
+    assert bool(gate["must_confirm_before_click"]) is confirm
 
 
 @pytest.mark.parametrize("control", [
@@ -1871,8 +1881,10 @@ def test_handoff_core_router_fallback_for_credential_and_financial_routes() -> N
     )
     assert "998877" not in json.dumps(otp_plan)
     assert otp_plan["otp_handoff"]["recommended_tools"] == [
+        "request_otp",
         "request_messages_auth_code",
         "request_auth_code_for_recipient",
+        "request_auth_code",
     ]
     assert "tool_router" not in otp_plan["otp_handoff"]
     assert "tool_router" not in otp_plan["credential_handoff"]
@@ -1911,6 +1923,9 @@ def test_setup_installed_autofill_templates_cover_core_router_and_full_clients(
 
     required_ops = (
         "match_form_fields",
+        "match_credentials",
+        "request_otp",
+        "request_auth_code",
         "request_profile_fields",
         "request_credential",
         "match_financial_records",

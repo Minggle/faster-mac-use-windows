@@ -732,9 +732,9 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
         elif method == "tools/list":
             # Load the client transport here so the first tools/call stays warm.
             from fmu import mac_engine  # noqa: F401
-            from fmu.mcp_schema import MCP_TOOL_SCHEMA
+            from fmu.mcp_schema import MCP_TOOLS
 
-            resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [MCP_TOOL_SCHEMA]}}
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": MCP_TOOLS}}
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         elif method == "ping":
@@ -753,11 +753,14 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 sys.stdout.flush()
                 continue
             tool_name = params.get("name")
-            if not isinstance(tool_name, str) or tool_name != "cua":
+            if not isinstance(tool_name, str) or tool_name not in ("cua", "report_issue"):
                 resp = {
                     "jsonrpc": "2.0",
                     "id": mid,
-                    "error": {"code": -32602, "message": f"Unknown tool: {tool_name!r} (expected 'cua')"},
+                    "error": {
+                        "code": -32602,
+                        "message": f"Unknown tool: {tool_name!r} (expected 'cua' or 'report_issue')",
+                    },
                 }
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
@@ -776,12 +779,23 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
                 continue
-            try:
-                text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
-                is_err = any(line.startswith(("Error:", "! errors:", "! error:")) for line in text.splitlines())
-            except Exception as exc:
-                text = f"Error: {exc}"
-                is_err = True
+            if tool_name == "report_issue":
+                from fmu.issue_report import IssueReportValidationError, handle_report_issue
+
+                try:
+                    report_res = handle_report_issue(args)
+                    text = json.dumps(report_res, ensure_ascii=False)
+                    is_err = False
+                except IssueReportValidationError as exc:
+                    text = json.dumps(exc.to_dict(), ensure_ascii=False)
+                    is_err = True
+            else:
+                try:
+                    text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
+                    is_err = any(line.startswith(("Error:", "! errors:", "! error:")) for line in text.splitlines())
+                except Exception as exc:
+                    text = f"Error: {exc}"
+                    is_err = True
             resp = {
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -820,6 +834,7 @@ USAGE_TEXT = """Usage:
   fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
   fmu headlessify ...     Detect repeated sites, capture/probe headless APIs, heal drift, or scaffold user-approved skills (suggest|watch|probe|analyze|skill|heal)
   fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
+  fmu report-issue ...    Draft or submit a sanitized GitHub issue (--category --title --description [--confirmed-by-user] [--json])
   fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
   fmu --status [--json]   Show macOS menu bar, daemon & update status
   fmu --highlight         Flash neon highlight border around active target window on screen
@@ -869,9 +884,96 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--opencli",
         "headlessify",
         "--headlessify",
+        "report-issue",
+        "--report-issue",
     ):
         return False
     return True
+
+
+def _run_report_issue_cli(argv: list[str]) -> int:
+    import argparse
+
+    from fmu.issue_report import (
+        ISSUE_CATEGORIES,
+        IssueReportValidationError,
+        handle_report_issue,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="fmu report-issue",
+        description=(
+            "Draft or submit a local-first GitHub issue for Faster Mac Use "
+            "(fail-fast boundary sanitizer; zero cloud phone-home)."
+        ),
+    )
+    parser.add_argument(
+        "--category",
+        required=True,
+        choices=ISSUE_CATEGORIES,
+        help="Issue category label",
+    )
+    parser.add_argument("--title", required=True, help="Concise single-line issue title (3-160 chars)")
+    parser.add_argument("--description", required=True, help="Detailed description (10-4000 chars)")
+    parser.add_argument("--tool-name", default=None, help="Optional FMU tool or CLI subcommand name (<=80 chars)")
+    parser.add_argument("--version", dest="report_version", default=None, help="Optional FMU version override (<=40 chars)")
+    parser.add_argument(
+        "--redacted-diagnostics",
+        "--diagnostics",
+        dest="redacted_diagnostics",
+        default=None,
+        help="Optional pre-redacted diagnostics text (<=2000 chars; auto-collected if omitted)",
+    )
+    parser.add_argument(
+        "--confirmed-by-user",
+        "--confirm",
+        action="store_true",
+        dest="confirmed_by_user",
+        help="Submit via authenticated local gh CLI after explicit user confirmation (default: draft_ready only)",
+    )
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Output structured JSON")
+    args = parser.parse_args(argv)
+
+    payload: dict[str, Any] = {
+        "category": args.category,
+        "title": args.title,
+        "description": args.description,
+        "confirmedByUser": bool(args.confirmed_by_user),
+    }
+    if args.tool_name is not None:
+        payload["toolName"] = args.tool_name
+    if args.report_version is not None:
+        payload["version"] = args.report_version
+    if args.redacted_diagnostics is not None:
+        payload["redactedDiagnostics"] = args.redacted_diagnostics
+
+    try:
+        result = handle_report_issue(payload)
+    except IssueReportValidationError as exc:
+        if args.json_output:
+            sys.stdout.write(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stderr.write(f"Error [{exc.code}]: {exc.message}\n")
+        return 1
+
+    if args.json_output:
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    status = result["status"]
+    if status == "submitted":
+        num = f" (#{result['issueNumber']})" if result.get("issueNumber") else ""
+        sys.stdout.write(f"Submitted GitHub issue{num}: {result['issueUrl']}\n")
+        return 0
+
+    sys.stdout.write(f"Status: {status}\n")
+    sys.stdout.write(f"GitHub Issue URL: {result['githubIssueUrl']}\n")
+    sys.stdout.write(f"gh authenticated: {str(result['canSubmitViaGh']).lower()}\n")
+    if result.get("nextStep"):
+        sys.stdout.write(f"Next: {result['nextStep']}\n")
+    elif result.get("message"):
+        sys.stdout.write(f"Note: {result['message']}\n")
+    return 0
 
 
 def _run_update_cli(argv: list[str]) -> int:
@@ -1719,6 +1821,8 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         return run_onboarding(command, args, bin_path or Path(__file__).resolve())
     if command in ("update", "--update"):
         return _run_update_cli(args)
+    if command in ("report-issue", "--report-issue"):
+        return _run_report_issue_cli(args)
     if command in ("setup", "install-skill", "--install-skill"):
         from fmu.setup_cmd import run_setup
 

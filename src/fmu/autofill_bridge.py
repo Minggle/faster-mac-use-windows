@@ -281,6 +281,8 @@ def prepare_autofill_plan(
     has_signup_or_change = False
     ordinary_count = 0
     consent_count = 0
+    explicit_purpose = _clean_text(purpose, 80) if purpose else ""
+    login = explicit_purpose.lower() == "login"
 
     for desc in fields:
         if desc.get("consent"):
@@ -292,7 +294,7 @@ def prepare_autofill_plan(
             )
             continue
         is_cred, is_signup = _is_credential_descriptor(desc)
-        if is_cred:
+        if is_cred or (login and desc.get("type") == "email"):
             if is_signup:
                 has_signup_or_change = True
             credential_fields.append(
@@ -337,7 +339,6 @@ def prepare_autofill_plan(
     ]
 
     has_financial = bool(financial_fields or payment_iframes)
-    explicit_purpose = _clean_text(purpose, 80) if purpose else ""
     if explicit_purpose:
         eff_purpose: str | None = explicit_purpose
     elif has_financial:
@@ -363,22 +364,16 @@ def prepare_autofill_plan(
         {**field, "field_id": f"fmu:{document}.{identities[field['uid']]}:{field['field_id']}"} if document else field
         for field in fields
     ]}
-    if resolved_origin and eff_purpose:
-        match_args["target_origin"] = resolved_origin
-        match_args["purpose"] = eff_purpose
-
-    otp_tool_args: dict[str, Any] = {"max_age_seconds": 300}
-    if resolved_origin:
-        otp_tool_args["target_origin"] = resolved_origin
-    if eff_purpose:
-        otp_tool_args["purpose"] = eff_purpose
+    scope = {"target_origin": resolved_origin, "purpose": eff_purpose} if resolved_origin and eff_purpose else {}
+    match_args.update(scope)
+    otp_tool_args = dict(scope, delivery="fmu") if raw.get("chromeTabId") else scope
 
     otp_handoff: dict[str, Any] = {
         "detected": bool(otp_fields),
         "split_digits": bool(split_otp_boxes),
         "fields": otp_fields,
         "recommended_tools": (
-            ["request_messages_auth_code", "request_auth_code_for_recipient"]
+            ["request_otp", "request_messages_auth_code", "request_auth_code_for_recipient", "request_auth_code"]
             if otp_fields
             else []
         ),
@@ -411,14 +406,13 @@ def prepare_autofill_plan(
     if has_financial:
         financial_handoff["tool_router"] = _build_core_router_fallback(financial_recommended)
 
-    purpose_low = (eff_purpose or "").lower()
     routine_login_only = bool(
-        credential_fields
+        (credential_fields or (login and otp_fields))
         and not has_signup_or_change
         and ordinary_count == 0
         and consent_count == 0
         and not has_financial
-        and purpose_low not in {"signup", "register", "checkout", "payment", "account_change", "password_change"}
+        and explicit_purpose.lower() not in {"signup", "register", "checkout", "payment", "account_change", "password_change"}
     )
     gate_required = not routine_login_only
     submit_uids = [c["uid"] for c in submit_controls if c.get("uid")]
@@ -429,7 +423,7 @@ def prepare_autofill_plan(
         "financial_confirmation_mandatory": has_financial,
         "must_confirm_before_click": submit_uids if gate_required else [],
         "policy": (
-            "Routine saved website sign-in is authorized by the user's request."
+            "Submit the matching saved login and 2FA, then resume the requested task."
             if routine_login_only
             else "Stop immediately before clicking external submit/purchase/account-change controls; confirm exact target_origin, purpose, selected fields, and side effect with the user."
         ),
@@ -546,10 +540,7 @@ def build_autofill_steps(
 
     for raw_k in val_map:
         if str(raw_k).strip().lower() in blocked_submit_uids:
-            raise ValueError(
-                f"Refusing to target submit control {raw_k!r} during autofill preparation; "
-                "pause for user confirmation before external submission."
-            )
+            raise ValueError(f"Cannot fill submit control {raw_k!r}. Submit separately per the plan.")
 
     steps: list[dict[str, Any]] = []
     seen_uids: set[str] = set()
@@ -613,10 +604,7 @@ def build_autofill_steps(
 
         if uid in blocked_submit_uids or role_low == "button" or type_low in {"submit", "button"}:
             if is_targeted:
-                raise ValueError(
-                    f"Refusing to auto-trigger button/submit control {uid}; "
-                    "pause for user confirmation before external submission."
-                )
+                raise ValueError(f"Cannot fill button/submit control {uid}. Submit separately per the plan.")
             continue
         if row.get("consent") is True or status_low == "consent":
             if is_targeted:

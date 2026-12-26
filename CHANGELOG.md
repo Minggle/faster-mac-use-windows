@@ -1,8 +1,19 @@
 # Changelog
 
-## 1.0.3 (2026-12-21)
+## 1.0.3 (2026-12-24)
 
-- Chrome form actions check the selected profile, tab and origin. Prepare autofill again after the document changes. A failed field stops the remaining actions and reports an MCP error.
+### Local-first issue reporting (`report_issue`)
+
+- Added an isolated top-level `report_issue` MCP tool alongside `cua` (`readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true`) and CLI parity via `fmu report-issue ... --json` with zero cloud phone-home.
+- Enforced a 16 KiB payload boundary and a fail-fast Single Boundary Sanitizer that hard-rejects private keys, credentialed DB/Redis/HTTP URIs, Bearer/Cookie headers, API keys/PATs/JWTs, emails, SSNs, 13–19 digit card/account numbers, phone numbers, and raw home paths without echoing secrets.
+- Added read-only auto-redacted OS/version/doctor diagnostics (`~/`) and structural two-step confirmation: `confirmedByUser: false` returns a sanitized `draft_ready` payload and `<=6000`-char prefilled GitHub issue URL (with markdown fallback); `confirmedByUser: true` submits via authenticated local `gh issue create` or returns `manual_submission_required` with the prefilled URL.
+- Updated all four public skills (`skills/*`) and the bundled `browser-routing` skill with user-confirmation and zero-secrets/PII reporting guidance.
+
+### Form target binding, annotations & batch execution
+
+- Chrome form actions check the selected profile, tab and live document origin, cache document-scoped value-free form fingerprints in `prepareAutofill`, redeem site-bound Agent Autofill handles over `broker.sock` inside the MV3 document boundary, and stop remaining actions on field failure.
+- Added click-through app and browser annotations (`annotate`, `clearAnnotations`), numbered `guide` callouts, and non-executing `dryRun` previews.
+- Unified batch execution with execution speed tiers, modal replanning (`abortOnModal`), inline `observe`/`expect` verification, and native window streaming for region OCR and visual-change/visual-quiet waits.
 
 ## 1.0.2 (2026-12-16)
 
