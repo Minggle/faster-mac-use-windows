@@ -45,7 +45,9 @@ _OTP_TERMS = (
     "2fa code",
     "mfa code",
     "sms code",
+    "enter the code",
     "passcode",
+    "idvpin",
     "otp",
     "2fa",
 )
@@ -143,18 +145,19 @@ class JsonList(list):
 
 def _is_otp_descriptor(field: dict[str, Any]) -> bool:
     label = field.get("label", "")
+    aria_label = field.get("aria_label", "")
     placeholder = field.get("placeholder", "")
     name = field.get("name", "")
     _, ac_tok = _parse_autocomplete_tokens(field.get("autocomplete", ""))
     if ac_tok == "one-time-code":
         return True
-    for text in (label, placeholder, name, field.get("field_id", "")):
+    for text in (label, aria_label, placeholder, name, field.get("field_id", ""), field.get("id", "")):
         if _has_term(text, _OTP_TERMS):
             return True
     max_len = field.get("maxlength")
     inputmode = (field.get("inputmode") or "").lower()
     if isinstance(max_len, int) and 4 <= max_len <= 8 and inputmode in {"numeric", "decimal"}:
-        combined = f"{label} {placeholder} {name}"
+        combined = f"{label} {aria_label} {placeholder} {name}"
         if any(k in _norm_tokens(combined) for k in ("code", "verify", "digit", "pin", "token", "auth")):
             return True
     return False
@@ -684,6 +687,40 @@ _CARD_AUTOCOMPLETE = {
     "card_number": "cc-number", "cardholder_name": "cc-name", "security_code": "cc-csc",
     "expiration_month": "cc-exp-month", "expiration_year": "cc-exp-year",
 }
+_USERNAME_EXACT = frozenset({"email", "login", "login id", "username", "user name", "user", "user id", "userid"})
+_USERNAME_LABEL_TERMS = ("username", "user name", "user id", "userid", "email", "login id")
+
+
+def _is_username_field(field: dict[str, Any]) -> bool:
+    input_type = (field.get("type") or "").lower()
+    if input_type == "password" or _is_otp_descriptor(field) or _is_financial_descriptor(field):
+        return False
+    if input_type == "email":
+        return True
+    for key in ("name", "field_id", "id"):
+        if _norm_tokens(field.get(key, "")) in _USERNAME_EXACT:
+            return True
+    for key in ("label", "aria_label"):
+        text = field.get(key, "")
+        if _norm_tokens(text) in _USERNAME_EXACT or _has_term(text, _USERNAME_LABEL_TERMS):
+            return True
+    return False
+
+
+def _text_inputs_before_unique_password(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    pw_indices = [i for i, f in enumerate(candidates) if (f.get("type") or "").lower() == "password"]
+    if len(pw_indices) != 1:
+        return []
+    pw_idx = pw_indices[0]
+    if "new-password" in (candidates[pw_idx].get("autocomplete") or "").lower().split():
+        return []
+    return [
+        f for f in candidates[:pw_idx]
+        if (f.get("type") or "text").lower() in {"text", "email", "tel"}
+        and (f.get("role") or "").lower() not in {"searchbox", "combobox", "select"}
+        and not _is_otp_descriptor(f)
+        and not _is_financial_descriptor(f)
+    ]
 
 
 def _handle_targets(
@@ -701,8 +738,10 @@ def _handle_targets(
         uid = str(field.get("uid") or field.get("field_id") or "").lower()
         if not _UID_TOKEN_RE.fullmatch(uid) or uid in blocked or field.get("consent"):
             continue
-        if (field.get("role") in {"button", "checkbox", "radio"} or field.get("status") == "consent"
-                or field.get("type") in {"button", "submit", "checkbox", "radio", "hidden", "file"}):
+        role_low = str(field.get("role") or "").lower()
+        type_low = str(field.get("type") or "").lower()
+        if (role_low in {"button", "checkbox", "radio"} or str(field.get("status") or "").lower() == "consent"
+                or type_low in {"button", "submit", "checkbox", "radio", "hidden", "file"}):
             continue
         candidates.append({**field, "uid": uid})
 
@@ -710,13 +749,15 @@ def _handle_targets(
     used = set()
     for name in names:
         if name == "password":
-            matches = [f for f in candidates if f.get("type") == "password"
-                       and "new-password" not in (f.get("autocomplete") or "")]
+            matches = [f for f in candidates if (f.get("type") or "").lower() == "password"
+                       and "new-password" not in (f.get("autocomplete") or "").lower().split()]
         elif name == "username":
-            matches = [f for f in candidates if "username" in (f.get("autocomplete") or "").split()]
+            matches = [f for f in candidates if "username" in (f.get("autocomplete") or "").lower().split()
+                       and (f.get("type") or "").lower() != "password"]
             if not matches:
-                matches = [f for f in candidates if f.get("type") == "email" or
-                           (f.get("name") or f.get("field_id")) in {"email", "login", "username", "user"}]
+                matches = [f for f in candidates if _is_username_field(f)]
+            if not matches:
+                matches = _text_inputs_before_unique_password(candidates)
         elif name == "code":
             inputs = [f for f in candidates if not _is_financial_descriptor(f)]
             if otp_uid:

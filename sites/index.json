@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "adapters": [
+    {
+      "slug": "github-api",
+      "name": "GitHub REST API",
+      "description": "Fetch repository metadata and recent releases",
+      "domain": "api.github.com",
+      "url": "api.github.com.yaml",
+      "version": 1
+    },
+    {
+      "slug": "hn-algolia",
+      "name": "Hacker News search",
+      "description": "List front-page stories and search Hacker News",
+      "domain": "hn.algolia.com",
+      "url": "hn.algolia.com.yaml",
+      "version": 1
+    },
+    {
+      "slug": "linux-do",
+      "name": "Linux.do",
+      "description": "List latest and development topics or search Linux.do",
+      "domain": "linux.do",
+      "url": "linux.do.yaml",
+      "version": 1
+    },
+    {
+      "slug": "lobsters",
+      "name": "Lobsters",
+      "description": "List hottest and newest stories",
+      "domain": "lobste.rs",
+      "url": "lobste.rs.yaml",
+      "version": 1
+    },
+    {
+      "slug": "pypi-org",
+      "name": "PyPI",
+      "description": "Look up Python package metadata",
+      "domain": "pypi.org",
+      "url": "pypi.org.yaml",
+      "version": 1
+    },
+    {
+      "slug": "npmjs-org",
+      "name": "npm Registry",
+      "description": "Look up npm package metadata",
+      "domain": "registry.npmjs.org",
+      "url": "registry.npmjs.org.yaml",
+      "version": 1
+    },
+    {
+      "slug": "bluesky-public",
+      "name": "Bluesky public API",
+      "description": "Search public Bluesky posts",
+      "domain": "public.api.bsky.app",
+      "url": "public.api.bsky.app.yaml",
+      "version": 1
+    },
+    {
+      "slug": "v2ex-com",
+      "name": "V2EX",
+      "description": "List hot and latest topics",
+      "domain": "www.v2ex.com",
+      "url": "v2ex.com.yaml",
+      "version": 1
+    },
+    {
+      "slug": "reddit-com",
+      "name": "Reddit public JSON",
+      "description": "List subreddit posts",
+      "domain": "www.reddit.com",
+      "url": "www.reddit.com.yaml",
+      "version": 1
+    },
+    {
+      "slug": "bilibili-api",
+      "name": "Bilibili",
+      "description": "List popular videos",
+      "domain": "api.bilibili.com",
+      "url": "api.bilibili.com.yaml",
+      "version": 1
+    }
+  ]
+}

@@ -231,6 +231,8 @@ def test_extension_setup_and_resync(tmp_path):
 def test_extension_waits_for_bridge(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("FMU_CWS_EXTENSION_URL", raising=False)
+    monkeypatch.setattr(onboarding, "CWS_EXTENSION_URL", "")
     status = {
         "connected": True,
         "clients": [
@@ -249,7 +251,58 @@ def test_extension_waits_for_bridge(tmp_path, monkeypatch, capsys):
         "-R",
         str(tmp_path / ".fmu" / "extension"),
     ]
-    assert "Work" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Load unpacked" in out and "Work" in out
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_extension_install_prefers_store(tmp_path, monkeypatch, capsys, override):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    url = "https://chromewebstore.google.com/detail/fmu/" + "a" * 32
+    monkeypatch.setattr(onboarding, "CWS_EXTENSION_URL", url)
+    monkeypatch.delenv("FMU_CWS_EXTENSION_URL", raising=False)
+    if override:
+        url = "https://chromewebstore.google.com/detail/" + "b" * 32
+        monkeypatch.setenv("FMU_CWS_EXTENSION_URL", url)
+    status = {"connected": True, "clients": [], "wsUrl": "ws://127.0.0.1:19222/ext"}
+    with (
+        patch.object(onboarding, "_bridge", return_value=status) as bridge,
+        patch.object(subprocess, "run") as launch,
+    ):
+        assert onboarding.run_onboarding("extension", ["install"], Path("fmu")) == 0
+    launch.assert_called_once_with(["open", "-a", "Google Chrome", url], check=True)
+    bridge.assert_called_once_with(Path("fmu"))
+    assert not (tmp_path / ".fmu/extension").exists()
+    out = capsys.readouterr().out
+    assert "Add to Chrome" in out and url in out and "Developer mode" not in out
+
+
+@pytest.mark.parametrize("url", [
+    "https://chromewebstore.google.com.invalid/detail/fmu",
+    "https://chromewebstore.google.com/detail/",
+    "file:///tmp/extension",
+])
+def test_extension_rejects_invalid_store_url(monkeypatch, capsys, url):
+    monkeypatch.setenv("FMU_CWS_EXTENSION_URL", url)
+    with patch.object(subprocess, "run") as launch:
+        assert onboarding.run_onboarding("extension", ["install"], Path("fmu")) == 1
+    launch.assert_not_called()
+    assert "FMU_CWS_EXTENSION_URL" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("", "Load unpacked"),
+    ("https://chromewebstore.google.com/detail/" + "a" * 32, "Add to Chrome"),
+])
+def test_extension_dry_run(tmp_path, monkeypatch, capsys, url, expected):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FMU_CWS_EXTENSION_URL", url)
+    with patch.object(subprocess, "run") as launch, patch.object(onboarding, "_bridge") as bridge:
+        assert onboarding.run_onboarding("extension", ["install", "--dry-run"], Path("fmu")) == 0
+    launch.assert_not_called()
+    bridge.assert_not_called()
+    assert not (tmp_path / ".fmu/extension").exists()
+    assert expected in capsys.readouterr().out
 
 
 def _run_doctor_isolated(

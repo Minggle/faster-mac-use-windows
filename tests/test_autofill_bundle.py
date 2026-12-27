@@ -2124,6 +2124,176 @@ def test_handle_targets_keep_capabilities_and_values_out_of_steps():
         autofill_bridge.build_autofill_steps([*plan["fields"], {"type": "password", "uid": "@u5"}], ref)
 
 
+def test_google_2fa_otp_descriptor_and_handle_target() -> None:
+    plan = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <label for="idvPin">Enter the code</label>
+          <input id="idvPin" name="Pin" type="tel">
+          <button type="submit">Next</button>
+        </form>
+        """,
+        target_origin="https://accounts.google.com",
+    )
+    assert plan["otp_handoff"]["detected"] is True
+    assert plan["otp_handoff"]["fields"][0]["uid"] == "@u1"
+    assert plan["otp_handoff"]["fields"][0]["field_id"] == "idvPin"
+    otp_ref = {"handle": "afh_v1_" + "b" * 64, "fields": ["code"], "expires_in": 60}
+    assert autofill_bridge._handle_targets(plan, ["code"], None, None) == [
+        {"op": "autofill", "uid": "@u1", "field": "code"},
+    ]
+    assert autofill_bridge.build_autofill_steps(plan, otp_code=otp_ref) == [
+        {"op": "autofill", "uid": "@u1", "field": "code"},
+    ]
+    # Triggered independently by idvPin (case-insensitive) and by "Enter the code" label/aria_label.
+    assert autofill_bridge._is_otp_descriptor(
+        {"uid": "@u1", "id": "IDVPIN", "name": "Pin", "type": "tel", "label": "输入验证码"}
+    )
+    assert autofill_bridge._is_otp_descriptor(
+        {"uid": "@u1", "name": "Pin", "type": "tel", "label": "Code", "aria_label": "Enter the code"}
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"uid": "@u1", "name": "postal_code", "label": "Postal code", "type": "text"},
+        {"uid": "@u1", "name": "zip", "label": "ZIP code", "type": "text"},
+        {"uid": "@u1", "name": "promo_code", "label": "Promo code", "type": "text"},
+        {"uid": "@u1", "name": "coupon", "label": "Enter promo code", "type": "text"},
+        {"uid": "@u1", "name": "country_code", "label": "Country code", "type": "tel"},
+        {"uid": "@u1", "name": "discount", "label": "Enter discount code", "type": "text"},
+    ],
+)
+def test_non_otp_code_fields_do_not_false_positive(field: dict[str, str]) -> None:
+    assert autofill_bridge._is_otp_descriptor(field) is False
+    plan = autofill_bridge.prepare_autofill_plan({"fields": [field]}, target_origin="https://shop.test")
+    assert plan["otp_handoff"]["detected"] is False
+
+
+def test_vanguard_username_and_case_insensitive_label_aria_matching() -> None:
+    plan = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <label for="USER">Username</label>
+          <input id="USER" name="USER" type="text">
+          <button type="submit">Continue</button>
+        </form>
+        """,
+        target_origin="https://logon.vanguard.com",
+    )
+    assert autofill_bridge._handle_targets(plan, ["username"], None, None) == [
+        {"op": "autofill", "uid": "@u1", "field": "username"},
+    ]
+    ref = {"handle": "afh_v1_" + "c" * 64, "fields": ["username"], "expires_in": 60}
+    assert autofill_bridge.build_autofill_steps(plan, ref) == [
+        {"op": "autofill", "uid": "@u1", "field": "username"},
+    ]
+
+    vanguard_full = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <label for="USER">Username</label>
+          <input id="USER" name="USER" type="text">
+          <label for="PASSWORD">Password</label>
+          <input id="PASSWORD" name="PASSWORD" type="password">
+          <button type="submit">Log on</button>
+        </form>
+        """,
+        target_origin="https://logon.vanguard.com",
+    )
+    assert autofill_bridge._handle_targets(vanguard_full, ["username", "password"], None, None) == [
+        {"op": "autofill", "uid": "@u1", "field": "username"},
+        {"op": "autofill", "uid": "@u2", "field": "password"},
+    ]
+
+    # Case-insensitive name/field_id, label, and aria_label variants all resolve @u1 uniquely.
+    for descriptor in (
+        {"uid": "@u1", "name": "USER", "label": "Account", "type": "text"},
+        {"uid": "@u1", "name": "LOGIN", "label": "Account", "type": "text"},
+        {"uid": "@u1", "name": "x9k2", "label": "Username", "type": "text"},
+        {"uid": "@u1", "name": "x9k2", "label": "Account", "aria_label": "Username", "type": "text"},
+        {"uid": "@u1", "name": "x9k2", "label": "Account", "aria_label": "Email address", "type": "text"},
+    ):
+        assert autofill_bridge._handle_targets([descriptor], ["username"], None, None) == [
+            {"op": "autofill", "uid": "@u1", "field": "username"},
+        ]
+
+
+def test_username_single_text_before_unique_password_fallback_and_ambiguity() -> None:
+    # Single opaque text input before a unique password input resolves uniquely.
+    opaque_plan = autofill_bridge.prepare_autofill_plan(
+        """
+        <form>
+          <label for="acct">Account Number</label>
+          <input id="acct" name="acct_num" type="text">
+          <label for="pwd">Secret</label>
+          <input id="pwd" name="secret" type="password">
+          <button type="submit">Sign in</button>
+        </form>
+        """,
+        target_origin="https://bank.test",
+    )
+    assert autofill_bridge._handle_targets(opaque_plan, ["username", "password"], None, None) == [
+        {"op": "autofill", "uid": "@u1", "field": "username"},
+        {"op": "autofill", "uid": "@u2", "field": "password"},
+    ]
+
+    # Non-text controls (select, search) before password do not create false ambiguity.
+    with_select_and_search = [
+        {"uid": "@u1", "name": "region", "type": "select", "role": "combobox"},
+        {"uid": "@u2", "name": "q", "type": "search", "role": "searchbox"},
+        {"uid": "@u3", "name": "acct_num", "type": "text", "label": "Account Number"},
+        {"uid": "@u4", "name": "secret", "type": "password"},
+    ]
+    assert autofill_bridge._handle_targets(with_select_and_search, ["username", "password"], None, None) == [
+        {"op": "autofill", "uid": "@u3", "field": "username"},
+        {"op": "autofill", "uid": "@u4", "field": "password"},
+    ]
+
+    # Multi-field ambiguity: 2+ text inputs before password must still reject.
+    two_text_before_pw = [
+        {"uid": "@u1", "name": "org_code", "type": "text", "label": "Organization"},
+        {"uid": "@u2", "name": "acct_num", "type": "text", "label": "Account Number"},
+        {"uid": "@u3", "name": "secret", "type": "password"},
+    ]
+    with pytest.raises(ValueError, match="Missing or ambiguous autofill target"):
+        autofill_bridge._handle_targets(two_text_before_pw, ["username", "password"], None, None)
+
+    # Multi-field ambiguity: 2+ matching username fields must still reject.
+    two_username_fields = [
+        {"uid": "@u1", "name": "USER", "label": "Username", "type": "text"},
+        {"uid": "@u2", "name": "email", "label": "Email", "type": "email"},
+        {"uid": "@u3", "name": "secret", "type": "password"},
+    ]
+    with pytest.raises(ValueError, match="Missing or ambiguous autofill target"):
+        autofill_bridge._handle_targets(two_username_fields, ["username", "password"], None, None)
+
+    # Non-unique password inputs (signup/change-password) must not trigger the fallback.
+    two_passwords = [
+        {"uid": "@u1", "name": "acct_num", "type": "text", "label": "Account Number"},
+        {"uid": "@u2", "name": "p1", "type": "password"},
+        {"uid": "@u3", "name": "p2", "type": "password"},
+    ]
+    with pytest.raises(ValueError, match="Missing or ambiguous autofill target"):
+        autofill_bridge._handle_targets(two_passwords, ["username"], None, None)
+
+    # Unique new-password input or text input placed after password must not trigger the fallback.
+    new_password_only = [
+        {"uid": "@u1", "name": "acct_num", "type": "text", "label": "Account Number"},
+        {"uid": "@u2", "name": "p1", "type": "password", "autocomplete": "new-password"},
+    ]
+    with pytest.raises(ValueError, match="Missing or ambiguous autofill target"):
+        autofill_bridge._handle_targets(new_password_only, ["username"], None, None)
+
+    text_after_password = [
+        {"uid": "@u1", "name": "p1", "type": "password"},
+        {"uid": "@u2", "name": "acct_num", "type": "text", "label": "Account Number"},
+    ]
+    with pytest.raises(ValueError, match="Missing or ambiguous autofill target"):
+        autofill_bridge._handle_targets(text_after_password, ["username"], None, None)
+
+
 def test_form_fingerprint_cache_hit_invalidation_and_value_isolation(checkout_origin: str) -> None:
     rt = FasterMacUseRuntime()
     try:

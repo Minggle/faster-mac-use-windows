@@ -830,7 +830,7 @@ USAGE_TEXT = """Usage:
   '<json>' | fmu          Read JSON from stdin (recommended in Windows PowerShell)
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
-  fmu site ...            Run, list, export, or import headlessified site adapters (list|show|run|export|import|delete|<site> <action>)
+  fmu site ...            Search, install, share, run, list, export, or import headlessified site adapters
   fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
   fmu headlessify ...     Detect repeated sites, capture/probe headless APIs, heal drift, or scaffold user-approved skills (suggest|watch|probe|analyze|skill|heal)
   fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
@@ -1205,6 +1205,9 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
 def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     usage = (
         "Usage:\n"
+        "  fmu site search [query] [--registry file|url] [--json]\n"
+        "  fmu site install <slug> [--registry file|url] [--sites-dir dir] [--force] [--json]\n"
+        "  fmu site share <slug> [--sites-dir dir] [--out dir] [--json]\n"
         "  fmu site list [--json]\n"
         "  fmu site show <site> [--json]\n"
         "  fmu site [run] <site> <action> [--arg val ...] [--adapter path] [--json] [--raw] [--confirm-write]\n"
@@ -1218,6 +1221,11 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
 
     sub = argv[0]
     rest = argv[1:]
+
+    if sub in ("search", "install", "share"):
+        from fmu.site_registry import run_registry_cli
+
+        return run_registry_cli(sub, rest)
 
     if sub == "list":
         from fmu.headlessify import list_adapters
