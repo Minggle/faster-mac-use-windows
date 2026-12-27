@@ -70,6 +70,7 @@ fmu = [
   "manifest.json",
   "background.js",
   "content.js",
+  "icons/*.png",
   "lib/*.js",
 ]
 

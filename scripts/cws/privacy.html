@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy policy for Faster Mac Use — Agent Bridge</title>
+  <style>
+    body { margin: 3rem auto; padding: 0 1.25rem; max-width: 42rem; font: 1.1rem/1.6 system-ui, sans-serif; color: #122136; }
+    h1, h2 { line-height: 1.2; }
+    h2 { margin-top: 1.8em; font-size: 1.25rem; }
+    a { color: #065e55; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Faster Mac Use — Agent Bridge privacy policy</h1>
+    <p>Updated December 26, 2026 by lifan-builds</p>
+    <p>This Chrome extension connects your browser to Faster Mac Use (FMU) on your Mac.
+      Software controlling FMU can act in your signed-in browser. Use the bridge only
+      with local software and agents you trust.</p>
+    <h2>What the bridge accesses</h2>
+    <p>To connect and manage background tabs, the bridge exchanges a random profile ID,
+      window and tab identifiers, tab events, group names, URLs, titles and diagnostics
+      with FMU. Diagnostics can include page errors and network endpoint URLs.</p>
+    <p>Depending on the commands it receives, the bridge can read and change pages,
+      run scripts, enter form values including sign-in credentials, capture screenshots
+      or live tab previews, inspect network headers and bodies, transfer files, and
+      list or enable and disable extensions. These actions can expose personal information
+      and private content visible in your browser.</p>
+    <h2>Where the data goes</h2>
+    <p>The bridge exchanges commands and results with the local service at
+      <code>127.0.0.1:19222</code>. Websites and services contacted during a task
+      receive the requests, session credentials, form submissions or uploads involved.
+      Your connected agent may send results to its provider under its own privacy policy.
+      Check that policy before working with sensitive information.</p>
+    <p>The extension does not sell data, use it for advertising or send browsing
+      data to an analytics service.</p>
+    <h2>Storage and controls</h2>
+    <p>Chrome stores the profile ID, agent group names and up to 256 hostnames with
+      strict content security policies locally. Remembering these hosts helps FMU
+      choose how to run scripts. Tab ownership records last for the browser session.
+      Disable the extension to stop
+      the bridge. Removing it clears its extension storage.</p>
+    <p>FMU can keep local logs, tab records, downloads and task output on your Mac.
+      FMU prunes performance logs older than 30 days by default. Removing the extension
+      leaves these separate files in place. Manage them on your Mac and check your
+      agent and website settings for copies they retain.</p>
+    <h2>Questions</h2>
+    <p>Contact lifan-builds through the
+      <a href="https://github.com/lifan-builds/faster-mac-use/issues">project issue tracker</a>.
+      Issues are public. Keep private data and credentials out of your report.</p>
+  </main>
+</body>
+</html>

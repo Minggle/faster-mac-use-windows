@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-"""Install the unpacked Chrome bridge, inspect task-scoped permissions, and run onboarding."""
+"""Install the Chrome bridge, inspect task-scoped permissions, and run onboarding."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from fmu import __version__
 from fmu.cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
@@ -49,6 +50,7 @@ _STAR_HINT_SUPPRESS_ENVS = (
     "FMU_NO_STAR_HINT",
 )
 _AX_SETTINGS_HINT = AX_SETTINGS_HINT
+CWS_EXTENSION_URL = ""  # Set to the public listing once published.
 
 
 def maybe_print_star_hint(
@@ -114,14 +116,29 @@ def _bridge_label(status: dict) -> str:
     return f"Connected to Chrome {profile} on {status['wsUrl']} (extension {version})"
 
 
-def _install(entry: Path) -> int:
-    dest = copy_extension(Path.home())
-    print(
-        f"Enable Developer mode in Chrome, then choose Load unpacked and select {dest}",
-        flush=True,
-    )
-    subprocess.run(["open", "-a", "Google Chrome", "chrome://extensions"], check=True)
-    subprocess.run(["open", "-R", str(dest)], check=True)
+def _install(entry: Path, *, dry_run: bool = False) -> int:
+    url = os.environ.get("FMU_CWS_EXTENSION_URL", CWS_EXTENSION_URL).strip()
+    if url:
+        listing = urlsplit(url)
+        if (
+            listing.scheme != "https"
+            or listing.netloc != "chromewebstore.google.com"
+            or not listing.path.startswith("/detail/")
+            or listing.path.rstrip("/") == "/detail"
+        ):
+            raise ValueError("FMU_CWS_EXTENSION_URL must be a Chrome Web Store listing URL")
+        print(f"Choose Add to Chrome at {url}", flush=True)
+    else:
+        dest = copy_extension(Path.home(), dry_run=dry_run)
+        print(
+            f"Enable Developer mode in Chrome, then choose Load unpacked and select {dest}",
+            flush=True,
+        )
+    if dry_run:
+        return 0
+    subprocess.run(["open", "-a", "Google Chrome", url or "chrome://extensions"], check=True)
+    if not url:
+        subprocess.run(["open", "-R", str(dest)], check=True)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         status = _bridge(entry)
@@ -905,6 +922,10 @@ def run_onboarding(command: str, argv: list[str], entry: Path) -> int:
     parser = argparse.ArgumentParser(prog=f"fmu {command}", allow_abbrev=False)
     if command == "extension":
         parser.add_argument("action", choices=["install"])
+        parser.add_argument(
+            "--dry-run", action="store_true",
+            help="Show install instructions without opening Chrome or copying files",
+        )
     elif command == "onboard":
         parser.add_argument(
             "--task",
@@ -961,7 +982,7 @@ def run_onboarding(command: str, argv: list[str], entry: Path) -> int:
     args = parser.parse_args(argv)
     try:
         if command == "extension":
-            return _install(entry)
+            return _install(entry, dry_run=args.dry_run)
         if command == "onboard":
             return _onboard_cli(entry, args)
         return _doctor(entry, args)
