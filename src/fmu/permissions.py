@@ -26,8 +26,8 @@ PERMISSION_STATES: tuple[str, ...] = (
     "unsupported",
 )
 
-TASK_CHOICES: tuple[str, ...] = ("all", "web", "chrome", "native", "capture")
-ONBOARD_TASK_IDS: tuple[str, ...] = ("web", "chrome", "native", "capture")
+TASK_CHOICES: tuple[str, ...] = ("all", "site", "web", "chrome", "native", "capture")
+ONBOARD_TASK_IDS: tuple[str, ...] = ("site", "web", "chrome", "native", "capture")
 
 AX_SETTINGS_HINT = (
     "System Settings > Privacy & Security > Accessibility "
@@ -75,8 +75,19 @@ SCOPE_GUARANTEES: tuple[dict[str, str], ...] = (
 
 TASK_CARDS: tuple[dict[str, Any], ...] = (
     {
-        "id": "web",
+        "id": "site",
         "number": 1,
+        "title": "Zero-Tab Site CLIs",
+        "badge": "0 permissions · 0 browser",
+        "tcc_required": [],
+        "eta": "~10s",
+        "value": "Site2CLI includes 16 sites. Read Hacker News, GitHub, Wikipedia or arXiv without opening a tab.",
+        "first_win": "fmu site install --pack starter",
+        "required_permissions": [],
+    },
+    {
+        "id": "web",
+        "number": 2,
         "title": "Public Web / Local Dev",
         "badge": "0 macOS permissions",
         "tcc_required": [],
@@ -87,7 +98,7 @@ TASK_CARDS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "chrome",
-        "number": 2,
+        "number": 3,
         "title": "Logged-in Chrome Extension",
         "badge": "0 macOS TCC",
         "tcc_required": [],
@@ -98,7 +109,7 @@ TASK_CARDS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "native",
-        "number": 3,
+        "number": 4,
         "title": "Native macOS Apps",
         "badge": "Accessibility",
         "tcc_required": ["accessibility"],
@@ -109,7 +120,7 @@ TASK_CARDS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "capture",
-        "number": 4,
+        "number": 5,
         "title": "Window Screenshots / Blind-spot OCR / Live View",
         "badge": "Screen Recording · optional",
         "tcc_required": ["screen_capture"],
@@ -119,6 +130,7 @@ TASK_CARDS: tuple[dict[str, Any], ...] = (
         "required_permissions": ["swift_ax", "screen_capture"],
     },
 )
+
 
 DEFAULT_REFRESH_INTERVALS: tuple[float, ...] = (
     1.0,

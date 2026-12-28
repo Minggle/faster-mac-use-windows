@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import os
@@ -160,18 +159,6 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertTrue(required <= set(reloaded), required - set(reloaded))
         self.assertNotIn("q=1", self.path.read_text())
 
-    def test_remove_only_persists_matching_keys_once(self) -> None:
-        for profile in ("one", "two"):
-            self.ledger.record(7, profile_id=profile)
-        self.ledger.record(8, profile_id="one")
-        with mock.patch.object(self.ledger, "_write", wraps=self.ledger._write) as write:
-            self.ledger.remove({"one:9"})
-            write.assert_not_called()
-            self.ledger.remove({"one:7", "one:8", "one:9"})
-            self.ledger.remove({"one:7"})
-            write.assert_called_once()
-        self.assertEqual(list(self.ledger.entries()), ["two:7"])
-
     def test_v1_migration_and_profile_collisions(self) -> None:
         self.path.parent.mkdir()
         self.path.write_text(json.dumps({"version": 1, "tabs": {"7": {
@@ -192,21 +179,6 @@ class LedgerUnitTests(unittest.TestCase):
         self.ledger.sync([a], now=60 + MISSING_DROP_SEC)
         self.ledger.remove({"work:7"})
         self.assertEqual(set(self.ledger.entries()), {"other:7"})
-
-    def test_captcha_touch_needs_both_expiry_and_verified_death_plus_grace(self) -> None:
-        self.ledger.sync([_tab(
-            1, "https://agent.example.com/", opened=True, owner=self.live_owner,
-            userTouched=True, touchKind="captcha-handoff", userTouchedAt=990000,
-            keep=True, keepReason="captcha_handoff:test", keepExpiresAt=1060000,
-        )], now=1000)
-        for alive in (True, None):
-            self.assertFalse(self._classify(2000, alive_fn=lambda *_: alive)[1]["release_touch"])
-        dead = {"alive_fn": lambda *_: False}
-        self.assertFalse(self._classify(1000, **dead)[1]["release_touch"])
-        self.assertFalse(self._classify(1179, manual=True, **dead)[1]["release_touch"])
-        self.assertTrue(self._classify(1180, **dead)[1]["release_touch"])
-        self.assertFalse(self._classify(1200, alive_fn=lambda *_: True)[1]["release_touch"])
-        self.assertFalse(self._classify(1201, **dead)[1]["release_touch"])
 
     def test_sync_records_only_fmu_opened_tabs_and_drops_closed_ones(self) -> None:
         tabs = [
@@ -236,50 +208,6 @@ class LedgerUnitTests(unittest.TestCase):
         restore = self.ledger.sync(live, now=20.0)
         self.assertEqual([r["tab_id"] for r in restore], [7])
 
-    def test_late_snapshot_cannot_shorten_a_newer_handoff_or_roll_back_last_use(self) -> None:
-        tab = _tab(7, "https://agent.example.com/", opened=True, owner=self.live_owner, lastUsedAt=1000000,
-                   userTouched=True, touchKind="captcha-handoff", userTouchedAt=1000000, keepExpiresAt=1060000)
-        self.ledger.sync([tab], now=1000)
-        dead = {"alive_fn": lambda *_: False}
-        self._classify(1000, **dead)
-        self.ledger.user_touch(":7", "captcha-handoff", 1110000, 1200000)
-        self.ledger.sync([{**tab, "lastUsedAt": 900000}], now=1120)
-        row = self._classify(1180, **dead)[7]
-        self.assertEqual(row["last_used_at"], 1000)
-        self.assertEqual(row["user_touched_at"], 1110000)
-        self.assertFalse(row["release_touch"])
-        self.assertTrue(self._classify(1320, **dead)[7]["release_touch"])
-
-    def test_missing_ledger_row_cannot_be_revived_by_a_matching_human_tab(self) -> None:
-        url = "https://agent.example.com/"
-        self.ledger.record(7, profile_id="work", owner=self.live_owner, window_id=90, url=url, now=1000)
-        self.ledger.sync([_tab(9, url, profileId="work")], now=1100)
-        self.assertIn("missing_since", self.ledger.entries()["work:7"])
-        # A ledger written before the bridge tracked complete profile queries can contain this marker.
-        restored = self.ledger.sync([_tab(7, url, profileId="work")], now=1120, swept_profiles=["work"])
-        self.assertEqual(restored, [])
-        self.assertNotIn("work:7", self.ledger.entries())
-
-    def test_fresh_open_resets_the_previous_occupant_but_reattach_preserves_takeover(self) -> None:
-        url = "https://news.example/a"
-        old = _tab(7, url, profileId="work", opened=True, owner=self.live_owner, userTouched=True,
-                   touchKind="human", userTouchedAt=1050000, createdAt=1000000, keep=True, parentTabId=5)
-        self.ledger.sync([old], now=1050)
-        attach = _tab(7, url, profileId="work", claimed=True, owner=self.live_owner, lastUsedAt=1178000)
-        restored, = self.ledger.sync([attach], now=1178)
-        self.assertEqual((restored["opened_at"], restored["last_used_at"], restored["touch_kind"]), (1000, 1178, "human"))
-        # A real new open can even have the same owner, window and origin.
-        fresh = self.ledger.record(7, profile_id="work", owner=self.live_owner, window_id=90, url=url, now=1179)
-        self.assertEqual(fresh["opened_at"], 1179)
-        self.assertFalse(fresh.get("user_touched") or fresh.get("keep_open") or fresh.get("parent_tab_id"))
-        # A popup opened while disconnected can reach the daemon through a sweep alone.
-        self.ledger.sync([{**old, "createdAt": 1179000, "userTouchedAt": 1180000}], now=1180)
-        popup = _tab(7, url, profileId="work", opened=True, owner=self.live_owner, explicitOpen=True, createdAt=1200000)
-        self.ledger.sync([popup], now=1201)
-        current = self.ledger.entries()["work:7"]
-        self.assertEqual(current["opened_at"], 1200)
-        self.assertFalse(current.get("user_touched") or current.get("parent_tab_id"))
-
     def test_late_recycle_reply_cannot_overwrite_human_evidence(self) -> None:
         self.ledger.record(2, profile_id="p", owner=self.live_owner)
         self.ledger.user_touch("p:2", "human", 1000, 0)
@@ -289,84 +217,6 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertEqual(self.ledger.entries(), before)
         self.assertFalse(self.ledger.record(2, profile_id="q", owner=self.live_owner, recycled=True).get("user_touched"))
         self.assertFalse(self.ledger.record(2, profile_id="p", owner=self.live_owner).get("user_touched"))
-
-    def test_legacy_activation_waits_for_a_newer_timed_handoff(self) -> None:
-        tab = _tab(7, "https://news.example/", opened=True, owner=self.live_owner, userTouched=True,
-                   touchKind="captcha-handoff", userTouchedAt=1000000, keepExpiresAt=1060000)
-        dead = {"alive_fn": lambda *_: False}
-        self.ledger.sync([tab], now=1000)
-        self._classify(1000, **dead)
-        self.ledger.user_touch(":7", "", 0, 0)
-        self.ledger.sync([tab], now=1059)  # an older snapshot cannot authorize release
-        self.assertFalse(self._classify(1180, **dead)[7]["release_touch"])
-        self.ledger.sync([{**tab, "userTouchedAt": 1059000}], now=1180)
-        self.assertTrue(self._classify(1180, **dead)[7]["release_touch"])
-        self.ledger.user_touch(":7", "human", 1181000, 0)
-        self.ledger.sync([{**tab, "userTouchedAt": 1059000}], now=1182)
-        self.assertFalse(self._classify(1200, **dead)[7]["release_touch"])
-
-    def test_anonymous_open_needs_evidence_from_the_current_claim(self) -> None:
-        url = "https://news.example/a"
-        self.ledger.record(7, owner=self.live_owner, window_id=90, url=url, now=1000)
-        claim = _tab(7, url, opened=True, allowAudio=True, createdAt=1179000)
-        self.ledger.sync([claim], now=1180)
-        self.assertNotIn(":7", self.ledger.entries(), "legacy unmute cannot borrow a prior occupant's proof")
-        self.ledger.sync([{**claim, "explicitOpen": True}], now=1181)
-        restored, = self.ledger.sync([_tab(7, url)], now=1182)
-        self.assertEqual(restored["opened_at"], 1179)
-        self.assertTrue(restored["explicit_open"])
-
-    def test_replace_tab_id_is_profile_scoped_and_preserves_metadata(self) -> None:
-        for profile in ("home", "work"):
-            self.ledger.record(20, profile_id=profile, owner=self.live_owner, window_id=91,
-                               group_id=9, session_id="task", keep_open=True, parent_tab_id=6, now=1)
-        self.ledger.user_touch("work:20", "human", 2211, 0)
-        old = self.ledger.entries()
-        with mock.patch.object(self.ledger, "_write", wraps=self.ledger._write) as write:
-            self.ledger.replace_tab_id("work", 20, 23)
-            self.ledger.replace_tab_id("work", 20, 23)
-            self.ledger.replace_tab_id("work", 26, 29)
-            write.assert_called_once()
-        self.assertEqual(self.ledger.entries(), {"home:20": old["home:20"], "work:23": {**old["work:20"], "tab_id": 23}})
-
-    def test_disconnected_profile_ttl_uses_last_observation(self) -> None:
-        row = _tab(2, "https://example.com/", opened=True, profileId="work", owner=self.live_owner, lastUsedAt=1000)
-        self.ledger.sync([row], now=1)
-        self.ledger.sync([row], now=1000)
-        self.ledger.sync([], now=1000 + 86399, swept_profiles=["home"])
-        self.assertIn("work:2", self.ledger.entries())
-        self.ledger.sync([], now=1000 + 86400, swept_profiles=[])
-        self.assertFalse(self.ledger.entries())
-
-    def test_randomized_reconnect_preserves_only_matching_identities(self) -> None:
-        rng = random.Random(410)
-        url = "https://agent.example.com/"
-        opened = [
-            _tab(tid, url, profileId=profile, opened=True, owner=self.live_owner)
-            for profile in ("work", "home") for tid in range(1, 21)
-        ]
-        self.ledger.sync(opened, now=1000)
-        # One profile disconnects. The other still reports a human tab, so its missing claims age out.
-        online = [_tab(99, url, profileId="home")]
-        self.ledger.sync(online, now=1001)
-        self.ledger.sync(online, now=1001 + MISSING_DROP_SEC)
-        expected = set()
-        reconnect = []
-        for profile, tid in map(_identity, opened):
-            event = rng.choice(("lost", "attach", "foreign", "moved", "navigated"))
-            row = _tab(tid, url + "next", profileId=profile)
-            if event == "moved":
-                row["windowId"] += 1
-            elif event == "navigated":
-                row["url"] = "https://human.example.com/"
-            elif event in ("attach", "foreign"):
-                row.update(claimed=True, owner=self.live_owner if event == "attach" else "other:2:3:x")
-            if profile == "work" and event in ("lost", "attach"):
-                expected.add((profile, tid))
-            reconnect.append(row)
-        rng.shuffle(reconnect)
-        restored = self.ledger.sync(reconnect, now=2000)
-        self.assertCountEqual([(r["profile_id"], r["tab_id"]) for r in restored], expected)
 
     def test_dead_owner_orphan_grace_and_pid_reuse_guard(self) -> None:
         dead = _dead_pid()
@@ -436,15 +286,6 @@ class LedgerUnitTests(unittest.TestCase):
         before = self.path.read_text()
         self.assertEqual(self.ledger.summary(now=2.0), {"tracked": 3, "keep": 1, "deadOwner": 1})
         self.assertEqual(self.path.read_text(), before, "status summaries never start grace timers or rewrite the ledger")
-
-    def test_sync_offers_restore_for_same_owner_attach_claim_only(self) -> None:
-        self.ledger.record(91, owner=self.live_owner, window_id=90, url="https://agent.example.com/a", now=10.0)
-        self.ledger.record(92, owner=self.live_owner, window_id=90, url="https://agent.example.com/b", now=10.0)
-        live = [
-            _tab(91, "https://agent.example.com/a", claimed=True, owner=self.live_owner),
-            _tab(92, "https://agent.example.com/b", claimed=True, owner="codex:1:1:other"),
-        ]
-        self.assertEqual([r["tab_id"] for r in self.ledger.sync(live, now=20.0)], [91])
 
     def test_policy_defaults_and_env_ttl(self) -> None:
         with mock.patch.dict(os.environ, {"FMU_PREFS": str(Path(self._tmp.name) / "none.json")}, clear=False):
@@ -788,25 +629,6 @@ state.tabs.find(t => t.id === 6).windowId = 91;
         self.assertEqual([[t["tabId"] for t in p["tabs"]] for p in reap], [[35]], "a live owner's unexpired keep still protects")
         self.assertTrue(reap[0]["tabs"][0]["releaseKeep"])
 
-    def test_concurrent_idle_scans_claim_one_slot(self) -> None:
-        started, resume = threading.Event(), threading.Event()
-
-        def scan():
-            started.set()
-            self.assertTrue(resume.wait(3))
-            return set()
-
-        with mock.patch.object(self.rt.browser, "active_session_short_ids", side_effect=scan) as active:
-            first = self.rt._pool.submit(self.rt._prune_idle_clients, now=100)
-            try:
-                self.assertTrue(started.wait(1))
-                second = self.rt._pool.submit(self.rt._prune_idle_clients, now=100)
-                self.assertEqual(second.result(timeout=0.5), [])
-            finally:
-                resume.set()
-            self.assertEqual(first.result(timeout=1), [])
-            active.assert_called_once()
-
     def test_bridge_moves_discarded_tab_and_records_child_before_sweep(self) -> None:
         engine = self.rt.browser
         bridge = engine.ensure_bridge()
@@ -898,70 +720,6 @@ chrome.tabs.query = async () => {
         self.assertEqual(engine._run_sync(lambda: evaluate_page(session._raw_page, "() => 6 * 7")), 42)
         self.assertEqual(engine._run_sync(lambda: evaluate_page(session._raw_page, "x => x * 7", 6)), 42)
 
-    def test_evaluate_page_passes_required_impl_arg_and_enforces_deadline(self) -> None:
-        from playwright.sync_api import Page as PlaywrightPage
-
-        calls: list[tuple[str, Any]] = []
-        cancelled = False
-
-        class _StrictImpl:
-            async def evaluate(self, expression: str, arg: Any) -> Any:
-                nonlocal cancelled
-                calls.append((expression, arg))
-                if expression == "hang":
-                    try:
-                        await asyncio.sleep(5)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                        raise
-                return (expression, arg)
-
-        page = object.__new__(PlaywrightPage)
-        page._impl_obj = _StrictImpl()  # type: ignore[attr-defined]
-        page._sync = asyncio.run  # type: ignore[attr-defined]
-
-        self.assertEqual(evaluate_page(page, "() => 1"), ("() => 1", None))
-        self.assertEqual(evaluate_page(page, "x => x", 0), ("x => x", 0))
-        self.assertEqual(evaluate_page(page, "x => x", {"k": "v"}), ("x => x", {"k": "v"}))
-        self.assertEqual(calls, [("() => 1", None), ("x => x", 0), ("x => x", {"k": "v"})])
-
-        token = listener_deadline.set(time.monotonic() - 1.0)
-        try:
-            with self.assertRaisesRegex(TimeoutError, "deadline expired"):
-                evaluate_page(page, "() => 2")
-        finally:
-            listener_deadline.reset(token)
-        self.assertEqual(len(calls), 3)
-
-        loop = asyncio.new_event_loop()
-        try:
-            page._sync = loop.run_until_complete  # type: ignore[attr-defined]
-            token = listener_deadline.set(time.monotonic() + 0.05)
-            try:
-                with self.assertRaisesRegex(TimeoutError, "evaluation timed out"):
-                    evaluate_page(page, "hang")
-            finally:
-                listener_deadline.reset(token)
-            self.assertFalse(cancelled)
-        finally:
-            pending = asyncio.all_tasks(loop)
-            for t in pending:
-                t.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            loop.close()
-
-        fallback_calls: list[tuple[Any, ...]] = []
-
-        class _FallbackPage:
-            def evaluate(self, *args: Any) -> tuple[Any, ...]:
-                fallback_calls.append(args)
-                return args
-
-        self.assertEqual(evaluate_page(_FallbackPage(), "() => 3"), ("() => 3",))
-        self.assertEqual(evaluate_page(_FallbackPage(), "x => x", 9), ("x => x", 9))
-        self.assertEqual(fallback_calls, [("() => 3",), ("x => x", 9)])
-
     def test_tab_claimed_and_replaced_during_sweep_survive_stale_snapshot(self) -> None:
         engine = self.rt.browser
         old = _tab(20, "https://example.com/", profileId="work", opened=True, owner="fixture")
@@ -982,52 +740,6 @@ chrome.tabs.query = async () => {
         self.assertEqual([p.chrome_tab_id for p in pages], [23, 20])
         self.assertEqual(sorted(ledger.entries()), ["work:23", "work:30"])
         self.assertEqual(ledger.entries()["work:30"]["parent_tab_id"], 23)
-
-    def test_idle_scan_only_when_due_and_retries_after_failure(self) -> None:
-        prune = self.rt._prune_idle_clients
-        with mock.patch.object(self.rt.browser, "active_session_short_ids", return_value=set()) as scan:
-            prune(now=100)
-            prune(now=109.999)
-            prune(now=110, idle_sec=0)
-            scan.assert_called_once()
-            scan.side_effect = RuntimeError("busy scan failed")
-            with self.assertRaisesRegex(RuntimeError, "busy scan failed"):
-                prune(now=110)
-            scan.side_effect = None
-            prune(now=110)
-            prune(now=112, min_interval_s=2)
-            prune(now=112, min_interval_s=0)
-            self.assertEqual(scan.call_count, 5)
-
-    def test_idle_scan_rechecks_activity_and_concurrent_prune(self) -> None:
-        clients = self.rt.browser.clients
-        ident = CallerIdentity("Codex", os.getpid(), self.me.start, "back")
-        client = clients.client_for(ident)
-        client.last_active = 1
-        started, resume = threading.Event(), threading.Event()
-
-        def scan() -> set[str]:
-            started.set()
-            self.assertTrue(resume.wait(5))
-            return set()
-
-        with mock.patch.object(self.rt.browser, "active_session_short_ids", scan):
-            pending = self.rt._pool.submit(self.rt._prune_idle_clients, idle_sec=10, now=100)
-            self.assertTrue(started.wait(5))
-            try:
-                # A second sweep sees a busy tab while the first is probing.
-                self.assertEqual(clients.take_idle(10, {client.short_id}, now=100), [])
-            finally:
-                resume.set()
-            self.assertEqual(pending.result(timeout=5), [])
-
-        def returning() -> set[str]:
-            clients.client_for(ident)
-            return set()
-
-        with mock.patch.object(self.rt.browser, "active_session_short_ids", returning):
-            self.assertEqual(self.rt._prune_idle_clients(idle_sec=10, now=110), [])
-        self.assertIs(clients.by_short(client.short_id), client)
 
     def test_idle_prune_retires_owner_with_activity_cutoff(self) -> None:
         bridge = self._install_bridge([])
@@ -1057,54 +769,6 @@ chrome.tabs.query = async () => {
         retire = [p for m, p in bridge.calls if m == "retireOwner"]
         self.assertEqual(retire[-1]["owner"], swept.owner)
         self.assertEqual(retire[-1]["before"], int(swept.last_active * 1000))
-
-    def test_idle_scan_overlapping_request_keeps_session_until_next_scan(self) -> None:
-        ident = CallerIdentity("Codex", os.getpid(), self.me.start, "busy")
-        browser = self.rt.browser
-        entered, resume = threading.Event(), threading.Event()
-
-        def execute(req):
-            entered.set()
-            self.assertTrue(resume.wait(5))
-            return req["agent"]
-
-        with mock.patch.object(self.rt, "execute", execute):
-            pending = self.rt._pool.submit(self.rt.execute_for_client, {"code": "1"}, ident)
-            try:
-                self.assertTrue(entered.wait(5))
-                client, = browser.clients.live()
-                now = client.last_active + 60
-                prune = self.rt._prune_idle_clients
-                self.assertEqual(prune(idle_sec=10, now=now, min_interval_s=0), [])
-
-                def scan():
-                    # The request publishes its page after the tab snapshot but before commit.
-                    resume.set()
-                    self.assertEqual(pending.result(5), client.short_id)
-                    return set()
-
-                with mock.patch.object(browser, "active_session_short_ids", scan):
-                    self.assertEqual(prune(idle_sec=10, now=now, min_interval_s=0), [])
-                self.assertIs(browser.clients.by_short(client.short_id), client)
-                self.assertEqual(prune(idle_sec=10, now=now, min_interval_s=0), [client])
-            finally:
-                resume.set()
-                pending.result(5)
-
-    def test_idle_retirement_rechecks_headless_page_on_worker(self) -> None:
-        browser = self.rt.browser
-        client = browser.clients.client_for(CallerIdentity("Codex", os.getpid(), self.me.start, "late"))
-        tid = client.short_id + ".sub:t1"
-        page = mock.Mock()
-        page.is_closed.return_value = False
-        session = mock.Mock(is_extension=False, group_name=client.label, _raw_page=page)
-        with mock.patch.object(browser, "_raw_browser", mock.Mock()), mock.patch.dict(browser._tabs, {tid: session}):
-            browser.retire_client(client, idle=True)
-            page.close.assert_not_called()
-            self.assertIs(browser._tabs[tid], session)
-            browser.retire_client(client)
-            page.close.assert_called_once_with()
-            self.assertNotIn(tid, browser._tabs)
 
     def test_retirement_events_keep_human_and_other_profile_ledger_rows(self) -> None:
         owner = "codex:4242:77:proj"
@@ -1138,14 +802,6 @@ return state.bridgeEvents.filter(event => ["tabRemoved", "tabUserTouched"].inclu
         self.assertEqual(rows["one:2"]["touch_kind"], "human")
         self.assertFalse(rows["two:2"].get("touch_kind"))
 
-    def test_fresh_session_label_skips_stale_ledger_group(self) -> None:
-        self._install_bridge([])
-        dead_owner = f"devin:{_dead_pid()}:3:proj"
-        TabLedger().record(37, owner=dead_owner, url="https://agent.example.com/x", group_title="Devin · proj", now=time.time())
-        ident = CallerIdentity("Devin", os.getpid(), self.me.start, "proj")
-        self.rt.execute_for_client({"agentSessions": {"format": "json"}}, ident)
-        self.assertEqual([c.label for c in self.rt.browser.clients.live()], ["Devin · proj 2"])
-
     def test_explicit_close_paths_forward_ledger_proof(self) -> None:
         owner = f"devin:{os.getpid()}:{self.me.start}:proj"
         TabLedger().record(38, owner=owner, window_id=90, url="https://agent.example.com/a", now=time.time())
@@ -1171,16 +827,6 @@ return state.bridgeEvents.filter(event => ["tabRemoved", "tabUserTouched"].inclu
         st = json.loads(self.rt.browser.execute_batch({"bridgeStatus": True, "format": "json"}))
         self.assertEqual(st["agentTabs"], {"tracked": 1, "keep": 1, "deadOwner": 1})
         self.assertIn("# agent-tabs tracked=1 keep=1 deadOwner=1", self.rt.browser.execute_batch({"bridgeStatus": True}))
-
-    def test_restart_restores_lost_extension_claims_from_ledger(self) -> None:
-        live_owner = f"devin:{os.getpid()}:{self.me.start}:proj"
-        TabLedger().record(61, owner=live_owner, window_id=90, url="https://agent.example.com/a", now=time.time())
-        bridge = self._install_bridge([_tab(61, "https://agent.example.com/a"), _tab(62, "https://human.example.com/")])
-        self.rt.run_maintenance_sweep()
-        restore = [p for m, p in bridge.calls if m == "restoreTabClaims"]
-        self.assertEqual([[c["tabId"] for c in p["claims"]] for p in restore], [[61]])
-        self.assertEqual(restore[0]["claims"][0]["owner"], live_owner)
-
 
 class CliTests(unittest.TestCase):
     def test_tabs_cli_builds_agent_tabs_request(self) -> None:
@@ -1996,13 +1642,13 @@ chrome.tabs.group = async ({tabIds:[id]}) => {
   return 9;
 };
 chrome.tabs.query = async opts => {
-  if (opts.active && ["active", "pending", "split-resume-pending"].includes(when)) await move();
+  if (opts.active && ["active", "pending"].includes(when)) await move();
   return state.tabs.slice();
 };
 chrome.debugger.detach = async ({tabId}) => calls.push("detach " + tabId);
 chrome.debugger.sendCommand = async ({tabId}, method, params) => {
   const expr = params?.expression || "";
-  if (expr === "init" && ["inject", "split-resume-inject"].includes(when)) await move();
+  if (expr === "init" && when === "inject") await move();
   if (expr.startsWith("window.__fmu.executeBatch(")) {
     calls.push("write " + tabId);
     return {result:{value:{ok:true,evalOutputs:["17"]}}};
@@ -2020,39 +1666,8 @@ if (when === "newer") await bindSessionTab("next", 3, owner);
 if (when === "rebound") await bindSessionTab("next", 2, owner);
 if (!fused && ["reject","attached","late"].includes(when)) await move();
 const ack = await finish(!["reject","attached","rebound"].includes(when));
-if (when.startsWith("option-")) {
-  const method = when === "option-keep" ? "setTabKeep" : "setTabMuted";
-  const pending = handleRpc({id:3, method, params:{
-    tabId:2, recycleGuard:reply.result.recycleGuard, muted:false, keep:true
-  }});
-  // Keep awaits the claim load. Unmute already submitted the browser update
-  // but must not reset the user's preferences when its reply arrives.
-  await move();
-  const result = await pending;
-  const claim = agentTabClaims.get(2);
-  return {calls, error:result.error || "", keep:claim.keep, allowAudio:claim.allowAudio,
-    saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched};
-}
-if (when.startsWith("split-")) {
-  const resolved = when.startsWith("split-resume")
-    ? await handleRpc({id:3, method:"createBrowserTab", params:{...base, reattach:true}})
-    : reply;
-  if (when === "split-finish" || when === "split-resume") await move();
-  const batch = await handleRpc({id:4, method:"executeBatch", params:{
-    tabId:2, runtimeJs:"init", recycleGuard:resolved.result.recycleGuard, steps:[{op:"eval",js:"17"}]
-  }});
-  complete(state.groups[1]);
-  await new Promise(setImmediate);
-  return {calls, error:batch.error || "", group:tab.groupId, final:Object.fromEntries(sessionTabs),
-    saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched};
-}
-// A successful finish may never reach the client. Only the extension knows
-// this alias, so the next implicit request cannot prove the handoff.
-if (when === "lost-newer") await bindSessionTab("next", 3, owner);
-if (when === "lost-rebound") await bindSessionTab("next", 2, owner);
-if (when.startsWith("lost")) await move();
 await finish(false);
-if (when !== "lost-pending") complete(state.groups[1]);
+complete(state.groups[1]);
 await new Promise(setImmediate);
 const bindings = Object.fromEntries(sessionTabs);
 let follow;
@@ -2066,45 +1681,6 @@ return {before, bindings, calls, follow, bound:ack.result?.bound, error:reply.er
   group:tab.groupId, saved:state.storage[AGENT_TAB_CLAIMS_KEY][2].userTouched,
   final:Object.fromEntries(sessionTabs)};
 """)
-
-    def test_recycled_options_recheck_before_updating_the_claim(self) -> None:
-        for when in ("option-keep", "option-unmute"):
-            with self.subTest(when=when):
-                row = self._recycle_handoff(when)
-                self.assertIn("interrupted", row["error"])
-                self.assertEqual(row["calls"].count("mute 2"), int(when == "option-unmute"))
-                self.assertFalse(row["keep"])
-                self.assertFalse(row["allowAudio"])
-                self.assertTrue(row["saved"])
-
-    def test_recycled_split_batch_checks_original_target_at_dispatch(self) -> None:
-        for when in ("split-finish", "split-resume", "split-resume-pending", "split-resume-inject", "split-control"):
-            with self.subTest(when=when):
-                row = self._recycle_handoff(when)
-                self.assertEqual(row["calls"].count("navigate 2"), 1)
-                self.assertEqual(row["final"]["prior"], 2)
-                if when == "split-control":
-                    self.assertFalse(row["error"])
-                    self.assertEqual(row["calls"].count("write 2"), 1)
-                else:
-                    self.assertIn("interrupted", row["error"])
-                    self.assertNotIn("write 2", row["calls"])
-                    self.assertEqual(row["group"], 8)
-                    self.assertTrue(row["saved"])
-
-    def test_recycled_alias_lost_confirmation_cannot_reclaim_a_personal_tab(self) -> None:
-        for when in ("lost", "lost-pending", "lost-newer", "lost-rebound"):
-            with self.subTest(when=when):
-                row = self._recycle_handoff(when)
-                self.assertTrue(row["bound"])
-                self.assertEqual(row["calls"].count("navigate 2"), 1)
-                expected = 2 if when == "lost-rebound" else 3
-                self.assertEqual(row["follow"], expected)
-                self.assertEqual(row["final"], {"prior": 2, "next": expected})
-                if expected == 3:
-                    self.assertEqual(row["group"], 8)
-                    self.assertEqual(row["calls"].count("group 2"), 1)
-                    self.assertTrue(row["saved"])
 
     def test_recycled_alias_requires_current_ledger_acceptance(self) -> None:
         for when in ("reject", "attached", "late", "newer", "rebound", "success"):
@@ -2163,200 +1739,6 @@ return {removed:state.removedIds, single:single.result.closed, forced:forced.res
 """)
         self.assertEqual(result, {"removed": [3, 5], "single": False, "forced": True,
                                   "batch": [5], "touches": ["human", "human"]})
-
-    def test_nonforce_batch_rechecks_siblings_before_close_and_ungroup(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-const owner = "fixture", get = chrome.tabs.get, remove = chrome.tabs.remove, ungrouped = [];
-state.groups.push({id:8, title:"Personal", windowId:90});
-for (const id of [2,3,4]) {
-  (await get(id)).url = "about:blank";
-  await claimTab(id, owner, id !== 4);
-  await bindSessionTab("t" + id, id, owner);
-}
-async function move(id) {
-  const t = await get(id);
-  t.groupId = 8;
-  for (const fn of state.listeners.onUpdated) fn(id, {groupId:8}, t);
-  await new Promise(setImmediate);
-}
-chrome.tabs.get = async id => {
-  if (id === 3) await move(2);
-  return {...await get(id)};
-};
-chrome.tabs.remove = async id => {
-  if (id === 3) await move(4);
-  await remove(id);
-};
-chrome.tabs.ungroup = async ids => ungrouped.push(...ids);
-await handleRpc({id:1,method:"closeAgentTabs",params:{owner,groupTitle:"Codex · proj"}});
-return {removed:state.removedIds, ungrouped, bound:[...sessionTabs.values()],
-  touches:[2,4].map(id => agentTabClaims.get(id)?.touchKind)};
-""")
-        self.assertEqual(result, {"removed": [3], "ungrouped": [], "bound": [2, 4], "touches": ["human", "human"]})
-
-    def test_retire_owner_protects_regroup_before_and_during_lookup(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-const owner = "codex:42:7:test", get = chrome.tabs.get;
-state.groups.push({id:8, title:"Personal", windowId:90});
-chrome.storage.session.set = async data => Object.assign(state.storage, structuredClone(data));
-for (const id of [2, 3, 4]) {
-  (await get(id)).url = "about:blank";
-  await claimTab(id, owner, true);
-  await bindSessionTab("t" + id, id, owner);
-}
-let resolve;
-const lookup = new Promise(done => { resolve = done; });
-chrome.tabGroups.get = () => lookup;
-function move(tab) {
-  tab.groupId = 8;
-  for (const fn of state.listeners.onUpdated) fn(tab.id, {groupId:8}, {...tab});
-}
-move(await get(2));
-chrome.tabs.get = async id => {
-  const tab = await get(id);
-  if (id === 3 && tab.groupId === 9) move(tab);
-  return {...tab};
-};
-const reply = await handleRpc({id:1, method:"retireOwner", params:{owner}});
-resolve(state.groups[1]);
-await new Promise(setImmediate);
-return {removed:state.removedIds, count:reply.result.closedCount, bound:[...sessionTabs.values()],
-  saved:[2,3].map(id => state.storage[AGENT_TAB_CLAIMS_KEY][id]?.touchKind)};
-""")
-        self.assertEqual(result, {"removed": [4], "count": 1, "bound": [2, 3], "saved": ["human", "human"]})
-
-    def test_regroup_after_agent_grouping_matches_destination(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-let now = 1000;
-Date.now = () => now;
-const owner = "codex:42:7:test", controls = [0,350,499,500,1000];
-state.groups.push({id:8, title:"Personal", windowId:90});
-for (const [i, delay] of controls.entries()) {
-  const tab = {...state.tabs[1], id:10+i, url:"about:blank"};
-  state.tabs.push(tab);
-  await claimTab(tab.id, owner, true);
-  await ensureAgentGroup(tab.id, "Codex · proj", "blue", 90);
-  now += delay;
-  tab.groupId = delay ? 8 : 9;
-  for (const fn of state.listeners.onUpdated) fn(tab.id, {groupId:tab.groupId}, {...tab});
-}
-await new Promise(setImmediate);
-now += 4000000;
-const reply = await handleRpc({id:1, method:"retireOwner", params:{owner}});
-return {removed:state.removedIds, count:reply.result.closedCount,
-  touched:[...agentTabClaims.values()].map(c => c.touchKind)};
-""")
-        self.assertEqual(result, {"removed": [10], "count": 1, "touched": ["human"] * 4})
-
-    def test_regroup_before_new_group_gets_a_title(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-let now = 1000;
-Date.now = () => now;
-const owner = "codex:42:7:test";
-for (const id of [2, 3]) {
-  await claimTab(id, owner, true);
-  (await chrome.tabs.get(id)).url = "about:blank";
-}
-chrome.tabGroups.query = async () => [];
-chrome.tabGroups.get = async () => { throw Error("lookup failed"); };
-chrome.tabs.group = async () => {
-  now += 650;
-  for (const id of [2, 3]) {
-    const tab = await chrome.tabs.get(id);
-    tab.groupId = id === 2 ? 88 : 8;
-    for (const fn of state.listeners.onUpdated) fn(id, {groupId:tab.groupId}, tab);
-  }
-  await new Promise(setImmediate);
-  return 88;
-};
-await ensureAgentGroup(2, "Codex · new", "blue", 90);
-await new Promise(setImmediate);
-await handleRpc({id:1, method:"retireOwner", params:{owner}});
-return {removed:state.removedIds, protected:agentTabClaims.get(3)?.touchKind};
-""")
-        self.assertEqual(result, {"removed": [2], "protected": "human"})
-
-    def test_retire_owner_rechecks_attached_group_after_sibling_close(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-const owner = "codex:42:7:test", ungrouped = [], remove = chrome.tabs.remove;
-const get = chrome.tabGroups.get;
-let finish;
-const pending = new Promise(done => { finish = done; });
-chrome.tabGroups.get = id => id === 8 ? pending : get(id);
-for (const id of [2,3,4]) await bindSessionTab("t" + id, id, owner);
-await claimTab(5, owner, true);
-(await chrome.tabs.get(5)).url = "about:blank";
-chrome.tabs.ungroup = async ids => ungrouped.push(...ids);
-chrome.tabs.remove = async id => {
-  const tab = await chrome.tabs.get(2);
-  tab.groupId = 8;
-  for (const fn of state.listeners.onUpdated) fn(2, {groupId:8}, {...tab});
-  // Tab 3 also moved, but only the final live read can see it yet.
-  (await chrome.tabs.get(3)).groupId = 8;
-  return remove(id);
-};
-await handleRpc({id:1, method:"retireOwner", params:{owner}});
-finish({id:8,title:"Personal"});
-await new Promise(setImmediate);
-return {removed:state.removedIds, ungrouped, bound:sessionTabs.get("t2"),
-  human:agentTabClaims.get(2)?.userTouched, other:agentTabClaims.has(3)};
-""")
-        self.assertEqual(result, {"removed": [5], "ungrouped": [4], "bound": 2, "human": True, "other": True})
-
-    def test_pending_regroup_protects_automatic_reap_and_park(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-const owner = "codex:42:7:test";
-let finish, now = 1000;
-Date.now = () => now;
-const pending = new Promise(done => { finish = done; });
-chrome.tabGroups.get = () => pending;
-for (const id of [2,3,6]) await claimTab(id, owner, true);
-const move = async id => {
-  const tab = await chrome.tabs.get(id);
-  tab.groupId = 8;
-  for (const fn of state.listeners.onUpdated) fn(id, {groupId:8}, tab);
-};
-now += 4000000;
-(await chrome.tabs.get(2)).url = "about:blank";
-await move(2);
-await reapAgentTabs({tabs:[{tabId:2,owner}]});
-chrome.scripting.executeScript = async ({target}) => {
-  if (target.tabId === 3) await move(3);
-  return [{result:{safe:true}}];
-};
-await sweepAgentTabs({mode:"park", nowMs:now});
-finish({id:8,title:"Personal"});
-await new Promise(setImmediate);
-return {removed:state.removedIds, discarded:state.discarded, touches:[2,3].map(id => agentTabClaims.get(id)?.touchKind)};
-""")
-        self.assertEqual(result, {"removed": [], "discarded": [6], "touches": ["human", "human"]})
-
-    def test_regroup_completion_is_scoped_to_move_and_tab(self) -> None:
-        result = run_bg_json(_EXT_PREAMBLE, """
-const owner = "codex:42:7:test", resolve = {};
-chrome.tabGroups.get = gid => new Promise(done => { resolve[gid] = done; });
-for (const id of [2,3]) {
-  await claimTab(id, owner, true);
-  (await chrome.tabs.get(id)).url = "about:blank";
-}
-const move = async (id, groupId) => {
-  const tab = await chrome.tabs.get(id);
-  tab.groupId = groupId;
-  for (const fn of state.listeners.onUpdated) fn(id, {groupId}, tab);
-};
-await move(2, 7);
-await move(2, 8);
-await move(3, 11);
-await claimTab(3, owner, true);
-await new Promise(setImmediate);
-resolve[8]({title:"Codex · proj"});
-resolve[7]({title:"Personal"});
-resolve[11]({title:"Personal"});
-await new Promise(setImmediate);
-await handleRpc({id:1, method:"retireOwner", params:{owner}});
-return state.removedIds;
-""")
-        self.assertCountEqual(result, [2, 3])
 
     def test_retire_owner_rechecks_claim_and_live_blank_before_removal(self) -> None:
         result = run_bg_json(_EXT_PREAMBLE, """

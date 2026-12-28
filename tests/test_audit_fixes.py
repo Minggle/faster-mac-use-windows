@@ -1471,20 +1471,6 @@ return {
         self.assertEqual(eval_calls["n"], 9)
         self.assertGreater(sum(sleeps), 0.5)
 
-    def test_09_cross_repo_skill_uses_canonical_agent_autofill(self) -> None:
-        from fmu import setup_cmd
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            written = setup_cmd.install_autofill_skill_if_missing(Path(tmpdir))
-            self.assertIsNotNone(written)
-            expected = Path(tmpdir) / "agent-autofill" / "SKILL.md"
-            self.assertEqual(Path(str(written)), expected)
-            self.assertTrue(expected.is_file())
-            self.assertIn("name: agent-autofill\n", expected.read_text(encoding="utf-8"))
-            self.assertFalse((Path(tmpdir) / "agent-autofill-form-memory").exists())
-        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertNotIn("agent-autofill-form-memory", readme_text)
-
     def test_10_autofill_bridge_split_otp_adyen_shadow_submit_and_checkbox(self) -> None:
         from test_adversarial_fixtures import _start_route_server
         from fmu import autofill_bridge

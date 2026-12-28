@@ -20,6 +20,7 @@ def standalone(tmp_path_factory):
     return binary
 
 
+@pytest.mark.live_macos
 @pytest.mark.parametrize("control,value,expected", [
     ("menuOutline", True, "Reset Agent State"),
     ("menuAction", "Missing fixture item", "Error: no actionable menu item"),

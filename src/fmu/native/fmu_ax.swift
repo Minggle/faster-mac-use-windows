@@ -583,8 +583,12 @@ struct BatchRequest: Codable {
     let clickStatusBar: Bool?
     let highlightWindow: Bool?
     let togglePreview: Bool?
+    let livePreview: Bool?
     let toggleZoom: Bool?
     let liveView: Bool?
+    let popover: Bool?
+    let selectSession: String?
+    let keepAlive: Bool?
     let menuOutline: Bool?
     let menuAction: String?
     let dumpUiSnapshots: String?
@@ -4289,7 +4293,13 @@ func loadFmuPrefs() -> [String: Any] {
 
 func saveFmuPrefs(_ updates: [String: Any]) {
     var prefs = loadFmuPrefs()
-    for (k, v) in updates { prefs[k] = v }
+    for (k, v) in updates {
+        if v is NSNull {
+            prefs.removeValue(forKey: k)
+        } else {
+            prefs[k] = v
+        }
+    }
     try? FileManager.default.createDirectory(atPath: (fmuPrefsPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
     if let data = try? JSONSerialization.data(withJSONObject: prefs, options: [.prettyPrinted, .sortedKeys]) {
         try? data.write(to: URL(fileURLWithPath: fmuPrefsPath), options: .atomic)
@@ -4324,7 +4334,7 @@ func chromeGroupColor(_ name: String) -> NSColor {
 }
 
 enum FMUIcon {
-    case play, stop, target, monitor, expand, compact, dock, reset, close, closeTabs, shield
+    case play, stop, target, monitor, expand, compact, dock, reset, close, closeTabs, shield, pin
 
     func draw(in r: NSRect, color: NSColor) {
         let w = r.width
@@ -4429,6 +4439,16 @@ enum FMUIcon {
             path.line(to: pt(0.46, 0.37))
             path.line(to: pt(0.66, 0.59))
             path.stroke()
+        case .pin:
+            path.move(to: pt(0.56, 0.88))
+            path.line(to: pt(0.88, 0.56))
+            path.move(to: pt(0.72, 0.72))
+            path.line(to: pt(0.48, 0.48))
+            path.move(to: pt(0.32, 0.62))
+            path.line(to: pt(0.62, 0.32))
+            path.move(to: pt(0.44, 0.44))
+            path.line(to: pt(0.14, 0.14))
+            path.stroke()
         }
     }
 
@@ -4493,8 +4513,14 @@ private enum HudFonts {
         string: "LIVE HOLD",
         attributes: [.font: liveBadgeFont, .foregroundColor: liveHoldColor]
     )
+    static let idleLastFrameColor = NSColor(calibratedWhite: 0.74, alpha: 0.88)
+    static let idleLastFrameStr = NSAttributedString(
+        string: "IDLE — LAST FRAME",
+        attributes: [.font: liveBadgeFont, .foregroundColor: idleLastFrameColor]
+    )
     static let liveInFlightSize: NSSize = liveInFlightStr.size()
     static let liveHoldSize: NSSize = liveHoldStr.size()
+    static let idleLastFrameSize: NSSize = idleLastFrameStr.size()
 }
 
 func cleanDisplayText(_ raw: String) -> String {
@@ -4883,7 +4909,15 @@ final class FMUHighlightView: NSView {
     }
 }
 
+struct SessionTabInfo {
+    let key: String
+    let label: String
+    let active: Bool
+    let selected: Bool
+}
+
 final class FMUHudView: NSView {
+    var isPopoverMode: Bool = false
     var state: String = "idle"
     var isLiveInFlight: Bool = false
     var elapsedSec: Double = 0.0
@@ -4895,6 +4929,7 @@ final class FMUHudView: NSView {
     var justResumed: Bool = false
     var showPreview: Bool = false
     var isZoomedPreview: Bool = false
+    var isPinnedLiveView: Bool = false
     var highlightActive: Bool = false
     var isHeadlessWeb: Bool = false
     var screenCaptureGranted: Bool = true
@@ -4903,19 +4938,24 @@ final class FMUHudView: NSView {
     var cursorPt: CGPoint?
     var cursorLabel: String = ""
     var agentLabel: String = ""
+    var sessionTabs: [SessionTabInfo] = []
     var isHovered: Bool = false
     var isStopHovered: Bool = false
     var isCloseHovered: Bool = false
     var isHighlightHovered: Bool = false
     var isTogglePreviewHovered: Bool = false
     var isZoomHovered: Bool = false
+    var isPinHovered: Bool = false
     var isPreviewHovered: Bool = false
+    var hoveredSessionKey: String? = nil
     fileprivate var closeRect: NSRect = .zero
     fileprivate var highlightBtnRect: NSRect = .zero
     fileprivate var togglePreviewBtnRect: NSRect = .zero
     fileprivate var zoomBtnRect: NSRect = .zero
+    fileprivate var pinBtnRect: NSRect = .zero
     fileprivate var stopBtnRect: NSRect = .zero
     fileprivate var previewStageRect: NSRect = .zero
+    fileprivate var sessionTabRects: [(key: String, rect: NSRect)] = []
     private var trackingArea: NSTrackingArea?
     private var dragStartMouseScreen: NSPoint?
     private var dragStartWinOrigin: NSPoint?
@@ -4956,19 +4996,23 @@ final class FMUHudView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let overClose = closeRect.width > 0 && closeRect.insetBy(dx: -4, dy: -4).contains(pt)
-        let overStop = (state == "working") && stopBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
-        let overHl = (state == "working") && highlightBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
-        let overToggle = (state == "working") && togglePreviewBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
-        let overZoom = (state == "working" && showPreview) && zoomBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
-        let overPrev = (state == "working" && showPreview) && previewStageRect.contains(pt)
-        if overClose != isCloseHovered || overStop != isStopHovered || overHl != isHighlightHovered || overToggle != isTogglePreviewHovered || overZoom != isZoomHovered || overPrev != isPreviewHovered || !isHovered {
+        let overStop = stopBtnRect.width > 0 && stopBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
+        let overHl = highlightBtnRect.width > 0 && highlightBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
+        let overToggle = togglePreviewBtnRect.width > 0 && togglePreviewBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
+        let overZoom = zoomBtnRect.width > 0 && zoomBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
+        let overPin = pinBtnRect.width > 0 && pinBtnRect.insetBy(dx: -2, dy: -2).contains(pt)
+        let overPrev = showPreview && previewStageRect.width > 0 && previewStageRect.contains(pt)
+        let overTab = sessionTabRects.first(where: { $0.rect.contains(pt) })?.key
+        if overClose != isCloseHovered || overStop != isStopHovered || overHl != isHighlightHovered || overToggle != isTogglePreviewHovered || overZoom != isZoomHovered || overPin != isPinHovered || overPrev != isPreviewHovered || overTab != hoveredSessionKey || !isHovered {
             isHovered = true
             isCloseHovered = overClose
             isStopHovered = overStop
             isHighlightHovered = overHl
             isTogglePreviewHovered = overToggle
             isZoomHovered = overZoom
+            isPinHovered = overPin
             isPreviewHovered = overPrev
+            hoveredSessionKey = overTab
             needsDisplay = true
         }
     }
@@ -4980,19 +5024,24 @@ final class FMUHudView: NSView {
         isHighlightHovered = false
         isTogglePreviewHovered = false
         isZoomHovered = false
+        isPinHovered = false
         isPreviewHovered = false
+        hoveredSessionKey = nil
         NSCursor.arrow.set()
         needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
         didDragHud = false
-        dragStartMouseScreen = NSEvent.mouseLocation
-        dragStartWinOrigin = window?.frame.origin
+        if !isPopoverMode {
+            dragStartMouseScreen = NSEvent.mouseLocation
+            dragStartWinOrigin = window?.frame.origin
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let startMouse = dragStartMouseScreen,
+        guard !isPopoverMode,
+              let startMouse = dragStartMouseScreen,
               let startOrigin = dragStartWinOrigin,
               let win = window else { return }
         let cur = NSEvent.mouseLocation
@@ -5004,7 +5053,7 @@ final class FMUHudView: NSView {
         didDragHud = true
         let newOrigin = NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy)
         win.setFrameOrigin(newOrigin)
-        MenuBarController.shared.setCustomHudOrigin(newOrigin)
+        MenuBarController.shared.setCustomHudOrigin(newOrigin, persist: false)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -5012,47 +5061,68 @@ final class FMUHudView: NSView {
         dragStartMouseScreen = nil
         dragStartWinOrigin = nil
         didDragHud = false
-        if wasDrag { return }
-
-        let pt = convert(event.locationInWindow, from: nil)
-        if closeRect.width > 0 && closeRect.insetBy(dx: -4, dy: -4).contains(pt) {
-            if state == "stopped" {
-                MenuBarController.shared.dismissStoppedHud()
-            } else {
-                MenuBarController.shared.dismissHoldingHud()
+        if wasDrag {
+            if let origin = window?.frame.origin {
+                MenuBarController.shared.setCustomHudOrigin(origin, persist: true)
             }
             return
         }
-        if state == "working" {
-            if stopBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
-                MenuBarController.shared.performPrimaryClick()
-                return
+
+        let pt = convert(event.locationInWindow, from: nil)
+        for tab in sessionTabRects where tab.rect.contains(pt) {
+            MenuBarController.shared.selectSession(tab.key)
+            return
+        }
+        if closeRect.width > 0 && closeRect.insetBy(dx: -4, dy: -4).contains(pt) {
+            if isPopoverMode {
+                MenuBarController.shared.setPopoverVisible(false)
+            } else if state == "stopped" {
+                MenuBarController.shared.dismissStoppedHud()
+            } else {
+                MenuBarController.shared.setLiveView(false)
             }
-            if togglePreviewBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
-                MenuBarController.shared.toggleLivePreview()
-                return
+            return
+        }
+        if pinBtnRect.width > 0 && pinBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            if isPopoverMode {
+                MenuBarController.shared.pinFromPopover()
+            } else {
+                MenuBarController.shared.setLiveView(false)
             }
-            if showPreview && zoomBtnRect.width > 0 && zoomBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
-                MenuBarController.shared.toggleZoomPreview()
-                return
+            return
+        }
+        if stopBtnRect.width > 0 && stopBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            if state == "stopped" {
+                MenuBarController.shared.triggerResume()
+            } else {
+                MenuBarController.shared.triggerStop(reason: "User clicked Stop in fmu preview")
             }
-            if highlightBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
-                MenuBarController.shared.triggerHighlightWindow()
-                return
-            }
-            if showPreview && previewStageRect.contains(pt) {
-                if event.clickCount >= 2 {
-                    MenuBarController.shared.toggleZoomPreview()
-                } else {
-                    MenuBarController.shared.triggerHighlightWindow()
-                }
-                return
-            }
+            return
+        }
+        if togglePreviewBtnRect.width > 0 && togglePreviewBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            MenuBarController.shared.toggleLivePreview()
+            return
+        }
+        if showPreview && zoomBtnRect.width > 0 && zoomBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            MenuBarController.shared.toggleZoomPreview()
+            return
+        }
+        if highlightBtnRect.width > 0 && highlightBtnRect.insetBy(dx: -3, dy: -3).contains(pt) {
             MenuBarController.shared.triggerHighlightWindow()
             return
         }
+        if showPreview && previewStageRect.width > 0 && previewStageRect.contains(pt) {
+            if event.clickCount >= 2 {
+                MenuBarController.shared.toggleZoomPreview()
+            } else if state == "working" || !target.isEmpty {
+                MenuBarController.shared.triggerHighlightWindow()
+            }
+            return
+        }
         if state == "stopped" {
-            MenuBarController.shared.performPrimaryClick()
+            MenuBarController.shared.triggerResume()
+        } else if state == "working" {
+            MenuBarController.shared.triggerHighlightWindow()
         }
     }
 
@@ -5073,50 +5143,53 @@ final class FMUHudView: NSView {
         NSColor(calibratedRed: bgWhite, green: bgWhite + 0.01, blue: bgWhite + 0.03, alpha: 0.97).setFill()
         bgPath.fill()
 
-        // High-contrast status border
-        bgPath.lineWidth = highlightActive ? 2.0 : (isHovered ? 1.8 : 1.5)
+        // Calm status border
+        bgPath.lineWidth = highlightActive ? 2.0 : (isHovered ? 1.6 : 1.3)
         if state == "stopped" {
-            NSColor(calibratedRed: 1.0, green: 0.27, blue: 0.23, alpha: 0.95).setStroke()
+            NSColor(calibratedRed: 1.0, green: 0.27, blue: 0.23, alpha: 0.92).setStroke()
         } else if state == "working" {
-            let borderAlpha: CGFloat = highlightActive ? 1.0 : 0.92
-            NSColor(calibratedRed: 0.20, green: 0.88, blue: 0.40, alpha: borderAlpha).setStroke()
+            let borderAlpha: CGFloat = highlightActive ? 1.0 : 0.85
+            NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.40, alpha: borderAlpha).setStroke()
         } else {
-            NSColor(calibratedWhite: 0.45, alpha: 0.65).setStroke()
+            NSColor(calibratedWhite: 0.42, alpha: 0.62).setStroke()
         }
         bgPath.stroke()
 
-        // Top header bar is always 44pt tall at the top of the HUD card
+        // Top header bar is always 44pt tall at the top of the card
         let headerMidY = bounds.maxY - 22.0
-        let iconCenter = CGPoint(x: 21, y: headerMidY)
+        let iconCenter = CGPoint(x: 20, y: headerMidY)
 
         if state == "stopped" {
-            let circle = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 8, y: iconCenter.y - 8, width: 16, height: 16))
+            let circle = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 7.5, y: iconCenter.y - 7.5, width: 15, height: 15))
             NSColor(calibratedRed: 1.0, green: 0.23, blue: 0.19, alpha: 1.0).setFill()
             circle.fill()
-            let sq = NSBezierPath(roundedRect: NSRect(x: iconCenter.x - 3.5, y: iconCenter.y - 3.5, width: 7, height: 7), xRadius: 1.2, yRadius: 1.2)
+            let sq = NSBezierPath(roundedRect: NSRect(x: iconCenter.x - 3.2, y: iconCenter.y - 3.2, width: 6.4, height: 6.4), xRadius: 1.1, yRadius: 1.1)
             NSColor.white.setFill()
             sq.fill()
         } else if state == "working" {
-            let track = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 8, y: iconCenter.y - 8, width: 16, height: 16))
-            track.lineWidth = 2.0
-            NSColor(calibratedRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.25).setStroke()
+            let track = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 7.5, y: iconCenter.y - 7.5, width: 15, height: 15))
+            track.lineWidth = 1.8
+            NSColor(calibratedRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.24).setStroke()
             track.stroke()
 
             let startDeg = CGFloat((spinnerPhase * 45) % 360)
-            let endDeg = startDeg + 230.0
+            let endDeg = startDeg + 215.0
             let arc = NSBezierPath()
-            arc.appendArc(withCenter: iconCenter, radius: 8.0, startAngle: startDeg, endAngle: endDeg, clockwise: false)
-            arc.lineWidth = 2.2
+            arc.appendArc(withCenter: iconCenter, radius: 7.5, startAngle: startDeg, endAngle: endDeg, clockwise: false)
+            arc.lineWidth = 2.0
             arc.lineCapStyle = .round
-            NSColor(calibratedRed: 0.22, green: 0.92, blue: 0.42, alpha: 1.0).setStroke()
+            NSColor(calibratedRed: 0.22, green: 0.90, blue: 0.42, alpha: 1.0).setStroke()
             arc.stroke()
 
-            let dot = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 3.5, y: iconCenter.y - 3.5, width: 7, height: 7))
-            NSColor(calibratedRed: 0.22, green: 0.92, blue: 0.42, alpha: 1.0).setFill()
+            let dot = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 3.2, y: iconCenter.y - 3.2, width: 6.4, height: 6.4))
+            NSColor(calibratedRed: 0.22, green: 0.90, blue: 0.42, alpha: 1.0).setFill()
             dot.fill()
         } else {
-            let circle = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 7, y: iconCenter.y - 7, width: 14, height: 14))
-            NSColor(calibratedRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.9).setFill()
+            let dotColor = justResumed
+                ? NSColor(calibratedRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.9)
+                : NSColor(calibratedWhite: 0.56, alpha: 0.85)
+            let circle = NSBezierPath(ovalIn: NSRect(x: iconCenter.x - 5.5, y: iconCenter.y - 5.5, width: 11, height: 11))
+            dotColor.setFill()
             circle.fill()
         }
 
@@ -5125,14 +5198,17 @@ final class FMUHudView: NSView {
         highlightBtnRect = .zero
         togglePreviewBtnRect = .zero
         zoomBtnRect = .zero
+        pinBtnRect = .zero
         stopBtnRect = .zero
         previewStageRect = .zero
+        sessionTabRects = []
 
         var rightEdge = bounds.maxX - 9
         var leftOfButtons = rightEdge
-        let btnH: CGFloat = 25
+        let btnH: CGFloat = 24
 
-        if state == "stopped" || (state == "working" && !isLiveInFlight) {
+        // Close / Unpin X button
+        if isPopoverMode || state == "stopped" || state == "idle" || (state == "working" && !isLiveInFlight) {
             let xRect = NSRect(x: rightEdge - 20, y: headerMidY - 10, width: 20, height: 20)
             closeRect = xRect
             if isCloseHovered {
@@ -5144,18 +5220,19 @@ final class FMUHudView: NSView {
                 in: NSRect(x: xRect.midX - 5, y: xRect.midY - 5, width: 10, height: 10),
                 color: NSColor(calibratedWhite: isCloseHovered ? 1.0 : 0.72, alpha: 0.95)
             )
-            rightEdge = xRect.minX - 6
+            rightEdge = xRect.minX - 5
             leftOfButtons = rightEdge
         }
 
+        // Stop / Resume button
         if state == "stopped" || state == "working" {
             let btnText: String
             let btnIcon: FMUIcon
             let btnColor: NSColor
             if state == "stopped" {
-                btnText = "Click to Resume"
+                btnText = "Resume"
                 btnIcon = .play
-                btnColor = (isHovered && !isCloseHovered)
+                btnColor = (isStopHovered || (isHovered && !isCloseHovered && !isPinHovered))
                     ? NSColor(calibratedRed: 0.20, green: 0.78, blue: 0.35, alpha: 1.0)
                     : NSColor(calibratedRed: 0.16, green: 0.68, blue: 0.29, alpha: 1.0)
             } else {
@@ -5163,7 +5240,7 @@ final class FMUHudView: NSView {
                 btnIcon = .stop
                 btnColor = isStopHovered
                     ? NSColor(calibratedRed: 1.0, green: 0.28, blue: 0.24, alpha: 1.0)
-                    : NSColor(calibratedRed: 0.92, green: 0.20, blue: 0.18, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.90, green: 0.20, blue: 0.18, alpha: 1.0)
             }
 
             let btnAttrs: [NSAttributedString.Key: Any] = [
@@ -5172,10 +5249,10 @@ final class FMUHudView: NSView {
             ]
             let btnAttrStr = NSAttributedString(string: btnText, attributes: btnAttrs)
             let btnTextSz = btnAttrStr.size()
-            let btnW = ceil(btnTextSz.width) + 29
+            let btnW = ceil(btnTextSz.width) + 25
             let btnRect = NSRect(x: rightEdge - btnW, y: headerMidY - btnH / 2, width: btnW, height: btnH)
             stopBtnRect = btnRect
-            let btnPath = NSBezierPath(roundedRect: btnRect, xRadius: 6.5, yRadius: 6.5)
+            let btnPath = NSBezierPath(roundedRect: btnRect, xRadius: 6, yRadius: 6)
             btnColor.setFill()
             btnPath.fill()
             if isStopHovered {
@@ -5187,40 +5264,96 @@ final class FMUHudView: NSView {
             leftOfButtons = btnRect.minX - 5
         }
 
-        // Secondary Highlight + Zoom + Preview Toggle buttons when working
-        if state == "working" {
-            // 1. Compact preview expand/collapse toggle button (vector chevron)
-            let togW: CGFloat = 24
-            let togRect = NSRect(x: leftOfButtons - togW, y: headerMidY - btnH / 2, width: togW, height: btnH)
-            togglePreviewBtnRect = togRect
-            let togPath = NSBezierPath(roundedRect: togRect, xRadius: 6, yRadius: 6)
-            NSColor(calibratedWhite: isTogglePreviewHovered ? 0.32 : 0.20, alpha: 0.88).setFill()
-            togPath.fill()
-            togPath.lineWidth = 1.0
-            NSColor(calibratedWhite: isTogglePreviewHovered ? 0.65 : 0.38, alpha: 0.85).setStroke()
-            togPath.stroke()
-
-            let chev = NSBezierPath()
-            let cx = togRect.midX
-            let cy = togRect.midY
-            if showPreview {
-                chev.move(to: NSPoint(x: cx - 4.2, y: cy - 1.8))
-                chev.line(to: NSPoint(x: cx, y: cy + 2.4))
-                chev.line(to: NSPoint(x: cx + 4.2, y: cy - 1.8))
+        // Pin / Unpin PiP button
+        do {
+            let pinAttrs: [NSAttributedString.Key: Any] = [
+                .font: HudFonts.semibold105,
+                .foregroundColor: NSColor.white
+            ]
+            let pinStr = NSAttributedString(string: isPopoverMode ? "Pin" : "", attributes: pinAttrs)
+            let pinW: CGFloat = isPopoverMode ? (ceil(pinStr.size().width) + 22) : 24
+            let pinRect = NSRect(x: leftOfButtons - pinW, y: headerMidY - btnH / 2, width: pinW, height: btnH)
+            pinBtnRect = pinRect
+            let pinPath = NSBezierPath(roundedRect: pinRect, xRadius: 6, yRadius: 6)
+            let pinActive = !isPopoverMode && isPinnedLiveView
+            let fillWhite: CGFloat = pinActive ? 0.28 : (isPinHovered ? 0.32 : 0.20)
+            NSColor(calibratedWhite: fillWhite, alpha: 0.90).setFill()
+            pinPath.fill()
+            pinPath.lineWidth = pinActive ? 1.2 : 1.0
+            if pinActive {
+                NSColor(calibratedRed: 0.30, green: 0.86, blue: 0.50, alpha: 0.85).setStroke()
             } else {
-                chev.move(to: NSPoint(x: cx - 4.2, y: cy + 1.8))
-                chev.line(to: NSPoint(x: cx, y: cy - 2.4))
-                chev.line(to: NSPoint(x: cx + 4.2, y: cy + 1.8))
+                NSColor(calibratedWhite: isPinHovered ? 0.65 : 0.38, alpha: 0.85).setStroke()
             }
-            chev.lineWidth = 1.8
-            chev.lineCapStyle = .round
-            chev.lineJoinStyle = .round
-            NSColor(calibratedWhite: 0.94, alpha: 1.0).setStroke()
-            chev.stroke()
-            leftOfButtons = togRect.minX - 5
+            pinPath.stroke()
+            if isPopoverMode {
+                drawIconLabel(.pin, pinStr, centeredIn: pinRect, iconSize: 10, color: .white)
+            } else {
+                FMUIcon.pin.draw(in: NSRect(x: pinRect.midX - 5.5, y: pinRect.midY - 5.5, width: 11, height: 11), color: .white)
+            }
+            leftOfButtons = pinRect.minX - 5
+        }
 
-            // 2. HD Large Monitor Zoom toggle when preview is expanded
-            if showPreview {
+        // Preview toggle button (explicit 1-click "Preview: On/Off" in popover, chevron in pinned PiP) + Zoom + Highlight
+        if state == "working" || state == "idle" {
+            if isPopoverMode {
+                let togText = showPreview ? "Preview: On" : "Preview: Off"
+                let togAttrs: [NSAttributedString.Key: Any] = [
+                    .font: HudFonts.semibold105,
+                    .foregroundColor: showPreview
+                        ? NSColor.white
+                        : NSColor(calibratedWhite: 0.78, alpha: 0.95)
+                ]
+                let togStr = NSAttributedString(string: togText, attributes: togAttrs)
+                let togW = ceil(togStr.size().width) + 14
+                let togRect = NSRect(x: leftOfButtons - togW, y: headerMidY - btnH / 2, width: togW, height: btnH)
+                togglePreviewBtnRect = togRect
+                let togPath = NSBezierPath(roundedRect: togRect, xRadius: 6, yRadius: 6)
+                let fillW: CGFloat = showPreview ? (isTogglePreviewHovered ? 0.30 : 0.22) : (isTogglePreviewHovered ? 0.24 : 0.14)
+                NSColor(calibratedWhite: fillW, alpha: 0.90).setFill()
+                togPath.fill()
+                togPath.lineWidth = showPreview ? 1.1 : 1.0
+                if showPreview {
+                    NSColor(calibratedRed: 0.26, green: 0.86, blue: 0.46, alpha: 0.80).setStroke()
+                } else {
+                    NSColor(calibratedWhite: isTogglePreviewHovered ? 0.60 : 0.35, alpha: 0.85).setStroke()
+                }
+                togPath.stroke()
+                let sz = togStr.size()
+                togStr.draw(in: NSRect(x: togRect.midX - sz.width / 2.0, y: togRect.midY - sz.height / 2.0, width: ceil(sz.width) + 1, height: ceil(sz.height) + 1))
+                leftOfButtons = togRect.minX - 5
+            } else {
+                let togW: CGFloat = 24
+                let togRect = NSRect(x: leftOfButtons - togW, y: headerMidY - btnH / 2, width: togW, height: btnH)
+                togglePreviewBtnRect = togRect
+                let togPath = NSBezierPath(roundedRect: togRect, xRadius: 6, yRadius: 6)
+                NSColor(calibratedWhite: isTogglePreviewHovered ? 0.32 : 0.20, alpha: 0.88).setFill()
+                togPath.fill()
+                togPath.lineWidth = 1.0
+                NSColor(calibratedWhite: isTogglePreviewHovered ? 0.65 : 0.38, alpha: 0.85).setStroke()
+                togPath.stroke()
+
+                let chev = NSBezierPath()
+                let cx = togRect.midX
+                let cy = togRect.midY
+                if showPreview {
+                    chev.move(to: NSPoint(x: cx - 4.2, y: cy - 1.8))
+                    chev.line(to: NSPoint(x: cx, y: cy + 2.4))
+                    chev.line(to: NSPoint(x: cx + 4.2, y: cy - 1.8))
+                } else {
+                    chev.move(to: NSPoint(x: cx - 4.2, y: cy + 1.8))
+                    chev.line(to: NSPoint(x: cx, y: cy - 2.4))
+                    chev.line(to: NSPoint(x: cx + 4.2, y: cy + 1.8))
+                }
+                chev.lineWidth = 1.8
+                chev.lineCapStyle = .round
+                chev.lineJoinStyle = .round
+                NSColor(calibratedWhite: 0.94, alpha: 1.0).setStroke()
+                chev.stroke()
+                leftOfButtons = togRect.minX - 5
+            }
+
+            if showPreview && (state == "working" || previewImage != nil) {
                 let zmW: CGFloat = 24
                 let zmRect = NSRect(x: leftOfButtons - zmW, y: headerMidY - btnH / 2, width: zmW, height: btnH)
                 zoomBtnRect = zmRect
@@ -5243,31 +5376,32 @@ final class FMUHudView: NSView {
                 leftOfButtons = zmRect.minX - 5
             }
 
-            // 3. Highlight button
-            let hlText = highlightActive ? "Active" : "Highlight"
-            let hlAttrs: [NSAttributedString.Key: Any] = [
-                .font: HudFonts.semibold105,
-                .foregroundColor: NSColor.white
-            ]
-            let hlStr = NSAttributedString(string: hlText, attributes: hlAttrs)
-            let hlSz = hlStr.size()
-            let hlW = ceil(hlSz.width) + 26
-            let hlRect = NSRect(x: leftOfButtons - hlW, y: headerMidY - btnH / 2, width: hlW, height: btnH)
-            highlightBtnRect = hlRect
-            let hlPath = NSBezierPath(roundedRect: hlRect, xRadius: 6, yRadius: 6)
-            let hlAlpha: CGFloat = highlightActive ? 0.48 : (isHighlightHovered ? 0.36 : 0.22)
-            NSColor(calibratedRed: 0.16, green: 0.78, blue: 0.38, alpha: hlAlpha).setFill()
-            hlPath.fill()
-            hlPath.lineWidth = highlightActive ? 1.4 : 1.0
-            NSColor(calibratedRed: 0.25, green: 0.95, blue: 0.48, alpha: highlightActive ? 0.98 : 0.75).setStroke()
-            hlPath.stroke()
-            drawIconLabel(.target, hlStr, centeredIn: hlRect, iconSize: 10, color: .white)
-            leftOfButtons = hlRect.minX - 6
+            if state == "working" || !target.isEmpty {
+                let hlText = highlightActive ? "Active" : "Highlight"
+                let hlAttrs: [NSAttributedString.Key: Any] = [
+                    .font: HudFonts.semibold105,
+                    .foregroundColor: NSColor.white
+                ]
+                let hlStr = NSAttributedString(string: hlText, attributes: hlAttrs)
+                let hlSz = hlStr.size()
+                let hlW = ceil(hlSz.width) + 24
+                let hlRect = NSRect(x: leftOfButtons - hlW, y: headerMidY - btnH / 2, width: hlW, height: btnH)
+                highlightBtnRect = hlRect
+                let hlPath = NSBezierPath(roundedRect: hlRect, xRadius: 6, yRadius: 6)
+                let hlAlpha: CGFloat = highlightActive ? 0.48 : (isHighlightHovered ? 0.34 : 0.20)
+                NSColor(calibratedRed: 0.16, green: 0.78, blue: 0.38, alpha: hlAlpha).setFill()
+                hlPath.fill()
+                hlPath.lineWidth = highlightActive ? 1.4 : 1.0
+                NSColor(calibratedRed: 0.25, green: 0.95, blue: 0.48, alpha: highlightActive ? 0.98 : 0.70).setStroke()
+                hlPath.stroke()
+                drawIconLabel(.target, hlStr, centeredIn: hlRect, iconSize: 10, color: .white)
+                leftOfButtons = hlRect.minX - 6
+            }
         }
 
         // Center 2-line title & subtitle in Header
-        let textLeft: CGFloat = 36
-        let maxTextW = max(70, leftOfButtons - textLeft)
+        let textLeft: CGFloat = 34
+        let maxTextW = max(60, leftOfButtons - textLeft)
 
         let titleStr: String
         let subStr: String
@@ -5288,8 +5422,20 @@ final class FMUHudView: NSView {
             let who = sessionDisplayLabel(agentLabel)
             subStr = who.isEmpty ? "\(surfLabel): \(tgt) → \(opLabel)" : "\(who) · \(surfLabel): \(tgt) → \(opLabel)"
         } else {
-            titleStr = "fmu Agent Resumed"
-            subStr = "Ready (Idle)"
+            if justResumed {
+                titleStr = "fmu Agent Resumed"
+                subStr = "Ready (Idle)"
+            } else {
+                titleStr = isPopoverMode ? "fmu Live Preview" : "fmu Pinned · Idle"
+                if !showPreview {
+                    subStr = "Preview off — click Preview: Off to enable"
+                } else if previewImage != nil {
+                    let tgt = cleanDisplayText(target)
+                    subStr = tgt.isEmpty ? "Idle — last frame" : "Idle — last frame (\(tgt))"
+                } else {
+                    subStr = "Idle — ready"
+                }
+            }
         }
 
         let pStyle = NSMutableParagraphStyle()
@@ -5297,12 +5443,12 @@ final class FMUHudView: NSView {
 
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: HudFonts.bold115,
-            .foregroundColor: NSColor.white,
+            .foregroundColor: state == "idle" ? NSColor(calibratedWhite: 0.88, alpha: 0.95) : NSColor.white,
             .paragraphStyle: pStyle
         ]
         let subAttrs: [NSAttributedString.Key: Any] = [
             .font: HudFonts.monoDigits10,
-            .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 0.95),
+            .foregroundColor: NSColor(calibratedWhite: state == "idle" ? 0.65 : 0.78, alpha: 0.95),
             .paragraphStyle: pStyle
         ]
 
@@ -5313,9 +5459,54 @@ final class FMUHudView: NSView {
             in: NSRect(x: textLeft, y: headerMidY - 14, width: maxTextW, height: 14)
         )
 
-        // Real-Time Pixel Live Screen Stage below Header when Working
-        if state == "working" && showPreview && bounds.height > 80 {
-            let stage = NSRect(x: 8, y: 8, width: bounds.width - 16, height: bounds.height - 50)
+        // Compact Session Switcher Strip when >= 2 sessions are tracked
+        let hasSessionBar = sessionTabs.count >= 2 && bounds.height > 72
+        let sessionBarH: CGFloat = hasSessionBar ? 26.0 : 0.0
+        if hasSessionBar {
+            let barY = bounds.maxY - 44.0 - 22.0
+            var tabX: CGFloat = 10.0
+            let maxBarX = bounds.maxX - 10.0
+            for tab in sessionTabs {
+                let lblAttrs: [NSAttributedString.Key: Any] = [
+                    .font: tab.selected ? HudFonts.bold95 : HudFonts.medium95,
+                    .foregroundColor: tab.selected ? NSColor.white : NSColor(calibratedWhite: 0.78, alpha: 0.95)
+                ]
+                let shortLbl = tab.label.count > 20 ? String(tab.label.prefix(19)) + "…" : tab.label
+                let lblStr = NSAttributedString(string: shortLbl, attributes: lblAttrs)
+                let tabW = min(132.0, ceil(lblStr.size().width) + 22.0)
+                if tabX + tabW > maxBarX { break }
+                let tabRect = NSRect(x: tabX, y: barY, width: tabW, height: 19.0)
+                sessionTabRects.append((key: tab.key, rect: tabRect))
+                let tabPath = NSBezierPath(roundedRect: tabRect, xRadius: 5, yRadius: 5)
+                let isTabHov = (hoveredSessionKey == tab.key)
+                if tab.selected {
+                    NSColor(calibratedRed: 0.16, green: 0.42, blue: 0.25, alpha: 0.78).setFill()
+                } else {
+                    NSColor(calibratedWhite: isTabHov ? 0.26 : 0.16, alpha: 0.85).setFill()
+                }
+                tabPath.fill()
+                tabPath.lineWidth = tab.selected ? 1.1 : 0.8
+                if tab.selected {
+                    NSColor(calibratedRed: 0.26, green: 0.90, blue: 0.46, alpha: 0.90).setStroke()
+                } else {
+                    NSColor(calibratedWhite: 0.36, alpha: 0.70).setStroke()
+                }
+                tabPath.stroke()
+
+                let dotColor = tab.active
+                    ? NSColor(calibratedRed: 0.22, green: 0.92, blue: 0.44, alpha: 1.0)
+                    : NSColor(calibratedWhite: 0.56, alpha: 0.85)
+                dotColor.setFill()
+                NSBezierPath(ovalIn: NSRect(x: tabRect.minX + 6, y: tabRect.midY - 2.5, width: 5, height: 5)).fill()
+                let sz = lblStr.size()
+                lblStr.draw(in: NSRect(x: tabRect.minX + 14, y: tabRect.midY - sz.height / 2.0, width: tabW - 18, height: ceil(sz.height) + 1))
+                tabX += tabW + 5.0
+            }
+        }
+
+        // Real-Time Pixel Live Screen Stage below Header (working OR idle dimmed last-frame)
+        if (state == "working" || state == "idle") && showPreview && bounds.height > (82 + sessionBarH) {
+            let stage = NSRect(x: 8, y: 8, width: bounds.width - 16, height: bounds.height - 50 - sessionBarH)
             previewStageRect = stage
             let stagePath = NSBezierPath(roundedRect: stage, xRadius: 8, yRadius: 8)
             NSColor(calibratedRed: 0.04, green: 0.05, blue: 0.07, alpha: 0.99).setFill()
@@ -5361,18 +5552,34 @@ final class FMUHudView: NSView {
                 let clipPath = NSBezierPath(roundedRect: winDrawRect, xRadius: 5, yRadius: 5)
                 clipPath.addClip()
                 ctx.interpolationQuality = .high
+                if state == "idle" {
+                    ctx.setAlpha(0.55)
+                }
                 ctx.draw(cgImg, in: winDrawRect)
                 ctx.restoreGState()
 
                 let winFramePath = NSBezierPath(roundedRect: winDrawRect, xRadius: 5, yRadius: 5)
                 winFramePath.lineWidth = 1.0
-                NSColor(calibratedWhite: 0.58, alpha: 0.45).setStroke()
+                NSColor(calibratedWhite: 0.58, alpha: state == "idle" ? 0.28 : 0.45).setStroke()
                 winFramePath.stroke()
 
-                // Subtle top-left LIVE stream badge (precomputed static font/size to avoid per-frame CoreText font churn)
-                let liveColor = isLiveInFlight ? HudFonts.liveInFlightColor : HudFonts.liveHoldColor
-                let liveStr = isLiveInFlight ? HudFonts.liveInFlightStr : HudFonts.liveHoldStr
-                let liveSz = isLiveInFlight ? HudFonts.liveInFlightSize : HudFonts.liveHoldSize
+                // Subtle top-left LIVE / IDLE stream badge
+                let liveColor: NSColor
+                let liveStr: NSAttributedString
+                let liveSz: NSSize
+                if state == "idle" {
+                    liveColor = HudFonts.idleLastFrameColor
+                    liveStr = HudFonts.idleLastFrameStr
+                    liveSz = HudFonts.idleLastFrameSize
+                } else if isLiveInFlight {
+                    liveColor = HudFonts.liveInFlightColor
+                    liveStr = HudFonts.liveInFlightStr
+                    liveSz = HudFonts.liveInFlightSize
+                } else {
+                    liveColor = HudFonts.liveHoldColor
+                    liveStr = HudFonts.liveHoldStr
+                    liveSz = HudFonts.liveHoldSize
+                }
                 let liveRect = NSRect(
                     x: winDrawRect.minX + 6,
                     y: winDrawRect.maxY - liveSz.height - 8,
@@ -5380,16 +5587,16 @@ final class FMUHudView: NSView {
                     height: ceil(liveSz.height) + 4
                 )
                 let liveBg = NSBezierPath(roundedRect: liveRect, xRadius: 4, yRadius: 4)
-                NSColor(calibratedRed: 0.04, green: 0.06, blue: 0.09, alpha: 0.78).setFill()
+                NSColor(calibratedRed: 0.04, green: 0.06, blue: 0.09, alpha: 0.80).setFill()
                 liveBg.fill()
                 liveColor.setFill()
                 NSBezierPath(ovalIn: NSRect(x: liveRect.minX + 5, y: liveRect.midY - 2.5, width: 5, height: 5)).fill()
                 liveStr.draw(at: NSPoint(x: liveRect.minX + 14, y: liveRect.minY + 2))
 
-                // Draw Virtual Cursor & pulsing target reticle ONLY when an actual target coordinate exists
+                // Draw Virtual Cursor & pulsing target reticle ONLY when working and coordinate exists
                 let coordW = max(1.0, coordRect.width)
                 let coordH = max(1.0, coordRect.height)
-                if let cpt = cursorPt {
+                if state == "working", let cpt = cursorPt {
                     let rawX = (cpt.x - coordRect.origin.x) / coordW
                     let rawY = (cpt.y - coordRect.origin.y) / coordH
                     if rawX >= -0.02 && rawX <= 1.02 && rawY >= -0.02 && rawY <= 1.02 {
@@ -5449,7 +5656,7 @@ final class FMUHudView: NSView {
                     }
                 }
             } else {
-                // Honest waiting state while first live pixel frame arrives (no fake wireframe mock)
+                // Honest waiting/idle state when no frame has arrived yet
                 let emptyRect = viewport.insetBy(dx: 4, dy: 4)
                 let emptyPath = NSBezierPath(roundedRect: emptyRect, xRadius: 6, yRadius: 6)
                 NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.12, alpha: 1.0).setFill()
@@ -5459,7 +5666,9 @@ final class FMUHudView: NSView {
                 emptyPath.stroke()
 
                 let msg: String
-                if surface == "app" && !screenCaptureGranted {
+                if state == "idle" {
+                    msg = "Idle — frames appear here when an agent runs"
+                } else if surface == "app" && !screenCaptureGranted {
                     msg = "Screen Recording denied. Check System Settings > Privacy & Security > Screen & System Audio Recording, verify the app macOS identifies and allow it only if trusted, then restart the host or run fmu --reset"
                 } else {
                     let tgt = cleanDisplayText(target.isEmpty ? "screen" : target)
@@ -5490,7 +5699,7 @@ final class FMUHudView: NSView {
                 )
             }
 
-            // Bottom caption strip inside PiP stage
+            // Bottom caption strip inside stage
             let capLeftAttrs: [NSAttributedString.Key: Any] = [
                 .font: HudFonts.semibold95,
                 .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 0.95)
@@ -5502,14 +5711,21 @@ final class FMUHudView: NSView {
                     : NSColor(calibratedWhite: 0.62, alpha: 0.90)
             ]
             let leftTitle: String
-            if surface == "web" || surface == "browser" {
+            if state == "idle" {
+                leftTitle = previewImage != nil ? "Idle — Last Frame" : "Idle"
+            } else if surface == "web" || surface == "browser" {
                 leftTitle = isHeadlessWeb ? "Headless Tab Stream" : "Live Tab Stream"
             } else {
                 leftTitle = "Live App Window"
             }
-            let rightTitle = highlightActive
-                ? (isHeadlessWeb ? "Active in Headless Stream" : "Highlighted on Screen")
-                : (isZoomedPreview ? "Click to highlight · Compact" : "Click to highlight · Expand HD")
+            let rightTitle: String
+            if highlightActive {
+                rightTitle = isHeadlessWeb ? "Active in Headless Stream" : "Highlighted on Screen"
+            } else if state == "idle" {
+                rightTitle = isPopoverMode ? "Pin for persistent PiP" : "Pinned PiP · Drag to move"
+            } else {
+                rightTitle = isZoomedPreview ? "Click to highlight · Compact" : "Click to highlight · Expand HD"
+            }
             let leftCap = NSAttributedString(string: leftTitle, attributes: capLeftAttrs)
             let rightCap = NSAttributedString(string: rightTitle, attributes: capRightAttrs)
             leftCap.draw(at: NSPoint(x: stage.minX + 8, y: stage.minY + 3))
@@ -5517,6 +5733,28 @@ final class FMUHudView: NSView {
             rightCap.draw(at: NSPoint(x: stage.maxX - rcSz.width - 8, y: stage.minY + 3))
         }
     }
+}
+
+struct WorkSession {
+    var key: String
+    var agent: String
+    var surface: String = "idle"
+    var target: String = ""
+    var op: String = ""
+    var activeCount: Int = 0
+    var workStartTime: Double = 0
+    var lastActiveTime: Double = 0
+    var lastStepCount: Int = 1
+    var targetPid: pid_t = 0
+    var targetWindowID: CGWindowID = 0
+    var targetWinRect: CGRect = .zero
+    var hasResolvedBounds: Bool = false
+    var previewCoordRect: CGRect = CGRect(x: 0, y: 0, width: 1280, height: 800)
+    var isHeadlessWeb: Bool = false
+    var cursorPt: CGPoint? = nil
+    var cursorLabel: String = ""
+    var previewImage: CGImage? = nil
+    var imageGeneration: UInt64 = 0
 }
 
 final class MenuBarController: NSObject {
@@ -5527,43 +5765,43 @@ final class MenuBarController: NSObject {
     private var tabCloseStatus: String?
     var hudPanel: FMUHudPanel?
     var hudView: FMUHudView?
+    var popoverPanel: FMUHudPanel?
+    var popoverView: FMUHudView?
     var highlightPanel: FMUHudPanel?
     var highlightView: FMUHighlightView?
     var pollTimer: Timer?
+    private var pollTimerInterval: TimeInterval = 0
+    private var popoverClickMonitor: Any?
+    private var popoverKeyMonitor: Any?
     var daemonSocketPath: String = "/tmp/fmu-ax.sock"
     let previewQueue = DispatchQueue(label: "fmu.menubar.preview", qos: .utility)
+    let statusUpdateQueue = DispatchQueue(label: "fmu.menubar.statusUpdate", qos: .userInteractive)
+    private let sessionsQueue = DispatchQueue(label: "fmu.menubar.sessions", qos: .utility)
 
     private var _isStopped: Bool = false
-    private var _activeCount: Int = 0
-    private var _workStartTime: Double = 0
-    private var _lastActiveTime: Double = 0
     private var _justResumedUntil: Double = 0
     private var _highlightUntil: Double = 0
     private var _hudDismissedWhileStopped: Bool = false
-    private var _hudDismissedWhileHolding: Bool = false
-    private var _liveViewEnabled: Bool = (loadFmuPrefs()["liveView"] as? Bool) ?? true
+    private var _liveViewEnabled: Bool = (loadFmuPrefs()["liveView"] as? Bool) ?? false
+    private var _popoverVisible: Bool = false
     private var _showLivePreview: Bool = ProcessInfo.processInfo.environment["FMU_PREVIEW"] != "0" && ((loadFmuPrefs()["livePreview"] as? Bool) ?? true)
     private var _zoomedPreview: Bool = (loadFmuPrefs()["zoomedPreview"] as? Bool) ?? false
-    private var _customHudOrigin: NSPoint? = nil
-    private var _surface: String = "idle"
-    private var _target: String = ""
-    private var _op: String = ""
-    private var _agent: String = "default"
+    private var _customHudOrigin: NSPoint? = {
+        let prefs = loadFmuPrefs()
+        if let x = (prefs["hudOriginX"] as? NSNumber)?.doubleValue,
+           let y = (prefs["hudOriginY"] as? NSNumber)?.doubleValue {
+            return NSPoint(x: x, y: y)
+        }
+        return nil
+    }()
+    private var _sessions: [String: WorkSession] = [:]
+    private var _selectedSessionKey: String = "default"
+    private var _userPinnedSelection: Bool = false
     private var _stopReason: String = ""
     private var _lastRenderedSignature: String = ""
     private var _previewGeneration: UInt64 = 0
     private var _spinnerPhase: Int = 0
-    private var _idleTicks: Int = 0
 
-    private var _targetPid: pid_t = 0
-    private var _targetWindowID: CGWindowID = 0
-    private var _targetWinRect: CGRect = CGRect(x: 140, y: 90, width: 900, height: 600)
-    private var _previewCoordRect: CGRect = CGRect(x: 0, y: 0, width: 900, height: 600)
-    private var _isHeadlessWeb: Bool = false
-    private var _lastStepCount: Int = 1
-    private var _cursorPt: CGPoint?
-    private var _cursorLabel: String = ""
-    private var _previewImage: CGImage?
     private var _previewCaptureInFlight: Bool = false
     private var _previewForcePending: Bool = false
     private var _lastCaptureTime: Double = 0
@@ -5571,6 +5809,10 @@ final class MenuBarController: NSObject {
     private var _refreshScheduled: Bool = false
     private var _cachedScreenCapture: Bool? = nil
     private var _cachedScreenCaptureTime: Double = 0
+    private var _lastWrittenWatchingFlag: Bool? = nil
+    private var _cachedAgentSessions: [[String: Any]] = []
+    private var _sessionsRefreshInFlight: Bool = false
+    private var _lastSessionsRefreshTime: Double = 0
 
     func cachedScreenCaptureAccess(forceRefresh: Bool = false) -> Bool {
         let now = CFAbsoluteTimeGetCurrent()
@@ -5606,8 +5848,69 @@ final class MenuBarController: NSObject {
         return ProcessInfo.processInfo.environment["FMU_STOP_FILE"] ?? "/tmp/fmu-stop.json"
     }
 
+    var previewWatchingFlagPath: String {
+        return ProcessInfo.processInfo.environment["FMU_PREVIEW_WATCHING_FILE"] ?? "/tmp/fmu-preview-watching"
+    }
+
     var runtimeSocketPath: String {
         return ProcessInfo.processInfo.environment["FMU_RUNTIME_SOCK"] ?? "/tmp/fmu-runtime.sock"
+    }
+
+    private func normalizedSessionKey(_ agent: String?) -> String {
+        let clean = (agent ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "default" : clean
+    }
+
+    private func isViewerWatchingLocked() -> Bool {
+        if ProcessInfo.processInfo.environment["FMU_PREVIEW"] == "0" {
+            return false
+        }
+        return _showLivePreview && (_popoverVisible || _liveViewEnabled)
+    }
+
+    private func syncPreviewWatchingFlagLocked(force: Bool = false) {
+        let watching = isViewerWatchingLocked()
+        if !force && _lastWrittenWatchingFlag == watching {
+            return
+        }
+        _lastWrittenWatchingFlag = watching
+        let path = previewWatchingFlagPath
+        if watching {
+            try? "1\n".write(toFile: path, atomically: true, encoding: .utf8)
+        } else {
+            unlink(path)
+        }
+    }
+
+    private func pruneSessionsLocked(now: Double) {
+        if _sessions.count <= 8 { return }
+        let inactive = _sessions.values
+            .filter { $0.key != _selectedSessionKey && $0.activeCount == 0 && (now - $0.lastActiveTime) > 120.0 }
+            .sorted { $0.lastActiveTime < $1.lastActiveTime }
+        for s in inactive {
+            _sessions.removeValue(forKey: s.key)
+            if _sessions.count <= 8 { break }
+        }
+    }
+
+    private func makeNonActivatingPanel(rect: NSRect, hasShadow: Bool, ignoresMouse: Bool = false) -> FMUHudPanel {
+        let panel = FMUHudPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = hasShadow
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = false
+        panel.ignoresMouseEvents = ignoresMouse
+        return panel
     }
 
     func setup(socketPath: String) {
@@ -5615,10 +5918,12 @@ final class MenuBarController: NSObject {
         if ProcessInfo.processInfo.environment["FMU_MENUBAR"] == "0" {
             return
         }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // Fixed-width (~30pt) status item so menu bar icons never shift behind the notch
+        let item = NSStatusBar.system.statusItem(withLength: 30.0)
         self.statusItem = item
         statusLock.lock()
         _menuBarVisible = true
+        syncPreviewWatchingFlagLocked(force: true)
         statusLock.unlock()
         if let btn = item.button {
             btn.target = self
@@ -5627,47 +5932,27 @@ final class MenuBarController: NSObject {
         }
 
         if ProcessInfo.processInfo.environment["FMU_HUD"] != "0" {
-            // Create non-activating floating top-right HUD pill + Live PiP Mini Window Preview
-            let panelRect = NSRect(x: 0, y: 0, width: 368, height: 44)
-            let panel = FMUHudPanel(
-                contentRect: panelRect,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            panel.level = .statusBar
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
-            panel.isOpaque = false
-            panel.backgroundColor = .clear
-            panel.hasShadow = true
-            panel.hidesOnDeactivate = false
-            panel.isMovableByWindowBackground = false
-
+            // Persistent draggable pinned PiP panel (opt-in via liveView=true or Pin button)
+            let panelRect = NSRect(x: 0, y: 0, width: 460, height: 320)
+            let panel = makeNonActivatingPanel(rect: panelRect, hasShadow: true)
             let view = FMUHudView(frame: panelRect)
+            view.isPopoverMode = false
             panel.contentView = view
             self.hudPanel = panel
             self.hudView = view
 
-            // Create non-activating click-through neon highlight frame for Target Window Highlight on screen
-            let hlRect = NSRect(x: 140, y: 140, width: 640, height: 480)
-            let hlPanel = FMUHudPanel(
-                contentRect: hlRect,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            hlPanel.level = .statusBar
-            hlPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            hlPanel.isFloatingPanel = true
-            hlPanel.becomesKeyOnlyIfNeeded = true
-            hlPanel.isOpaque = false
-            hlPanel.backgroundColor = .clear
-            hlPanel.hasShadow = false
-            hlPanel.hidesOnDeactivate = false
-            hlPanel.ignoresMouseEvents = true
+            // Anchored non-activating live preview popover (toggled by left-clicking menu bar icon)
+            let popRect = NSRect(x: 0, y: 0, width: 460, height: 320)
+            let popPanel = makeNonActivatingPanel(rect: popRect, hasShadow: true)
+            let popView = FMUHudView(frame: popRect)
+            popView.isPopoverMode = true
+            popPanel.contentView = popView
+            self.popoverPanel = popPanel
+            self.popoverView = popView
 
+            // Click-through highlight frame for Target Window Highlight on screen
+            let hlRect = NSRect(x: 140, y: 140, width: 640, height: 480)
+            let hlPanel = makeNonActivatingPanel(rect: hlRect, hasShadow: false, ignoresMouse: true)
             let hlView = FMUHighlightView(frame: hlRect)
             hlPanel.contentView = hlView
             self.highlightPanel = hlPanel
@@ -5675,13 +5960,8 @@ final class MenuBarController: NSObject {
         }
 
         _ = checkStopped()
+        refreshAgentSessionsAsync(force: true)
         applyTitleOnMain(force: true)
-
-        let timer = Timer(timeInterval: 0.14, repeats: true) { [weak self] _ in
-            self?.tickTimerOnMain()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.pollTimer = timer
     }
 
     private func truncateLabel(_ s: String, maxChars: Int = 18) -> String {
@@ -5690,26 +5970,153 @@ final class MenuBarController: NSObject {
         return String(clean.prefix(maxChars - 1)) + "…"
     }
 
-    private func computeDisplayLocked(now: Double) -> (state: String, plainTitle: String, surface: String, target: String, op: String, agent: String, stopped: Bool, isLiveInFlight: Bool, justResumed: Bool, hudDismissed: Bool, showPreview: Bool, highlightActive: Bool) {
+    private struct DisplaySnapshot {
+        let state: String
+        let plainTitle: String
+        let surface: String
+        let target: String
+        let op: String
+        let agent: String
+        let selectedKey: String
+        let stopped: Bool
+        let isLiveInFlight: Bool
+        let justResumed: Bool
+        let hudDismissed: Bool
+        let showPreview: Bool
+        let popoverVisible: Bool
+        let liveViewEnabled: Bool
+        let highlightActive: Bool
+        let sessionTabs: [SessionTabInfo]
+        let sessionCount: Int
+        let selectedSession: WorkSession?
+    }
+
+    private func computeDisplayLocked(now: Double) -> DisplaySnapshot {
         let hlActive = (_highlightUntil > now)
+
+        // Expire stale in-flight sessions
+        for key in Array(_sessions.keys) {
+            if var s = _sessions[key], s.activeCount > 0, s.lastActiveTime > 0, (now - s.lastActiveTime) > maxInFlightSeconds {
+                s.activeCount = 0
+                s.lastActiveTime = 0
+                _sessions[key] = s
+            }
+        }
+
+        func isSessionWorking(_ s: WorkSession) -> Bool {
+            return s.activeCount > 0 || (s.lastActiveTime > 0 && (now - s.lastActiveTime) < activeHoldSeconds)
+        }
+
+        let workingSessions = _sessions.values.filter { isSessionWorking($0) }
+        let anyWorking = !workingSessions.isEmpty
+
+        // Pick selected session (auto-follow active session unless user explicitly pinned a tab that still exists)
+        var selKey = _selectedSessionKey
+        if _sessions[selKey] == nil {
+            if let newest = workingSessions.max(by: { $0.lastActiveTime < $1.lastActiveTime }) ?? _sessions.values.max(by: { $0.lastActiveTime < $1.lastActiveTime }) {
+                selKey = newest.key
+                _selectedSessionKey = selKey
+            }
+            _userPinnedSelection = false
+        } else if !_userPinnedSelection, let cur = _sessions[selKey], !isSessionWorking(cur),
+                  let activeNewest = workingSessions.max(by: { $0.lastActiveTime < $1.lastActiveTime }) {
+            selKey = activeNewest.key
+            _selectedSessionKey = selKey
+        }
+
+        let selected = _sessions[selKey]
+        let surf = selected?.surface ?? "idle"
+        let tgt = selected?.target ?? ""
+        let opStr = selected?.op ?? ""
+        let agStr = selected?.agent ?? "default"
+
+        // Build compact session switcher list (active or recently active within 90s)
+        let visibleSessions = _sessions.values
+            .filter { isSessionWorking($0) || $0.key == selKey || ($0.lastActiveTime > 0 && (now - $0.lastActiveTime) < 90.0) }
+            .sorted { a, b in
+                if a.key == b.key { return false }
+                return a.key < b.key
+            }
+        let tabs: [SessionTabInfo] = visibleSessions.prefix(5).map { s in
+            let who = sessionDisplayLabel(s.agent)
+            let shortTgt = truncateLabel(s.target.isEmpty ? (s.surface == "web" ? "Web" : "App") : s.target, maxChars: 12)
+            let lbl = who.isEmpty ? shortTgt : "\(who) · \(shortTgt)"
+            return SessionTabInfo(key: s.key, label: lbl, active: isSessionWorking(s), selected: s.key == selKey)
+        }
+
         if _isStopped {
-            return ("stopped", "fmu Stopped · Resume", _surface, _target, _op, _agent, true, false, false, _hudDismissedWhileStopped || !_liveViewEnabled, false, hlActive)
+            return DisplaySnapshot(
+                state: "stopped",
+                plainTitle: "fmu Stopped · Resume",
+                surface: surf,
+                target: tgt,
+                op: opStr,
+                agent: agStr,
+                selectedKey: selKey,
+                stopped: true,
+                isLiveInFlight: false,
+                justResumed: false,
+                hudDismissed: _hudDismissedWhileStopped || !_liveViewEnabled,
+                showPreview: false,
+                popoverVisible: _popoverVisible,
+                liveViewEnabled: _liveViewEnabled,
+                highlightActive: hlActive,
+                sessionTabs: tabs,
+                sessionCount: visibleSessions.count,
+                selectedSession: selected
+            )
         }
-        if _activeCount > 0 && _lastActiveTime > 0 && (now - _lastActiveTime) > maxInFlightSeconds {
-            _activeCount = 0
-            _lastActiveTime = 0
+
+        if anyWorking {
+            let selWorking = selected.map { isSessionWorking($0) } ?? true
+            let shortTarget = truncateLabel(tgt.isEmpty ? (surf == "web" ? "Chrome" : "macOS") : tgt, maxChars: 18)
+            let shortOp = truncateLabel(opStr.isEmpty ? "work" : opStr, maxChars: 10)
+            let title = "fmu Working: \(shortTarget) · \(shortOp)"
+            let isLive = (selected?.activeCount ?? 0) > 0 || workingSessions.contains(where: { $0.activeCount > 0 })
+            let dismissed = !_liveViewEnabled
+            return DisplaySnapshot(
+                state: selWorking ? "working" : "idle",
+                plainTitle: title,
+                surface: surf,
+                target: tgt,
+                op: opStr,
+                agent: agStr,
+                selectedKey: selKey,
+                stopped: false,
+                isLiveInFlight: isLive,
+                justResumed: false,
+                hudDismissed: dismissed,
+                showPreview: _showLivePreview,
+                popoverVisible: _popoverVisible,
+                liveViewEnabled: _liveViewEnabled,
+                highlightActive: hlActive,
+                sessionTabs: tabs,
+                sessionCount: visibleSessions.count,
+                selectedSession: selected
+            )
         }
-        let isWorking = (_activeCount > 0) || (_lastActiveTime > 0 && (now - _lastActiveTime) < activeHoldSeconds)
-        if isWorking {
-            let shortTarget = truncateLabel(_target.isEmpty ? (_surface == "web" ? "Chrome" : "macOS") : _target, maxChars: 18)
-            let shortOp = truncateLabel(_op.isEmpty ? "work" : _op, maxChars: 10)
-            let title = "fmu Working: \(shortTarget) · \(shortOp) · Stop"
-            let isLive = (_activeCount > 0)
-            let dismissed = (!isLive && _hudDismissedWhileHolding) || !_liveViewEnabled
-            return ("working", title, _surface, _target, _op, _agent, false, isLive, false, dismissed, _showLivePreview, hlActive)
-        }
-        let justResumed = (_justResumedUntil > now) && _liveViewEnabled
-        return ("idle", "fmu Idle", "idle", _target, _op, _agent, false, false, justResumed, false, false, hlActive)
+
+        let justResumed = (_justResumedUntil > now)
+        return DisplaySnapshot(
+            state: "idle",
+            plainTitle: "fmu Idle",
+            surface: "idle",
+            target: tgt,
+            op: opStr,
+            agent: agStr,
+            selectedKey: selKey,
+            stopped: false,
+            isLiveInFlight: false,
+            justResumed: justResumed,
+            hudDismissed: !_liveViewEnabled,
+            showPreview: _showLivePreview,
+            popoverVisible: _popoverVisible,
+            liveViewEnabled: _liveViewEnabled,
+            highlightActive: hlActive,
+            sessionTabs: tabs,
+            sessionCount: visibleSessions.count,
+            selectedSession: selected
+        )
     }
 
     func dismissStoppedHud() {
@@ -5720,20 +6127,89 @@ final class MenuBarController: NSObject {
         refreshUIAsync(immediateIfMain: true)
     }
 
-    func dismissHoldingHud() {
+    func setPopoverVisible(_ visible: Bool) {
         statusLock.lock()
-        _hudDismissedWhileHolding = true
+        if _popoverVisible == visible {
+            statusLock.unlock()
+            return
+        }
+        _popoverVisible = visible
+        let shouldCapture = visible && _showLivePreview
+        _previewGeneration &+= 1
+        syncPreviewWatchingFlagLocked()
+        statusLock.unlock()
+        if shouldCapture {
+            maybeCaptureWindowThumbnailAsync(force: true)
+        }
+        refreshUIAsync(immediateIfMain: true)
+    }
+
+    func togglePopover() {
+        statusLock.lock()
+        let next = !_popoverVisible
+        statusLock.unlock()
+        setPopoverVisible(next)
+    }
+
+    func pinFromPopover() {
+        statusLock.lock()
+        _popoverVisible = false
+        _liveViewEnabled = true
+        _showLivePreview = true
+        _hudDismissedWhileStopped = false
+        _previewGeneration &+= 1
+        syncPreviewWatchingFlagLocked()
+        statusLock.unlock()
+        saveFmuPrefs(["liveView": true, "livePreview": true])
+        maybeCaptureWindowThumbnailAsync(force: true)
+        refreshUIAsync(immediateIfMain: true)
+    }
+
+    func selectSession(_ key: String) {
+        statusLock.lock()
+        guard _sessions[key] != nil else {
+            statusLock.unlock()
+            return
+        }
+        _selectedSessionKey = key
+        _userPinnedSelection = true
         _previewGeneration &+= 1
         statusLock.unlock()
+        maybeCaptureWindowThumbnailAsync(force: true)
         refreshUIAsync(immediateIfMain: true)
     }
 
     func setLiveView(_ enabled: Bool) {
         statusLock.lock()
         _liveViewEnabled = enabled
+        if enabled {
+            _hudDismissedWhileStopped = false
+        }
         _previewGeneration &+= 1
+        syncPreviewWatchingFlagLocked()
         statusLock.unlock()
         saveFmuPrefs(["liveView": enabled])
+        if enabled {
+            maybeCaptureWindowThumbnailAsync(force: true)
+        }
+        refreshUIAsync(immediateIfMain: true)
+    }
+
+    func setLivePreview(_ enabled: Bool) {
+        statusLock.lock()
+        _showLivePreview = enabled
+        if !enabled {
+            _liveViewEnabled = false
+        }
+        _previewGeneration &+= 1
+        syncPreviewWatchingFlagLocked()
+        statusLock.unlock()
+        if enabled {
+            saveFmuPrefs(["livePreview": true])
+            maybeCaptureWindowThumbnailAsync(force: true)
+        } else {
+            saveFmuPrefs(["livePreview": false, "liveView": false])
+        }
         refreshUIAsync(immediateIfMain: true)
     }
 
@@ -5742,9 +6218,10 @@ final class MenuBarController: NSObject {
         _showLivePreview.toggle()
         _previewGeneration &+= 1
         let shown = _showLivePreview
+        syncPreviewWatchingFlagLocked()
         statusLock.unlock()
         saveFmuPrefs(["livePreview": shown])
-        if _showLivePreview {
+        if shown {
             maybeCaptureWindowThumbnailAsync(force: true)
         }
         refreshUIAsync(immediateIfMain: true)
@@ -5756,24 +6233,29 @@ final class MenuBarController: NSObject {
         _zoomedPreview.toggle()
         _previewGeneration &+= 1
         let zoomedNow = _zoomedPreview
+        syncPreviewWatchingFlagLocked()
         statusLock.unlock()
         saveFmuPrefs(["livePreview": true, "zoomedPreview": zoomedNow])
         maybeCaptureWindowThumbnailAsync(force: true)
         refreshUIAsync(immediateIfMain: true)
     }
 
-    func setCustomHudOrigin(_ origin: NSPoint?) {
+    func setCustomHudOrigin(_ origin: NSPoint?, persist: Bool = true) {
         statusLock.lock()
         _customHudOrigin = origin
         _previewGeneration &+= 1
         statusLock.unlock()
+        if persist {
+            if let pt = origin {
+                saveFmuPrefs(["hudOriginX": Double(pt.x), "hudOriginY": Double(pt.y)])
+            } else {
+                saveFmuPrefs(["hudOriginX": NSNull(), "hudOriginY": NSNull()])
+            }
+        }
     }
 
     func resetHudPosition() {
-        statusLock.lock()
-        _customHudOrigin = nil
-        _previewGeneration &+= 1
-        statusLock.unlock()
+        setCustomHudOrigin(nil, persist: true)
         refreshUIAsync(immediateIfMain: true)
     }
 
@@ -5781,7 +6263,7 @@ final class MenuBarController: NSObject {
         guard let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
-        let lowerHint = targetHint.lowercased()
+        let lowerHint = targetHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // 1. Exact windowID match
         if windowID != 0 {
             for entry in infoList {
@@ -5820,7 +6302,9 @@ final class MenuBarController: NSObject {
                 return (b.wid, b.pid, b.rect)
             }
         }
-        // 3. Owner name or Chrome window match (scored so Chrome's 340x82 Find bar is never chosen over the browser window)
+        // 3. Tightened fallback: for web/browser when windowID == 0, NEVER fall back to an arbitrary
+        //    largest user Chrome window; require an explicit non-generic window title match.
+        let genericWebHints: Set<String> = ["", "chrome", "browser", "google chrome", "chromium", "web"]
         var bestFallback: (wid: CGWindowID, pid: pid_t, rect: CGRect, score: Double)?
         for entry in infoList {
             let layer = (entry[kCGWindowLayer as String] as? Int) ?? 0
@@ -5830,7 +6314,9 @@ final class MenuBarController: NSObject {
             let winName = (entry[kCGWindowName as String] as? String ?? "").lowercased()
             let isMatch: Bool
             if surface == "web" || surface == "browser" {
-                isMatch = ownerName.contains("chrome") || ownerName.contains("chromium") || (!lowerHint.isEmpty && winName.contains(lowerHint))
+                isMatch = !genericWebHints.contains(lowerHint)
+                    && (ownerName.contains("chrome") || ownerName.contains("chromium"))
+                    && winName.contains(lowerHint)
             } else {
                 isMatch = !lowerHint.isEmpty && (ownerName == lowerHint || ownerName.contains(lowerHint))
             }
@@ -5858,42 +6344,56 @@ final class MenuBarController: NSObject {
 
     func triggerHighlightWindow(duration: Double = 2.2) {
         statusLock.lock()
-        let curPid = _targetPid
-        let curWid = _targetWindowID
-        let curTarget = _target
-        let curSurface = _surface
-        let headless = _isHeadlessWeb
+        let selKey = _selectedSessionKey
+        let sess = _sessions[selKey]
+        let curPid = sess?.targetPid ?? 0
+        let curWid = sess?.targetWindowID ?? 0
+        let curTarget = sess?.target ?? ""
+        let curSurface = sess?.surface ?? "idle"
+        let headless = sess?.isHeadlessWeb ?? false
         statusLock.unlock()
 
         let resolved = headless ? nil : resolveQuartzWindowBounds(pid: curPid, windowID: curWid, targetHint: curTarget, surface: curSurface)
         statusLock.lock()
-        if let res = resolved {
-            _targetWindowID = res.wid
-            if res.pid > 0 { _targetPid = res.pid }
-            _targetWinRect = res.rect
+        if var s = _sessions[selKey] {
+            if let res = resolved {
+                s.targetWindowID = res.wid
+                if res.pid > 0 { s.targetPid = res.pid }
+                s.targetWinRect = res.rect
+                s.hasResolvedBounds = true
+            } else {
+                s.hasResolvedBounds = false
+            }
+            if s.lastActiveTime > 0 {
+                s.lastActiveTime = max(s.lastActiveTime, CFAbsoluteTimeGetCurrent())
+            }
+            _sessions[selKey] = s
         }
         _highlightUntil = CFAbsoluteTimeGetCurrent() + max(0.5, duration)
-        if _lastActiveTime > 0 {
-            _lastActiveTime = max(_lastActiveTime, CFAbsoluteTimeGetCurrent())
-        }
         _previewGeneration &+= 1
         statusLock.unlock()
         refreshUIAsync(immediateIfMain: true)
     }
 
-    func updateAppCursorOnly(cursor: VirtualCursorState?, op: String? = nil) {
+    func updateAppCursorOnly(cursor: VirtualCursorState?, op: String? = nil, agent: String = "default") {
+        let key = normalizedSessionKey(agent)
         statusLock.lock()
+        var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
         if let cur = cursor {
-            _cursorPt = CGPoint(x: cur.x, y: cur.y)
-            _cursorLabel = cur.label
+            sess.cursorPt = CGPoint(x: cur.x, y: cur.y)
+            sess.cursorLabel = cur.label
         }
         if let opStr = op, !opStr.isEmpty {
-            _op = opStr
+            sess.op = opStr
         }
-        _lastActiveTime = CFAbsoluteTimeGetCurrent()
+        sess.lastActiveTime = CFAbsoluteTimeGetCurrent()
+        _sessions[key] = sess
         _previewGeneration &+= 1
+        let watching = isViewerWatchingLocked()
         statusLock.unlock()
-        maybeCaptureWindowThumbnailAsync(force: false)
+        if watching {
+            maybeCaptureWindowThumbnailAsync(force: false)
+        }
         refreshUIAsync()
     }
 
@@ -5905,38 +6405,43 @@ final class MenuBarController: NSObject {
         winRect: CGRect,
         nodes: [NodeRecord],
         cursor: VirtualCursorState?,
-        forceCapture: Bool = false
+        forceCapture: Bool = false,
+        agent: String = "default"
     ) {
+        let key = normalizedSessionKey(agent)
         statusLock.lock()
-        let prevPid = _targetPid
-        let prevSurf = _surface
-        _targetPid = pid
-        _isHeadlessWeb = false
+        var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
+        let prevPid = sess.targetPid
+        sess.surface = "app"
+        if !appName.isEmpty { sess.target = appName }
+        sess.targetPid = pid
+        sess.isHeadlessWeb = false
         if windowID != 0 {
-            _targetWindowID = windowID
+            sess.targetWindowID = windowID
         } else if prevPid != pid {
-            _targetWindowID = 0
+            sess.targetWindowID = 0
         }
         if winRect.width > 40 && winRect.height > 40 {
-            _targetWinRect = winRect
-            _previewCoordRect = winRect
+            sess.targetWinRect = winRect
+            sess.hasResolvedBounds = true
+            sess.previewCoordRect = winRect
         }
-        let switchedApp = (prevPid != pid || prevSurf != "app")
-        if switchedApp {
-            _previewImage = nil
-            if cursor == nil {
-                _cursorPt = nil
-                _cursorLabel = ""
-            }
-        }
+        // NEVER clear previewImage = nil on switch; keep last frame until new frame decodes
         if let cur = cursor {
-            _cursorPt = CGPoint(x: cur.x, y: cur.y)
-            _cursorLabel = cur.label
+            sess.cursorPt = CGPoint(x: cur.x, y: cur.y)
+            sess.cursorLabel = cur.label
         }
-        let needsInitialFrame = (_previewImage == nil)
+        let needsInitialFrame = (sess.previewImage == nil)
+        _sessions[key] = sess
+        if !_userPinnedSelection {
+            _selectedSessionKey = key
+        }
         _previewGeneration &+= 1
+        let watching = isViewerWatchingLocked()
         statusLock.unlock()
-        maybeCaptureWindowThumbnailAsync(force: forceCapture || needsInitialFrame)
+        if watching {
+            maybeCaptureWindowThumbnailAsync(force: forceCapture || needsInitialFrame)
+        }
         refreshUIAsync()
     }
 
@@ -5944,6 +6449,7 @@ final class MenuBarController: NSObject {
         surface: String,
         target: String,
         op: String,
+        agent: String = "default",
         cursorX: Int?,
         cursorY: Int?,
         cursorLabel: String?,
@@ -5953,35 +6459,39 @@ final class MenuBarController: NSObject {
         isHeadless: Bool? = nil
     ) {
         if checkStopped() { return }
+        let key = normalizedSessionKey(agent)
         statusLock.lock()
-        if !_isStopped && (_activeCount > 0 || _lastActiveTime > 0) {
-            _lastActiveTime = CFAbsoluteTimeGetCurrent()
+        var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
+        if !_isStopped && (sess.activeCount > 0 || sess.lastActiveTime > 0) {
+            sess.lastActiveTime = CFAbsoluteTimeGetCurrent()
         }
-        if !surface.isEmpty && _surface == "idle" {
-            _surface = surface
+        if !surface.isEmpty && sess.surface == "idle" {
+            sess.surface = surface
         }
         if !target.isEmpty {
-            _target = target
+            sess.target = target
         }
         if !op.isEmpty {
-            _op = op
+            sess.op = op
         }
         if let hl = isHeadless {
-            _isHeadlessWeb = hl
+            sess.isHeadlessWeb = hl
         }
         if let cx = cursorX, let cy = cursorY {
-            _cursorPt = CGPoint(x: cx, y: cy)
+            sess.cursorPt = CGPoint(x: cx, y: cy)
         }
         if let cl = cursorLabel {
-            _cursorLabel = cl
+            sess.cursorLabel = cl
         }
         if let w = winW, let h = winH, w > 100, h > 80 {
-            _previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
+            sess.previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
         }
+        _sessions[key] = sess
         _previewGeneration &+= 1
         statusLock.unlock()
 
         updateWebWindowPreview(
+            sessionKey: key,
             target: target,
             op: op,
             cursorX: cursorX,
@@ -5996,6 +6506,7 @@ final class MenuBarController: NSObject {
     }
 
     func updateWebWindowPreview(
+        sessionKey: String = "default",
         target: String,
         op: String,
         cursorX: Int?,
@@ -6007,19 +6518,28 @@ final class MenuBarController: NSObject {
         previewNodes: [PreviewNodeSpec]? = nil,
         isHeadless: Bool? = nil
     ) {
+        let key = normalizedSessionKey(sessionKey)
         statusLock.lock()
+        var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
         if let hl = isHeadless {
-            _isHeadlessWeb = hl
+            sess.isHeadlessWeb = hl
         }
         if let cx = cursorX, let cy = cursorY {
-            _cursorPt = CGPoint(x: cx, y: cy)
+            sess.cursorPt = CGPoint(x: cx, y: cy)
         }
         if let cl = cursorLabel {
-            _cursorLabel = cl
+            sess.cursorLabel = cl
         }
         if let w = winW, let h = winH, w > 100, h > 80 {
-            _previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
+            sess.previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
         }
+        var expectedGen: UInt64 = sess.imageGeneration
+        let hasValidPath = (previewPath != nil && !previewPath!.isEmpty)
+        if hasValidPath {
+            sess.imageGeneration &+= 1
+            expectedGen = sess.imageGeneration
+        }
+        _sessions[key] = sess
         _previewGeneration &+= 1
         statusLock.unlock()
 
@@ -6031,10 +6551,15 @@ final class MenuBarController: NSObject {
                       let src = CGImageSourceCreateWithData(data as CFData, nil),
                       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
                 self.statusLock.lock()
-                self._previewImage = img
-                if self._previewCoordRect.width <= 100 {
-                    self._previewCoordRect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+                guard var curSess = self._sessions[key], curSess.imageGeneration == expectedGen else {
+                    self.statusLock.unlock()
+                    return
                 }
+                curSess.previewImage = img
+                if curSess.previewCoordRect.width <= 100 {
+                    curSess.previewCoordRect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+                }
+                self._sessions[key] = curSess
                 self._previewGeneration &+= 1
                 self.statusLock.unlock()
                 self.refreshUIAsync()
@@ -6046,7 +6571,13 @@ final class MenuBarController: NSObject {
         if ProcessInfo.processInfo.environment["FMU_PREVIEW"] == "0" { return }
         let now = CFAbsoluteTimeGetCurrent()
         statusLock.lock()
-        if !_liveViewEnabled || !_showLivePreview || _isStopped || _surface == "web" || _surface == "browser" || _surface == "parallel" || _surface == "idle" {
+        if !isViewerWatchingLocked() || _isStopped {
+            statusLock.unlock()
+            return
+        }
+        let selKey = _selectedSessionKey
+        guard let sess = _sessions[selKey],
+              sess.surface == "app" else {
             statusLock.unlock()
             return
         }
@@ -6057,18 +6588,20 @@ final class MenuBarController: NSObject {
             statusLock.unlock()
             return
         }
-        if !force && (now - _lastCaptureTime) < 0.16 {
+        // Throttle app preview polling to <= 2 fps (0.50s) when not forced by an action update
+        if !force && (now - _lastCaptureTime) < 0.50 {
             statusLock.unlock()
             return
         }
         _previewCaptureInFlight = true
         _previewForcePending = false
         _lastCaptureTime = now
-        let pid = _targetPid
-        let wid = _targetWindowID
-        let targetHint = _target
-        let surface = _surface
+        let pid = sess.targetPid
+        let wid = sess.targetWindowID
+        let targetHint = sess.target
+        let surface = sess.surface
         let zoomed = _zoomedPreview
+        let expectedGen = sess.imageGeneration
         statusLock.unlock()
 
         previewQueue.async { [weak self] in
@@ -6136,19 +6669,21 @@ final class MenuBarController: NSObject {
             }
             if captured != nil || resolvedRect != nil {
                 self.statusLock.lock()
-                if self._surface == surface {
+                if var curSess = self._sessions[selKey], curSess.surface == surface, curSess.imageGeneration == expectedGen {
                     if let img = captured {
-                        self._previewImage = img
+                        curSess.previewImage = img
                     }
                     if let r = resolvedRect, r.width > 80 {
-                        self._targetWinRect = r
+                        curSess.targetWinRect = r
+                        curSess.hasResolvedBounds = true
                         if surface == "app" {
-                            self._previewCoordRect = r
+                            curSess.previewCoordRect = r
                         }
                     }
                     if resolvedWid != 0 {
-                        self._targetWindowID = resolvedWid
+                        curSess.targetWindowID = resolvedWid
                     }
+                    self._sessions[selKey] = curSess
                     self._previewGeneration &+= 1
                 }
                 self.statusLock.unlock()
@@ -6164,7 +6699,9 @@ final class MenuBarController: NSObject {
         if fileExists != prev {
             _isStopped = fileExists
             if fileExists {
-                _activeCount = 0
+                for key in Array(_sessions.keys) {
+                    _sessions[key]?.activeCount = 0
+                }
                 _highlightUntil = 0
                 _hudDismissedWhileStopped = false
                 if _stopReason.isEmpty {
@@ -6189,10 +6726,11 @@ final class MenuBarController: NSObject {
         HeldInputGuard.shared.releaseAll()
         statusLock.lock()
         _isStopped = true
-        _activeCount = 0
+        for key in Array(_sessions.keys) {
+            _sessions[key]?.activeCount = 0
+        }
         _highlightUntil = 0
         _hudDismissedWhileStopped = false
-        _hudDismissedWhileHolding = false
         _justResumedUntil = 0
         _stopReason = reason
         _previewGeneration &+= 1
@@ -6206,11 +6744,12 @@ final class MenuBarController: NSObject {
         let wasStopped = _isStopped
         _isStopped = false
         _stopReason = ""
-        _activeCount = 0
-        _lastActiveTime = 0
+        for key in Array(_sessions.keys) {
+            _sessions[key]?.activeCount = 0
+            _sessions[key]?.lastActiveTime = 0
+        }
         _highlightUntil = 0
         _hudDismissedWhileStopped = false
-        _hudDismissedWhileHolding = false
         if wasStopped {
             _justResumedUntil = CFAbsoluteTimeGetCurrent() + 1.2
         }
@@ -6220,11 +6759,7 @@ final class MenuBarController: NSObject {
     }
 
     func performPrimaryClick() {
-        if checkStopped() {
-            triggerResume()
-        } else {
-            triggerStop(reason: "User clicked Stop in macOS menu bar")
-        }
+        togglePopover()
     }
 
     func beginWork(
@@ -6244,54 +6779,59 @@ final class MenuBarController: NSObject {
     ) {
         if checkStopped() { return }
         let now = CFAbsoluteTimeGetCurrent()
+        let key = normalizedSessionKey(agent)
         statusLock.lock()
-        if _activeCount == 0 {
-            _workStartTime = now
+        var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
+        if sess.activeCount == 0 {
+            sess.workStartTime = now
         }
-        _activeCount += 1
-        _lastActiveTime = now
+        sess.activeCount += 1
+        sess.lastActiveTime = now
         _justResumedUntil = 0
-        _hudDismissedWhileHolding = false
         if stepCount > 0 {
-            _lastStepCount = stepCount
+            sess.lastStepCount = stepCount
         }
         let newSurf = surface.isEmpty ? "app" : surface
-        if newSurf != _surface && newSurf != "parallel" && _surface != "parallel" {
-            _previewImage = nil
-            _cursorPt = nil
-            _cursorLabel = ""
+        // NEVER clear previewImage = nil on switch! Keep last valid frame until replaced.
+        if newSurf != sess.surface && newSurf != "parallel" && sess.surface != "parallel" {
+            sess.cursorPt = nil
+            sess.cursorLabel = ""
             if newSurf == "web" {
-                _targetPid = 0
-                _targetWindowID = 0
+                sess.targetPid = 0
+                sess.targetWindowID = 0
+                sess.hasResolvedBounds = false
             }
-        } else if !target.isEmpty && target != _target {
-            if newSurf == "app" {
-                _previewImage = nil
-                _cursorPt = nil
-                _cursorLabel = ""
-            } else if newSurf == "web" && cursorX == nil && cursorY == nil {
-                _cursorPt = nil
-                _cursorLabel = ""
+        } else if !target.isEmpty && target != sess.target {
+            if newSurf == "app" || (newSurf == "web" && cursorX == nil && cursorY == nil) {
+                sess.cursorPt = nil
+                sess.cursorLabel = ""
             }
         }
-        _surface = newSurf
-        if let hl = isHeadless { _isHeadlessWeb = hl }
-        if !target.isEmpty { _target = target }
-        if !op.isEmpty { _op = op }
-        if !agent.isEmpty { _agent = agent }
+        sess.surface = newSurf
+        if let hl = isHeadless { sess.isHeadlessWeb = hl }
+        if !target.isEmpty { sess.target = target }
+        if !op.isEmpty { sess.op = op }
+        if !agent.isEmpty { sess.agent = agent }
         if let cx = cursorX, let cy = cursorY {
-            _cursorPt = CGPoint(x: cx, y: cy)
+            sess.cursorPt = CGPoint(x: cx, y: cy)
         }
         if let cl = cursorLabel {
-            _cursorLabel = cl
+            sess.cursorLabel = cl
         }
         if let w = winW, let h = winH, w > 100, h > 80 {
-            _previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
+            sess.previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
         }
+        _sessions[key] = sess
+        if !_userPinnedSelection || _sessions[_selectedSessionKey] == nil {
+            _selectedSessionKey = key
+        }
+        pruneSessionsLocked(now: now)
         _previewGeneration &+= 1
         statusLock.unlock()
-        if newSurf == "web" {
+
+        if newSurf == "web" && previewPath != nil {
             updateWebWindowPreview(
+                sessionKey: key,
                 target: target,
                 op: op,
                 cursorX: cursorX,
@@ -6307,11 +6847,14 @@ final class MenuBarController: NSObject {
         refreshUIAsync()
     }
 
-    func updateWorkOp(_ op: String) {
+    func updateWorkOp(_ op: String, agent: String = "default") {
         if op.isEmpty || checkStopped() { return }
+        let key = normalizedSessionKey(agent)
         statusLock.lock()
-        _lastActiveTime = CFAbsoluteTimeGetCurrent()
-        _op = op
+        var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
+        sess.lastActiveTime = CFAbsoluteTimeGetCurrent()
+        sess.op = op
+        _sessions[key] = sess
         _previewGeneration &+= 1
         statusLock.unlock()
         refreshUIAsync()
@@ -6321,6 +6864,7 @@ final class MenuBarController: NSObject {
         surface: String,
         target: String,
         op: String,
+        agent: String = "default",
         stepCount: Int? = nil,
         forceIdle: Bool = false,
         cursorX: Int? = nil,
@@ -6332,37 +6876,43 @@ final class MenuBarController: NSObject {
         previewNodes: [PreviewNodeSpec]? = nil,
         isHeadless: Bool? = nil
     ) {
+        let key = normalizedSessionKey(agent)
         statusLock.lock()
-        _activeCount = max(0, _activeCount - 1)
-        if let sc = stepCount, sc > 0 {
-            _lastStepCount = sc
-        }
         if forceIdle {
-            _activeCount = 0
-            _lastActiveTime = 0
-            _hudDismissedWhileHolding = false
-        } else {
-            _lastActiveTime = CFAbsoluteTimeGetCurrent()
-            if !surface.isEmpty && !(surface == "parallel" && (_surface == "web" || _surface == "app")) {
-                _surface = surface
+            for k in Array(_sessions.keys) {
+                _sessions[k]?.activeCount = 0
+                _sessions[k]?.lastActiveTime = 0
             }
-        }
-        if let hl = isHeadless { _isHeadlessWeb = hl }
-        if !target.isEmpty && !(surface == "parallel" && !_target.isEmpty) { _target = target }
-        if !op.isEmpty { _op = op }
-        if let cx = cursorX, let cy = cursorY {
-            _cursorPt = CGPoint(x: cx, y: cy)
-        }
-        if let cl = cursorLabel {
-            _cursorLabel = cl
-        }
-        if let w = winW, let h = winH, w > 100, h > 80 {
-            _previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
+            _userPinnedSelection = false
+        } else {
+            var sess = _sessions[key] ?? WorkSession(key: key, agent: key)
+            sess.activeCount = max(0, sess.activeCount - 1)
+            if let sc = stepCount, sc > 0 {
+                sess.lastStepCount = sc
+            }
+            sess.lastActiveTime = CFAbsoluteTimeGetCurrent()
+            if !surface.isEmpty && !(surface == "parallel" && (sess.surface == "web" || sess.surface == "app")) {
+                sess.surface = surface
+            }
+            if let hl = isHeadless { sess.isHeadlessWeb = hl }
+            if !target.isEmpty && !(surface == "parallel" && !sess.target.isEmpty) { sess.target = target }
+            if !op.isEmpty { sess.op = op }
+            if let cx = cursorX, let cy = cursorY {
+                sess.cursorPt = CGPoint(x: cx, y: cy)
+            }
+            if let cl = cursorLabel {
+                sess.cursorLabel = cl
+            }
+            if let w = winW, let h = winH, w > 100, h > 80 {
+                sess.previewCoordRect = CGRect(x: 0, y: 0, width: w, height: h)
+            }
+            _sessions[key] = sess
         }
         _previewGeneration &+= 1
         statusLock.unlock()
         if !forceIdle && surface == "web" && (previewPath != nil || cursorX != nil) {
             updateWebWindowPreview(
+                sessionKey: key,
                 target: target,
                 op: op,
                 cursorX: cursorX,
@@ -6384,16 +6934,19 @@ final class MenuBarController: NSObject {
         statusLock.lock()
         let info = computeDisplayLocked(now: now)
         let visible = _menuBarVisible
-        let hudVis = (info.state == "working" && !info.hudDismissed) || (info.state == "stopped" && !info.hudDismissed) || (info.state == "idle" && info.justResumed)
-        let prevVis = hudVis && info.showPreview
+        let hudVis = info.liveViewEnabled && !info.hudDismissed
+        let popVis = info.popoverVisible
+        let prevVis = info.showPreview && (hudVis || popVis)
         let hlVis = info.highlightActive
-        let hasFrame = (_previewImage != nil)
+        let hasFrame = (info.selectedSession?.previewImage != nil)
         let zoomed = _zoomedPreview
-        let liveViewOn = _liveViewEnabled
+        let liveViewOn = info.liveViewEnabled
+        let livePreviewOn = info.showPreview
+        let sessCount = info.sessionCount
         statusLock.unlock()
         let escTarget = info.target.replacingOccurrences(of: "\"", with: "'")
         let escTitle = info.plainTitle.replacingOccurrences(of: "\"", with: "'")
-        return "# fmu-menubar state=\"\(info.state)\" title=\"\(escTitle)\" stopped=\(info.stopped ? "true" : "false") surface=\"\(info.surface)\" target=\"\(escTarget)\" op=\"\(info.op)\" agent=\"\(info.agent)\" visible=\(visible ? "true" : "false") hud=\(hudVis ? "true" : "false") preview=\(prevVis ? "true" : "false") hasFrame=\(hasFrame ? "true" : "false") zoomed=\(zoomed ? "true" : "false") highlight=\(hlVis ? "true" : "false") liveView=\(liveViewOn ? "true" : "false") axTrusted=\(AXIsProcessTrusted() ? "true" : "false") screenCapture=\(CGPreflightScreenCaptureAccess() ? "true" : "false") pid=\(getpid())"
+        return "# fmu-menubar state=\"\(info.state)\" title=\"\(escTitle)\" stopped=\(info.stopped ? "true" : "false") surface=\"\(info.surface)\" target=\"\(escTarget)\" op=\"\(info.op)\" agent=\"\(info.agent)\" visible=\(visible ? "true" : "false") hud=\(hudVis ? "true" : "false") popover=\(popVis ? "true" : "false") preview=\(prevVis ? "true" : "false") livePreview=\(livePreviewOn ? "true" : "false") hasFrame=\(hasFrame ? "true" : "false") zoomed=\(zoomed ? "true" : "false") highlight=\(hlVis ? "true" : "false") liveView=\(liveViewOn ? "true" : "false") sessions=\(sessCount) axTrusted=\(AXIsProcessTrusted() ? "true" : "false") screenCapture=\(CGPreflightScreenCaptureAccess() ? "true" : "false") pid=\(getpid())"
     }
 
     private func refreshUIAsync(immediateIfMain: Bool = false) {
@@ -6417,160 +6970,118 @@ final class MenuBarController: NSObject {
         }
     }
 
+    private func ensureTimerOnMain(info: DisplaySnapshot) {
+        let viewerVisible = info.popoverVisible || info.liveViewEnabled
+        let needsFastAnim = (viewerVisible && (info.state == "working" || info.highlightActive)) || info.highlightActive
+        let needsSlowExpiry = !needsFastAnim && (info.state == "working" || info.justResumed)
+        let desiredInterval: TimeInterval = needsFastAnim ? 0.20 : (needsSlowExpiry ? 1.0 : 0.0)
+
+        if desiredInterval <= 0.0 {
+            if let t = pollTimer {
+                t.invalidate()
+                pollTimer = nil
+                pollTimerInterval = 0
+            }
+            return
+        }
+        if pollTimer != nil && abs(pollTimerInterval - desiredInterval) < 0.01 {
+            return
+        }
+        pollTimer?.invalidate()
+        pollTimerInterval = desiredInterval
+        let timer = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] _ in
+            self?.tickTimerOnMain()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
     private func tickTimerOnMain() {
         let now = CFAbsoluteTimeGetCurrent()
-        statusLock.lock()
-        if _activeCount > 0 && _lastActiveTime > 0 && (now - _lastActiveTime) > maxInFlightSeconds {
-            _activeCount = 0
-            _lastActiveTime = 0
-        }
-        let isIdleQuiet = (
-            _activeCount == 0
-            && !_isStopped
-            && _highlightUntil <= now
-            && _justResumedUntil <= now
-            && (_lastActiveTime == 0 || (now - _lastActiveTime) >= activeHoldSeconds + 0.2)
-        )
-        statusLock.unlock()
-        if isIdleQuiet {
-            _idleTicks = (_idleTicks + 1) % 7
-            if _idleTicks != 0 {
-                return
-            }
-        } else {
-            _idleTicks = 0
-        }
         _ = checkStopped()
         statusLock.lock()
         let info = computeDisplayLocked(now: now)
-        if info.state == "working" || info.highlightActive {
+        let viewerVisible = info.showPreview && (info.popoverVisible || info.liveViewEnabled)
+        if (viewerVisible && info.state == "working") || info.highlightActive {
             _spinnerPhase = (_spinnerPhase + 1) % 8
         }
         statusLock.unlock()
-        if info.state == "working" {
-            maybeCaptureWindowThumbnailAsync()
+        // Only capture native app thumbnails when viewer is visible (throttled to <=2 fps inside)
+        if viewerVisible && info.state == "working" && info.surface == "app" {
+            maybeCaptureWindowThumbnailAsync(force: false)
         }
-        applyTitleOnMain(force: info.state == "working" || info.highlightActive)
+        applyTitleOnMain(force: (viewerVisible && info.state == "working") || info.highlightActive)
+    }
+
+    private func installPopoverMonitorsOnMain() {
+        if popoverClickMonitor == nil {
+            popoverClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                guard let self = self else { return }
+                let mousePt = NSEvent.mouseLocation
+                if let popWin = self.popoverPanel, popWin.isVisible, popWin.frame.contains(mousePt) {
+                    return
+                }
+                if let btnWin = self.statusItem?.button?.window, btnWin.frame.contains(mousePt) {
+                    return
+                }
+                self.setPopoverVisible(false)
+            }
+        }
+        if popoverKeyMonitor == nil {
+            popoverKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+                if ev.keyCode == 53 {
+                    self?.setPopoverVisible(false)
+                }
+            }
+        }
+    }
+
+    private func removePopoverMonitorsOnMain() {
+        if let m = popoverClickMonitor {
+            NSEvent.removeMonitor(m)
+            popoverClickMonitor = nil
+        }
+        if let m = popoverKeyMonitor {
+            NSEvent.removeMonitor(m)
+            popoverKeyMonitor = nil
+        }
     }
 
     private func renderMenuBarImage(
         state: String,
-        shortTarget: String,
-        spinnerPhase: Int,
         appearance: NSAppearance?
     ) -> NSImage {
-        let statusLabel: String
-        let ctaLabel: String
-        let ctaIcon: FMUIcon
-        let ctaBgColor: NSColor
-        let capsuleFill: NSColor
-        let capsuleBorder: NSColor
+        let totalW: CGFloat = 30.0
+        let totalH: CGFloat = 22.0
+        let isDark = (appearance?.bestMatch(from: [.darkAqua, .aqua]) ?? .darkAqua) == .darkAqua
+        let glyphColor = isDark
+            ? NSColor.white.withAlphaComponent(state == "idle" ? 0.78 : 0.96)
+            : NSColor.black.withAlphaComponent(state == "idle" ? 0.72 : 0.92)
 
-        let primaryTextColor = NSColor.white
-
+        let dotColor: NSColor
         if state == "stopped" {
-            statusLabel = "fmu Stopped"
-            ctaLabel = "Resume"
-            ctaIcon = .play
-            ctaBgColor = NSColor(calibratedRed: 0.16, green: 0.68, blue: 0.29, alpha: 1.0)
-            capsuleFill = NSColor(calibratedRed: 0.26, green: 0.08, blue: 0.08, alpha: 0.94)
-            capsuleBorder = NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.26, alpha: 0.90)
+            dotColor = NSColor(calibratedRed: 0.96, green: 0.25, blue: 0.22, alpha: 1.0)
         } else if state == "working" {
-            let cleanTgt = truncateLabel(shortTarget, maxChars: 12)
-            statusLabel = cleanTgt.isEmpty ? "fmu Working" : "fmu · \(cleanTgt)"
-            ctaLabel = "Stop"
-            ctaIcon = .stop
-            ctaBgColor = NSColor(calibratedRed: 0.94, green: 0.20, blue: 0.18, alpha: 1.0)
-            capsuleFill = NSColor(calibratedRed: 0.06, green: 0.20, blue: 0.11, alpha: 0.94)
-            capsuleBorder = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.40, alpha: 0.92)
+            dotColor = NSColor(calibratedRed: 0.18, green: 0.84, blue: 0.38, alpha: 0.98)
         } else {
-            statusLabel = "fmu Idle"
-            ctaLabel = ""
-            ctaIcon = .stop
-            ctaBgColor = .clear
-            capsuleFill = NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.16, alpha: 0.90)
-            capsuleBorder = NSColor(calibratedWhite: 0.45, alpha: 0.65)
+            dotColor = NSColor(calibratedWhite: isDark ? 0.58 : 0.48, alpha: 0.75)
         }
 
-        let statusFont = state == "idle" ? HudFonts.medium115 : HudFonts.semibold115
-        let statusAttrs: [NSAttributedString.Key: Any] = [
-            .font: statusFont,
-            .foregroundColor: state == "idle" ? primaryTextColor.withAlphaComponent(0.85) : primaryTextColor
-        ]
-        let statusAttrStr = NSAttributedString(string: statusLabel, attributes: statusAttrs)
-        let statusSz = statusAttrStr.size()
-
-        let hasCta = !ctaLabel.isEmpty
-        let ctaAttrs: [NSAttributedString.Key: Any] = [
-            .font: HudFonts.bold105,
-            .foregroundColor: NSColor.white
-        ]
-        let ctaAttrStr = NSAttributedString(string: ctaLabel, attributes: ctaAttrs)
-        let ctaSz = ctaAttrStr.size()
-
-        let leftIconSpace: CGFloat = 20
-        let ctaPadX: CGFloat = 10
-        let ctaW = hasCta ? (ceil(ctaSz.width) + ctaPadX + 11) : 0
-        let ctaH: CGFloat = 15
-        let totalW = hasCta
-            ? (leftIconSpace + ceil(statusSz.width) + 7 + ctaW + 5)
-            : (leftIconSpace + ceil(statusSz.width) + 8)
-        let totalH: CGFloat = 22
-
         let img = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { rect in
-            let outerRect = rect.insetBy(dx: 1.0, dy: 2.0)
-            let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: 6.0, yRadius: 6.0)
-            capsuleFill.setFill()
-            outerPath.fill()
-            outerPath.lineWidth = 1.0
-            capsuleBorder.setStroke()
-            outerPath.stroke()
+            // Calm monochrome monitor/cursor glyph centered on the left side
+            let iconRect = NSRect(x: 4.5, y: rect.midY - 6.0, width: 13.0, height: 12.0)
+            FMUIcon.monitor.draw(in: iconRect, color: glyphColor)
 
-            let midY = rect.midY
-            let dotCenter = CGPoint(x: 11.0, y: midY)
+            // Calm fixed-position status dot on the right (never shifts width)
+            let dotRect = NSRect(x: 20.5, y: rect.midY - 3.0, width: 6.0, height: 6.0)
+            let dotPath = NSBezierPath(ovalIn: dotRect)
+            dotColor.setFill()
+            dotPath.fill()
 
             if state == "stopped" {
-                let circle = NSBezierPath(ovalIn: NSRect(x: dotCenter.x - 4.8, y: dotCenter.y - 4.8, width: 9.6, height: 9.6))
-                NSColor(calibratedRed: 1.0, green: 0.23, blue: 0.19, alpha: 1.0).setFill()
-                circle.fill()
-                let sq = NSBezierPath(rect: NSRect(x: dotCenter.x - 2.0, y: dotCenter.y - 2.0, width: 4.0, height: 4.0))
+                let innerSq = NSBezierPath(rect: NSRect(x: dotRect.midX - 1.2, y: dotRect.midY - 1.2, width: 2.4, height: 2.4))
                 NSColor.white.setFill()
-                sq.fill()
-            } else if state == "working" {
-                let ring = NSBezierPath(ovalIn: NSRect(x: dotCenter.x - 5.2, y: dotCenter.y - 5.2, width: 10.4, height: 10.4))
-                ring.lineWidth = 1.4
-                NSColor(calibratedRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.30).setStroke()
-                ring.stroke()
-
-                let startDeg = CGFloat((spinnerPhase * 45) % 360)
-                let arc = NSBezierPath()
-                arc.appendArc(withCenter: dotCenter, radius: 5.2, startAngle: startDeg, endAngle: startDeg + 220.0, clockwise: false)
-                arc.lineWidth = 1.8
-                arc.lineCapStyle = .round
-                NSColor(calibratedRed: 0.18, green: 0.88, blue: 0.38, alpha: 1.0).setStroke()
-                arc.stroke()
-
-                let centerDot = NSBezierPath(ovalIn: NSRect(x: dotCenter.x - 2.4, y: dotCenter.y - 2.4, width: 4.8, height: 4.8))
-                NSColor(calibratedRed: 0.18, green: 0.88, blue: 0.38, alpha: 1.0).setFill()
-                centerDot.fill()
-            } else {
-                let idleDot = NSBezierPath(ovalIn: NSRect(x: dotCenter.x - 3.6, y: dotCenter.y - 3.6, width: 7.2, height: 7.2))
-                primaryTextColor.withAlphaComponent(0.42).setFill()
-                idleDot.fill()
-            }
-
-            // Draw status text
-            statusAttrStr.draw(at: NSPoint(x: leftIconSpace, y: midY - statusSz.height / 2.0))
-
-            // Draw CTA button pill inside right side of menu bar item only when working or stopped
-            if hasCta {
-                let ctaX = leftIconSpace + ceil(statusSz.width) + 6.0
-                let ctaRect = NSRect(x: ctaX, y: midY - ctaH / 2.0, width: ctaW, height: ctaH)
-                let ctaPath = NSBezierPath(roundedRect: ctaRect, xRadius: 4.5, yRadius: 4.5)
-                ctaBgColor.setFill()
-                ctaPath.fill()
-
-                drawIconLabel(ctaIcon, ctaAttrStr, centeredIn: ctaRect, iconSize: 7, color: .white)
+                innerSq.fill()
             }
             return true
         }
@@ -6578,54 +7089,120 @@ final class MenuBarController: NSObject {
         return img
     }
 
+    private func computeCardSize(
+        showPrev: Bool,
+        hasSessionBar: Bool,
+        zoomed: Bool,
+        prevImg: CGImage?,
+        coordR: CGRect,
+        visibleFrame vis: NSRect
+    ) -> NSSize {
+        let sessionExtra: CGFloat = hasSessionBar ? 26.0 : 0.0
+        if !showPrev {
+            return NSSize(width: 400, height: 44 + sessionExtra)
+        }
+        let rawAspect: CGFloat
+        if let img = prevImg, img.height > 0 {
+            rawAspect = CGFloat(img.width) / CGFloat(img.height)
+        } else if coordR.height > 0 && coordR.width > 0 {
+            rawAspect = coordR.width / coordR.height
+        } else {
+            rawAspect = 16.0 / 10.0
+        }
+        let aspect = min(2.35, max(0.72, rawAspect))
+        let targetW: CGFloat = zoomed ? 740 : 460
+        let clampedW = min(vis.width - 20, targetW)
+        let idealStageH = (clampedW - 16.0) / aspect
+        let minStageH: CGFloat = zoomed ? 280 : 188
+        let maxStageH: CGFloat = zoomed ? 470 : 284
+        let stageH = min(maxStageH, max(minStageH, idealStageH))
+        let hudW = round(clampedW)
+        let hudH = min(vis.height - 20, round(stageH + 76.0 + sessionExtra))
+        return NSSize(width: hudW, height: hudH)
+    }
+
+    private func populateHudView(
+        _ view: FMUHudView,
+        info: DisplaySnapshot,
+        showPrev: Bool,
+        spinnerPhase: Int,
+        zoomed: Bool
+    ) {
+        let sess = info.selectedSession
+        let startTs = sess?.workStartTime ?? 0
+        view.state = info.state
+        view.isLiveInFlight = info.isLiveInFlight
+        view.elapsedSec = (info.isLiveInFlight && startTs > 0) ? max(0.0, CFAbsoluteTimeGetCurrent() - startTs) : 0.0
+        view.stepCount = sess?.lastStepCount ?? 1
+        view.surface = info.surface
+        view.target = info.target
+        view.op = info.op
+        view.spinnerPhase = spinnerPhase
+        view.justResumed = info.justResumed
+        view.showPreview = showPrev
+        view.isZoomedPreview = zoomed
+        view.isPinnedLiveView = info.liveViewEnabled
+        view.highlightActive = info.highlightActive
+        view.isHeadlessWeb = (info.surface == "web" && (sess?.isHeadlessWeb ?? false))
+        view.screenCaptureGranted = cachedScreenCaptureAccess()
+        view.previewImage = sess?.previewImage
+        view.coordRect = sess?.previewCoordRect ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+        view.cursorPt = sess?.cursorPt
+        view.cursorLabel = sess?.cursorLabel ?? ""
+        view.agentLabel = info.agent
+        view.sessionTabs = info.sessionTabs
+        view.needsDisplay = true
+    }
+
     private func positionAndUpdateHudOnMain(
-        info: (state: String, plainTitle: String, surface: String, target: String, op: String, agent: String, stopped: Bool, isLiveInFlight: Bool, justResumed: Bool, hudDismissed: Bool, showPreview: Bool, highlightActive: Bool),
+        info: DisplaySnapshot,
         spinnerPhase: Int
     ) {
-        guard let panel = hudPanel, let view = hudView else { return }
         if ProcessInfo.processInfo.environment["FMU_HUD"] == "0" {
-            panel.orderOut(nil)
+            hudPanel?.orderOut(nil)
+            popoverPanel?.orderOut(nil)
             highlightPanel?.orderOut(nil)
+            removePopoverMonitorsOnMain()
             return
         }
 
         statusLock.lock()
-        let startTs = _workStartTime
-        let prevImg = _previewImage
-        let winR = _targetWinRect
-        let coordR = _previewCoordRect
-        let headlessWeb = _isHeadlessWeb
-        let stepCnt = _lastStepCount
-        let curPt = _cursorPt
-        let curLbl = _cursorLabel
         let zoomed = _zoomedPreview
         let customOrigin = _customHudOrigin
         statusLock.unlock()
 
-        // 1. Update on-screen Target Window Highlight frame if active (only when an on-screen window exists)
+        let sess = info.selectedSession
+        let prevImg = sess?.previewImage
+        let winR = sess?.targetWinRect ?? .zero
+        let hasResolved = sess?.hasResolvedBounds ?? false
+        let coordR = sess?.previewCoordRect ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let headlessWeb = sess?.isHeadlessWeb ?? false
+        let curPt = sess?.cursorPt
+        let curLbl = sess?.cursorLabel ?? ""
+
+        // 1. Update on-screen Target Window Highlight frame ONLY when we have resolved bounds
         if let hlPanel = highlightPanel, let hlView = highlightView {
-            let canHighlightScreen = info.highlightActive && !info.stopped && !(info.surface == "web" && headlessWeb)
+            let canHighlightScreen = info.highlightActive && !info.stopped && !(info.surface == "web" && headlessWeb) && hasResolved && winR.width > 80 && winR.height > 60
             if canHighlightScreen {
                 let primaryH = NSScreen.screens.first?.frame.height ?? 900.0
-                let qRect = (winR.width > 80 && winR.height > 60) ? winR : CGRect(x: 160, y: 120, width: 800, height: 560)
                 let pad: CGFloat = 6.0
                 let appKitRect = NSRect(
-                    x: qRect.origin.x - pad,
-                    y: primaryH - qRect.origin.y - qRect.height - pad,
-                    width: qRect.width + pad * 2.0,
-                    height: qRect.height + pad * 2.0
+                    x: winR.origin.x - pad,
+                    y: primaryH - winR.origin.y - winR.height - pad,
+                    width: winR.width + pad * 2.0,
+                    height: winR.height + pad * 2.0
                 )
                 hlView.targetLabel = info.target
                 hlView.opLabel = info.op
                 hlView.cursorLabel = curLbl
                 if let cpt = curPt {
-                    if info.surface == "app" && cpt.x >= qRect.origin.x && cpt.x <= qRect.maxX && cpt.y >= qRect.origin.y && cpt.y <= qRect.maxY {
-                        hlView.cursorLocalPt = CGPoint(x: cpt.x - qRect.origin.x + pad, y: cpt.y - qRect.origin.y + pad)
+                    if info.surface == "app" && cpt.x >= winR.origin.x && cpt.x <= winR.maxX && cpt.y >= winR.origin.y && cpt.y <= winR.maxY {
+                        hlView.cursorLocalPt = CGPoint(x: cpt.x - winR.origin.x + pad, y: cpt.y - winR.origin.y + pad)
                     } else if coordR.width > 0 && coordR.height > 0 {
                         let nx = (cpt.x - coordR.origin.x) / coordR.width
                         let ny = (cpt.y - coordR.origin.y) / coordR.height
                         if nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 {
-                            hlView.cursorLocalPt = CGPoint(x: nx * qRect.width + pad, y: ny * qRect.height + pad)
+                            hlView.cursorLocalPt = CGPoint(x: nx * winR.width + pad, y: ny * winR.height + pad)
                         } else {
                             hlView.cursorLocalPt = nil
                         }
@@ -6637,7 +7214,9 @@ final class MenuBarController: NSObject {
                 }
                 hlView.pulsePhase = spinnerPhase
                 hlView.needsDisplay = true
-                hlPanel.setFrame(appKitRect, display: true)
+                if hlPanel.frame != appKitRect {
+                    hlPanel.setFrame(appKitRect, display: true)
+                }
                 if !hlPanel.isVisible {
                     hlPanel.orderFrontRegardless()
                 }
@@ -6646,86 +7225,75 @@ final class MenuBarController: NSObject {
             }
         }
 
-        // 2. Update Top-Right Floating HUD + Live Pixel Monitor
-        let shouldShowHud = (info.state == "working" && !info.hudDismissed)
-            || (info.state == "stopped" && !info.hudDismissed)
-            || (info.state == "idle" && info.justResumed)
-
-        if !shouldShowHud {
-            if panel.isVisible {
-                panel.orderOut(nil)
-            }
-            return
-        }
-
-        let showPrev = (info.state == "working") && info.showPreview
-        view.state = info.state
-        view.isLiveInFlight = info.isLiveInFlight
-        view.elapsedSec = (info.isLiveInFlight && startTs > 0) ? max(0.0, CFAbsoluteTimeGetCurrent() - startTs) : 0.0
-        view.stepCount = stepCnt
-        view.surface = info.surface
-        view.target = info.target
-        view.op = info.op
-        view.spinnerPhase = spinnerPhase
-        view.justResumed = info.justResumed
-        view.showPreview = showPrev
-        view.isZoomedPreview = zoomed
-        view.highlightActive = info.highlightActive
-        view.isHeadlessWeb = (info.surface == "web" && headlessWeb)
-        view.screenCaptureGranted = cachedScreenCaptureAccess()
-        view.previewImage = prevImg
-        view.coordRect = coordR
-        view.cursorPt = curPt
-        view.cursorLabel = curLbl
-        view.agentLabel = info.agent
-        view.needsDisplay = true
-
         let screen = statusItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        if let scr = screen {
-            let vis = scr.visibleFrame
-            let hudW: CGFloat
-            let hudH: CGFloat
-            if !showPrev {
-                hudW = 388
-                hudH = 44
-            } else {
-                let rawAspect: CGFloat
-                if let img = prevImg, img.height > 0 {
-                    rawAspect = CGFloat(img.width) / CGFloat(img.height)
-                } else if coordR.height > 0 && coordR.width > 0 {
-                    rawAspect = coordR.width / coordR.height
-                } else {
-                    rawAspect = 16.0 / 10.0
-                }
-                let aspect = min(2.35, max(0.72, rawAspect))
-                let targetW: CGFloat = zoomed ? 740 : 460
-                let clampedW = min(vis.width - 20, targetW)
-                let idealStageH = (clampedW - 16.0) / aspect
-                let minStageH: CGFloat = zoomed ? 280 : 188
-                let maxStageH: CGFloat = zoomed ? 470 : 284
-                let stageH = min(maxStageH, max(minStageH, idealStageH))
-                hudW = round(clampedW)
-                hudH = min(vis.height - 20, round(stageH + 76.0))
-            }
+        let hasSessionBar = info.sessionTabs.count >= 2
 
-            let x: CGFloat
-            let y: CGFloat
-            if let custom = customOrigin {
-                x = min(vis.maxX - hudW - 6, max(vis.minX + 6, custom.x))
-                y = min(vis.maxY - hudH - 6, max(vis.minY + 6, custom.y))
-            } else {
-                var anchorX = vis.maxX - hudW - 14
-                if let btnWin = statusItem?.button?.window {
-                    let btnFrame = btnWin.frame
-                    anchorX = min(vis.maxX - hudW - 10, max(vis.minX + 10, btnFrame.maxX - hudW))
+        // 2. Update Anchored Non-Activating Popover Panel (toggled on menu bar left-click)
+        if let popPanel = popoverPanel, let popView = popoverView {
+            if info.popoverVisible {
+                let showPrev = (info.state == "working" || info.state == "idle") && info.showPreview
+                populateHudView(popView, info: info, showPrev: showPrev, spinnerPhase: spinnerPhase, zoomed: zoomed)
+                if let scr = screen {
+                    let vis = scr.visibleFrame
+                    let sz = computeCardSize(showPrev: showPrev, hasSessionBar: hasSessionBar, zoomed: zoomed, prevImg: prevImg, coordR: coordR, visibleFrame: vis)
+                    var anchorX = vis.maxX - sz.width - 10
+                    if let btnWin = statusItem?.button?.window {
+                        let btnFrame = btnWin.frame
+                        anchorX = min(vis.maxX - sz.width - 8, max(vis.minX + 8, btnFrame.midX - sz.width / 2.0))
+                    }
+                    let targetFrame = NSRect(x: round(anchorX), y: round(vis.maxY - sz.height - 6), width: sz.width, height: sz.height)
+                    if popPanel.frame != targetFrame {
+                        popPanel.setFrame(targetFrame, display: true)
+                    }
                 }
-                x = anchorX
-                y = vis.maxY - hudH - 6
+                if !popPanel.isVisible {
+                    popPanel.orderFrontRegardless()
+                }
+                installPopoverMonitorsOnMain()
+            } else {
+                if popPanel.isVisible {
+                    popPanel.orderOut(nil)
+                }
+                removePopoverMonitorsOnMain()
             }
-            panel.setFrame(NSRect(x: x, y: y, width: hudW, height: hudH), display: true)
         }
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
+
+        // 3. Update Persistent Draggable Pinned PiP Panel (only when liveView=true)
+        if let panel = hudPanel, let view = hudView {
+            let shouldShowHud = info.liveViewEnabled && !info.hudDismissed
+            if !shouldShowHud {
+                if panel.isVisible {
+                    panel.orderOut(nil)
+                }
+            } else {
+                let showPrev = (info.state == "working" || info.state == "idle") && info.showPreview
+                populateHudView(view, info: info, showPrev: showPrev, spinnerPhase: spinnerPhase, zoomed: zoomed)
+                if let scr = screen {
+                    let vis = scr.visibleFrame
+                    let sz = computeCardSize(showPrev: showPrev, hasSessionBar: hasSessionBar, zoomed: zoomed, prevImg: prevImg, coordR: coordR, visibleFrame: vis)
+                    let x: CGFloat
+                    let y: CGFloat
+                    if let custom = customOrigin {
+                        x = min(vis.maxX - sz.width - 6, max(vis.minX + 6, custom.x))
+                        y = min(vis.maxY - sz.height - 6, max(vis.minY + 6, custom.y))
+                    } else {
+                        var anchorX = vis.maxX - sz.width - 14
+                        if let btnWin = statusItem?.button?.window {
+                            let btnFrame = btnWin.frame
+                            anchorX = min(vis.maxX - sz.width - 10, max(vis.minX + 10, btnFrame.maxX - sz.width))
+                        }
+                        x = anchorX
+                        y = vis.maxY - sz.height - 6
+                    }
+                    let targetFrame = NSRect(x: round(x), y: round(y), width: sz.width, height: sz.height)
+                    if panel.frame != targetFrame {
+                        panel.setFrame(targetFrame, display: true)
+                    }
+                }
+                if !panel.isVisible {
+                    panel.orderFrontRegardless()
+                }
+            }
         }
     }
 
@@ -6737,9 +7305,11 @@ final class MenuBarController: NSObject {
         let phase = _spinnerPhase
         let gen = _previewGeneration
         let zoomed = _zoomedPreview
-        let sig = "\(info.state)|\(info.plainTitle)|\(info.isLiveInFlight)|\(info.justResumed)|\(info.hudDismissed)|\(info.showPreview)|\(info.highlightActive)|\(zoomed)|\(gen)|\(info.state == "working" || info.highlightActive ? phase : 0)"
+        let viewerVisible = info.popoverVisible || info.liveViewEnabled
+        let sig = "\(info.state)|\(info.plainTitle)|\(info.isLiveInFlight)|\(info.justResumed)|\(info.hudDismissed)|\(info.showPreview)|\(info.popoverVisible)|\(info.liveViewEnabled)|\(info.highlightActive)|\(zoomed)|\(info.selectedKey)|\(info.sessionCount)|\(gen)|\((viewerVisible && info.state == "working") || info.highlightActive ? phase : 0)"
         if !force && sig == _lastRenderedSignature {
             statusLock.unlock()
+            ensureTimerOnMain(info: info)
             return
         }
         _lastRenderedSignature = sig
@@ -6748,8 +7318,6 @@ final class MenuBarController: NSObject {
         let shortTarget = info.target.isEmpty ? (info.surface == "web" ? "Chrome" : "macOS") : info.target
         let img = renderMenuBarImage(
             state: info.state,
-            shortTarget: shortTarget,
-            spinnerPhase: phase,
             appearance: btn.effectiveAppearance
         )
         btn.title = ""
@@ -6759,14 +7327,15 @@ final class MenuBarController: NSObject {
         btn.setAccessibilityTitle(info.plainTitle)
 
         if info.state == "stopped" {
-            btn.toolTip = "Faster Mac Use (fmu) is STOPPED — Click once to Resume agent automation (Right-click for menu)"
+            btn.toolTip = "Faster Mac Use (fmu) is STOPPED — Click for preview & Resume (Right-click for menu)"
         } else if info.state == "working" {
-            btn.toolTip = "Faster Mac Use (fmu) is WORKING on \(shortTarget) (\(info.op)) — Click once to STOP agent immediately (Right-click for menu)"
+            btn.toolTip = "Faster Mac Use (fmu) is WORKING on \(shortTarget) (\(info.op)) — Click for live preview (Right-click for menu)"
         } else {
-            btn.toolTip = "Faster Mac Use (fmu) is IDLE (not working) — Click for menu"
+            btn.toolTip = "Faster Mac Use (fmu) is IDLE — Click for live preview (Right-click for menu)"
         }
 
         positionAndUpdateHudOnMain(info: info, spinnerPhase: phase)
+        ensureTimerOnMain(info: info)
     }
 
     @objc func handleStatusBarClick(_ sender: Any?) {
@@ -6778,15 +7347,7 @@ final class MenuBarController: NSObject {
             showContextMenu()
             return
         }
-        let now = CFAbsoluteTimeGetCurrent()
-        statusLock.lock()
-        let info = computeDisplayLocked(now: now)
-        statusLock.unlock()
-        if info.state == "idle" {
-            showContextMenu()
-            return
-        }
-        performPrimaryClick()
+        togglePopover()
     }
 
     func showContextMenuFromHud(event: NSEvent, in view: NSView) {
@@ -6802,7 +7363,11 @@ final class MenuBarController: NSObject {
         let liveViewOn = _liveViewEnabled
         let zoomed = _zoomedPreview
         let hasCustomPos = (_customHudOrigin != nil)
+        let cachedSessions = _cachedAgentSessions
         statusLock.unlock()
+
+        // Refresh agent sessions asynchronously so opening the menu NEVER blocks the main thread
+        refreshAgentSessionsAsync(force: false)
 
         let menu = NSMenu()
         let headerItem = NSMenuItem(title: "Faster Mac Use (fmu)", action: nil, keyEquivalent: "")
@@ -6847,6 +7412,11 @@ final class MenuBarController: NSObject {
             addAction("Stop Agent Immediately", .stop, #selector(menuStopClicked))
         }
         addAction("Highlight Target Window on Screen", .target, #selector(menuHighlightClicked))
+        let previewItem = NSMenuItem(title: "Live Preview", action: #selector(menuTogglePreviewClicked), keyEquivalent: "")
+        previewItem.image = FMUIcon.monitor.menuImage()
+        previewItem.state = info.showPreview ? .on : .off
+        previewItem.target = self
+        menu.addItem(previewItem)
         let liveItem = NSMenuItem(title: "Show Live View Monitor", action: #selector(menuToggleLiveViewClicked), keyEquivalent: "")
         liveItem.image = FMUIcon.monitor.menuImage()
         liveItem.state = liveViewOn ? .on : .off
@@ -6862,12 +7432,11 @@ final class MenuBarController: NSObject {
         addAction("Permissions & Diagnostics…", .shield, #selector(menuPermissionsClicked))
 
         menu.addItem(NSMenuItem.separator())
-        let sessions = fetchAgentSessions()
-        if !sessions.isEmpty {
+        if !cachedSessions.isEmpty {
             let sessHeader = NSMenuItem(title: "Agent Sessions", action: nil, keyEquivalent: "")
             sessHeader.isEnabled = false
             menu.addItem(sessHeader)
-            for ses in sessions {
+            for ses in cachedSessions {
                 let tabs = ses["tabs"] as? Int ?? 0
                 let idle = ses["idleSec"] as? Int ?? 0
                 let item = NSMenuItem(title: "\(ses["label"] as? String ?? "Agent") — \(tabs) tab\(tabs == 1 ? "" : "s")", action: nil, keyEquivalent: "")
@@ -6926,6 +7495,7 @@ final class MenuBarController: NSObject {
     }
 
     private func showContextMenu() {
+        setPopoverVisible(false)
         guard let item = statusItem else { return }
         let menu = buildContextMenu()
         item.menu = menu
@@ -6950,6 +7520,10 @@ final class MenuBarController: NSObject {
         let enabled = !_liveViewEnabled
         statusLock.unlock()
         setLiveView(enabled)
+    }
+
+    @objc private func menuTogglePreviewClicked() {
+        toggleLivePreview()
     }
 
     @objc private func menuToggleZoomClicked() {
@@ -6995,12 +7569,33 @@ final class MenuBarController: NSObject {
         return list
     }
 
+    private func refreshAgentSessionsAsync(force: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        statusLock.lock()
+        if _sessionsRefreshInFlight || (!force && (now - _lastSessionsRefreshTime) < 2.0) {
+            statusLock.unlock()
+            return
+        }
+        _sessionsRefreshInFlight = true
+        statusLock.unlock()
+        sessionsQueue.async { [weak self] in
+            guard let self = self else { return }
+            let list = self.fetchAgentSessions()
+            self.statusLock.lock()
+            self._cachedAgentSessions = list
+            self._lastSessionsRefreshTime = CFAbsoluteTimeGetCurrent()
+            self._sessionsRefreshInFlight = false
+            self.statusLock.unlock()
+        }
+    }
+
     @objc private func menuCloseSessionTabsClicked(_ sender: NSMenuItem) {
         guard let owner = sender.representedObject as? String else { return }
         let rtSock = self.runtimeSocketPath
         let payload = String(data: try! JSONSerialization.data(withJSONObject: ["closeAgentTabs": true, "owner": owner, "force": true]), encoding: .utf8)!
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: payload)
+            self.refreshAgentSessionsAsync(force: true)
         }
     }
 
@@ -7008,6 +7603,7 @@ final class MenuBarController: NSObject {
         let rtSock = self.runtimeSocketPath
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: "{\"cleanupTabs\":{\"forceSafeReap\":true}}")
+            self.refreshAgentSessionsAsync(force: true)
         }
     }
 
@@ -7015,6 +7611,7 @@ final class MenuBarController: NSObject {
         let rtSock = self.runtimeSocketPath
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: "{\"reopenClosedTab\":true}")
+            self.refreshAgentSessionsAsync(force: true)
         }
     }
 
@@ -7040,6 +7637,7 @@ final class MenuBarController: NSObject {
                 self.tabCloseStatus = status
                 self.statusItem?.button?.toolTip = status
             }
+            self.refreshAgentSessionsAsync(force: true)
         }
     }
 
@@ -7047,15 +7645,20 @@ final class MenuBarController: NSObject {
         let rtSock = self.runtimeSocketPath
         let axSock = self.daemonSocketPath
         let stopFile = self.stopFilePath
+        let watchFile = self.previewWatchingFlagPath
         self.hudPanel?.orderOut(nil)
+        self.popoverPanel?.orderOut(nil)
         self.highlightPanel?.orderOut(nil)
+        self.removePopoverMonitorsOnMain()
         if let item = self.statusItem {
             NSStatusBar.system.removeStatusItem(item)
             self.statusItem = nil
         }
         statusLock.lock()
         _menuBarVisible = false
+        _popoverVisible = false
         statusLock.unlock()
+        unlink(watchFile)
         DispatchQueue.global(qos: .userInteractive).async {
             _ = trySendToDaemon(socketPath: rtSock, payload: "{\"shutdown_daemon\":true,\"force\":true}")
             unlink(axSock)
@@ -7063,13 +7666,15 @@ final class MenuBarController: NSObject {
             exit(0)
         }
     }
+
     func dumpUiSnapshots(toDir dirPath: String) -> String {
         if !Thread.isMainThread {
             let waitDeadline = CFAbsoluteTimeGetCurrent() + 0.35
             while CFAbsoluteTimeGetCurrent() < waitDeadline {
                 statusLock.lock()
                 let busy = _previewCaptureInFlight
-                let needsAppFrame = (_surface == "app" && _previewImage == nil)
+                let sel = _sessions[_selectedSessionKey]
+                let needsAppFrame = (isViewerWatchingLocked() && sel?.surface == "app" && sel?.previewImage == nil)
                 statusLock.unlock()
                 if !busy && !needsAppFrame {
                     break
@@ -7099,6 +7704,9 @@ final class MenuBarController: NSObject {
 
             if let hv = self.hudView {
                 saveViewPng(hv, name: "hud-\(hv.state).png")
+            }
+            if let pv = self.popoverView, self.popoverPanel?.isVisible == true {
+                saveViewPng(pv, name: "popover-\(pv.state).png")
             }
             if let hlv = self.highlightView {
                 if hlv.bounds.width < 100 {
@@ -7390,54 +7998,59 @@ private func renderAnnotations(_ req: BatchRequest, app: TargetApp, snapshots: W
 
 func handleControlRequest(_ req: BatchRequest) -> String? {
     if let upd = req.statusUpdate {
-        let st = (upd.state ?? "").lowercased()
-        if st == "working" {
-            MenuBarController.shared.beginWork(
-                surface: upd.surface ?? "web",
-                target: upd.target ?? "Chrome",
-                op: upd.op ?? "work",
-                stepCount: upd.stepCount ?? 1,
-                agent: upd.agent ?? req.effectiveAgent,
-                cursorX: upd.cursorX,
-                cursorY: upd.cursorY,
-                cursorLabel: upd.cursorLabel,
-                winW: upd.winW,
-                winH: upd.winH,
-                previewPath: upd.previewPath,
-                previewNodes: upd.previewNodes,
-                isHeadless: upd.isHeadless
-            )
-        } else if st == "frame" {
-            MenuBarController.shared.pushLiveFrame(
-                surface: upd.surface ?? "web",
-                target: upd.target ?? "",
-                op: upd.op ?? "",
-                cursorX: upd.cursorX,
-                cursorY: upd.cursorY,
-                cursorLabel: upd.cursorLabel,
-                winW: upd.winW,
-                winH: upd.winH,
-                previewPath: upd.previewPath,
-                isHeadless: upd.isHeadless
-            )
-        } else if st == "done" || st == "idle" {
-            MenuBarController.shared.endWork(
-                surface: upd.surface ?? "web",
-                target: upd.target ?? "",
-                op: upd.op ?? "",
-                stepCount: upd.stepCount,
-                forceIdle: st == "idle",
-                cursorX: upd.cursorX,
-                cursorY: upd.cursorY,
-                cursorLabel: upd.cursorLabel,
-                winW: upd.winW,
-                winH: upd.winH,
-                previewPath: upd.previewPath,
-                previewNodes: upd.previewNodes,
-                isHeadless: upd.isHeadless
-            )
+        return MenuBarController.shared.statusUpdateQueue.sync {
+            let st = (upd.state ?? "").lowercased()
+            let ag = upd.agent ?? req.effectiveAgent
+            if st == "working" {
+                MenuBarController.shared.beginWork(
+                    surface: upd.surface ?? "web",
+                    target: upd.target ?? "Chrome",
+                    op: upd.op ?? "work",
+                    stepCount: upd.stepCount ?? 1,
+                    agent: ag,
+                    cursorX: upd.cursorX,
+                    cursorY: upd.cursorY,
+                    cursorLabel: upd.cursorLabel,
+                    winW: upd.winW,
+                    winH: upd.winH,
+                    previewPath: upd.previewPath,
+                    previewNodes: upd.previewNodes,
+                    isHeadless: upd.isHeadless
+                )
+            } else if st == "frame" {
+                MenuBarController.shared.pushLiveFrame(
+                    surface: upd.surface ?? "web",
+                    target: upd.target ?? "",
+                    op: upd.op ?? "",
+                    agent: ag,
+                    cursorX: upd.cursorX,
+                    cursorY: upd.cursorY,
+                    cursorLabel: upd.cursorLabel,
+                    winW: upd.winW,
+                    winH: upd.winH,
+                    previewPath: upd.previewPath,
+                    isHeadless: upd.isHeadless
+                )
+            } else if st == "done" || st == "idle" {
+                MenuBarController.shared.endWork(
+                    surface: upd.surface ?? "web",
+                    target: upd.target ?? "",
+                    op: upd.op ?? "",
+                    agent: ag,
+                    stepCount: upd.stepCount,
+                    forceIdle: st == "idle",
+                    cursorX: upd.cursorX,
+                    cursorY: upd.cursorY,
+                    cursorLabel: upd.cursorLabel,
+                    winW: upd.winW,
+                    winH: upd.winH,
+                    previewPath: upd.previewPath,
+                    previewNodes: upd.previewNodes,
+                    isHeadless: upd.isHeadless
+                )
+            }
+            return MenuBarController.shared.statusLine()
         }
-        return MenuBarController.shared.statusLine()
     }
 
     if let snapDir = req.dumpUiSnapshots, !snapDir.isEmpty {
@@ -7461,6 +8074,21 @@ func handleControlRequest(_ req: BatchRequest) -> String? {
 
     if let enabled = req.liveView {
         MenuBarController.shared.setLiveView(enabled)
+        return MenuBarController.shared.statusLine()
+    }
+
+    if let popVisible = req.popover {
+        MenuBarController.shared.setPopoverVisible(popVisible)
+        return MenuBarController.shared.statusLine()
+    }
+
+    if let selKey = req.selectSession, !selKey.isEmpty {
+        MenuBarController.shared.selectSession(selKey)
+        return MenuBarController.shared.statusLine()
+    }
+
+    if let enabled = req.livePreview {
+        MenuBarController.shared.setLivePreview(enabled)
         return MenuBarController.shared.statusLine()
     }
 
@@ -7699,15 +8327,16 @@ func executeRequest(_ req: BatchRequest) -> String {
                        rootUid: req.rootUid, skipWebArea: skipWebArea)
         }
     }
+    let workAgent = req.agentLabel ?? agentId
     MenuBarController.shared.beginWork(
         surface: "app",
         target: app.name,
         op: firstOp,
         stepCount: max(1, totalSteps),
-        agent: req.agentLabel ?? agentId
+        agent: workAgent
     )
     defer {
-        MenuBarController.shared.endWork(surface: "app", target: app.name, op: lastExecutedOp, stepCount: max(1, totalSteps))
+        MenuBarController.shared.endWork(surface: "app", target: app.name, op: lastExecutedOp, agent: workAgent, stepCount: max(1, totalSteps))
     }
     func walk() -> AXSnapshot {
         if canPersistWindowState && !hasQuery { _ = state.consumeDirtyState(app.pid) }
@@ -8026,7 +8655,7 @@ func executeRequest(_ req: BatchRequest) -> String {
                 continue
             }
             lastExecutedOp = op
-            MenuBarController.shared.updateWorkOp(op)
+            MenuBarController.shared.updateWorkOp(op, agent: workAgent)
             let priorErrors = stepErrors.count
             let before = step.expect?.visualChange == true ? visualDigest() : nil
             var stepDispatchedMutation = false
@@ -9075,7 +9704,8 @@ func executeRequest(_ req: BatchRequest) -> String {
         winRect: winBounds,
         nodes: ax.nodes,
         cursor: state.agentCursors[agentId],
-        forceCapture: didMutate
+        forceCapture: didMutate,
+        agent: workAgent
     )
 
     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
@@ -9293,33 +9923,66 @@ func runDaemon(socketPath: String) -> Never {
             let clientFd = accept(serverFd, nil, nil)
             if clientFd < 0 { continue }
             DispatchQueue.global(qos: .userInteractive).async {
-                var reqData = Data()
+                defer { close(clientFd) }
+                var pending = Data()
                 var buf = [UInt8](repeating: 0, count: 8192)
+                var eof = false
                 while true {
-                    let n = read(clientFd, &buf, buf.count)
-                    if n <= 0 { break }
-                    reqData.append(buf, count: n)
-                    if reqData.last == UInt8(ascii: "\n") { break }
-                }
-                let trimmed = String(data: reqData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if trimmed.isEmpty {
-                    close(clientFd)
-                    return
-                }
-                let resp: String
-                if let cleanData = trimmed.data(using: .utf8) {
-                    switch decodeBatchRequestOrError(cleanData) {
-                    case .ok(let req):
-                        resp = executeRequest(req)
-                    case .err(let errMsg):
-                        resp = errMsg
+                    while !eof && !pending.contains(UInt8(ascii: "\n")) {
+                        let n = read(clientFd, &buf, buf.count)
+                        if n <= 0 {
+                            eof = true
+                            break
+                        }
+                        pending.append(buf, count: n)
                     }
-                } else {
-                    resp = "Error: invalid JSON request"
+                    let lineData: Data
+                    if let nlIdx = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                        lineData = pending.subdata(in: pending.startIndex..<nlIdx)
+                        pending.removeSubrange(pending.startIndex...nlIdx)
+                    } else if !pending.isEmpty {
+                        lineData = pending
+                        pending.removeAll(keepingCapacity: true)
+                    } else {
+                        break
+                    }
+                    let trimmed = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if trimmed.isEmpty {
+                        if eof && pending.isEmpty { break }
+                        continue
+                    }
+                    var keepAlive = false
+                    let resp: String
+                    if let cleanData = trimmed.data(using: .utf8) {
+                        switch decodeBatchRequestOrError(cleanData) {
+                        case .ok(let req):
+                            keepAlive = (req.keepAlive == true)
+                            resp = executeRequest(req)
+                        case .err(let errMsg):
+                            resp = errMsg
+                        }
+                    } else {
+                        resp = "Error: invalid JSON request"
+                    }
+                    let payloadStr = keepAlive ? (resp.replacingOccurrences(of: "\n", with: " ") + "\n") : resp
+                    let outBytes = Array(payloadStr.utf8)
+                    var written = 0
+                    var writeFailed = false
+                    while written < outBytes.count {
+                        let w = outBytes.withUnsafeBytes { rawBuf -> Int in
+                            guard let base = rawBuf.baseAddress else { return -1 }
+                            return write(clientFd, base.advanced(by: written), outBytes.count - written)
+                        }
+                        if w <= 0 {
+                            writeFailed = true
+                            break
+                        }
+                        written += w
+                    }
+                    if writeFailed || !keepAlive {
+                        break
+                    }
                 }
-                var outBytes = Array(resp.utf8)
-                _ = write(clientFd, &outBytes, outBytes.count)
-                close(clientFd)
             }
         }
     }

@@ -552,7 +552,7 @@ def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch
         sys.stdin, "isatty", return_value=False
     ):
         assert not onboarding.maybe_print_star_hint(home=tmp_path)
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr() == ("", "")
     assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
 
     # 2. Suppressed in --json, --dry-run, CI, and FMU_NO_STAR_HINT even on a TTY
@@ -567,15 +567,16 @@ def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch
         monkeypatch.setenv("FMU_NO_STAR_HINT", "1")
         assert not onboarding.maybe_print_star_hint(home=tmp_path)
         monkeypatch.delenv("FMU_NO_STAR_HINT")
-        assert capsys.readouterr().out == ""
+        assert capsys.readouterr() == ("", "")
 
-        # 3. Shown once on a human TTY, creates marker, suppressed on repeat
+        # 3. Shown once on a human TTY (stderr only), creates marker, suppressed on repeat
         assert onboarding.maybe_print_star_hint(home=tmp_path)
-        out1 = capsys.readouterr().out
-        assert "github.com/lifan-builds/faster-mac-use" in out1
+        out1, err1 = capsys.readouterr()
+        assert out1 == ""
+        assert "github.com/lifan-builds/faster-mac-use" in err1
         assert (tmp_path / ".fmu" / ".star_hint_shown").is_file()
         assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        assert capsys.readouterr().out == ""
+        assert capsys.readouterr() == ("", "")
 
     # 4. Never emitted in MCP stdio JSON-RPC responses
     binary = Path(__file__).resolve().parents[1] / "bin" / "fmu"
@@ -586,8 +587,55 @@ def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch
         text=True,
         env={**os.environ, "HOME": str(tmp_path / "mcp-home"), "USERPROFILE": str(tmp_path / "mcp-home")},
     )
-    assert "Saved you a focus steal" not in res
+    assert "star it" not in res
     assert json.loads(res)["result"]["serverInfo"]["name"] == "faster-mac-use"
+
+
+def _bench_cli(monkeypatch, tmp_path, report, argv):
+    from fmu import site_bench
+
+    for var in ("CI", "GITHUB_ACTIONS", "BUILDKITE", "JENKINS_URL", "FMU_NO_STAR_HINT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(site_bench, "bench_site", lambda *a, **k: report)
+    monkeypatch.setattr(site_bench, "render_scorecard", lambda report, color=False: "SCORECARD")
+    monkeypatch.setattr(site_bench, "render_markdown", lambda report: "MARKDOWN")
+    with patch.object(sys.stdout, "isatty", return_value=True), patch.object(
+        sys.stdin, "isatty", return_value=True
+    ):
+        return site_bench.run_bench_cli(argv)
+
+
+def test_star_hint_fires_once_on_first_verified_bench_then_stays_silent(capsys, tmp_path, monkeypatch):
+    marker = tmp_path / ".fmu" / ".star_hint_shown"
+    ok = {"ok": True}
+
+    assert _bench_cli(monkeypatch, tmp_path, ok, ["hn-algolia", "front_page"]) == 0
+    out, err = capsys.readouterr()
+    assert out.strip() == "SCORECARD"
+    assert err.count("github.com/lifan-builds/faster-mac-use") == 1
+    assert marker.is_file()
+
+    assert _bench_cli(monkeypatch, tmp_path, ok, ["hn-algolia", "front_page"]) == 0
+    assert capsys.readouterr() == ("SCORECARD\n", "")
+
+
+def test_star_hint_not_consumed_by_failed_or_machine_readable_bench(capsys, tmp_path, monkeypatch):
+    marker = tmp_path / ".fmu" / ".star_hint_shown"
+
+    assert _bench_cli(monkeypatch, tmp_path, {"ok": False}, ["hn-algolia", "front_page"]) == 1
+    assert capsys.readouterr().err == ""
+    assert not marker.exists()
+
+    assert _bench_cli(monkeypatch, tmp_path, {"ok": True}, ["hn-algolia", "front_page", "--json"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"ok": True}
+    assert err == ""
+    assert not marker.exists()
+
+    assert _bench_cli(monkeypatch, tmp_path, {"ok": True}, ["hn-algolia", "front_page", "--markdown"]) == 0
+    assert "star it" not in capsys.readouterr().err
+    assert not marker.exists()
 
 
 def test_execute_via_daemon_tolerates_enotconn_on_shutdown_wr():

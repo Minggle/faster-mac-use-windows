@@ -80,6 +80,7 @@ def frame_probe(tmp_path_factory):
     return binary
 
 
+@pytest.mark.live_macos
 @pytest.mark.parametrize("scenario", [
     "grid", "history", "ocr", "wait", "handoff", "screenshots", "quiet", "stop", "denied", "decode",
 ])

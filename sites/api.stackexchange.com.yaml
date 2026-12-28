@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: stackoverflow
+domain: api.stackexchange.com
+shareable: true
+rate_limit_ms: 500
+auto_learned: false
+actions:
+  hot:
+    description: Hot Stack Overflow questions (0 tabs, public quota applies)
+    side_effect: read
+    tier: http
+    args:
+      pagesize:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://api.stackexchange.com/2.3/questions
+      query:
+        order: desc
+        sort: hot
+        site: stackoverflow
+        pagesize: '{{pagesize}}'
+      auth:
+        kind: public
+    extract:
+      items: items
+      fields: [question_id, title, score, answer_count, view_count, is_answered, tags, link]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [items]
+      min_items: 1
+    fallback: browser
+  search:
+    description: Search Stack Overflow questions by keyword
+    side_effect: read
+    tier: http
+    args:
+      q:
+        type: string
+        required: true
+      pagesize:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://api.stackexchange.com/2.3/search/advanced
+      query:
+        q: '{{q}}'
+        order: desc
+        sort: relevance
+        site: stackoverflow
+        pagesize: '{{pagesize}}'
+      auth:
+        kind: public
+    extract:
+      items: items
+      fields: [question_id, title, score, answer_count, view_count, is_answered, tags, link]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [items]
+    fallback: browser

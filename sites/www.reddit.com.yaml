@@ -3,11 +3,11 @@ schema_version: 1
 site: reddit-com
 domain: www.reddit.com
 shareable: true
-rate_limit_ms: 1500
+rate_limit_ms: 500
 auto_learned: false
 actions:
   subreddit:
-    description: Read top/hot posts from a subreddit via zero-tab MV3 fetch
+    description: Read top posts from a subreddit via zero-tab MV3 fetch
     side_effect: read
     tier: mv3_fetch
     args:
@@ -16,17 +16,30 @@ actions:
         default: LocalLLaMA
       sort:
         type: string
-        default: hot
+        default: top
+      t:
+        type: string
+        default: week
       limit:
         type: int
         default: 10
+      after:
+        type: string
+        default: ''
     request:
       method: GET
       url: https://www.reddit.com/r/{{sub}}/{{sort}}.json
       query:
         limit: '{{limit}}'
+        t: '{{t}}'
+        after: '{{after}}'
       auth:
         kind: chrome_session
+    pagination:
+      mode: cursor
+      parameter: after
+      arg: after
+      next: data.after
     extract:
       items: data.children
       fields: [data.id, data.title, data.score, data.num_comments, data.permalink]
@@ -35,4 +48,64 @@ actions:
       content_type: json
       required_keys: [data.children]
       min_items: 1
+    verified: true
+    fallback: browser
+  feed:
+    description: Read default listing for a subreddit via zero-tab MV3 fetch
+    side_effect: read
+    tier: mv3_fetch
+    args:
+      sub:
+        type: string
+        default: LocalLLaMA
+      limit:
+        type: int
+        default: 10
+      after:
+        type: string
+        default: ''
+    request:
+      method: GET
+      url: https://www.reddit.com/r/{{sub}}/.json
+      query:
+        limit: '{{limit}}'
+        after: '{{after}}'
+      auth:
+        kind: chrome_session
+    pagination:
+      mode: cursor
+      parameter: after
+      arg: after
+      next: data.after
+    extract:
+      items: data.children
+      fields: [data.id, data.title, data.score, data.num_comments, data.permalink]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [data.children]
+      min_items: 1
+    verified: true
+    fallback: browser
+  about:
+    description: Read public metadata for a subreddit via zero-tab MV3 fetch
+    side_effect: read
+    tier: mv3_fetch
+    args:
+      sub:
+        type: string
+        default: LocalLLaMA
+    request:
+      method: GET
+      url: https://www.reddit.com/r/{{sub}}/about.json
+      auth:
+        kind: chrome_session
+    extract:
+      items: data
+      fields: [display_name, title, subscribers, public_description]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [data.display_name]
+    verified: true
     fallback: browser

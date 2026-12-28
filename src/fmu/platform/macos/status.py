@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import queue
+import socket
 import threading
 from typing import Any
 
@@ -17,10 +19,59 @@ _menubar_worker_started = False
 _menubar_worker_lock = threading.Lock()
 
 
-def _menubar_worker_loop() -> None:
-    from fmu.platform.macos.desktop import MacNativeEngine
+def _send_status_update_persistent(
+    conn: socket.socket | None,
+    sock_path: str,
+    payload: dict[str, Any],
+) -> socket.socket | None:
+    wire = (json.dumps({"statusUpdate": payload, "keepAlive": True}) + "\n").encode("utf-8")
+    for attempt in range(2):
+        if conn is None:
+            if not Path(sock_path).exists():
+                return None
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(1.5)
+                s.connect(sock_path)
+                conn = s
+            except OSError:
+                s.close()
+                if attempt == 0:
+                    continue
+                raise
+        try:
+            conn.settimeout(1.5)
+            conn.sendall(wire)
+            buf = bytearray()
+            while b"\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    if buf:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        return None
+                    raise EOFError("fmu-ax closed keep-alive socket")
+                buf.extend(chunk)
+            return conn
+        except (OSError, EOFError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            conn = None
+            if attempt == 0:
+                continue
+            raise
+    return conn
 
-    engine = MacNativeEngine(in_daemon=True)
+
+def _menubar_worker_loop() -> None:
+    from fmu.platform.macos.desktop import MacNativeEngine, _menubar_socket_path
+
+    conn: socket.socket | None = None
+    conn_path = ""
     pending_next: dict[str, Any] | None = None
     while True:
         if pending_next is not None:
@@ -29,19 +80,32 @@ def _menubar_worker_loop() -> None:
         else:
             item = _menubar_queue.get()
         if item.get("state") == "frame":
+            item_agent = item.get("agent")
             while True:
                 try:
                     nxt = _menubar_queue.get_nowait()
                 except queue.Empty:
                     break
-                if nxt.get("state") == "frame":
+                if nxt.get("state") == "frame" and nxt.get("agent") == item_agent:
                     item = nxt
                 else:
                     pending_next = nxt
                     break
+        sock_path = _menubar_socket_path()
+        if conn is not None and conn_path != sock_path:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            conn = None
         try:
-            engine.execute({"statusUpdate": item})
-        except (OSError, RuntimeError, TimeoutError) as exc:
+            if conn is None and not Path(sock_path).exists():
+                MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
+            conn = _send_status_update_persistent(conn, sock_path, item)
+            conn_path = sock_path if conn is not None else ""
+        except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
+            conn = None
+            conn_path = ""
             record_perf_event(
                 {
                     "surface": "mac",
@@ -72,11 +136,15 @@ class MacStatusNotifier:
         sync = bool(info.pop("sync", False))
         payload: dict[str, Any] = {"state": state, **info}
         if sync:
-            from fmu.platform.macos.desktop import MacNativeEngine
+            from fmu.platform.macos.desktop import MacNativeEngine, _menubar_socket_path
 
+            sock_path = _menubar_socket_path()
+            conn: socket.socket | None = None
             try:
-                MacNativeEngine(in_daemon=True).execute({"statusUpdate": payload})
-            except (OSError, RuntimeError, TimeoutError) as exc:
+                if not Path(sock_path).exists():
+                    MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
+                conn = _send_status_update_persistent(None, sock_path, payload)
+            except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
                 record_perf_event(
                     {
                         "surface": "mac",
@@ -85,6 +153,12 @@ class MacStatusNotifier:
                         "error": sanitize_error(exc),
                     }
                 )
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
             return
         with _menubar_worker_lock:
             if not _menubar_worker_started:

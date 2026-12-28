@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-"""Automatic browser-to-headless distillation, 5-tier site adapter runner, and project-aware skill scaffolding.
+"""Automatic browser-to-headless distillation, 5-tier site adapter runner, and Site2CLI guidance.
 
 Core invariants:
 - Turning read-only endpoints headless (`~/.fmu/sites/<domain>.yaml`) happens automatically when safe.
 - Write actions (`side_effect: "write"`) are never auto-probed and always require explicit confirmation.
 - Generated adapters are secret-scrubbed and validated before save/export/import.
-- Skills (`SKILL.md` + `adapter.yaml` + `scripts/run.py`) are suggested to the user (defaulting to the
-  calling project folder when usage concentrates there) and written only on explicit user approval.
 """
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 import copy
 from datetime import datetime, timezone
 import fcntl
@@ -23,22 +21,23 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import tempfile
 import threading
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import quote, parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 import yaml  # type: ignore[import-untyped]
 
-from fmu.sessions import is_non_workspace_path
 from fmu.telemetry import (
     _BEARER_TOKEN_RE,
     _SECRET_TOKEN_RE,
     _is_luhn_payment_card,
-    load_perf_events,
     record_perf_event,
 )
 
@@ -77,7 +76,7 @@ def _get_curl_session() -> Any:
         return None
     sess = getattr(_CURL_LOCAL, "session", None)
     if sess is None:
-        sess = _CURL_CFFI_MOD.Session(impersonate="chrome")
+        sess = _CURL_CFFI_MOD.Session(impersonate="chrome", discard_cookies=True)
         _CURL_LOCAL.session = sess
     return sess
 
@@ -88,7 +87,6 @@ DEFAULT_RATE_LIMIT_MS = 350
 AUTO_PROBE_COOLDOWN_SEC = 600.0
 AUTO_MAX_ACTIONS_PER_SITE = 6
 AUTO_MAX_PROJECTED_TOKENS = 3000
-SKILL_NOTICE_COOLDOWN_SEC = 24 * 3600.0
 
 _STATIC_EXTS = frozenset(
     {
@@ -195,6 +193,7 @@ _ANALYTICS_HOST_SUBSTRS = (
     "fullstory.com",
     "datadoghq.com",
     "newrelic.com",
+    "telemetry.algolia.com",
     "intercom.io",
     "connect.facebook.net",
     "ads-twitter.com",
@@ -308,6 +307,160 @@ _NUM_ID_RE = re.compile(r"^\d{2,}$")
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _LOCAL_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
+_STANDIN_RE = re.compile(r"hidden_[a-z0-9_]+_[0-9a-f]{10}")
+_SCAN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("bearer_literal", re.compile(r"\bBearer\s+(?!\{\{|hidden_)[A-Za-z0-9._~+/=-]{16,}")),
+    ("cookie_literal", re.compile(r"(?im)^cookie:\s*(?!\{\{|hidden_)\S+=\S+")),
+)
+
+
+def reads_as_credential(key: str, value: str) -> bool:
+    """Linear-time heuristic detecting plaintext credential literals while allowing templates & hidden_* stand-ins."""
+    v = str(value or "").strip()
+    if not v or _TEMPLATE_VAR_RE.fullmatch(v) or _STANDIN_RE.fullmatch(v):
+        return False
+    kl = str(key or "").lower()
+    if any(tok in kl for tok in ("token", "secret", "password", "passwd", "api_key", "apikey", "cookie", "auth", "session")):
+        if len(v) >= 12 and not v.startswith(("http://", "https://", "/")):
+            return True
+    return False
+
+
+def scan_for_secrets(text: str) -> list[dict[str, str]]:
+    """Post-generation linear-time secret scanner for adapters, SDKs, HARs, and logs."""
+    findings: list[dict[str, str]] = []
+    if not text:
+        return findings
+    for kind, pat in _SCAN_SECRET_PATTERNS:
+        for m in pat.finditer(text):
+            sample = m.group(0)
+            if _STANDIN_RE.search(sample):
+                continue
+            findings.append({"kind": kind, "preview": sample[:12] + "…"})
+    return findings
+
+
+def scan_output_dir(directory: Path | str) -> list[dict[str, str]]:
+    """Scan all generated text files in a directory for leaked credentials."""
+    root = Path(directory).expanduser()
+    findings: list[dict[str, str]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.suffix.lower() in (".png", ".jpg", ".webp", ".gif", ".wasm", ".bin"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for hit in scan_for_secrets(text):
+            findings.append({"file": str(path), **hit})
+    return findings
+
+
+class CredentialHider:
+    """Deterministic zero-plaintext credential stand-in mapper (`hidden_<kind>_<10hex>`).
+
+    Identical plaintext values map to the exact same stand-in across requests so models and
+    data-flow analyzers can trace token propagation without ever seeing plaintext secrets.
+    """
+
+    def __init__(self, *, salt: bytes | None = None) -> None:
+        self._salt = salt if salt is not None else secrets.token_bytes(16)
+        self.vault: dict[str, str] = {}
+        self._reverse: dict[str, str] = {}
+
+    def hide(self, value: str, *, kind: str = "secret") -> str:
+        raw = str(value or "")
+        if not raw or _STANDIN_RE.fullmatch(raw) or _TEMPLATE_VAR_RE.fullmatch(raw):
+            return raw
+        existing = self._reverse.get(raw)
+        if existing is not None:
+            return existing
+        safe_kind = re.sub(r"[^a-z0-9]+", "_", kind.lower()).strip("_") or "secret"
+        digest = hashlib.sha256(self._salt + raw.encode("utf-8")).hexdigest()[:10]
+        standin = f"hidden_{safe_kind}_{digest}"
+        self._reverse[raw] = standin
+        self.vault[standin] = raw
+        return standin
+
+    def hide_network_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        out = copy.deepcopy(event)
+        headers = out.get("request_headers") or out.get("headers")
+        if isinstance(headers, dict):
+            masked_h: dict[str, str] = {}
+            for hk, hv in headers.items():
+                kl = str(hk).lower()
+                if kl == "cookie":
+                    pairs = []
+                    for ck, cv in _parse_cookie_header(str(hv)).items():
+                        pairs.append(f"{ck}={self.hide(cv, kind=f'cookie_{ck}')}")
+                    masked_h[hk] = "; ".join(pairs)
+                elif kl in _SECRET_HEADER_NAMES:
+                    s = str(hv)
+                    if " " in s and kl == "authorization":
+                        scheme, tok = s.split(" ", 1)
+                        masked_h[hk] = f"{scheme} {self.hide(tok.strip(), kind=scheme.lower())}"
+                    else:
+                        masked_h[hk] = self.hide(s, kind=kl)
+                else:
+                    masked_h[hk] = str(hv)
+            if "request_headers" in out:
+                out["request_headers"] = masked_h
+            else:
+                out["headers"] = masked_h
+        for body_key in ("request_body", "response_json"):
+            if out.get(body_key) is not None:
+                out[body_key] = self._hide_obj(out[body_key])
+        return out
+
+    def _hide_obj(self, obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {
+                k: (
+                    self.hide(v, kind=str(k))
+                    if isinstance(v, str) and (reads_as_credential(str(k), v) or _looks_like_secret_value(v))
+                    else self._hide_obj(v)
+                )
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [self._hide_obj(x) for x in obj]
+        if isinstance(obj, str) and _looks_like_secret_value(obj):
+            return self.hide(obj, kind="token")
+        return obj
+
+    def hide_har(self, har: dict[str, Any]) -> dict[str, Any]:
+        out = copy.deepcopy(har)
+        for entry in (out.get("log") or {}).get("entries") or []:
+            req = entry.get("request") or {}
+            for hdr in req.get("headers") or []:
+                kl = str(hdr.get("name") or "").lower()
+                val = str(hdr.get("value") or "")
+                if kl == "cookie":
+                    hdr["value"] = "; ".join(
+                        f"{ck}={self.hide(cv, kind=f'cookie_{ck}')}"
+                        for ck, cv in _parse_cookie_header(val).items()
+                    )
+                elif kl in _SECRET_HEADER_NAMES:
+                    hdr["value"] = self.hide(val, kind=kl)
+            post_data = req.get("postData") or {}
+            if isinstance(post_data.get("text"), str) and post_data["text"].strip().startswith("{"):
+                try:
+                    parsed = json.loads(post_data["text"])
+                    post_data["text"] = json.dumps(self._hide_obj(parsed), ensure_ascii=False)
+                except ValueError:
+                    pass
+        return out
+
+    def to_vault(self):
+        from fmu.autofill_broker import LocalSecretVault
+
+        return LocalSecretVault(self.vault)
 _PREFERRED_SUMMARY_FIELDS = (
     "id", "slug", "title", "link_title", "name", "username", "author", "handle", "subreddit",
     "status", "state", "url", "permalink", "path", "price", "score", "ups", "views", "likes",
@@ -529,8 +682,12 @@ def _is_opaque_blob_value(val: str) -> bool:
 def _looks_like_secret_value(val: str) -> str | None:
     if not val:
         return None
-    if _TEMPLATE_VAR_RE.fullmatch(val.strip()):
+    stripped = val.strip()
+    if _TEMPLATE_VAR_RE.fullmatch(stripped) or _STANDIN_RE.fullmatch(stripped):
         return None
+    scanned = scan_for_secrets(val)
+    if scanned:
+        return scanned[0]["kind"]
     if _BEARER_TOKEN_RE.search(val):
         return "bearer_token"
     if _SECRET_TOKEN_RE.search(val):
@@ -555,6 +712,10 @@ def audit_adapter_for_secrets(adapter: dict[str, Any]) -> list[str]:
             for k, v in obj.items():
                 k_low = str(k).lower().strip()
                 sub = f"{trail}.{k}" if trail else str(k)
+                if k_low.startswith("_"):
+                    continue  # loader metadata such as _path is local bookkeeping, never adapter content
+                if k_low == "cookie" and ".bindings[" in trail and "header" in obj:
+                    continue  # descriptor references a cookie name, never its value
                 if k_low in _SECRET_HEADER_NAMES:
                     if isinstance(v, str) and v.strip() and not _TEMPLATE_VAR_RE.fullmatch(v.strip()):
                         violations.append(f"{sub}: raw sensitive header literal not allowed")
@@ -690,6 +851,7 @@ def scrub_network_event(event: dict[str, Any]) -> dict[str, Any]:
     return {
         "ts": event.get("ts") or time.time(),
         "action_seq": event.get("action_seq"),
+        "ms": event.get("ms", event.get("duration_ms")),
         "method": method,
         "url": scrubbed_url,
         "host": normalize_domain(parsed.hostname),
@@ -786,6 +948,10 @@ def _classify_side_effect(method: str, body: Any = None) -> str:
         q = str(body.get("query") or "").lstrip()
         if q.startswith("query") and "mutation" not in q[:80].lower():
             return "read"
+        # Search APIs commonly use POST for a read-only query. Algolia's
+        # batch request envelope is the main example seen in SPA captures.
+        if any(key in body for key in ("requests", "indexName", "params", "search", "searchQuery")):
+            return "read"
     return "write"
 
 
@@ -851,6 +1017,8 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
         _aux_names = {"users", "avatars", "groups", "badges", "flairs", "facets", "filters", "meta", "class", "typelist", "categories"}
         _content_keys = {"title", "subject", "headline", "name", "body", "text", "summary", "url", "permalink", "slug", "price", "score", "views", "posts_count"}
 
+        version_key_re = re.compile(r"^v?\d+(?:\.\d+){1,3}(?:[-+].*)?$", re.I)
+
         def _find_list(obj: Any, prefix: str, depth: int = 0) -> None:
             nonlocal best_path, best_list, best_score
             if depth > 3 or not isinstance(obj, dict):
@@ -867,6 +1035,17 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
                         best_path = p
                         best_list = v
                 elif isinstance(v, dict):
+                    # Version-keyed maps (for example PyPI's ``releases``) are
+                    # dynamic dictionaries. Treat the map itself as the
+                    # extract target instead of descending into an arbitrary
+                    # version key and emitting an unsafe dotted path.
+                    keys = [str(key) for key in v]
+                    if keys and sum(bool(version_key_re.fullmatch(key)) for key in keys) >= max(1, len(keys) // 2):
+                        if best_score < 0:
+                            best_path = p
+                            best_list = []
+                            best_score = 0
+                        continue
                     _find_list(v, p, depth + 1)
 
         _find_list(payload, "")
@@ -905,7 +1084,7 @@ def synthesize_actions_from_trace(
             action_inputs[int(seq)] = vals
 
     by_domain: dict[str, dict[str, Any]] = {}
-    seen_shapes: set[tuple[str, str, str]] = set()
+    seen_shapes: set[tuple[str, str, str, str]] = set()
 
     for ev in filtered:
         dom = ev.get("host") or ""
@@ -913,7 +1092,9 @@ def synthesize_actions_from_trace(
             continue
         method = ev["method"]
         path_tpl, path_args = _normalize_path_template(ev["path"])
-        shape_key = (dom, method, path_tpl)
+        body = ev.get("request_body")
+        operation = str(body.get("operationName") or "") if isinstance(body, dict) else ""
+        shape_key = (dom, method, path_tpl, operation)
         if shape_key in seen_shapes:
             continue
         seen_shapes.add(shape_key)
@@ -1005,7 +1186,7 @@ def render_template(val: Any, args: dict[str, Any]) -> Any:
         exact = _TEMPLATE_VAR_RE.fullmatch(val.strip())
         if exact:
             key = exact.group(1)
-            if key in args and args[key] is not None:
+            if key in args:
                 return args[key]
         def _repl(match: re.Match[str]) -> str:
             k = match.group(1)
@@ -1077,6 +1258,110 @@ def extract_projection(payload: Any, extract_spec: dict[str, Any] | None, args: 
     return target
 
 
+def cap_site_output(data: Any, max_chars: int = 16000) -> tuple[Any, bool]:
+    """Keep structured Site2CLI responses compact while retaining complete rows."""
+    limit = max(1024, int(max_chars))
+    encoded = json.dumps(data, ensure_ascii=False)
+    if len(encoded) <= limit:
+        return data, False
+    if isinstance(data, list):
+        kept: list[Any] = []
+        used = 2  # []
+        for row in data:
+            row_len = len(json.dumps(row, ensure_ascii=False))
+            sep = 2 if kept else 0
+            if used + sep + row_len > limit:
+                break
+            kept.append(row)
+            used += sep + row_len
+        if kept:
+            return kept, len(kept) != len(data)
+        if data:
+            first = data[0]
+            if isinstance(first, dict):
+                budget = max(64, (limit - 64) // max(len(first), 1))
+                compact_row = {
+                    k: (v[:budget] + "…" if isinstance(v, str) and len(v) > budget else v)
+                    for k, v in first.items()
+                }
+                if len(json.dumps([compact_row], ensure_ascii=False)) <= limit:
+                    return [compact_row], True
+            return encoded[:limit], True
+        return [], False
+    if isinstance(data, str):
+        return data[:limit], True
+    return encoded[:limit], True
+
+
+def select_default_read_action(adapter: dict[str, Any]) -> str | None:
+    """Pick the best verified read-only action (GET or GraphQL query) for one-call reads."""
+    actions = adapter.get("actions")
+    if not isinstance(actions, dict) or not actions:
+        return None
+    scored: list[tuple[int, str]] = []
+    for name, spec in actions.items():
+        if not isinstance(spec, dict) or str(spec.get("side_effect") or "read").lower() != "read":
+            continue
+        req = spec.get("request") if isinstance(spec.get("request"), dict) else {}
+        method = str(req.get("method") or "GET").upper()
+        body = req.get("body") if isinstance(req.get("body"), dict) else {}
+        is_gql = bool(body.get("operationName") or body.get("query"))
+        required_args = [
+            k for k, v in (spec.get("args") or {}).items()
+            if isinstance(v, dict) and v.get("required") and v.get("default") is None
+        ]
+        score = 0
+        if spec.get("verified"):
+            score += 4
+        if method == "GET" or is_gql:
+            score += 2
+        if not required_args:
+            score += 3
+        scored.append((-score, str(name)))
+    if not scored:
+        return None
+    scored.sort()
+    return scored[0][1]
+
+
+def diff_contract(
+    status: int,
+    payload: Any,
+    contract: dict[str, Any] | None,
+    *,
+    content_type: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Return a structured contract diff on drift without leaking raw response rows."""
+    c = contract or {}
+    expected_status = int(c.get("status") or 200)
+    expected_ct = str(c.get("content_type") or "json")
+    actual_ct = content_type.split(";")[0].strip().lower() if content_type else ("json" if payload is not None else "unknown")
+    missing_keys = [
+        str(k) for k in (c.get("required_keys") or [])
+        if _resolve_dotted(payload, str(k)) is None
+    ]
+    actual_shape = compute_shape_hash(payload) if payload is not None else None
+    diff: dict[str, Any] = {
+        "expected_status": expected_status,
+        "actual_status": int(status),
+        "expected_content_type": expected_ct,
+        "actual_content_type": actual_ct,
+    }
+    if missing_keys:
+        diff["missing_keys"] = missing_keys
+    if c.get("shape_hash"):
+        diff["expected_shape_hash"] = c["shape_hash"]
+        diff["actual_shape_hash"] = actual_shape
+    if c.get("operation_name"):
+        diff["operation_name"] = c["operation_name"]
+    if c.get("fingerprint"):
+        diff["fingerprint"] = c["fingerprint"]
+    if reason:
+        diff["reason"] = reason
+    return diff
+
+
 def detect_soft_api_error(payload: Any) -> str | None:
     """Detect HTTP-200 JSON auth/error envelopes (e.g. Bilibili code=-101 or tRPC null-result) so probing escalates tiers."""
     if isinstance(payload, list) and payload and all(isinstance(x, dict) and "result" in x for x in payload):
@@ -1114,6 +1399,41 @@ def detect_soft_api_error(payload: Any) -> str | None:
     return None
 
 
+_ATOM_NS = {"a": "http://www.w3.org/2005/Atom", "os": "http://a9.com/-/spec/opensearch/1.1/"}
+
+
+def atom_to_json(text: str) -> dict[str, Any] | None:
+    """Project an Atom feed (arXiv API) into JSON so XML sources use the same extract/contract path."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    if root.tag != "{http://www.w3.org/2005/Atom}feed":
+        return None
+
+    def _text(node: ET.Element, path: str) -> str:
+        found = node.find(path, _ATOM_NS)
+        return _WS_RE.sub(" ", found.text or "").strip() if found is not None else ""
+
+    entries = []
+    for entry in root.findall("a:entry", _ATOM_NS):
+        links = {link.get("rel") or "alternate": link.get("href") for link in entry.findall("a:link", _ATOM_NS)}
+        primary = entry.find("{http://arxiv.org/schemas/atom}primary_category")
+        entries.append({
+            "id": _text(entry, "a:id"),
+            "title": _text(entry, "a:title"),
+            "summary": _text(entry, "a:summary"),
+            "published": _text(entry, "a:published"),
+            "updated": _text(entry, "a:updated"),
+            "authors": [_text(author, "a:name") for author in entry.findall("a:author", _ATOM_NS)],
+            "link": links.get("alternate"),
+            "pdf": links.get("related"),
+            "category": primary.get("term") if primary is not None else None,
+        })
+    total = root.find("os:totalResults", _ATOM_NS)
+    return {"total_results": int(total.text) if total is not None and total.text else len(entries), "entries": entries}
+
+
 def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) -> tuple[bool, str]:
     if not contract:
         if not (200 <= status < 300):
@@ -1123,8 +1443,8 @@ def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) 
     expected_status = int(contract.get("status") or 200)
     if status != expected_status:
         return False, f"expected HTTP {expected_status}, got {status}"
-    if contract.get("content_type") == "json" and payload is None:
-        return False, "expected JSON payload, got non-JSON"
+    if contract.get("content_type") in ("json", "atom") and payload is None:
+        return False, f"expected {contract['content_type'].upper()} payload, got non-{contract['content_type'].upper()}"
     soft_err = detect_soft_api_error(payload)
     if soft_err:
         return False, soft_err
@@ -1214,7 +1534,7 @@ def execute_http_tier1(
                 "client": "curl_cffi",
                 "ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-        except Exception as exc:
+        except _CURL_CFFI_MOD.RequestsError as exc:
             return {
                 "ok": False,
                 "status": 0,
@@ -1293,11 +1613,47 @@ def _build_request_url_and_payload(action: dict[str, Any], user_args: dict[str, 
 
     req = action.get("request") or {}
     method = str(req.get("method") or "GET").upper()
-    url = str(render_template(req.get("url") or "", merged_args))
+    slots = req.get("slots")
+    if isinstance(slots, list) and slots:
+        from fmu import site_codec
+
+        view: dict[str, Any] = {
+            "url": str(req.get("url") or ""),
+            "headers": {str(k): str(v) for k, v in (req.get("headers") or {}).items() if v is not None},
+            "body": copy.deepcopy(req.get("body")),
+        }
+        for slot in slots:
+            path = slot.get("path")
+            if not path:
+                continue
+            if slot.get("omit"):
+                try:
+                    view = site_codec.set_at(view, path, None, omit=True)
+                except site_codec.StepPathError:
+                    pass
+                continue
+            if slot.get("gen"):
+                gen_kind = str(slot["gen"])
+                if gen_kind == "uuid":
+                    gen_val: Any = str(uuid.uuid4())
+                elif gen_kind == "timestamp_ms":
+                    gen_val = str(int(time.time() * 1000))
+                elif gen_kind == "timestamp_s":
+                    gen_val = str(int(time.time()))
+                else:
+                    gen_val = secrets.token_hex(12)
+                view = site_codec.set_at(view, path, gen_val)
+                continue
+            arg_key = slot.get("arg")
+            if arg_key and arg_key in merged_args and merged_args[arg_key] is not None:
+                view = site_codec.set_at(view, path, merged_args[arg_key])
+        return method, view["url"], view["headers"], view["body"], merged_args
+
+    url = _TEMPLATE_VAR_RE.sub(lambda m: quote(str(merged_args[m[1]]), safe=""), req.get("url") or "")
     query_spec = req.get("query") or {}
     if query_spec:
         rendered_q = render_template(query_spec, merged_args)
-        pairs = [(str(k), str(v)) for k, v in rendered_q.items() if v is not None and not _TEMPLATE_VAR_RE.fullmatch(str(v))]
+        pairs = [(str(k), str(v).lower() if isinstance(v, bool) else str(v)) for k, v in rendered_q.items() if v is not None and not _TEMPLATE_VAR_RE.fullmatch(str(v))]
         if pairs:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}{urlencode(pairs, doseq=True)}"
@@ -1347,6 +1703,7 @@ def save_adapter(
     *,
     sites_dir: Path | str | None = None,
     merge: bool = True,
+    backup: bool = False,
 ) -> Path:
     clean = {k: v for k, v in adapter.items() if not str(k).startswith("_")}
     dom = normalize_domain(clean.get("domain"))
@@ -1377,6 +1734,10 @@ def save_adapter(
                 if existing.get("auto_learned") is False:
                     clean["auto_learned"] = False
 
+        if merge and existing and audit_adapter_for_secrets(clean):
+            raise ValueError("Merged adapter failed secret audit")
+        if backup:
+            _write_private_text(dest.with_suffix(".yaml.bak"), dest.read_text(encoding="utf-8"))
         _write_private_text(dest, _dump_adapter_text(clean))
         with _ADAPTER_CACHE_LOCK:
             _ADAPTER_CACHE.pop(str(dest), None)
@@ -1472,6 +1833,8 @@ def probe_and_verify_action(
         tiers = ["page_fetch"]
     elif auth_kind == "cookie_to_header":
         tiers = ["page_fetch", "mv3_fetch"]
+    elif auth_kind == "chrome_session" and action.get("compiled"):
+        tiers = ["mv3_fetch", "page_fetch"]
     elif auth_kind == "chrome_session":
         tiers = ["http", "mv3_fetch", "page_fetch"]
     else:
@@ -1518,7 +1881,11 @@ def probe_and_verify_action(
                 updated["extract"] = inferred_extract
             if not updated.get("contract") or not updated["contract"].get("shape_hash"):
                 updated["contract"] = inferred_contract
-            projected = extract_projection(payload, updated.get("extract"), merged_args)
+            if action.get("compiled"):
+                from fmu.site_compiler import project
+                projected = project(payload, updated["extract"], merged_args)
+            else:
+                projected = extract_projection(payload, updated.get("extract"), merged_args)
             proj_chars = len(json.dumps(projected, ensure_ascii=False)) if projected is not None else 0
             raw_chars = int(res.get("rawBytes") or len(str(res.get("body") or "")) or proj_chars)
             updated["bench"] = {
@@ -1585,33 +1952,98 @@ def run_site_action(
     action_name: str,
     args: dict[str, Any] | None = None,
     *,
+    pages: int = 1,
+    auto_heal: bool = False,
+    relogin=None,
     confirm_write: bool = False,
     raw: bool = False,
     adapter_path: Path | str | None = None,
     sites_dir: Path | str | None = None,
-    bg_fetch_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
-    tab_fetch_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
-    macro_fn: Callable[[str, str, dict[str, Any]], Any] | None = None,
+    bg_fetch_fn=None,
+    tab_fetch_fn=None,
+    macro_fn=None,
+    max_chars: int = 16000,
 ) -> dict[str, Any]:
-    """Execute a verified site adapter action with write-gate, rate-limiting, and contract drift detection."""
-    adapter: dict[str, Any] | None = None
-    if adapter_path is not None:
-        ap = Path(adapter_path).expanduser()
-        if ap.is_file():
-            adapter = _read_adapter_cached(ap)
-    if adapter is None:
-        adapter = load_adapter(site_or_domain, sites_dir=sites_dir)
+    adapter = _read_adapter_cached(Path(adapter_path).expanduser()) if adapter_path else load_adapter(site_or_domain, sites_dir=sites_dir)
     if not adapter:
-        return {"ok": False, "error": f"No site adapter found for '{site_or_domain}'"}
-    actions = adapter.get("actions") or {}
-    action = actions.get(action_name)
-    if not isinstance(action, dict):
-        avail = ", ".join(sorted(actions.keys())) or "(none)"
-        return {"ok": False, "error": f"Unknown action '{action_name}' on '{adapter['domain']}'. Available: {avail}"}
+        from fmu.site_registry import install_hint
 
-    domain = str(adapter["domain"])
-    side_effect = str(action.get("side_effect") or "read").lower()
-    tier = str(action.get("tier") or "http").lower()
+        return {"ok": False, "error": f"No site adapter found for '{site_or_domain}'", "hint": install_hint(site_or_domain)}
+    if not action_name or action_name == "auto":
+        picked = select_default_read_action(adapter)
+        if picked:
+            action_name = picked
+    action = adapter["actions"].get(action_name)
+    if not action:
+        return {"ok": False, "error": f"Unknown action '{action_name}'. Available: {', '.join(sorted(adapter['actions']))}"}
+    pagination = action.get("pagination")
+    read = action.get("side_effect", "read") == "read"
+    if pages < 1 or (pages > 1 and (not pagination or not read)):
+        return {"ok": False, "error": "Use --pages N with a paginated read action and N >= 1"}
+    current = dict(args or {})
+    if action.get("compiled"):
+        from fmu.site_compiler import coerce_args
+        current = coerce_args(action, current)
+    rows, attempts = [], []
+    elapsed = 0.0
+    seen = set()
+    login_attempted = False
+    tier = action.get("tier", "http")
+    for page in range(pages):
+        while True:
+            result = _run_site_action_once(
+                adapter, action_name, current, tier=tier, confirm_write=confirm_write, raw=raw,
+                bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn, max_chars=max_chars,
+            )
+            elapsed += result.get("ms", 0)
+            if result["ok"] or not auto_heal or not read:
+                break
+            status = result.get("status", 0)
+            if status == 404 or status == 429 or status >= 500:
+                break
+            if status in (401, 403) and not login_attempted and relogin and tier != "http":
+                login_attempted = True
+                attempts.append("L1")
+                if relogin(action["request"]["url"]):
+                    continue
+            if tier == "http" and bg_fetch_fn:
+                tier = "mv3_fetch"
+            elif tier in ("http", "mv3_fetch") and tab_fetch_fn:
+                tier = "page_fetch"
+            else:
+                break
+            attempts.append("L2")
+        if attempts:
+            result["healing"] = attempts
+        cursor = result.pop("_cursor", None)
+        if not result["ok"] or pages == 1:
+            return result
+        data = result["data"]
+        rows.extend(data if isinstance(data, list) and not raw else [data])
+        if page + 1 == pages or data == []:
+            break
+        key = pagination["arg"]
+        start = current.get(key, action["args"][key].get("default"))
+        if pagination["mode"] == "cursor":
+            if not cursor or cursor == start or cursor in seen:
+                break
+            seen.add(cursor)
+            current[key] = cursor
+        else:
+            step = pagination.get("step", 1)
+            if pagination["mode"] == "offset" and "step" not in pagination:
+                step = current.get("limit", action["args"].get("limit", {}).get("default", len(data)))
+            current[key] = int(start) + step
+    rows, output_truncated = cap_site_output(rows, max_chars)
+    result.update(data=rows, pages=page + 1, ms=round(elapsed, 2), est_tokens=(len(json.dumps(rows)) + 3) // 4, output_truncated=output_truncated, output_limit_chars=max_chars)
+    return result
+
+
+def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, raw,
+                          bg_fetch_fn, tab_fetch_fn, macro_fn, max_chars=16000):
+    action = adapter["actions"][action_name]
+    domain = adapter["domain"]
+    side_effect = action.get("side_effect", "read")
 
     if tier == "dom_macro":
         if side_effect != "read" and not confirm_write:
@@ -1631,7 +2063,45 @@ def run_site_action(
         out = macro_fn(domain, str(action.get("macro") or action_name), args or {})
         return {"ok": True, "domain": domain, "action": action_name, "tier": tier, "ms": round((time.perf_counter() - t0) * 1000.0, 2), "data": out}
 
-    method, url, headers, body, merged_args = _build_request_url_and_payload(action, args)
+    # [1.4] Execute declarative 1-hop derived pre-steps if defined on the action
+    resolved_args = dict(args or {})
+    pre_steps = action.get("steps")
+    if isinstance(pre_steps, list) and pre_steps and side_effect == "read":
+        for step_spec in pre_steps:
+            if not isinstance(step_spec, dict):
+                continue
+            step_action = {
+                "side_effect": "read",
+                "args": step_spec.get("args") or action.get("args") or {},
+                "request": step_spec.get("request") or {},
+            }
+            sm, su, sh, sb, _ = _build_request_url_and_payload(step_action, resolved_args)
+            step_tier = str(step_spec.get("tier") or tier)
+            if step_tier == "mv3_fetch" and bg_fetch_fn is not None:
+                sres = bg_fetch_fn(su, {"method": sm, "headers": sh, "body": sb})
+            elif step_tier == "page_fetch" and tab_fetch_fn is not None:
+                sres = tab_fetch_fn(domain, su, {"method": sm, "headers": sh, "body": sb})
+            else:
+                sres = execute_http_tier1(su, method=sm, headers=sh, body=sb)
+            spayload = sres.get("json")
+            if spayload is None and isinstance(sres.get("body"), str) and sres["body"].lstrip().startswith(("{", "[")):
+                try:
+                    spayload = json.loads(sres["body"])
+                except ValueError:
+                    spayload = None
+            for bind_key, extract_path in (step_spec.get("provides") or {}).items():
+                if str(extract_path).startswith("header:"):
+                    hk = str(extract_path)[7:].lower()
+                    for rk, rv in (sres.get("headers") or {}).items():
+                        if str(rk).lower() == hk:
+                            resolved_args[str(bind_key)] = rv
+                            break
+                elif spayload is not None:
+                    val = _resolve_dotted(spayload, str(extract_path))
+                    if val is not None:
+                        resolved_args[str(bind_key)] = val
+
+    method, url, headers, body, merged_args = _build_request_url_and_payload(action, resolved_args)
     if side_effect != "read" and not confirm_write:
         return {
             "ok": False,
@@ -1640,7 +2110,8 @@ def run_site_action(
             "action": action_name,
             "side_effect": side_effect,
             "tier": tier,
-            "preview": {"method": method, "url": url, "headers": headers, "body": body},
+            "preview": action["request"] if action.get("compiled") else
+                       {"method": method, "url": url, "headers": headers, "body": body},
             "message": "Write action blocked pending explicit user confirmation (re-run with --confirm-write / confirmWrite=true).",
         }
 
@@ -1650,6 +2121,18 @@ def run_site_action(
 
     req_spec = action.get("request") or {}
     auth = req_spec.get("auth") or {}
+
+    # [1.7] Apply offline request signer (closed-form or confined JS sandbox) before T1/T2 dispatch
+    signer_spec = req_spec.get("signer")
+    if isinstance(signer_spec, dict) and tier in ("http", "mv3_fetch"):
+        from fmu.site_signing import apply_signer
+
+        try:
+            signed_hdrs = apply_signer(signer_spec, method=method, url=url, headers=headers, body=body)
+            headers = {**headers, **signed_hdrs}
+        except (OSError, RuntimeError, ValueError):
+            if tab_fetch_fn is not None:
+                tier = "page_fetch"
 
     def _dispatch_once() -> dict[str, Any]:
         if tier == "http":
@@ -1690,7 +2173,7 @@ def run_site_action(
     if status in (429, 502, 503, 504) or status == 0:
         is_rl = status == 429
         trans_label = "RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"
-        trans_msg = str(res.get("error") or f"HTTP {status}")
+        trans_msg = f"HTTP {status}" if action.get("compiled") else str(res.get("error") or f"HTTP {status}")
         record_perf_event(
             {
                 "surface": "headlessify",
@@ -1724,9 +2207,24 @@ def run_site_action(
         except ValueError:
             payload = None
 
+    if payload is None and (action.get("contract") or {}).get("content_type") == "atom":
+        payload = atom_to_json(str(res.get("body") or ""))
     ok_contract, reason = verify_contract(status, payload, action.get("contract"))
     if not ok_contract:
-        drift_msg = reason or str(res.get("error") or f"HTTP {status}")
+        from fmu.site_classify import classify_response
+
+        actual_ct = str(res.get("contentType") or res.get("content_type") or "")
+        clf = classify_response(
+            status,
+            payload,
+            headers=res.get("headers") or {},
+            body_text=str(res.get("body") or ""),
+            content_type=actual_ct,
+            contract=action.get("contract"),
+            baseline_shape=(action.get("contract") or {}).get("shape_baseline"),
+        )
+        drift_msg = "HTTP or schema mismatch" if action.get("compiled") else reason or str(res.get("error") or f"HTTP {status}")
+        cdiff = diff_contract(status, payload, action.get("contract"), content_type=actual_ct, reason=drift_msg)
         record_perf_event(
             {
                 "surface": "headlessify",
@@ -1742,19 +2240,39 @@ def run_site_action(
         return {
             "ok": False,
             "drift_detected": True,
+            "failure_class": clf.category,
+            "recovery": clf.recovery,
+            "waf_vendor": clf.waf_vendor,
             "domain": domain,
             "action": action_name,
             "tier": tier,
             "status": status,
+            "content_type": actual_ct,
             "ms": elapsed_ms,
             "reason": drift_msg,
+            "contract_diff": cdiff,
             "fallback": action.get("fallback") or "browser",
-            "heal_command": f"fmu headlessify heal {domain}",
+            "heal_command": f"fmu site heal {domain} {action_name}",
+            "reprobe_command": f"fmu learn {req_spec.get('url') or url}",
         }
 
-    data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
+    cursor = None
+    pagination = action.get("pagination", {})
+    if pagination.get("mode") == "cursor":
+        from fmu.site_compiler import _cursor_path
+        path = pagination.get("next") or _cursor_path(payload)
+        if path:
+            info = _resolve_dotted(payload, path.rpartition(".")[0])
+            if info.get("hasNextPage") is not False:
+                cursor = _resolve_dotted(payload, path)
+    if action.get("compiled"):
+        from fmu.site_compiler import project
+        data = project(payload, action["extract"], merged_args)
+    else:
+        data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
+    data, output_truncated = cap_site_output(data, max_chars)
     est_tokens = max(1, (len(json.dumps(data, ensure_ascii=False)) + 3) // 4)
     record_perf_event(
         {
@@ -1774,411 +2292,12 @@ def run_site_action(
         "tier": tier,
         "status": status,
         "ms": elapsed_ms,
+        "client": res.get("client", tier),
         "est_tokens": est_tokens,
+        "_cursor": cursor,
         "data": data,
-    }
-
-
-def _projects_state_path(base_dir: Path | str | None = None) -> Path:
-    return get_headlessify_dir(base_dir) / "projects.json"
-
-
-def _notices_state_path(base_dir: Path | str | None = None) -> Path:
-    return get_headlessify_dir(base_dir) / "skill_notices.json"
-
-
-_PROJ_LOCK = threading.Lock()
-
-
-def record_project_host(
-    project_name: str | None,
-    project_path: str | None,
-    host_or_url: str | None,
-    *,
-    base_dir: Path | str | None = None,
-) -> None:
-    """Record local (0600) project -> host usage counts so skill suggestions point to the user's project folder."""
-    dom = normalize_domain(host_or_url)
-    pname = str(project_name or "").strip()
-    ppath = str(project_path or "").strip()
-    if not dom or not pname:
-        return
-    if ppath and is_non_workspace_path(ppath):
-        return
-    pfile = _projects_state_path(base_dir)
-    with _PROJ_LOCK:
-        data: dict[str, Any] = {"projects": {}, "host_projects": {}}
-        if pfile.is_file():
-            try:
-                loaded = json.loads(pfile.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data.update(loaded)
-            except (OSError, ValueError):
-                pass
-        if ppath:
-            data.setdefault("projects", {})[pname] = ppath
-        hp = data.setdefault("host_projects", {}).setdefault(dom, {})
-        hp[pname] = int(hp.get(pname) or 0) + 1
-        try:
-            _write_private_text(pfile, json.dumps(data, indent=2, ensure_ascii=False))
-        except OSError:
-            pass
-
-
-def _load_projects_state(base_dir: Path | str | None = None) -> dict[str, Any]:
-    pfile = _projects_state_path(base_dir)
-    if not pfile.is_file():
-        return {"projects": {}, "host_projects": {}}
-    try:
-        loaded = json.loads(pfile.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {"projects": {}, "host_projects": {}}
-    except (OSError, ValueError):
-        return {"projects": {}, "host_projects": {}}
-
-
-def _skill_exists_at(skill_slug: str, project_path: str | None = None) -> tuple[bool, str | None]:
-    names = (f"site-{skill_slug}", skill_slug)
-    roots: list[Path] = []
-    if project_path:
-        roots.append(Path(project_path).expanduser() / ".agents" / "skills")
-    roots.append(Path.home() / ".agents" / "skills")
-    for root in roots:
-        for name in names:
-            cand = root / name / "SKILL.md"
-            if cand.is_file():
-                return True, str(cand)
-    return False, None
-
-
-def suggest_headlessify_candidates(
-    *,
-    days: int = 14,
-    min_sessions: int = 3,
-    min_calls: int = 15,
-    limit: int = 15,
-    log_dir: Path | None = None,
-    sites_dir: Path | str | None = None,
-    base_dir: Path | str | None = None,
-) -> list[dict[str, Any]]:
-    """Rank repeated browser hosts from perf-*.jsonl and recommend project-local vs global skill destinations."""
-    events = load_perf_events(days=days, log_dir=log_dir)
-    proj_state = _load_projects_state(base_dir)
-    proj_paths: dict[str, str] = proj_state.get("projects") or {}
-    host_projects_state: dict[str, dict[str, int]] = proj_state.get("host_projects") or {}
-
-    adapters_by_dom = {normalize_domain(a.get("domain")): a for a in list_adapters(sites_dir=sites_dir)}
-
-    by_host: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"calls": 0, "ms": 0.0, "tokens": 0, "errors": 0, "sessions": set(), "projects": Counter()}
-    )
-
-    for ev in events:
-        if ev.get("surface") != "web":
-            continue
-        tgt = str(ev.get("target") or "").strip()
-        if not tgt or tgt in ("about:blank", "*", "<redacted-url>") or tgt.startswith("file://"):
-            continue
-        dom = normalize_domain(tgt)
-        if not dom or dom in ("localhost", "127.0.0.1", "::1"):
-            continue
-        bucket = by_host[dom]
-        bucket["calls"] += 1
-        tm = ev.get("timings_ms") if isinstance(ev.get("timings_ms"), dict) else {}
-        bucket["ms"] += float(tm.get("total") or 0.0)
-        bucket["tokens"] += int(ev.get("est_tokens") or 0)
-        bucket["errors"] += int(ev.get("error_count") or 0)
-        if ev.get("session"):
-            bucket["sessions"].add(str(ev["session"]))
-        if ev.get("project"):
-            bucket["projects"][str(ev["project"])] += 1
-
-    candidates: list[dict[str, Any]] = []
-    for dom, d in by_host.items():
-        sess_count = len(d["sessions"])
-        calls = int(d["calls"])
-        if calls < min_calls and sess_count < min_sessions:
-            continue
-        proj_counts: Counter[str] = Counter(d["projects"])
-        for pname, cnt in (host_projects_state.get(dom) or {}).items():
-            if pname not in proj_counts:
-                proj_counts[pname] = int(cnt)
-
-        dominant_project: str | None = None
-        dominant_project_path: str | None = None
-        total_proj_hits = sum(proj_counts.values())
-        if total_proj_hits > 0:
-            top_name, top_hits = proj_counts.most_common(1)[0]
-            cand_path = proj_paths.get(top_name)
-            if (
-                (top_hits / total_proj_hits) >= 0.65
-                and cand_path
-                and not is_non_workspace_path(cand_path)
-                and Path(cand_path).expanduser().is_dir()
-            ):
-                dominant_project = top_name
-                dominant_project_path = cand_path
-
-        slug = site_slug(dom)
-        scope = "project" if dominant_project_path else "global"
-        rec_dir = (
-            str(Path(dominant_project_path) / ".agents" / "skills" / f"site-{slug}")
-            if dominant_project_path
-            else str(Path.home() / ".agents" / "skills" / f"site-{slug}")
-        )
-        skill_exists, skill_path = _skill_exists_at(slug, dominant_project_path)
-        adapter = adapters_by_dom.get(dom)
-        adapter_actions = sorted((adapter.get("actions") or {}).keys()) if adapter else []
-
-        wall_sec = round(d["ms"] / 1000.0, 1)
-        err_rate = d["errors"] / max(calls, 1)
-        roi_score = round((max(sess_count, 1) * max(d["tokens"], 500) * (1.0 + err_rate)) / 1000.0, 1)
-        if adapter_actions:
-            roi_score = round(roi_score * 0.4, 1)
-
-        approve_cmd = (
-            f'fmu headlessify skill {dom} --project "{dominant_project_path}"'
-            if dominant_project_path
-            else f"fmu headlessify skill {dom} --global"
-        )
-        candidates.append(
-            {
-                "domain": dom,
-                "site": slug,
-                "calls": calls,
-                "sessions": sess_count,
-                "wall_sec": wall_sec,
-                "est_tokens": int(d["tokens"]),
-                "errors": int(d["errors"]),
-                "roi_score": roi_score,
-                "sensitive": is_sensitive_host(dom),
-                "tier0_hint": TIER0_HINTS.get(dom),
-                "has_adapter": bool(adapter_actions),
-                "adapter_actions": adapter_actions,
-                "skill_exists": skill_exists,
-                "skill_path": skill_path,
-                "recommended_skill_scope": scope,
-                "dominant_project": dominant_project,
-                "recommended_skill_dir": rec_dir,
-                "approve_skill_command": approve_cmd,
-            }
-        )
-
-    candidates.sort(key=lambda c: (-float(c["roi_score"]), -int(c["calls"])))
-    return candidates[:limit]
-
-
-def format_suggest_report(candidates: list[dict[str, Any]], *, days: int = 14) -> str:
-    if not candidates:
-        return f"# fmu-headlessify suggest window={days}d candidates=0\nNo repeated high-cost browser hosts found."
-    lines = [
-        f"# fmu-headlessify suggest window={days}d candidates={len(candidates)}",
-        "# Note: Read-only adapters auto-learn into ~/.fmu/sites/. Skills are NEVER created automatically; ask the user first.",
-    ]
-    for c in candidates:
-        status = f"adapter=[{','.join(c['adapter_actions'][:4])}]" if c["has_adapter"] else "adapter=none"
-        skill_tag = "skill=installed" if c["skill_exists"] else f"suggest_skill={c['recommended_skill_scope']}:{c['recommended_skill_dir']}"
-        t0 = f" tier0={c['tier0_hint']['tool']}" if c.get("tier0_hint") else ""
-        sens = " [sensitive:manual-only]" if c.get("sensitive") else ""
-        lines.append(
-            f"- {c['domain']}: calls={c['calls']} sess={c['sessions']} sec={c['wall_sec']}s "
-            f"tokens={c['est_tokens']} err={c['errors']} {status} {skill_tag}{t0}{sens}"
-        )
-        if not c["skill_exists"]:
-            lines.append(f"  approve: {c['approve_skill_command']}")
-    return "\n".join(lines)
-
-
-def maybe_skill_suggestion_notice(
-    host_or_url: str,
-    *,
-    project_path: str | None = None,
-    min_sessions: int = 3,
-    log_dir: Path | None = None,
-    sites_dir: Path | str | None = None,
-    base_dir: Path | str | None = None,
-) -> str | None:
-    """Return a throttled 1-line skill suggestion notice for repeated sites (never auto-creates skills)."""
-    dom = normalize_domain(host_or_url)
-    if not dom or is_sensitive_host(dom):
-        return None
-    slug = site_slug(dom)
-    exists, _ = _skill_exists_at(slug, project_path)
-    if exists:
-        return None
-
-    npath = _notices_state_path(base_dir)
-    now = time.time()
-    notices: dict[str, float] = {}
-    if npath.is_file():
-        try:
-            loaded = json.loads(npath.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                notices = {str(k): float(v) for k, v in loaded.items()}
-        except (OSError, ValueError):
-            pass
-    if now - notices.get(dom, 0.0) < SKILL_NOTICE_COOLDOWN_SEC:
-        return None
-
-    cands = suggest_headlessify_candidates(
-        days=14, min_sessions=min_sessions, min_calls=12, limit=30,
-        log_dir=log_dir, sites_dir=sites_dir, base_dir=base_dir,
-    )
-    hit = next((c for c in cands if c["domain"] == dom and not c["skill_exists"]), None)
-    if not hit:
-        return None
-
-    notices[dom] = now
-    try:
-        _write_private_text(npath, json.dumps(notices, indent=2))
-    except OSError:
-        pass
-
-    dest = (
-        str(Path(project_path) / ".agents" / "skills" / f"site-{slug}")
-        if project_path
-        else hit["recommended_skill_dir"]
-    )
-    return (
-        f'# headlessify_skill_suggest domain="{dom}" sessions={hit["sessions"]} calls={hit["calls"]} '
-        f'tokens={hit["est_tokens"]} dest="{dest}" '
-        f'(ask user before running: fmu headlessify skill {dom} --dest "{dest}")'
-    )
-
-
-def scaffold_site_skill(
-    site_or_domain: str,
-    *,
-    dest_dir: Path | str | None = None,
-    project_dir: Path | str | None = None,
-    is_global: bool = False,
-    skill_name: str | None = None,
-    dry_run: bool = False,
-    sites_dir: Path | str | None = None,
-) -> dict[str, Any]:
-    """Generate a portable, secret-free Agent Skill (`SKILL.md` + `adapter.yaml` + `scripts/run.py`) after user approval."""
-    adapter = load_adapter(site_or_domain, sites_dir=sites_dir)
-    if not adapter:
-        raise ValueError(
-            f"No site adapter found for '{site_or_domain}'. Capture or probe it first via `fmu headlessify probe {site_or_domain}` or `fmu headlessify watch`."
-        )
-    clean_adapter = {k: v for k, v in adapter.items() if not str(k).startswith("_")}
-    violations = audit_adapter_for_secrets(clean_adapter)
-    if violations:
-        raise ValueError("Refusing to scaffold skill; adapter failed secret audit: " + "; ".join(violations[:5]))
-
-    dom = str(clean_adapter["domain"])
-    slug = site_slug(dom)
-    final_skill_name = re.sub(r"[^a-z0-9-]+", "-", str(skill_name or f"site-{slug}").lower()).strip("-") or f"site-{slug}"
-
-    if dest_dir is not None:
-        target_dir = Path(dest_dir).expanduser().resolve()
-    elif project_dir is not None:
-        target_dir = Path(project_dir).expanduser().resolve() / ".agents" / "skills" / final_skill_name
-    elif is_global:
-        target_dir = Path.home() / ".agents" / "skills" / final_skill_name
-    else:
-        raise ValueError("Specify --dest <dir>, --project <project-dir>, or --global to confirm where to place the skill.")
-
-    actions = clean_adapter.get("actions") or {}
-    read_actions = [k for k, v in actions.items() if isinstance(v, dict) and str(v.get("side_effect") or "read") == "read"]
-    write_actions = [k for k, v in actions.items() if isinstance(v, dict) and str(v.get("side_effect") or "read") != "read"]
-
-    action_rows = []
-    for aname, aspec in sorted(actions.items()):
-        if not isinstance(aspec, dict):
-            continue
-        tier = aspec.get("tier", "http")
-        se = aspec.get("side_effect", "read")
-        arg_keys = ", ".join(f"`--{k}`" for k in (aspec.get("args") or {}).keys()) or "none"
-        desc = str(aspec.get("description") or "").replace("|", "\\|")
-        action_rows.append(f"| `{aname}` | `{tier}` | `{se}` | {arg_keys} | {desc} |")
-
-    write_rule = (
-        "\n- **Write confirmation gate:** Actions marked `write` (`" + "`, `".join(write_actions) + "`) "
-        "always run a dry-run preview first. Show the exact payload to the user and pass `--confirm-write` only after explicit approval.\n"
-        if write_actions
-        else ""
-    )
-
-    skill_md = (
-        f"---\n"
-        f"name: {final_skill_name}\n"
-        f"description: Headless-first workflow for {dom} via Faster Mac Use (`fmu site {slug}`) with automatic drift fallback to Chrome.\n"
-        f"---\n\n"
-        f"# {dom} (Headlessified Workflow)\n\n"
-        f"Use the verified headless adapter for `{dom}` instead of driving browser DOM clicks.\n\n"
-        f"## Quick commands\n\n"
-        f"```bash\n"
-        f"# Run a verified read action (zero browser DOM overhead)\n"
-        f"python3 scripts/run.py {read_actions[0] if read_actions else '<action>'} --json\n\n"
-        f"# Or directly via fmu\n"
-        f"fmu site {slug} {read_actions[0] if read_actions else '<action>'} --json\n"
-        f"```\n\n"
-        f"## Available actions\n\n"
-        f"| Action | Tier | Side Effect | Args | Description |\n"
-        f"| :--- | :--- | :--- | :--- | :--- |\n"
-        + ("\n".join(action_rows) if action_rows else "| *(none)* | - | - | - | - |")
-        + "\n\n## Rules & fallback\n\n"
-        f"- **Fast path first:** Prefer `fmu site {slug} <action>` (or `cua.runSite(\"{slug}\", ...)` inside `cua` REPL) before opening a browser tab.\n"
-        f"- **Never hardcode credentials:** Auth stays inside your live Chrome session (T2/T3) or OS Keychain (T1).{write_rule}"
-        f"- **On `DRIFT_DETECTED`:** Fall back to `fmu` browser mode to finish the user's task, then refresh the adapter with `fmu headlessify heal {dom}`.\n"
-    )
-
-    adapter_ext = "adapter.yaml"
-    adapter_text = _dump_adapter_text(clean_adapter)
-
-    run_py = (
-        "#!/usr/bin/env python3\n"
-        f'"""Thin runner for the headlessified {dom} skill (delegates to fmu site)."""\n\n'
-        "import os\n"
-        "from pathlib import Path\n"
-        "import shutil\n"
-        "import sys\n\n"
-        f'SITE = "{slug}"\n'
-        f'ADAPTER = Path(__file__).resolve().parents[1] / "{adapter_ext}"\n\n'
-        "def main() -> int:\n"
-        '    fmu_bin = shutil.which("fmu") or "fmu"\n'
-        "    if len(sys.argv) < 2:\n"
-        '        sys.stderr.write(f"Usage: {sys.argv[0]} <action> [--arg val] [--json] [--confirm-write]\\n")\n'
-        "        return 2\n"
-        '    cmd = [fmu_bin, "site", "run", SITE, *sys.argv[1:]]\n'
-        "    if ADAPTER.is_file():\n"
-        '        cmd.extend(["--adapter", str(ADAPTER)])\n'
-        "    os.execvp(fmu_bin, cmd)\n"
-        "    return 0\n\n"
-        'if __name__ == "__main__":\n'
-        "    raise SystemExit(main())\n"
-    )
-
-    planned_files = {
-        str(target_dir / "SKILL.md"): skill_md,
-        str(target_dir / adapter_ext): adapter_text,
-        str(target_dir / "scripts" / "run.py"): run_py,
-    }
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "skill_name": final_skill_name,
-            "domain": dom,
-            "target_dir": str(target_dir),
-            "files": list(planned_files.keys()),
-        }
-
-    (target_dir / "scripts").mkdir(parents=True, exist_ok=True)
-    for fpath, content in planned_files.items():
-        p = Path(fpath)
-        p.write_text(content, encoding="utf-8")
-        if p.name == "run.py":
-            p.chmod(0o755)
-
-    return {
-        "ok": True,
-        "dry_run": False,
-        "skill_name": final_skill_name,
-        "domain": dom,
-        "target_dir": str(target_dir),
-        "files": list(planned_files.keys()),
+        "output_truncated": output_truncated,
+        "output_limit_chars": max_chars,
     }
 
 
@@ -2186,7 +2305,7 @@ class AutoHeadlessifier:
     """Non-blocking background learner that automatically verifies and saves read-only JSON site adapters.
 
     Strictly read-only (GET 200 JSON), skips sensitive hosts, probes only tab-less T1/T2 tiers,
-    audits for zero secrets before writing to `~/.fmu/sites/`, and NEVER creates skills automatically.
+    audits for zero secrets before writing to `~/.fmu/sites/`.
     """
 
     def __init__(
@@ -2209,8 +2328,126 @@ class AutoHeadlessifier:
         self._queue: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self._seen_at: dict[tuple[str, str], float] = {}
         self._host_hits: Counter[str] = Counter()
+        self._drafts: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._started = False
+
+    def clean_call(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        contract: dict[str, Any] | None = None,
+    ) -> bool:
+        """Cookieless public replay check: returns True iff endpoint succeeds over plain T1 HTTP with zero credentials."""
+        safe_h = {
+            k: v for k, v in (headers or {}).items()
+            if str(k).lower() not in _SECRET_HEADER_NAMES
+        }
+        res = execute_http_tier1(url, method=method, headers=safe_h, body=body, timeout_s=8.0)
+        status = int(res.get("status") or 0)
+        payload = res.get("json")
+        ok, _ = verify_contract(status, payload, contract)
+        return ok
+
+    def record_exchange(
+        self,
+        event: dict[str, Any],
+        *,
+        page_url: str | None = None,
+        args_hint: dict[str, Any] | None = None,
+        clean_call_fn: Callable[..., bool] | None = None,
+    ) -> dict[str, Any]:
+        """[1.5] Passive CUA traffic auto-distillation with Confirm-by-Use (0 synthetic probes on 1st sighting).
+
+        - 1st sighting records a draft candidate (`status: "draft"`).
+        - 2nd organic sighting on the same endpoint with distinct input diffs sighting #1 vs #2,
+          runs cookieless `clean_call` to choose minimum tier (`http` vs `mv3_fetch`), and promotes
+          a verified local adapter (`status: "confirmed"`).
+        """
+        if not self.enabled:
+            return {"status": "disabled"}
+        url = str(event.get("url") or "")
+        method = str(event.get("method") or "GET").upper()
+        status = int(event.get("status") or 0)
+        mime = str(event.get("mime_type") or event.get("mimeType") or "application/json")
+        if status < 200 or status >= 300:
+            return {"status": "ignored", "reason": "non-2xx"}
+        if page_url and not is_same_site(url, page_url):
+            return {"status": "ignored", "reason": "cross-site"}
+        if is_noise_request(url, method=method, mime_type=mime, resource_type="fetch"):
+            return {"status": "ignored", "reason": "noise"}
+
+        scrubbed = scrub_network_event(event)
+        dom = scrubbed["host"]
+        if not dom or is_sensitive_host(dom, scrubbed["path"]):
+            return {"status": "ignored", "reason": "sensitive"}
+        if self._skip_tier0 and dom in TIER0_HINTS:
+            return {"status": "ignored", "reason": "tier0"}
+        if _classify_side_effect(method, scrubbed.get("request_body")) != "read":
+            return {"status": "ignored", "reason": "non-read"}
+
+        path_tpl, _ = _normalize_path_template(scrubbed["path"])
+        body = scrubbed.get("request_body")
+        op = str(body.get("operationName") or "") if isinstance(body, dict) else ""
+        key = (dom, method, path_tpl, op)
+
+        with self._lock:
+            first = self._drafts.get(key)
+            if first is None:
+                self._drafts[key] = {"event": event, "scrubbed": scrubbed, "args": dict(args_hint or {})}
+                return {"status": "draft", "domain": dom, "endpoint": f"{method} {path_tpl}"}
+            if first["scrubbed"]["url"] == scrubbed["url"] and first["scrubbed"].get("request_body") == body:
+                return {"status": "draft", "domain": dom, "reason": "awaiting distinct second sighting"}
+            self._drafts.pop(key, None)
+
+        from fmu.site_compiler import compile_differential
+
+        a1 = first["args"] or self._derive_diff_args(first["scrubbed"], scrubbed, which=0)
+        a2 = dict(args_hint or {}) or self._derive_diff_args(first["scrubbed"], scrubbed, which=1)
+        adapter = compile_differential((first["event"], a1), (event, a2), allow_sensitive=False)
+        action_name, action = next(iter(adapter["actions"].items()))
+
+        checker = clean_call_fn or self.clean_call
+        is_public = bool(checker(
+            scrubbed["url"],
+            method=method,
+            headers=scrubbed.get("safe_headers"),
+            body=body,
+            contract=action.get("contract"),
+        ))
+        action["tier"] = "http" if is_public else "mv3_fetch"
+        action["request"]["auth"] = {"kind": "public" if is_public else "chrome_session"}
+        action["verified"] = True
+        action["confirmed_by_use"] = True
+        action["auto_learned"] = True
+        adapter["auto_learned"] = True
+
+        saved_path = save_adapter(adapter, sites_dir=self._sites_dir, merge=True)
+        return {
+            "status": "confirmed",
+            "domain": dom,
+            "action": action_name,
+            "tier": action["tier"],
+            "public": is_public,
+            "path": str(saved_path),
+        }
+
+    @staticmethod
+    def _derive_diff_args(ev1: dict[str, Any], ev2: dict[str, Any], *, which: int) -> dict[str, Any]:
+        from fmu import site_codec
+
+        s1 = {tuple(p): v for p, v in site_codec.walk_slots({"url": ev1["url"], "headers": ev1.get("safe_headers") or {}, "body": ev1.get("request_body")})}
+        s2 = {tuple(p): v for p, v in site_codec.walk_slots({"url": ev2["url"], "headers": ev2.get("safe_headers") or {}, "body": ev2.get("request_body")})}
+        out: dict[str, Any] = {}
+        for idx, k in enumerate(sorted(set(s1) & set(s2))):
+            if s1[k] != s2[k]:
+                last = k[-1]
+                name = re.sub(r"[^a-zA-Z0-9_]", "_", last.rsplit("/", 1)[-1].split(":", 1)[-1]) or f"arg_{idx}"
+                out[name] = s1[k] if which == 0 else s2[k]
+        return out
 
     def _ensure_worker(self) -> None:
         if self._started:

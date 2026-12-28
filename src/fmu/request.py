@@ -12,6 +12,7 @@ import struct
 from typing import Any
 
 listener_deadline: ContextVar[float | None] = ContextVar("listener_deadline", default=None)
+orca_context_var: ContextVar[dict[str, Any] | None] = ContextVar("orca_context", default=None)
 
 _HAS_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 

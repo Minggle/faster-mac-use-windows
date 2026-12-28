@@ -99,12 +99,12 @@ func handleControlRequest(_ request: BatchRequest) -> String? { nil }
 struct MenuBarController {
     static let shared = MenuBarController()
     func checkStopped() -> Bool { false }
-    func beginWork(surface: String, target: String, op: String, stepCount: Int, agent: String) {}
-    func endWork(surface: String, target: String, op: String, stepCount: Int = 0, forceIdle: Bool = false) {}
+    func beginWork(surface: String, target: String, op: String, stepCount: Int = 0, agent: String = "default") {}
+    func endWork(surface: String, target: String, op: String, agent: String = "default", stepCount: Int = 0, forceIdle: Bool = false) {}
     func updateAppWindowPreview(pid: pid_t, windowID: CGWindowID, appName: String, winTitle: String, winRect: CGRect,
-                                nodes: [NodeRecord], cursor: VirtualCursorState?, forceCapture: Bool) {}
-    func updateWorkOp(_ op: String) {}
-    func updateAppCursorOnly(cursor: VirtualCursorState?, op: String) {}
+                                nodes: [NodeRecord], cursor: VirtualCursorState?, forceCapture: Bool = false, agent: String = "default") {}
+    func updateWorkOp(_ op: String, agent: String = "default") {}
+    func updateAppCursorOnly(cursor: VirtualCursorState?, op: String, agent: String = "default") {}
 }
 var captured: [CGEvent] = []
 func fixturePost(_ event: CGEvent, to destination: pid_t) {

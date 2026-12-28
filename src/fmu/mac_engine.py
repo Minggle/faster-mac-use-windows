@@ -13,6 +13,7 @@ from fmu.platform.macos.desktop import (
     ROOT,
     MacNativeEngine,
     _atomic_copy_binary,
+    _menubar_socket_path,
     _pkill_daemon_pattern,
     _resolve_ax_binary,
     parse_menubar_ax_trusted,
@@ -22,6 +23,7 @@ from fmu.platform.macos.desktop import (
     request_accessibility_permission,
     request_screen_capture_permission,
 )
+from fmu.platform.macos.status import _send_status_update_persistent
 from fmu.stop_control import (
     USER_STOPPED_ERROR,
     clear_user_stop,
@@ -49,8 +51,10 @@ __all__ = [
     "USER_STOPPED_ERROR",
     "MacNativeEngine",
     "_atomic_copy_binary",
+    "_menubar_socket_path",
     "_pkill_daemon_pattern",
     "_resolve_ax_binary",
+    "_send_status_update_persistent",
     "clear_user_stop",
     "engage_user_stop",
     "get_menubar_status",

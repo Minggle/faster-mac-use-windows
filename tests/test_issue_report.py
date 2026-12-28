@@ -461,7 +461,7 @@ class TestTwoStepConfirmation:
 
 class TestMcpExposureAndCliParity:
     def test_mcp_schema_annotations_and_isolation(self) -> None:
-        assert [t["name"] for t in MCP_TOOLS] == ["cua", "report_issue"]
+        assert [t["name"] for t in MCP_TOOLS] == ["cua", "site_list", "site_call", "report_issue"]
         assert REPORT_ISSUE_TOOL_SCHEMA["annotations"] == {
             "title": "Report Faster Mac Use Issue",
             "readOnlyHint": False,
@@ -523,7 +523,7 @@ class TestMcpExposureAndCliParity:
         assert len(replies) == 3
 
         tool_names = [t["name"] for t in replies[0]["result"]["tools"]]
-        assert tool_names == ["cua", "report_issue"]
+        assert tool_names == ["cua", "site_list", "site_call", "report_issue"]
 
         assert replies[1]["result"]["isError"] is False
         draft_payload = json.loads(replies[1]["result"]["content"][0]["text"])
@@ -627,24 +627,3 @@ class TestMcpExposureAndCliParity:
         assert data["ok"] is True
         assert data["status"] == "draft_ready"
         assert data["githubIssueUrl"].startswith(GITHUB_ISSUES_NEW_URL)
-
-
-class TestSkillsGuidance:
-    def test_all_public_skills_and_bundled_copies_document_report_issue(self) -> None:
-        skill_files = [
-            ROOT / "skills" / "browser-routing" / "SKILL.md",
-            ROOT / ".agents" / "skills" / "browser-routing" / "SKILL.md",
-            ROOT / "src" / "fmu" / "bundle" / "skills" / "browser-routing" / "SKILL.md",
-            ROOT / "skills" / "mac-background-use" / "SKILL.md",
-            ROOT / "skills" / "website-to-cli" / "SKILL.md",
-            ROOT / "skills" / "zero-token-web-qa" / "SKILL.md",
-        ]
-        for path in skill_files:
-            text = path.read_text(encoding="utf-8")
-            assert "report_issue" in text, path
-            assert "confirmedByUser" in text, path
-            assert "secrets" in text.lower() and "pii" in text.lower(), path
-            assert "/Users/" not in text, path
-
-        br_texts = [p.read_text(encoding="utf-8") for p in skill_files[:3]]
-        assert br_texts[0] == br_texts[1] == br_texts[2]

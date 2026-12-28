@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Faster Mac Use — Agent Bridge",
   "short_name": "FMU Bridge",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "Connect Faster Mac Use on your Mac to Chrome so your agent can work in background tabs while you keep browsing.",
   "homepage_url": "https://clifan.com/faster-mac-use/",
   "icons": {

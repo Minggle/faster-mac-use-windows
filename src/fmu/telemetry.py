@@ -690,14 +690,6 @@ def format_perf_report(summary: dict[str, Any], fmt: str = "markdown") -> str:
         lines.append("## Optimization Hints")
         for rec in summary["recommendations"]:
             lines.append(f"- {rec}")
-    if summary.get("headlessify_candidates"):
-        lines.append("## Headlessify Candidates (run `fmu headlessify suggest` for full list)")
-        for hc in summary["headlessify_candidates"][:3]:
-            status = f"adapter={len(hc.get('adapter_actions') or [])}" if hc.get("has_adapter") else "adapter=none"
-            lines.append(
-                f"- {hc['domain']}: calls={hc['calls']} sess={hc['sessions']} "
-                f"tokens={hc['est_tokens']} {status} suggest_skill={hc['recommended_skill_scope']}"
-            )
     return "\n".join(lines)
 
 
@@ -705,13 +697,5 @@ def build_perf_report(days: int = 7, fmt: str = "markdown", log_dir: Path | None
     flush_telemetry()
     events = load_perf_events(days=days, log_dir=log_dir)
     summary = summarize_perf_events(events, days=days, log_dir=log_dir)
-    if summary.get("total_calls", 0) >= 10:
-        try:
-            from fmu.headlessify import suggest_headlessify_candidates
-
-            summary["headlessify_candidates"] = suggest_headlessify_candidates(
-                days=days, min_sessions=3, min_calls=15, limit=5, log_dir=log_dir
-            )
-        except OSError:
-            pass
     return format_perf_report(summary, fmt=fmt)
+

@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: arxiv-org
+domain: export.arxiv.org
+shareable: true
+rate_limit_ms: 3000
+auto_learned: false
+actions:
+  latest:
+    description: Newest arXiv submissions in a category (Atom feed converted to JSON, 0 tabs)
+    side_effect: read
+    tier: http
+    args:
+      category:
+        type: string
+        default: cs.AI
+      max_results:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://export.arxiv.org/api/query
+      query:
+        search_query: 'cat:{{category}}'
+        sortBy: submittedDate
+        sortOrder: descending
+        max_results: '{{max_results}}'
+      auth:
+        kind: public
+    extract:
+      items: entries
+      fields: [id, title, published, authors, summary, pdf]
+    contract:
+      status: 200
+      content_type: atom
+      required_keys: [entries]
+      min_items: 1
+    fallback: browser
+  search:
+    description: Search arXiv papers by keyword (Atom feed converted to JSON)
+    side_effect: read
+    tier: http
+    args:
+      q:
+        type: string
+        required: true
+      max_results:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://export.arxiv.org/api/query
+      query:
+        search_query: 'all:{{q}}'
+        start: '0'
+        max_results: '{{max_results}}'
+      auth:
+        kind: public
+    extract:
+      items: entries
+      fields: [id, title, published, authors, summary, pdf]
+    contract:
+      status: 200
+      content_type: atom
+      required_keys: [entries]
+    fallback: browser

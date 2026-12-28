@@ -33,6 +33,7 @@ DEFAULT_TAB_CLEANUP_POLICY: dict[str, Any] = {
     "sessionIdleSec": 1800,
     "orphanGraceSec": 120,
     "sessionEndGraceSec": 30,
+    "orcaCardCloseGraceSec": 15,
     "keepTtlSec": 2700,
 }
 
@@ -91,6 +92,30 @@ def load_prefs() -> dict[str, Any]:
             data = {}
         _cache = (path_key, mtime, data if isinstance(data, dict) else {})
     return _cache[2]
+
+
+def save_prefs(updates: dict[str, Any]) -> dict[str, Any]:
+    global _cache
+    path = prefs_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    merged: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged = loaded
+        except (OSError, ValueError):
+            merged = {}
+    for k, v in updates.items():
+        if v is None:
+            merged.pop(k, None)
+        else:
+            merged[k] = v
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    _cache = (str(path), path.stat().st_mtime, dict(merged))
+    return merged
 
 
 def get_profile_prefs() -> tuple[str, dict[str, str]]:

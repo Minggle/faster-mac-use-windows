@@ -111,6 +111,12 @@ from fmu.browser_session import (
     _append_uid_boxes,
 )
 
+_RPC_OR_IO_ERRORS: tuple[type[BaseException], ...] = (
+    (OSError, RuntimeError, TimeoutError, ValueError, _PlaywrightError)
+    if _PlaywrightError is not None
+    else (OSError, RuntimeError, TimeoutError, ValueError)
+)
+
 
 def headless_executable(backend: PlatformBackend | None = None) -> str | None:
     paths = (backend or get_platform_backend()).browser_paths
@@ -166,7 +172,7 @@ def _upload_files(sess: BrowserTabSession, uid: str, files: Any) -> None:
         }""", [Path(path).name for path in paths])
         if not accepted:
             raise RuntimeError("File input rejected the upload")
-    except Exception as exc:
+    except _RPC_OR_IO_ERRORS as exc:
         raise RuntimeError(f"File operation failed: {exc}") from exc
 
 
@@ -326,6 +332,8 @@ class BrowserEngine:
         self._preview_lock = threading.Lock()
         self._preview_seq: int = 0
         self._preview_timer: threading.Timer | None = None
+        self._last_preview_capture_mono: float = 0.0
+        self._pending_preview_meta: dict[str, Any] | None = None
         self._on_tabs_pruned: Callable[[], None] | None = None
         self._closed_tabs_lock = threading.Lock()
         self._recorded_reaped_keys: set[tuple[str, int, int]] = set()
@@ -341,6 +349,7 @@ class BrowserEngine:
     def _cancel_pending_preview(self) -> int:
         with self._preview_lock:
             self._preview_seq += 1
+            self._pending_preview_meta = None
             if self._preview_timer is not None:
                 self._preview_timer.cancel()
                 self._preview_timer = None
@@ -352,6 +361,7 @@ class BrowserEngine:
         *,
         target: str,
         op: str,
+        agent: str = "default",
         cur_info: dict[str, Any] | None = None,
         is_headless: bool = False,
         delay_s: float = 0.035,
@@ -361,49 +371,81 @@ class BrowserEngine:
         cx = int(cur_info["x"]) if cur_info and cur_info.get("x") is not None else None
         cy = int(cur_info["y"]) if cur_info and cur_info.get("y") is not None else None
         cl = str(cur_info.get("label") or cur_info.get("uid") or "") if cur_info else None
+        meta = {
+            "sess": sess,
+            "target": target,
+            "op": op,
+            "agent": agent,
+            "cx": cx,
+            "cy": cy,
+            "cl": cl,
+            "is_headless": is_headless,
+        }
+
+        def _arm_timer_locked(wait_s: float) -> None:
+            if self._preview_timer is not None:
+                return
+            seq = self._preview_seq
+
+            def _enqueue_if_current() -> None:
+                with self._preview_lock:
+                    self._preview_timer = None
+                    if seq != self._preview_seq or self._pending_preview_meta is None:
+                        return
+                    if is_user_stopped() or not _preview_enabled():
+                        self._pending_preview_meta = None
+                        return
+                    if not self._cmd_q.empty():
+                        _arm_timer_locked(0.15)
+                        return
+                self._cmd_q.put((_capture_on_worker, None, None))
+
+            tmr = threading.Timer(max(0.01, wait_s), _enqueue_if_current)
+            tmr.daemon = True
+            self._preview_timer = tmr
+            tmr.start()
 
         def _capture_on_worker() -> None:
             with self._preview_lock:
-                if seq != self._preview_seq:
+                cur = self._pending_preview_meta
+                if cur is None:
                     return
-            if not self._cmd_q.empty() or is_user_stopped():
+                if is_user_stopped() or not _preview_enabled():
+                    self._pending_preview_meta = None
+                    return
+                if not self._cmd_q.empty():
+                    _arm_timer_locked(0.15)
+                    return
+                self._pending_preview_meta = None
+            cur_sess = cur["sess"]
+            if cur_sess not in self._tabs.values() or not self._is_session_alive(cur_sess):
                 return
-            if sess not in self._tabs.values() or not self._is_session_alive(sess):
-                return
-            p_path = sess.capture_viewport_preview()
+            p_path = cur_sess.capture_viewport_preview()
+            with self._preview_lock:
+                self._last_preview_capture_mono = time.monotonic()
             if p_path:
                 notify_menubar_status(
                     "frame",
                     surface="web",
-                    target=target,
-                    op=op,
-                    agent=sess.preview_agent,
-                    cursor_x=cx,
-                    cursor_y=cy,
-                    cursor_label=cl,
-                    win_w=sess.last_vw,
-                    win_h=sess.last_vh,
+                    target=cur["target"],
+                    op=cur["op"],
+                    agent=cur["agent"],
+                    cursor_x=cur["cx"],
+                    cursor_y=cur["cy"],
+                    cursor_label=cur["cl"],
+                    win_w=cur_sess.last_vw,
+                    win_h=cur_sess.last_vh,
                     preview_path=p_path,
-                    is_headless=is_headless,
+                    is_headless=cur["is_headless"],
                 )
 
-        def _enqueue_if_current() -> None:
-            with self._preview_lock:
-                if seq != self._preview_seq:
-                    return
-                self._preview_timer = None
-            if self._cmd_q.empty() and not is_user_stopped():
-                self._cmd_q.put((_capture_on_worker, None, None))
-
         with self._preview_lock:
-            self._preview_seq += 1
-            seq = self._preview_seq
+            self._pending_preview_meta = meta
             if self._preview_timer is not None:
-                self._preview_timer.cancel()
-            tmr = threading.Timer(delay_s, _enqueue_if_current)
-            tmr.daemon = True
-            self._preview_timer = tmr
-            tmr.start()
+                return
+            elapsed = time.monotonic() - self._last_preview_capture_mono
+            wait_s = max(delay_s, 0.50 - elapsed) if self._last_preview_capture_mono > 0 else delay_s
+            _arm_timer_locked(wait_s)
 
     @property
     def _ext_bridge(self) -> ExtensionWebSocketBridge:
@@ -442,6 +484,12 @@ class BrowserEngine:
                 if mtype == "tabClaimed":
                     TabLedger().sync([msg], incremental=True)
                     new_id = msg["tabId"]
+                    owner_str = str(msg.get("owner") or "")
+                    if owner_str:
+                        for cl in self.clients.live():
+                            if cl.owner == owner_str and cl.orca_context:
+                                TabLedger().attach_orca(tab_key(profile, new_id), cl.orca_context)
+                                break
                 else:
                     old_id, new_id = msg["oldTabId"], msg["newTabId"]
                     for session in self._tabs.values():
@@ -513,13 +561,27 @@ class BrowserEngine:
                         if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
                             page_u = str(s.last_url or "")
                             break
-                self.auto_headlessifier.on_json_endpoint_hint(
-                    u,
-                    method=str(msg.get("method") or "GET"),
-                    status=int(msg.get("status") or 200),
-                    mime_type=str(msg.get("mimeType") or "application/json"),
-                    page_url=page_u,
-                )
+                verb = str(msg.get("method") or "GET").upper()
+                if msg.get("requestBody") is not None or verb == "POST":
+                    self.auto_headlessifier.record_exchange(
+                        {
+                            "url": u,
+                            "method": verb,
+                            "status": int(msg.get("status") or 200),
+                            "mime_type": str(msg.get("mimeType") or "application/json"),
+                            "request_body": msg.get("requestBody"),
+                            "response_json": msg.get("responseJson"),
+                        },
+                        page_url=page_u,
+                    )
+                else:
+                    self.auto_headlessifier.on_json_endpoint_hint(
+                        u,
+                        method=verb,
+                        status=int(msg.get("status") or 200),
+                        mime_type=str(msg.get("mimeType") or "application/json"),
+                        page_url=page_u,
+                    )
             return
         if mtype == "networkCapture":
             chrome_tid = msg.get("tabId")
@@ -552,9 +614,18 @@ class BrowserEngine:
             return
         if mtype != "screencastFrame":
             return
-        chrome_tid = msg.get('tabId')
-        matched_sess = next((s for s in list(self._tabs.values())
-                             if s.is_extension and getattr(s._raw_page, 'chrome_tab_id', None) == chrome_tid), None)
+        chrome_tid = msg.get("tabId")
+        profile_id = msg.get("profileId") or ""
+        matched_sess: BrowserTabSession | None = None
+        with self._state_lock:
+            for s in list(self._tabs.values()):
+                if (
+                    s.is_extension
+                    and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid
+                    and getattr(s._raw_page, "profile_id", "") == profile_id
+                ):
+                    matched_sess = s
+                    break
         if matched_sess is None:
             return  # Late frames from detached/unowned tabs must not replace the preview.
         b64_data = msg.get("data")
@@ -571,11 +642,12 @@ class BrowserEngine:
         if vh > 60:
             matched_sess.last_vh = vh
         target_label = _short_menubar_target(matched_sess.last_url)
+        agent_label = getattr(matched_sess, "group_name", None) or getattr(matched_sess, "preview_agent", None) or "Agent"
         notify_menubar_status(
             "frame",
             surface="web",
             target=target_label,
-            agent=matched_sess.preview_agent,
+            agent=agent_label,
             preview_path=p_path,
             win_w=vw,
             win_h=vh,
@@ -607,7 +679,7 @@ class BrowserEngine:
                 "frame",
                 surface="web",
                 target=_short_menubar_target(url_hint or sess.last_url),
-                agent=sess.preview_agent,
+                agent=getattr(sess, "group_name", None) or getattr(sess, "preview_agent", None) or "Agent",
                 preview_path=p_path,
                 win_w=vw,
                 win_h=vh,
@@ -652,7 +724,7 @@ class BrowserEngine:
             parsed = urlparse(raw)
             host = (parsed.hostname or "global").lower()
             return re.sub(r"[^a-z0-9._-]", "_", host) or "global"
-        except Exception:
+        except ValueError:
             return "global"
 
     @staticmethod
@@ -735,7 +807,7 @@ class BrowserEngine:
         if macro_file.is_file():
             try:
                 existing = json.loads(macro_file.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 existing = {}
         entry = {
             "name": clean_name,
@@ -841,7 +913,7 @@ class BrowserEngine:
                 )
                 if isinstance(fetched, list) and fetched:
                     canvases = fetched
-            except Exception:
+            except _RPC_OR_IO_ERRORS:
                 if canvases is None:
                     canvases = []
         if not canvases or not isinstance(canvases, list):
@@ -857,7 +929,7 @@ class BrowserEngine:
             if data_url.startswith("data:image/png;base64,"):
                 try:
                     png_bytes = base64.b64decode(data_url.split(",", 1)[1])
-                except Exception:
+                except ValueError:
                     png_bytes = b""
             if not png_bytes:
                 continue
@@ -914,8 +986,6 @@ class BrowserEngine:
             if item is None:
                 break
             fn, ev, box = item
-            if ev is None and not self._cmd_q.empty():
-                continue
             try:
                 result, error = fn(), None
             except Exception as exc:
@@ -1548,6 +1618,14 @@ class BrowserEngine:
                         reuse_url if reuse_url is not None else (url if reuse_existing else None),
                     )
                 if record_open and not ext_res.get("reused"):
+                    from fmu.request import orca_context_var
+
+                    orca_ctx = orca_context_var.get()
+                    if not orca_ctx and rpc_params.get("owner"):
+                        for cl in self.clients.live():
+                            if cl.owner == rpc_params["owner"] and cl.orca_context:
+                                orca_ctx = cl.orca_context
+                                break
                     accepted = False
                     try:
                         self.record_ledger_tab(
@@ -1559,6 +1637,7 @@ class BrowserEngine:
                             url=actual_url,
                             keep=bool(keep),
                             group_title=session_name,
+                            orca=orca_ctx,
                             recycled=bool(ext_res.get("recycled")),
                         )
                         accepted = True
@@ -1606,7 +1685,7 @@ class BrowserEngine:
                     sess._prefetched_batch_error = ext_res["batchError"]
                 sess.ensure_runtime()
                 return sess
-            except Exception as exc:
+            except _RPC_OR_IO_ERRORS as exc:
                 if (
                     str(exc).startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN))
                     or USER_STOPPED_ERROR in str(exc) or is_user_stopped() or must_use_ext
@@ -1770,7 +1849,7 @@ class BrowserEngine:
 
         try:
             ext_res = self._ext_bridge.call_rpc("getTab", rpc_params, timeout=4.0)
-        except Exception:
+        except _RPC_OR_IO_ERRORS:
             if chrome_tab_id is not None:
                 raise
             return None
@@ -1871,7 +1950,7 @@ class BrowserEngine:
                         timeout=2.0,
                         check_stopped=False,
                     )
-                except Exception as exc:
+                except _RPC_OR_IO_ERRORS as exc:
                     if "Unknown extension RPC method" in str(exc):
                         try:
                             info = sess._raw_page._rpc(
@@ -1910,7 +1989,7 @@ class BrowserEngine:
                     u_now = str(getattr(sess._raw_page, "url", "") or "")
                     try:
                         t_now = str(sess._raw_page.title() or "")
-                    except Exception:
+                    except _RPC_OR_IO_ERRORS:
                         t_now = str(sess.last_title or "")
                     return u_now, t_now
 
@@ -2959,6 +3038,7 @@ class BrowserEngine:
         url: str,
         keep: bool,
         group_title: str | None = None,
+        orca: dict[str, Any] | None = None,
         recycled: bool = False,
     ) -> None:
         try:
@@ -2971,20 +3051,29 @@ class BrowserEngine:
                 url=url,
                 keep_open=bool(keep),
                 group_title=group_title,
+                orca=orca,
                 recycled=recycled,
             )
         except OSError:
             pass
 
-    def reap_agent_tabs(self, rows: list[dict[str, Any]], *, reason: str, dry_run: bool = False) -> dict[str, Any]:
+    def reap_agent_tabs(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        reason: str,
+        dry_run: bool = False,
+        allow_protected_pages: bool = False,
+    ) -> dict[str, Any]:
         """Close ledger rows through the extension, which re-verifies FMU ownership and every safety guard first."""
         if not rows:
             return {"reapedTabs": [], "skipped": []}
         if self._ext_bridge_inst is None or not self._ext_bridge.is_connected():
             return {"reapedTabs": [], "skipped": [{"tabId": int(r["tab_id"]), "reason": "bridge-offline"} for r in rows]}
-        params = {
+        params: dict[str, Any] = {
             "reason": reason,
             "dryRun": bool(dry_run),
+            **({"allowProtectedPages": True} if allow_protected_pages else {}),
             "tabs": [
                 {
                     "profileId": r.get("profile_id") or "",
@@ -3015,9 +3104,9 @@ class BrowserEngine:
         now: float | None = None,
         keep_chrome_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        """Dead-owner and ended-session reaper: ledger rows past their grace period, respecting keeps and human touches.
+        """Dead-owner, closed-Orca-card, and ended-session reaper: ledger rows past grace, respecting keeps and human touches.
 
-        Unexpired keeps remain protected even after owner death.
+        Unexpired keeps remain protected even after owner death or card closure.
         """
         pol = policy or get_tab_cleanup_policy()
         if pol.get("mode") != "safe-reap":
@@ -3027,9 +3116,11 @@ class BrowserEngine:
             idle_sec=float(pol["reapIdleSec"]),
             orphan_grace_sec=float(pol["orphanGraceSec"]),
             session_end_grace_sec=float(pol["sessionEndGraceSec"]),
+            card_close_grace_sec=float(pol.get("orcaCardCloseGraceSec", 15)),
         )
         live = {tab_key(t.get("profileId") or "", t["tabId"]): t for t in live_tabs or [] if t.get("opened")}
-        due, skipped = [], []
+        _SOFT_PAGE_GUARDS = frozenset(("auth-or-payment-url", "auth-or-payment-title", "stateful-workspace"))
+        due, card_due, skipped = [], [], []
         for row in rows:
             if not row["orphan_due"]:
                 continue
@@ -3043,30 +3134,45 @@ class BrowserEngine:
                 reason = ""
             if reason == "user-touched" and row["release_touch"]:
                 reason = ""
+            is_card_closed = row["status"] == "orphan-orca-card-closed"
+            if is_card_closed and reason in _SOFT_PAGE_GUARDS:
+                reason = ""
             if row["keep_effective"] or (keep_chrome_ids and row["tab_id"] in keep_chrome_ids):
                 reason = reason or "keep"
             if row.get("user_touched") and not row["release_touch"]:
                 reason = reason or "user-touched"
             if reason:
                 skipped.append({"profileId": row["profile_id"], "tabId": row["tab_id"], "reason": reason})
+            elif is_card_closed:
+                card_due.append(row)
             else:
                 due.append(row)
-        result = self.reap_agent_tabs(due, reason="orphan-owner")
-        return {**result, **_skip_summary(skipped + result["skipped"])}
+        res_owner = self.reap_agent_tabs(due, reason="orphan-owner")
+        res_card = self.reap_agent_tabs(card_due, reason="orca-card-closed", allow_protected_pages=True)
+        reaped = list(res_owner["reapedTabs"]) + list(res_card["reapedTabs"])
+        return {"reapedTabs": reaped, **_skip_summary(skipped + res_owner["skipped"] + res_card["skipped"])}
 
     def agent_tabs_report(
         self,
         *,
         cleanup: bool = False,
+        close: bool = False,
         dry_run: bool = False,
         idle_minutes: float | None = None,
         orphans_only: bool = False,
+        item: int | None = None,
+        session: str | None = None,
+        stale: bool = False,
+        force: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """`fmu tabs status|cleanup`: classify every live tab and act only on FMU-opened, ledger-tracked ones."""
+        """`fmu tabs status|cleanup|close`: classify live tabs and act only on FMU-opened, ledger-tracked ones."""
+        from fmu.orca_context import default_orca_data_dir, resolve_item_match_keys
+
         pol = get_tab_cleanup_policy()
         idle_sec = float(idle_minutes) * 60.0 if idle_minutes is not None else float(pol["reapIdleSec"])
         cur = time.time() if now is None else float(now)
+        acting = bool(cleanup or close)
         live: list[dict[str, Any]] = []
         self.sweep_tabs(dry_run=True, now_ms=int(cur * 1000), live_tabs=live)
         ledger = TabLedger()
@@ -3077,14 +3183,46 @@ class BrowserEngine:
                 idle_sec=idle_sec,
                 orphan_grace_sec=float(pol["orphanGraceSec"]),
                 session_end_grace_sec=float(pol["sessionEndGraceSec"]),
-                manual=cleanup,
+                card_close_grace_sec=float(pol.get("orcaCardCloseGraceSec", 15)),
+                manual=acting,
             )
         }
+        item_num = int(item) if item is not None and int(item) > 0 else None
+        session_filter = str(session or "").strip() or None
+        has_selector = item_num is not None or session_filter is not None
+        item_dispatches: set[str] = set()
+        item_chats: set[str] = set()
+        if item_num is not None:
+            dirs = [default_orca_data_dir()] + [
+                Path(str(r["orca_data_dir"])) for r in rows.values() if r.get("orca_data_dir")
+            ]
+            item_dispatches, item_chats = resolve_item_match_keys(item_num, data_dirs=dirs)
+
+        def _matches_selector(row: dict[str, Any]) -> bool:
+            if item_num is not None:
+                item_hit = (
+                    int(row.get("orca_item") or 0) == item_num
+                    or (bool(row.get("orca_dispatch_id")) and row["orca_dispatch_id"] in item_dispatches)
+                    or (bool(row.get("orca_session_id")) and row["orca_session_id"] in item_chats)
+                )
+                if not item_hit:
+                    return False
+            if session_filter is not None:
+                candidates = {
+                    str(row.get(k) or "").strip()
+                    for k in ("orca_session_id", "session_id", "orca_dispatch_id", "orca_terminal_handle", "owner")
+                }
+                if session_filter not in candidates:
+                    return False
+            return True
+
+        _SOFT_PAGE_GUARDS = frozenset(("auth-or-payment-url", "auth-or-payment-title", "stateful-workspace"))
         tabs_out: list[dict[str, Any]] = []
         counts = {"total": len(live), "human": 0, "agent": 0, "active": 0, "idle": 0, "orphaned": 0, "keep": 0, "reapable": 0}
         windows: set[Any] = set()
         groups: set[Any] = set()
         plan: list[dict[str, Any]] = []
+        matched_rows: list[dict[str, Any]] = []
         for t in live:
             profile = t.get("profileId") or ""
             windows.add((profile, t.get("windowId")))
@@ -3108,55 +3246,126 @@ class BrowserEngine:
             orphan = status.startswith("orphan")
             keep_bucket = str(t.get("reason") or "").startswith("keep")
             touch_held = row.get("user_touched") and not row["release_touch"]
-            other_guard = t.get("bucket") == "C" and not keep_bucket and t.get("reason") != "user-touched"
-            protected = other_guard or keep_held or touch_held
-            eligible = (orphan and row["orphan_due"]) if orphans_only else (orphan or status == "idle")
+            t_reason = str(t.get("reason") or "")
+            allow_soft = has_selector or status == "orphan-orca-card-closed"
+            other_guard = (
+                t.get("bucket") == "C"
+                and not keep_bucket
+                and t_reason != "user-touched"
+                and not (allow_soft and t_reason in _SOFT_PAGE_GUARDS)
+            )
+            protected = False if force else (other_guard or keep_held or touch_held)
+            selected = _matches_selector(row) if has_selector else True
+            if has_selector:
+                eligible = selected and ((orphan or status == "idle") if stale else True)
+            elif orphans_only:
+                eligible = orphan and row["orphan_due"]
+            else:
+                eligible = orphan or status == "idle"
             reapable = eligible and not protected
+            if eligible:
+                matched_rows.append(row)
             if reapable:
                 counts["reapable"] += 1
                 plan.append(row)
-            tabs_out.append(
-                {
-                    "profileId": profile,
-                    "tabId": int(t["tabId"]),
-                    "windowId": t.get("windowId"),
-                    "groupId": t.get("groupId"),
-                    "groupTitle": t.get("groupTitle") or "",
-                    "url": sanitize_url(t.get("url")),
-                    "status": status,
-                    "idleSec": row["idle_sec"],
-                    "ownerPid": row.get("owner_pid") or 0,
-                    "ownerAlive": row.get("owner_alive"),
-                    "session": row.get("session_id") or "",
-                    "parentTabId": row.get("parent_tab_id") or 0,
-                    "keep": keep_held,
-                    "keepState": row["keep_state"],
-                    "keepExpiresAt": int(float(row.get("keep_expires_at") or 0)),
-                    "userTouched": bool(row.get("user_touched")),
-                    "touchKind": row.get("touch_kind") or "",
-                    "userTouchedAt": row.get("user_touched_at") or 0,
-                    "protectedReason": t.get("reason") if t.get("bucket") == "C" and protected else "",
-                    "reapable": reapable,
-                }
-            )
-        stale = counts["idle"] + counts["orphaned"]
+            tab_entry: dict[str, Any] = {
+                "profileId": profile,
+                "tabId": int(t["tabId"]),
+                "windowId": t.get("windowId"),
+                "groupId": t.get("groupId"),
+                "groupTitle": t.get("groupTitle") or "",
+                "url": sanitize_url(t.get("url")),
+                "status": status,
+                "idleSec": row["idle_sec"],
+                "ownerPid": row.get("owner_pid") or 0,
+                "ownerAlive": row.get("owner_alive"),
+                "session": row.get("session_id") or "",
+                "parentTabId": row.get("parent_tab_id") or 0,
+                "keep": keep_held,
+                "keepState": row["keep_state"],
+                "keepExpiresAt": int(float(row.get("keep_expires_at") or 0)),
+                "userTouched": bool(row.get("user_touched")),
+                "touchKind": row.get("touch_kind") or "",
+                "userTouchedAt": row.get("user_touched_at") or 0,
+                "protectedReason": (
+                    t_reason
+                    if t.get("bucket") == "C" and protected
+                    else ("user-touched" if touch_held and protected else ("keep" if keep_held and protected else ""))
+                ),
+                "reapable": reapable,
+            }
+            if row.get("orca_item"):
+                tab_entry["orcaItem"] = int(row["orca_item"])
+            if row.get("orca_session_id"):
+                tab_entry["orcaSession"] = str(row["orca_session_id"])
+            if row.get("orca_dispatch_id"):
+                tab_entry["orcaDispatch"] = str(row["orca_dispatch_id"])
+            if row.get("orca_card_status"):
+                tab_entry["orcaCardStatus"] = str(row["orca_card_status"])
+            tabs_out.append(tab_entry)
+        stale_count = counts["idle"] + counts["orphaned"]
         out: dict[str, Any] = {
             "counts": {**counts, "windows": len(windows), "groups": len(groups)},
-            "idleOrOrphanedPct": round(100.0 * stale / counts["agent"], 1) if counts["agent"] else 0.0,
+            "idleOrOrphanedPct": round(100.0 * stale_count / counts["agent"], 1) if counts["agent"] else 0.0,
             "idleTtlSec": int(idle_sec),
             "ledgerPath": str(ledger.path),
             "tabs": tabs_out,
         }
-        if cleanup:
-            res = self.reap_agent_tabs(plan, reason="manual-cleanup", dry_run=dry_run)
-            out["dryRun"] = bool(dry_run)
-            out["reaped"] = [
-                {"profileId": r.get("profileId") or "", "tabId": r.get("tabId"), "url": sanitize_url(r.get("url"))}
-                for r in res["reapedTabs"]
-            ]
-            skipped = [{"profileId": t["profileId"], "tabId": t["tabId"], "reason": t["protectedReason"]}
-                       for t in tabs_out if t["protectedReason"]]
-            out.update(_skip_summary(skipped + res["skipped"]))
+        if acting:
+            reason = (
+                f"orca-item-{item_num}"
+                if item_num is not None
+                else (f"orca-session-{session_filter}" if session_filter is not None else "manual-cleanup")
+            )
+            if force and plan:
+                if dry_run:
+                    live_url = {tab_key(t.get("profileId") or "", t["tabId"]): t.get("url") for t in live}
+                    out["dryRun"] = True
+                    out["reaped"] = [
+                        {
+                            "profileId": r.get("profile_id") or "",
+                            "tabId": int(r["tab_id"]),
+                            "url": sanitize_url(live_url.get(tab_key(r.get("profile_id") or "", r["tab_id"]), r.get("url_origin"))),
+                        }
+                        for r in plan
+                    ]
+                    out.update(_skip_summary([]))
+                else:
+                    live_url = {tab_key(t.get("profileId") or "", t["tabId"]): t.get("url") for t in live}
+                    raw_close = json.loads(
+                        self.close_agent_tabs(
+                            only_chrome_ids={int(r["tab_id"]) for r in plan},
+                            force=True,
+                            as_json=True,
+                        )
+                    )
+                    skipped_ids = {int(s["tabId"]) for s in raw_close.get("skipped") or [] if s.get("tabId") is not None}
+                    out["dryRun"] = False
+                    out["reaped"] = [
+                        {
+                            "profileId": r.get("profile_id") or "",
+                            "tabId": int(r["tab_id"]),
+                            "url": sanitize_url(live_url.get(tab_key(r.get("profile_id") or "", r["tab_id"]), r.get("url_origin"))),
+                        }
+                        for r in plan
+                        if int(r["tab_id"]) not in skipped_ids
+                    ]
+                    out.update(_skip_summary(list(raw_close.get("skipped") or [])))
+            else:
+                allow_protected = has_selector or any(r["status"] == "orphan-orca-card-closed" for r in plan)
+                res = self.reap_agent_tabs(plan, reason=reason, dry_run=dry_run, allow_protected_pages=allow_protected)
+                out["dryRun"] = bool(dry_run)
+                out["reaped"] = [
+                    {"profileId": r.get("profileId") or "", "tabId": r.get("tabId"), "url": sanitize_url(r.get("url"))}
+                    for r in res["reapedTabs"]
+                ]
+                eligible_keys = {tab_key(r["profile_id"], r["tab_id"]) for r in matched_rows}
+                skipped = [
+                    {"profileId": t["profileId"], "tabId": t["tabId"], "reason": t["protectedReason"]}
+                    for t in tabs_out
+                    if t["protectedReason"] and (not has_selector or tab_key(t["profileId"], t["tabId"]) in eligible_keys)
+                ]
+                out.update(_skip_summary(skipped + res["skipped"]))
         return out
 
     def _list_stale_tabs_inner(
@@ -3319,7 +3528,7 @@ class BrowserEngine:
                     if has_val:
                         eval_outs.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
                     raw_vals.append(val if has_val else None)
-                except Exception as exc:
+                except _RPC_OR_IO_ERRORS as exc:
                     if esc.get("guarded") or esc.get("macroDocument"):
                         raise RuntimeError(f"[WAIT_FAILED] guarded eval interrupted: {exc}") from exc
                     step_no = esc.get("step", 1)
@@ -3641,7 +3850,7 @@ class BrowserEngine:
     def _captcha_vision_stage(self, sess: BrowserTabSession, cap: dict[str, Any], deadline: float) -> dict[str, Any]:
         try:
             vis = self._captcha_vision_solve(sess, cap, deadline - 5)
-        except Exception as vis_exc:
+        except _RPC_OR_IO_ERRORS as vis_exc:
             return {"solved": False, "method": "local-vision", "detail": f"vision error: {str(vis_exc)[:160]}"}
         return {
             "solved": bool(vis.get("solved")),
@@ -3727,7 +3936,7 @@ class BrowserEngine:
                                 break
                         else:
                             challenge_open_since = 0.0
-                except Exception as click_exc:
+                except _RPC_OR_IO_ERRORS as click_exc:
                     out["detail"] = f"click error: {str(click_exc)[:180]}"
 
 
@@ -3894,7 +4103,7 @@ class BrowserEngine:
                     p = {**p, "strictCsp": True}
             try:
                 out = evaluate_page(sess._raw_page, "req => window.__fmu.executeBatch(req)", p)
-            except Exception as inner_exc:
+            except _RPC_OR_IO_ERRORS as inner_exc:
                 if form_target:
                     raise RuntimeError(f"Form batch failed: {inner_exc}") from inner_exc
                 if guarded:
@@ -3940,7 +4149,7 @@ class BrowserEngine:
             for _cont in range(4):
                 try:
                     res = _invoke(cur_payload)
-                except Exception as exc:
+                except _RPC_OR_IO_ERRORS as exc:
                     if guarded or _cont > 0 or not _is_navigation_error(exc) or sess._raw_page.is_closed():
                         raise
                     time.sleep(0.08)
@@ -4017,7 +4226,7 @@ class BrowserEngine:
             slice_payload["virtualTools"] = self.get_macros_for_url(sess.last_url)
             try:
                 res = _invoke(slice_payload)
-            except Exception as exc:
+            except _RPC_OR_IO_ERRORS as exc:
                 if guarded or not _is_navigation_error(exc) or sess._raw_page.is_closed():
                     raise
                 self._settle_playwright_navigation(sess, prev_url, tab_id)
@@ -4091,7 +4300,7 @@ class BrowserEngine:
                             self._dispatch_cdp_mouse_click(sess, float(cdp_click["x"]), float(cdp_click["y"]))
                     elif isinstance(cdp_input, dict):
                         self._dispatch_cdp_input(sess, cdp_input)
-                except Exception as click_exc:
+                except _RPC_OR_IO_ERRORS as click_exc:
                     if form_batch:
                         raise RuntimeError(f"Form step {step_offset} ({action_label}) failed: {click_exc}") from click_exc
                     if guarded or not _is_navigation_error(click_exc):
@@ -4353,7 +4562,7 @@ class BrowserEngine:
                             ev_rec["truncated_eval"] = True
                         record_perf_event(ev_rec)
                         return out_val
-                    except Exception as csp_exc:
+                    except _RPC_OR_IO_ERRORS as csp_exc:
                         record_perf_event(
                             {
                                 "surface": "web",
@@ -4454,7 +4663,7 @@ class BrowserEngine:
         def _run() -> Any:
             try:
                 return _run_once(False)
-            except Exception as exc:
+            except _RPC_OR_IO_ERRORS as exc:
                 if guarded:
                     raise
                 msg = str(exc)
@@ -4574,7 +4783,7 @@ class BrowserEngine:
         try:
             res = bridge.call_rpc("bgFetch", spec, timeout=timeout_s)
             return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "invalid bgFetch response"}
-        except Exception as exc:
+        except _RPC_OR_IO_ERRORS as exc:
             return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
 
     def _find_session_for_tab_or_domain(self, tab_or_domain: str) -> BrowserTabSession | None:
@@ -4653,7 +4862,7 @@ class BrowserEngine:
                 max_chars=0,
             )
             return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "non-object tabFetch result"}
-        except Exception as exc:
+        except _RPC_OR_IO_ERRORS as exc:
             return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
 
     def start_network_capture(self, tab_id: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4676,6 +4885,7 @@ class BrowserEngine:
                     "maxEvents": int(spec.get("maxEvents") or 150),
                     "maxBodyChars": int(spec.get("maxBodyChars") or 524288),
                     "includeBodies": bool(spec.get("includeBodies", True)),
+                    "readGuard": bool(spec.get("readGuard", False)),
                 },
                 timeout=10.0,
             )
@@ -4963,7 +5173,7 @@ class BrowserEngine:
         try:
             with _tab_request(self) as recycled:
                 return self._execute_batch_inner(req)
-        except Exception as exc:
+        except _RPC_OR_IO_ERRORS as exc:
             msg = str(exc)
             if USER_STOPPED_ERROR in msg or is_user_stopped():
                 return USER_STOPPED_ERROR
@@ -5398,7 +5608,6 @@ class BrowserEngine:
             "op": mb_op,
             "agent": self.group_title(agent_id),
             "step_count": len(steps),
-            "preview_path": initial_prev,
             "win_w": initial_vw,
             "win_h": initial_vh,
             "is_headless": initial_hl,
@@ -5457,7 +5666,6 @@ class BrowserEngine:
         mb_op: str,
         done_payload: dict[str, Any],
     ) -> str:
-        self._cancel_pending_preview()
         options = {k: req[k] for k in ("observe", "abortOnModal") if k in req}
         if len(steps) > 1 and req.get("abortOnModal", True):
             options.update(batchId=str(time.monotonic_ns()), totalSteps=len(steps))
@@ -5772,6 +5980,8 @@ class BrowserEngine:
         checks: list[dict[str, Any]] | None = None,
     ) -> str:
         guard_options = dict(options or {})
+        if not _preview_enabled():
+            guard_options["skipPreview"] = True
         if guarded:
             guard_options["guarded"] = True
         if form_target or has_form_steps(req.get("steps") or []):
@@ -6140,7 +6350,7 @@ class BrowserEngine:
                             )
                         elif b_op == "clearerrors":
                             sess.clear_diagnostics()
-                    except Exception as host_exc:
+                    except _RPC_OR_IO_ERRORS as host_exc:
                         if macro_document:
                             raise RuntimeError(f"[WAIT_FAILED] guarded macro interrupted: {host_exc}") from host_exc
                         combined_errors.append(f"step {b_idx + 1} ({b_op}): {host_exc}")
@@ -6381,7 +6591,7 @@ class BrowserEngine:
                         ephemeral=False,
                         keep_ttl_sec=int(get_tab_cleanup_policy()["keepTtlSec"]),
                     )
-                except Exception:
+                except _RPC_OR_IO_ERRORS:
                     sess.keep = True
                     sess.keep_reason = cap_reason
                     sess.ephemeral = False
@@ -6513,18 +6723,18 @@ class BrowserEngine:
             header += f' vp={res.get("vw") or sess.last_vw}x{res.get("vh") or sess.last_vh}'
         if res.get("webMcpTools"):
             header += f' webmcp={json.dumps(res["webMcpTools"])}'
-        skill_suggest_line: str | None = None
         compact_receipt = req.get("observe") == "verify" and receipt and not failed
         if not compact_receipt and sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
             try:
-                from fmu.headlessify import get_sites_dir, load_adapter, maybe_skill_suggestion_notice, normalize_domain
+                from fmu.headlessify import get_sites_dir, load_adapter, is_sensitive_host, normalize_domain
 
                 # A miss scans every site file. Reuse it until another host or
                 # a newly published adapter changes the directory.
                 sites = get_sites_dir()
                 key = (normalize_domain(sess.last_url), sites, sites.stat().st_mtime_ns)
                 h_adapter = None
-                if key != self._last_adapter_miss:
+                first_lookup = key != self._last_adapter_miss
+                if first_lookup:
                     h_adapter = load_adapter(sess.last_url, sites_dir=sites)
                     self._last_adapter_miss = key if h_adapter is None else None
                 if h_adapter and isinstance(h_adapter.get("actions"), dict):
@@ -6534,9 +6744,16 @@ class BrowserEngine:
                     ]
                     if verified_acts:
                         header += f' headless_site="{h_adapter["site"]}" headless_actions={json.dumps(verified_acts[:6])}'
-                caller_client, _ = self.clients.lookup(agent_id)
-                caller_proj_path = caller_client.ident.project_path if caller_client is not None else None
-                skill_suggest_line = maybe_skill_suggestion_notice(sess.last_url, project_path=caller_proj_path)
+                    if verified_acts or any(a.get("compiled") for a in h_adapter["actions"].values()):
+                        header += f' site_cli="fmu site show {h_adapter["site"]}"'
+                elif first_lookup and key[0] and not is_sensitive_host(key[0]):
+                    from fmu.site_registry import bundled_install_slug
+
+                    bundled_slug = bundled_install_slug(key[0])
+                    if bundled_slug:
+                        header += f' site_available="fmu site install {bundled_slug}"'
+                    else:
+                        header += f' site_cli="fmu learn https://{key[0]}/"'
             except OSError:
                 pass
         if not compact_receipt and ((agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs")):
@@ -6545,8 +6762,6 @@ class BrowserEngine:
             sess._documented_agents.add(agent_id)
 
         out = [header]
-        if skill_suggest_line:
-            out.append(skill_suggest_line)
         if meta_lines:
             out.extend(meta_lines)
         if res.get("errors"):
@@ -6703,12 +6918,13 @@ class BrowserEngine:
         sess.last_vh = vh
 
         target_short = _short_menubar_target(sess.last_url)
+        agent_title = self.group_title(agent_id)
         done_payload.update(
             {
                 "surface": "web",
                 "target": target_short,
                 "op": final_op,
-                "agent": agent_id,
+                "agent": agent_title,
                 "step_count": len(active_steps),
                 "cursor_x": int(cur_info["x"]) if cur_info and cur_info.get("x") is not None else None,
                 "cursor_y": int(cur_info["y"]) if cur_info and cur_info.get("y") is not None else None,
@@ -6725,6 +6941,7 @@ class BrowserEngine:
                 sess,
                 target=target_short,
                 op=final_op,
+                agent=agent_title,
                 cur_info=cur_info,
                 is_headless=is_headless_tab,
             )

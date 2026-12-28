@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: crates-io
+domain: crates.io
+shareable: true
+rate_limit_ms: 1000
+auto_learned: false
+actions:
+  popular:
+    description: Most downloaded Rust crates on crates.io (0 tabs)
+    side_effect: read
+    tier: http
+    args:
+      per_page:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://crates.io/api/v1/crates
+      query:
+        sort: downloads
+        per_page: '{{per_page}}'
+      auth:
+        kind: public
+    extract:
+      items: crates
+      fields: [name, default_version, description, downloads, recent_downloads, repository]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [crates]
+      min_items: 1
+    fallback: browser
+  crate:
+    description: Look up a Rust crate's metadata
+    side_effect: read
+    tier: http
+    args:
+      name:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://crates.io/api/v1/crates/{{name}}
+      query:
+        include: ''
+      auth:
+        kind: public
+    extract:
+      fields: [crate.name, crate.max_version, crate.description, crate.downloads, crate.repository, crate.documentation]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [crate]
+    fallback: browser
+  search:
+    description: Search crates.io by keyword
+    side_effect: read
+    tier: http
+    args:
+      q:
+        type: string
+        required: true
+      per_page:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://crates.io/api/v1/crates
+      query:
+        q: '{{q}}'
+        per_page: '{{per_page}}'
+      auth:
+        kind: public
+    extract:
+      items: crates
+      fields: [name, default_version, description, downloads, repository]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [crates]
+    fallback: browser

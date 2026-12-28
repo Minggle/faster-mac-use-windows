@@ -2,6 +2,8 @@
 
 MIT-licensed, secret-free starter adapters for `fmu site` (exempt from `CLA.md` — PRs adding new community YAML adapters are welcome under MIT).
 
+The bundled starter pack contains 16 public adapters. Install it offline with `fmu site install --pack starter`.
+
 ## Import and run in 2 lines
 
 ```bash
