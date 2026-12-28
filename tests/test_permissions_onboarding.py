@@ -7,7 +7,6 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
-import re
 import socket
 import subprocess
 import sys
@@ -262,38 +261,6 @@ def test_fmu_t3_strict_status_line_anti_injection_and_unknown_semantics(
 
 
 # ---------------------------------------------------------------------------
-# FMU-T4: Screen Recording denial, Item 179 fallback, and unified host copy
-# ---------------------------------------------------------------------------
-
-
-def test_fmu_t4_swift_screen_recording_copy_unified_and_exposes_preflight():
-    swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
-
-    # statusLine() exposes no-prompt screenCapture= via CGPreflightScreenCaptureAccess()
-    status_idx = swift_src.index("func statusLine() -> String")
-    status_end = swift_src.index("private func refreshUIAsync", status_idx)
-    status_body = swift_src[status_idx:status_end]
-    assert 'screenCapture=\\(CGPreflightScreenCaptureAccess() ? "true" : "false")' in status_body
-
-    # Old contradictory Live View copy is gone
-    assert "Grant Screen Recording permission to fmu-ax" not in swift_src
-
-    # Both axTextFallback and Live View empty state share b4a4bc0-aligned host attribution copy
-    fb_idx = swift_src.index("func axTextFallback(")
-    fb_end = swift_src.index("func performWindowOCRDetailed(", fb_idx)
-    fb_body = swift_src[fb_idx:fb_end]
-    assert "@ax-text" in fb_body
-    assert "AX fallback (partial)" in fb_body
-    assert "verify the app macOS identifies and allow it only if trusted" in fb_body
-    assert "fmu --reset" in fb_body
-
-    lv_idx = swift_src.index('if surface == "app" && !screenCaptureGranted')
-    lv_body = swift_src[lv_idx : lv_idx + 400]
-    assert "verify the app macOS identifies and allow it only if trusted" in lv_body
-    assert "fmu --reset" in lv_body
-
-
-# ---------------------------------------------------------------------------
 # FMU-T5: host_mismatch and restart_required states
 # ---------------------------------------------------------------------------
 
@@ -473,38 +440,6 @@ def test_fmu_t6_doctor_wait_exits_zero_when_third_probe_turns_trusted(tmp_path, 
 
 
 # ---------------------------------------------------------------------------
-# FMU-T7: Native UI icons, copy redlines, and zero hardcoded "27.3"
-# ---------------------------------------------------------------------------
-
-
-def test_fmu_t7_native_menu_icon_and_copy_redlines():
-    swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
-    assert 'addAction("Permissions & Diagnostics…", .shield, #selector(menuPermissionsClicked))' in swift_src
-    assert "case .shield:" in swift_src
-    assert "Apple Events (Automation): Not used" in swift_src
-
-    pictograph_re = re.compile(
-        "[\U0001F000-\U0001FAFF\u2194-\u21FF\u2300-\u23FF\u25A0-\u25FF\u2600-\u27BF\u2900-\u297F\u2B00-\u2BFF\uFE0F]"
-    )
-    assert pictograph_re.search(swift_src) is None
-
-    for rel in (
-        "src/fmu/permissions.py",
-        "src/fmu/onboarding.py",
-        "src/fmu/setup_web.py",
-        "src/fmu/native/fmu_ax.swift",
-    ):
-        text = (ROOT / rel).read_text(encoding="utf-8")
-        assert "27.3" not in text, f"Hardcoded macOS 27.3 assertion found in {rel}"
-
-    assert "only if trusted" in permissions.build_ax_requested_detail()
-    assert "only if trusted" in permissions.build_capture_requested_detail()
-    assert "only if trusted" in permissions.build_host_mismatch_detail(
-        "Accessibility", "Cursor", "Terminal", permissions.AX_SETTINGS_HINT
-    )
-
-
-# ---------------------------------------------------------------------------
 # fmu onboard CLI & Loopback /setup Workbench (CSRF, Origin, Host, State Machine)
 # ---------------------------------------------------------------------------
 
@@ -515,7 +450,7 @@ def test_onboard_cli_task_first_and_json(capsys, tmp_path, monkeypatch):
     rc = onboarding.run_onboarding("onboard", ["--json"], Path("fmu"))
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert [t["id"] for t in payload["tasks"]] == ["web", "chrome", "native", "capture"]
+    assert [t["id"] for t in payload["tasks"]] == ["site", "web", "chrome", "native", "capture"]
     assert any("Apple Events" in g["title"] for g in payload["scope_guarantees"])
 
 

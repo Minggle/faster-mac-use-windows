@@ -94,6 +94,13 @@ def test_configure_solver_validates_then_saves_private_config(provider, tmp_path
     assert cfg.stat().st_mode & 0o777 == 0o600
     assert '"api_key": "good"' in cfg.read_text()
 
+    captcha_solver._cached_config = None
+    monkeypatch.setenv("CAPSOLVER_API_KEY", "env-key-1")
+    env_cfg = captcha_solver.get_solver_config(refresh=True)
+    assert env_cfg is not None and env_cfg["provider"] == "capsolver"
+    monkeypatch.delenv("CAPSOLVER_API_KEY", raising=False)
+    captcha_solver._cached_config = None
+
 
 def test_solver_setup_dry_run_skips_key_read_validation_and_write(tmp_path, monkeypatch, capsys):
     cfg = tmp_path / ".fmu" / "captcha_solver.json"

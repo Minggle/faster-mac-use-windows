@@ -3,7 +3,7 @@ schema_version: 1
 site: linux-do
 domain: linux.do
 shareable: true
-rate_limit_ms: 2000
+rate_limit_ms: 250
 auto_learned: false
 actions:
   latest:
@@ -24,6 +24,7 @@ actions:
       content_type: json
       required_keys: [topic_list.topics]
       min_items: 1
+    verified: true
     fallback: browser
   develop:
     description: Latest topics in LINUX DO develop category
@@ -43,6 +44,29 @@ actions:
       content_type: json
       required_keys: [topic_list.topics]
       min_items: 1
+    verified: true
+    fallback: browser
+  notifications:
+    description: Read notifications through the Chrome session without opening a tab
+    side_effect: read
+    tier: mv3_fetch
+    args: {}
+    request:
+      method: GET
+      url: https://linux.do/notifications.json
+      auth:
+        kind: chrome_session
+      headers:
+        Accept: application/json, text/javascript, */*; q=0.01
+        X-Requested-With: XMLHttpRequest
+    extract:
+      items: notifications
+      fields: [id, slug, created_at, fancy_title, fancy_title_localized, locale, user_id, notification_type]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [notifications]
+    verified: true
     fallback: browser
   search:
     description: Search LINUX DO topics using your Chrome session cookies (0 tabs)
@@ -67,4 +91,5 @@ actions:
     contract:
       status: 200
       content_type: json
+    verified: true
     fallback: browser

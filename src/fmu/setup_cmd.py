@@ -245,6 +245,7 @@ def install_antigravity_plugin(
     )
     if not gemini_has_skill and not shared_covers_gemini:
         written.append(install_skill(plugin_dir / "skills", dry_run))
+        written.append(install_site_skill(plugin_dir / "skills", dry_run))
     return written
 
 
@@ -313,6 +314,13 @@ def install_antigravity_autofill_plugin(
 
 def install_skill(dest_root: Path, dry_run: bool = False) -> str:
     return _copy_file(SKILL_SOURCE, dest_root / "browser-routing" / "SKILL.md", dry_run)
+
+
+def install_site_skill(dest_root: Path, dry_run: bool = False) -> str:
+    """Install the Site2CLI website-to-cli skill next to browser-routing."""
+    from fmu.site_registry import bundled_skill_dir
+
+    return _copy_file(bundled_skill_dir() / "SKILL.md", dest_root / "website-to-cli" / "SKILL.md", dry_run)
 
 
 def _build_dsh_entry(use_installed_bin: bool) -> str:
@@ -489,6 +497,8 @@ def run_setup(
 
     if do_shared:
         written.append(install_skill(home / ".agents" / "skills", dry_run=args.dry_run))
+        if args.all:
+            written.append(install_site_skill(home / ".agents" / "skills", dry_run=args.dry_run))
         if args.with_autofill:
             af_shared = install_autofill_skill_if_missing(home / ".agents" / "skills", dry_run=args.dry_run)
             if af_shared:
@@ -520,6 +530,7 @@ def run_setup(
 
     if do_claude:
         written.append(install_skill(home / ".claude" / "skills", dry_run=args.dry_run))
+        written.append(install_site_skill(home / ".claude" / "skills", dry_run=args.dry_run))
         notes.append("Claude Code MCP: claude mcp add faster-mac-use -- uvx faster-mac-use mcp")
         if args.with_autofill:
             af_claude = install_autofill_skill_if_missing(home / ".claude" / "skills", dry_run=args.dry_run)
@@ -534,6 +545,7 @@ def run_setup(
 
     if do_codex:
         written.append(install_skill(home / ".codex" / "skills", dry_run=args.dry_run))
+        written.append(install_site_skill(home / ".codex" / "skills", dry_run=args.dry_run))
         notes.append("Codex MCP: codex mcp add faster-mac-use -- uvx faster-mac-use mcp")
         if args.with_autofill:
             af_codex = install_autofill_skill_if_missing(home / ".codex" / "skills", dry_run=args.dry_run)
@@ -548,6 +560,7 @@ def run_setup(
 
     if do_cursor:
         written.append(install_skill(home / ".cursor" / "skills", dry_run=args.dry_run))
+        written.append(install_site_skill(home / ".cursor" / "skills", dry_run=args.dry_run))
         if args.with_autofill:
             af_cursor = install_autofill_skill_if_missing(home / ".cursor" / "skills", dry_run=args.dry_run)
             if af_cursor:
@@ -639,8 +652,4 @@ def run_setup(
         sys.stdout.write(f"- {action}: {path}\n")
     for note in notes:
         sys.stdout.write(f"Note: {note}\n")
-    if not args.dry_run:
-        from fmu.onboarding import maybe_print_star_hint
-
-        maybe_print_star_hint(home=home, dry_run=False)
     return 0

@@ -26,14 +26,13 @@ import {
   evalInTab
 } from "./debugger.js";
 import { prepareAutofill, topDocument } from "./autofill.js";
-import { stopLiveScreencast, clearPendingPreview, scheduleAsyncPreviewPush } from "./screencast.js";
+import { stopLiveScreencast, scheduleAsyncPreviewPush } from "./screencast.js";
 import { dispatchCdpInput, dispatchHumanizedClick } from "./cdp_input.js";
 import { evalStepCodeOnTab, setInputFilesOnTab } from "./eval_upload.js";
 import { rememberAgentTabUrl, beginAgentDownloadAction, endAgentDownloadAction } from "./downloads.js";
 import { maybeAutoMuteTab } from "./tab_claims.js";
 
 export async function handleExecuteBatch(id, params) {
-  clearPendingPreview();
   const { tabId, runtimeJs, runtimeVersion, batchReq, guardedSteps, ...restParams } = params;
   const guarded = Array.isArray(guardedSteps) || Boolean(batchReq?.formTarget);
   const reqPayload = batchReq || (guarded ? { ...restParams, guarded, steps: guardedSteps } : restParams);
@@ -47,7 +46,9 @@ export async function handleExecuteBatch(id, params) {
   }
   const effectiveRuntimeJs = runtimeJs || extState.cachedRuntimeJs;
   const effectiveRuntimeVer = String(runtimeVersion || extState.cachedRuntimeVersion || "init");
-  stopLiveScreencast(tabId);
+  if (extState.activeScreencastTabId === tabId || extState.desiredScreencastTabId === tabId) {
+    stopLiveScreencast(tabId);
+  }
 
   let navWaitMs = 0;
   let curTabUrl = "";

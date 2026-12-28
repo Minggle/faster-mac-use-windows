@@ -35,13 +35,9 @@ _IFRAME_PROBE_JS = r"""(arg) => {
   };
   const isVisibleEditable = (el) => {
     if (!isEditable(el)) return false;
-    try {
-      const r = el.getBoundingClientRect();
-      const st = window.getComputedStyle(el);
-      return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
-    } catch (_) {
-      return true;
-    }
+    const r = el.getBoundingClientRect();
+    const st = window.getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
   };
   const focusedElement = () => {
     let el = document.activeElement;
@@ -167,11 +163,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "1.0.3"
+_FMU_RUNTIME_VERSION = "1.1.0"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "1.0.3";
+  const FMU_RUNTIME_VERSION = "1.1.0";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify && window.__fmu.visualBatch && window.__fmu.prepareAutofill) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {
@@ -363,9 +359,9 @@ IN_PAGE_RUNTIME_JS = r"""
       button: 0,
       buttons: 1
     };
-    try { targetEl.dispatchEvent(new PointerEvent("pointerdown", evInit)); } catch (_) {}
+    targetEl.dispatchEvent(new PointerEvent("pointerdown", evInit));
     targetEl.dispatchEvent(new MouseEvent("mousedown", evInit));
-    try { targetEl.dispatchEvent(new PointerEvent("pointerup", evInit)); } catch (_) {}
+    targetEl.dispatchEvent(new PointerEvent("pointerup", evInit));
     targetEl.dispatchEvent(new MouseEvent("mouseup", evInit));
     targetEl.dispatchEvent(new MouseEvent("click", evInit));
     store.mutationSeq++;
@@ -436,16 +432,14 @@ IN_PAGE_RUNTIME_JS = r"""
         pendingRevokes.set(u, { orig: origRevoke, timer });
       };
       window.__fmuReleaseBlob = function(u) {
-        try {
-          if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u);
-          if (window.__fmuActiveBlobReads) window.__fmuActiveBlobReads.delete(u);
-          const pending = pendingRevokes.get(u);
-          if (pending) {
-            if (pending.timer) clearTimeout(pending.timer);
-            pendingRevokes.delete(u);
-            try { pending.orig(u); } catch (_) {}
-          }
-        } catch (_) {}
+        if (window.__fmuBlobCache) window.__fmuBlobCache.delete(u);
+        if (window.__fmuActiveBlobReads) window.__fmuActiveBlobReads.delete(u);
+        const pending = pendingRevokes.get(u);
+        if (pending) {
+          if (pending.timer) clearTimeout(pending.timer);
+          pendingRevokes.delete(u);
+          try { pending.orig(u); } catch (_) {}
+        }
       };
       URL.revokeObjectURL = function(u) {
         if (typeof u === "string" && u.startsWith("blob:")) {
@@ -593,7 +587,7 @@ IN_PAGE_RUNTIME_JS = r"""
     if (t.startsWith("@u") || t.startsWith("@e") || t.startsWith("@a")) {
       const norm = "@u" + t.slice(2);
       if (uidToRef.size === 0) {
-        try { collectSnapshot("", 180, true); } catch (_) {}
+        collectSnapshot("", 180, true);
       }
       const ref = uidToRef.get(norm);
       if (ref) {
@@ -723,6 +717,13 @@ IN_PAGE_RUNTIME_JS = r"""
     return c.length > maxLen ? c.slice(0, maxLen - 1) + "…" : c;
   }
 
+  function cssEscape(v) {
+    const s = String(v);
+    return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(s)
+      : s.replace(/(["\\])/g, "\\$1");
+  }
+
   const CARD_CLASS_RE = /\b(MuiCard-root|MuiCardActionArea-root|[a-zA-Z0-9_-]*[Cc]ard(?:-root|-container|-item|-box|-body)?|[a-zA-Z0-9_-]*[Rr]ate-?(?:card|box|option|tile)|[a-zA-Z0-9_-]*[Vv]ehicle-?(?:card|item|tile))\b/;
 
   function isCardElement(el) {
@@ -773,10 +774,8 @@ IN_PAGE_RUNTIME_JS = r"""
       return cleaned;
     }
     if (el.id) {
-      try {
-        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (lbl) return cleanStr(lbl.innerText || lbl.textContent, maxLen);
-      } catch (_) {}
+      const lbl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+      if (lbl) return cleanStr(lbl.innerText || lbl.textContent, maxLen);
     }
     if (isContentEditableEl(el)) {
       const parent = el.parentElement;
@@ -865,16 +864,12 @@ IN_PAGE_RUNTIME_JS = r"""
     const titleAttr = cleanStr(el.getAttribute("title") || el.getAttribute("aria-label") || "", 80);
     let assocLabel = "";
     if (el.id) {
-      try {
-        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (lbl) assocLabel = cleanStr(lbl.innerText || lbl.textContent, 80);
-      } catch (_) {}
+      const lbl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+      if (lbl) assocLabel = cleanStr(lbl.innerText || lbl.textContent, 80);
     }
     if (!assocLabel && el.parentElement && el.parentElement.id) {
-      try {
-        const pLbl = document.querySelector(`label[for="${CSS.escape(el.parentElement.id)}"]`);
-        if (pLbl) assocLabel = cleanStr(pLbl.innerText || pLbl.textContent, 80);
-      } catch (_) {}
+      const pLbl = document.querySelector(`label[for="${cssEscape(el.parentElement.id)}"]`);
+      if (pLbl) assocLabel = cleanStr(pLbl.innerText || pLbl.textContent, 80);
     }
     if (!assocLabel && el.closest) {
       const wrapLbl = el.closest("label");
@@ -1353,11 +1348,9 @@ IN_PAGE_RUNTIME_JS = r"""
     if (stagedItems.length > 1) {
       stagedItems.sort((a, b) => {
         if (a.el === b.el) return 0;
-        try {
-          const pos = a.el.compareDocumentPosition(b.el);
-          if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-          if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-        } catch (_) {}
+        const pos = a.el.compareDocumentPosition(b.el);
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
         return 0;
       });
     }
@@ -1690,14 +1683,12 @@ IN_PAGE_RUNTIME_JS = r"""
         let nextHidden = visHidden;
         if (isRoot ? checkSelf : checkChildren) {
           if (node.hidden) return;
-          try {
-            const cs = window.getComputedStyle(node);
-            if (cs) {
-              if (cs.display === "none") return;
-              if (cs.visibility === "hidden" || cs.visibility === "collapse") nextHidden = true;
-              else if (cs.visibility === "visible") nextHidden = false;
-            }
-          } catch (_) {}
+          const cs = window.getComputedStyle(node);
+          if (cs) {
+            if (cs.display === "none") return;
+            if (cs.visibility === "hidden" || cs.visibility === "collapse") nextHidden = true;
+            else if (cs.visibility === "visible") nextHidden = false;
+          }
         }
         for (const child of node.childNodes) walk(child, nextHidden, false);
       };
@@ -1716,16 +1707,14 @@ IN_PAGE_RUNTIME_JS = r"""
         if (t) parts.push(t);
       }
     } else if (node.id) {
-      try {
-        const esc = CSS.escape(node.id);
-        const lbl = (root && typeof root.querySelector === "function"
-          ? root.querySelector(`label[for="${esc}"]`)
-          : null) || document.querySelector(`label[for="${esc}"]`);
-        if (lbl) {
-          const t = visibleTextOf(lbl, true);
-          if (t) parts.push(t);
-        }
-      } catch (_) {}
+      const esc = cssEscape(node.id);
+      const lbl = (root && typeof root.querySelector === "function"
+        ? root.querySelector(`label[for="${esc}"]`)
+        : null) || document.querySelector(`label[for="${esc}"]`);
+      if (lbl) {
+        const t = visibleTextOf(lbl, true);
+        if (t) parts.push(t);
+      }
     }
     return parts.join(" ");
   }
@@ -1958,10 +1947,8 @@ IN_PAGE_RUNTIME_JS = r"""
         selectContents(append);
       }
       if (!append && prevNorm.length > 0) {
-        try {
-          const delBi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward", data: null });
-          target.dispatchEvent(delBi);
-        } catch (_) {}
+        const delBi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward", data: null });
+        target.dispatchEvent(delBi);
         if (normWs(target.innerText || target.textContent || "").length > 0) {
           selectContents(false);
           try {
@@ -2006,11 +1993,8 @@ IN_PAGE_RUNTIME_JS = r"""
             return finishEdit();
           }
         }
-        let biHandled = false;
-        try {
-          const bi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: strVal });
-          biHandled = !target.dispatchEvent(bi);
-        } catch (_) {}
+        const bi = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: strVal });
+        const biHandled = !target.dispatchEvent(bi);
         const afterBiNorm = normWs(target.innerText || target.textContent || "");
         const okAfterBi = biHandled || (
           append
@@ -3864,19 +3848,15 @@ ${expr}
         return cleanStr(el.value || "", 200);
       }
       if (el.id) {
-        try {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
-        } catch (_) {}
+        const lbl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+        if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
       }
       return "";
     }
     if (tag === "textarea" || isContentEditableEl(el)) {
       if (el.id) {
-        try {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
-        } catch (_) {}
+        const lbl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+        if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
       }
       return "";
     }
@@ -3887,10 +3867,8 @@ ${expr}
         if (optTxt) return optTxt;
       }
       if (el.id) {
-        try {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
-        } catch (_) {}
+        const lbl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+        if (lbl && isVisiblySized(lbl)) return visibleElementLabel(lbl);
       }
       return "";
     }
@@ -4744,9 +4722,7 @@ ${expr}
                   }
                 }
                 if (ancTag === "form" || anc === dialogScope) break;
-                try {
-                  if (window.getComputedStyle(anc).position === "fixed") break;
-                } catch (_) {}
+                if (window.getComputedStyle(anc).position === "fixed") break;
               }
             }
             if (!fileEl && dialogScope) {
@@ -4802,7 +4778,7 @@ ${expr}
               const innerSel = "input:not([type='hidden']):not([disabled]), textarea:not([disabled]), select:not([disabled]), [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only']";
               const innerTarget = innerDoc.querySelector(innerSel);
               if (innerTarget) {
-                try { innerTarget.focus({ preventScroll: true }); } catch (_) {}
+                innerTarget.focus({ preventScroll: true });
                 await setNativeValue(innerTarget, stepValue ?? "", Boolean(s.append), writes, undefined, req.formTarget);
                 continue;
               }
@@ -5072,9 +5048,9 @@ ${expr}
   function scrollElIntoViewport(el) {
     if (!el) return;
     const scrollEl = (window.getComputedStyle(el).display === "contents" && el.firstElementChild) ? el.firstElementChild : el;
-    try {
+    if (typeof scrollEl.scrollIntoView === "function") {
       scrollEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    } catch (_) {}
+    }
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
     let r = getEffectiveRect(el);
@@ -5103,7 +5079,7 @@ ${expr}
         const dx = (r.right <= 0 || r.left >= vw) ? ((r.left + r.width * 0.5) - vw * 0.5) : 0;
         const dy = (r.bottom <= 0 || r.top >= vh) ? ((r.top + r.height * 0.5) - vh * 0.5) : 0;
         if (dx || dy) {
-          try { window.scrollBy({ left: dx, top: dy, behavior: "instant" }); } catch (_) {}
+          window.scrollBy({ left: dx, top: dy, behavior: "instant" });
         }
       }
     }

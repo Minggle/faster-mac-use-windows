@@ -57,6 +57,8 @@ import { stopLiveScreencast, captureViewportPreview, clearPendingPreview } from 
 import {
   emitTabDiagnostic,
   emitJsonEndpointHint,
+  isReadGuardAllowedRequest,
+  handleReadGuardFetchPaused,
   shouldCaptureNetworkCandidate,
   finalizeCapturedNetworkRequest,
   handleBgFetch
@@ -464,6 +466,11 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
     }
     if (!params) return;
     if (method === "Fetch.requestPaused") {
+      const capGuard = capturingNetworkTabs.get(tabId);
+      if (capGuard && capGuard.readGuard && params.responseStatusCode === undefined) {
+        void handleReadGuardFetchPaused(tabId, params);
+        return;
+      }
       handleFetchRequestPaused(tabId, params);
       return;
     }
@@ -633,6 +640,7 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
           method: rMethod,
           url: rUrl,
           type: rType,
+          postData: typeof params.request.postData === "string" ? params.request.postData.slice(0, 8192) : null,
           docUrl: String(
             params.documentURL
             || (params.request && params.request.headers && (params.request.headers.Referer || params.request.headers.referer))
@@ -680,9 +688,13 @@ if (chrome.debugger && chrome.debugger.onEvent && typeof chrome.debugger.onEvent
       if (u) {
         rememberAgentNetworkUrl(tabId, u);
       }
-      if (status === 200 && verb === "GET" && (rType === "Fetch" || rType === "XHR") && mimeType.toLowerCase().includes("json") && u.startsWith("http")) {
+      if (status === 200 && (rType === "Fetch" || rType === "XHR") && mimeType.toLowerCase().includes("json") && u.startsWith("http")) {
         const pageUrl = String((tracked && tracked.docUrl) || agentTabUrls.get(Number(tabId)) || "");
-        emitJsonEndpointHint(tabId, u, verb, status, mimeType, pageUrl);
+        if (verb === "GET") {
+          emitJsonEndpointHint(tabId, u, verb, status, mimeType, pageUrl);
+        } else if (verb === "POST" && tracked && isReadGuardAllowedRequest(verb, tracked.postData)) {
+          emitJsonEndpointHint(tabId, u, verb, status, mimeType, pageUrl, { requestBody: tracked.postData });
+        }
       }
       if (capturingNetworkTabs.has(tabId)) {
         const capRec = capturePendingRequests.get(reqKey);
@@ -919,7 +931,7 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
     }
     if (method === "capturePreview") {
       const { tabId, maxWidth = 1440 } = params;
-      const preview = await captureViewportPreview(tabId, maxWidth);
+      const preview = await captureViewportPreview(tabId, maxWidth, null, 1200);
       return { id, result: preview };
     }
     if (method === "stopScreencast") {
@@ -1033,10 +1045,13 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
       requireCurrent?.();
       const maxEvents = Math.max(10, Math.min(500, Number(params.maxEvents || 150)));
       const maxBodyChars = Math.max(4096, Math.min(2097152, Number(params.maxBodyChars || 524288)));
+      const readGuard = Boolean(params.readGuard);
       capturingNetworkTabs.set(tabId, {
         maxEvents,
         maxBodyChars,
         includeBodies: params.includeBodies !== false,
+        readGuard,
+        blockedWrites: [],
         startedAt: Date.now(),
         records: []
       });
@@ -1045,7 +1060,15 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
         maxResourceBufferSize: 2097152,
         maxTotalBufferSize: 16777216
       });
-      return { id, result: { ok: true, tabId, capturing: true } };
+      if (readGuard) {
+        await chrome.debugger.sendCommand({ tabId }, "Fetch.enable", {
+          patterns: [
+            { requestStage: "Request", resourceType: "XHR" },
+            { requestStage: "Request", resourceType: "Fetch" }
+          ]
+        });
+      }
+      return { id, result: { ok: true, tabId, capturing: true, readGuard } };
     }
     if (method === "stopNetworkCapture") {
       const tabId = Number(params.tabId);
@@ -1061,11 +1084,14 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
             maxResourceBufferSize: 0,
             maxTotalBufferSize: 0
           });
+          if (cap && cap.readGuard) {
+            await chrome.debugger.sendCommand({ tabId }, "Fetch.disable", {});
+          }
         } catch (err) {
           console.warn("[fmu] Network.enable reset skipped:", err && err.message ? err.message : err);
         }
       }
-      return { id, result: { ok: true, tabId, capturing: false, records: cap ? cap.records : [] } };
+      return { id, result: { ok: true, tabId, capturing: false, records: cap ? cap.records : [], blockedWrites: cap ? (cap.blockedWrites || []) : [] } };
     }
     if (method === "getCapturedNetwork") {
       const tabId = Number(params.tabId);
@@ -1153,7 +1179,7 @@ function connectRelay() {
     extState.ws.onopen = async () => {
       extState.isConnecting = false;
       try {
-        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.0.3";
+        const extVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest() && chrome.runtime.getManifest().version) || "1.1.0";
         let allowFileSchemeAccess = null;
         if (chrome.extension && typeof chrome.extension.isAllowedFileSchemeAccess === "function") {
           try { allowFileSchemeAccess = Boolean(await chrome.extension.isAllowedFileSchemeAccess()); } catch (_) { allowFileSchemeAccess = null; }

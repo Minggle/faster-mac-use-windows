@@ -19,10 +19,33 @@ from fmu import headlessify
 
 DEFAULT_REGISTRY_URL = "https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/sites/index.json"
 REGISTRY_SCHEMA_VERSION = 1
+STARTER_HINT = "fmu site install --pack starter"
 
 
 class SiteRegistryError(ValueError):
     """A registry boundary or adapter validation error."""
+
+
+class RegistryUnreachable(SiteRegistryError):
+    """The registry source could not be read (offline, DNS, 5xx)."""
+
+
+def bundled_sites_dir() -> Path:
+    """Starter adapters shipped inside the wheel (or the checkout's sites/ directory)."""
+    here = Path(__file__).resolve().parent
+    packaged = here / "starter_sites"
+    return packaged if packaged.is_dir() else here.parents[1] / "sites"
+
+
+def bundled_skill_dir() -> Path:
+    """The website-to-cli skill shipped inside the wheel (or the checkout's skills/ directory)."""
+    here = Path(__file__).resolve().parent
+    packaged = here / "skill_website_to_cli"
+    return packaged if packaged.is_dir() else here.parents[1] / "skills" / "website-to-cli"
+
+
+def bundled_index() -> str:
+    return str(bundled_sites_dir() / "index.json")
 
 
 def _valid_slug(value: Any) -> str:
@@ -40,11 +63,20 @@ def _read_source(source: str) -> str:
         if parsed.scheme:
             raise SiteRegistryError("registry sources must be local paths or HTTP(S) URLs")
         return Path(source).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError, HTTPException, ValueError) as exc:
+    except SiteRegistryError:
+        raise
+    except (OSError, HTTPException) as exc:
+        raise RegistryUnreachable(f"cannot read registry source: {exc}") from exc
+    except (UnicodeDecodeError, ValueError) as exc:
         raise SiteRegistryError(f"cannot read registry source: {exc}") from exc
 
 
 def load_registry(source: str | Path | None = None) -> tuple[list[dict[str, Any]], str]:
+    entries, _packs, location = load_index(source)
+    return entries, location
+
+
+def load_index(source: str | Path | None = None) -> tuple[list[dict[str, Any]], dict[str, list[str]], str]:
     location = str(source or os.environ.get("FMU_SITE_REGISTRY_URL") or DEFAULT_REGISTRY_URL)
     if not urlparse(location).scheme:
         location = str(Path(location).expanduser().resolve())
@@ -80,11 +112,22 @@ def load_registry(source: str | Path | None = None) -> tuple[list[dict[str, Any]
                 raise SiteRegistryError(f"invalid adapter URL for {slug}")
         elif parsed.netloc or url.startswith("/") or ".." in Path(unquote(parsed.path)).parts:
             raise SiteRegistryError(f"adapter path must be relative to the registry for {slug}")
-    return entries, location
+    packs = payload.get("packs", {})
+    if not isinstance(packs, dict):
+        raise SiteRegistryError("registry packs must be an object")
+    for name, members in packs.items():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(name)):
+            raise SiteRegistryError("invalid pack name")
+        if not isinstance(members, list) or not all(isinstance(m, str) and m in seen for m in members):
+            raise SiteRegistryError(f"pack {name} must list slugs present in the registry")
+    return entries, packs, location
 
 
 def search_adapters(query: str = "", *, registry: str | Path | None = None) -> tuple[list[dict[str, Any]], str]:
-    entries, source = load_registry(registry)
+    if registry is None and not os.environ.get("FMU_SITE_REGISTRY_URL"):
+        entries, source = load_registry(bundled_index())
+    else:
+        entries, source = load_registry(registry)
     needle = query.strip().casefold()
     matches = [
         entry for entry in entries
@@ -161,14 +204,10 @@ def _community_adapter(adapter: dict[str, Any], slug: str) -> dict[str, Any]:
     return clean
 
 
-def install_adapter(
-    slug: str, *, registry: str | Path | None = None, sites_dir: str | Path | None = None, force: bool = False,
+def _install_entry(
+    entry: dict[str, Any], source: str, *, sites_dir: str | Path | None, force: bool,
 ) -> dict[str, Any]:
-    _valid_slug(slug)
-    entries, source = load_registry(registry)
-    entry = next((item for item in entries if item["slug"] == slug), None)
-    if entry is None:
-        raise SiteRegistryError(f"adapter not found in registry: {slug}")
+    slug = entry["slug"]
     url = entry["url"]
     if not urlparse(url).scheme:
         if urlparse(source).scheme:
@@ -192,7 +231,66 @@ def install_adapter(
     if destination.exists() and not force:
         raise SiteRegistryError(f"adapter already installed: {slug} (use --force)")
     headlessify._write_private_text(destination, headlessify._dump_adapter_text(clean, fmt="json"))
-    return {"slug": slug, "path": str(destination), "domain": clean["domain"]}
+    return {"slug": slug, "path": str(destination), "domain": clean["domain"], "source": source}
+
+
+def install_adapter(
+    slug: str, *, registry: str | Path | None = None, sites_dir: str | Path | None = None, force: bool = False,
+) -> dict[str, Any]:
+    """Install one adapter. Without an explicit registry the wheel's bundled index wins, then the community registry."""
+    _valid_slug(slug)
+    entries, source = load_registry(registry or bundled_index())
+    entry = next((item for item in entries if item["slug"] == slug), None)
+    if entry is None and registry is None:
+        entries, source = load_registry()
+        entry = next((item for item in entries if item["slug"] == slug), None)
+    if entry is None:
+        raise SiteRegistryError(f"adapter not found in registry: {slug} (browse with: fmu site search)")
+    return _install_entry(entry, source, sites_dir=sites_dir, force=force)
+
+
+def install_pack(
+    name: str, *, registry: str | Path | None = None, sites_dir: str | Path | None = None, force: bool = False,
+) -> dict[str, Any]:
+    """Install every adapter in a registry pack. Defaults to the offline-capable bundled index."""
+    entries, packs, source = load_index(registry or bundled_index())
+    if name not in packs:
+        raise SiteRegistryError(f"unknown pack: {name} (available: {', '.join(sorted(packs)) or 'none'})")
+    by_slug = {entry["slug"]: entry for entry in entries}
+    installed: list[str] = []
+    skipped: list[str] = []
+    for slug in packs[name]:
+        if (headlessify.get_sites_dir(sites_dir) / f"{slug}.json").exists() and not force:
+            skipped.append(slug)
+            continue
+        _install_entry(by_slug[slug], source, sites_dir=sites_dir, force=force)
+        installed.append(slug)
+    return {
+        "pack": name,
+        "source": "bundled" if source == bundled_index() else source,
+        "installed": installed,
+        "skipped": skipped,
+        "count": len(installed),
+        "sites_dir": str(headlessify.get_sites_dir(sites_dir)),
+    }
+
+
+def install_hint(slug_or_domain: str) -> str:
+    """Actionable next step for a site that is not installed locally (checks the bundled index)."""
+    entries, _packs, _ = load_index(bundled_index())
+    needle = slug_or_domain.strip().casefold()
+    domain = headlessify.normalize_domain(slug_or_domain)
+    match = next((e for e in entries if e["slug"] == needle or (domain and headlessify.normalize_domain(e.get("domain")) == domain)), None)
+    if match:
+        return f"fmu site install {match['slug']}"
+    return STARTER_HINT
+
+
+def bundled_install_slug(domain: str) -> str | None:
+    """Slug of a bundled registry adapter serving this domain, if any."""
+    entries, _packs, _ = load_index(bundled_index())
+    key = headlessify.normalize_domain(domain)
+    return next((e["slug"] for e in entries if headlessify.normalize_domain(e.get("domain")) == key), None)
 
 
 def share_adapter(
@@ -232,17 +330,21 @@ def run_registry_cli(sub: str, rest: list[str]) -> int:
     parser = argparse.ArgumentParser(prog=f"fmu site {sub}", allow_abbrev=False)
     parser.add_argument("--json", action="store_true")
     if sub != "share":
-        parser.add_argument("--registry")
+        parser.add_argument("--registry", help="Registry index file or URL (default: bundled starter index, then community registry)")
     if sub == "search":
         parser.add_argument("query", nargs="?", default="")
+    elif sub == "install":
+        parser.add_argument("slug", nargs="?", help="Adapter slug to install")
+        parser.add_argument("--pack", help="Install a whole pack instead: starter, dev, cn or all (offline from the wheel)")
+        parser.add_argument("--sites-dir")
+        parser.add_argument("--force", action="store_true", help="Overwrite installed adapters")
     else:
         parser.add_argument("slug")
         parser.add_argument("--sites-dir")
-        if sub == "install":
-            parser.add_argument("--force", action="store_true")
-        else:
-            parser.add_argument("--out")
+        parser.add_argument("--out")
     args = parser.parse_args(rest)
+    if sub == "install" and bool(args.slug) == bool(args.pack):
+        parser.error("give exactly one of <slug> or --pack NAME (try: fmu site install --pack starter)")
     try:
         if sub == "search":
             entries, source = search_adapters(args.query, registry=args.registry)
@@ -252,6 +354,13 @@ def run_registry_cli(sub: str, rest: list[str]) -> int:
                 for entry in entries:
                     print(f"{entry['slug']}\t{entry.get('name', '')}\t{entry.get('description', '')}")
                 print(f"# fmu-site-registry source={source} count={len(entries)}")
+        elif sub == "install" and args.pack:
+            result = install_pack(args.pack, registry=args.registry, sites_dir=args.sites_dir, force=args.force)
+            if args.json:
+                print(json.dumps(result))
+            else:
+                print(f"Installed {result['count']} adapters from pack '{args.pack}' ({result['source']}); skipped {len(result['skipped'])} already installed")
+                print("Try: fmu site list")
         elif sub == "install":
             result = install_adapter(args.slug, registry=args.registry, sites_dir=args.sites_dir, force=args.force)
             print(json.dumps(result) if args.json else f"Installed {args.slug} at {result['path']}")

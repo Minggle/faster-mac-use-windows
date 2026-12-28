@@ -1,4 +1,4 @@
-# Faster Mac Use (`fmu`)
+# Faster Mac Use (`fmu`) · FMU × Site2CLI × Agent Autofill
 
 > Building the most reliable and fastest token-saving computer-use harness for Mac — background Chrome and native macOS automation via CLI and MCP.
 
@@ -23,4 +23,5 @@ uvx faster-mac-use extension install
 - Operates logged-in Chrome tabs in a dedicated background tab group without stealing mouse focus or clobbering the macOS clipboard.
 - Exposes compact accessibility-tree & DOM/CDP selectors alongside native macOS AX control (`cua` MCP server + `fmu` CLI).
 - Supports zero-tab site adapters (`fmu site`) for fast structured reads before opening a browser tab.
+- Bundles a 16-site public starter pack for offline install. The loop is `fmu site install --pack starter`, `fmu learn <url>`, then `fmu bench <site> <action>`.
 - Run `fmu update --check` to check for a release and `fmu update` to upgrade. CLI and MCP hints use the last successful check.

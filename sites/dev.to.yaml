@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: dev-to
+domain: dev.to
+shareable: true
+rate_limit_ms: 400
+auto_learned: false
+actions:
+  top:
+    description: Top DEV Community articles of the past week (0 tabs)
+    side_effect: read
+    tier: http
+    args:
+      per_page:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://dev.to/api/articles
+      query:
+        top: '7'
+        per_page: '{{per_page}}'
+      auth:
+        kind: public
+    extract:
+      items: $
+      fields: [id, title, url, positive_reactions_count, comments_count, user.username, tag_list, published_at]
+    contract:
+      status: 200
+      content_type: json
+      min_items: 1
+    fallback: browser
+  tag:
+    description: Latest DEV Community articles for a tag
+    side_effect: read
+    tier: http
+    args:
+      tag:
+        type: string
+        required: true
+      per_page:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://dev.to/api/articles
+      query:
+        tag: '{{tag}}'
+        per_page: '{{per_page}}'
+      auth:
+        kind: public
+    extract:
+      items: $
+      fields: [id, title, url, positive_reactions_count, comments_count, user.username, tag_list, published_at]
+    contract:
+      status: 200
+      content_type: json
+    fallback: browser

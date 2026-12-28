@@ -22,7 +22,8 @@ else:
     cache = Path.home() / ".cache"
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(cache / "ms-playwright"))
 for name in ("FMU_CDP_URL", "FMU_CHROME_CDP_URL", "FMU_TRACE", "FMU_MACROS_DIR", "FMU_SITES_DIR",
-             "FMU_DOWNLOAD_DIR", "FMU_CACHE_DIR"):
+             "FMU_DOWNLOAD_DIR", "FMU_CACHE_DIR", "ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE",
+             "ORCA_USER_DATA_PATH", "ORCA_DISPATCH_ID", "ORCA_ITEM_NUMBER", "ORCA_ITEM_ID"):
     os.environ.pop(name, None)
 os.environ.update(
     HOME=str(home),
@@ -30,6 +31,7 @@ os.environ.update(
     FMU_AX_SOCK=str(ax_sock),
     FMU_RUNTIME_SOCK=str(home / "runtime.sock"),
     FMU_STOP_FILE=str(home / "stop.json"),
+    FMU_PREVIEW_WATCHING_FILE=str(home / "watching"),
     FMU_LOG_DIR=str(home / "logs"),
     FMU_TAB_LEDGER=str(home / "agent-tabs.json"),
     FMU_CLOSED_TABS_LOG=str(home / "closed_tabs.jsonl"),

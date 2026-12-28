@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "faster-mac-use"
-version = "1.0.3"
-description = "Background Chrome, 171+ zero-tab site CLIs, and native macOS computer-use CLI & MCP server — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens"
+version = "1.1.0"
+description = "Zero-tab Site2CLI (16-site starter pack), background Chrome, 171+ site CLIs and native macOS computer-use CLI & MCP server — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "ATTRIBUTION.md", "TRADEMARKS.md", "NOTICE"]
@@ -13,6 +13,7 @@ requires-python = ">=3.10"
 authors = [{ name = "lifan-builds" }]
 keywords = ["mcp", "computer-use", "macos", "accessibility", "browser-automation", "cua", "ai-agents", "webmcp"]
 dependencies = [
+  "curl-cffi>=0.12.0",
   "idna>=3",
   "playwright>=1.40.0",
   "pyyaml>=6.0",
@@ -31,9 +32,6 @@ dependencies = [
 benchmarks = [
   "tiktoken>=0.7.0",
 ]
-headlessify = [
-  "curl-cffi>=0.7.0",
-]
 
 [project.urls]
 Homepage = "https://clifan.com/faster-mac-use/"
@@ -51,11 +49,15 @@ packages = [
   "fmu.platform.macos",
   "fmu.platform.windows",
   "fmu.extension",
+  "fmu.starter_sites",
+  "fmu.skill_website_to_cli",
 ]
 
 [tool.setuptools.package-dir]
 fmu = "src/fmu"
 "fmu.extension" = "extension"
+"fmu.starter_sites" = "sites"
+"fmu.skill_website_to_cli" = "skills/website-to-cli"
 
 [tool.setuptools.package-data]
 fmu = [
@@ -72,6 +74,15 @@ fmu = [
   "content.js",
   "icons/*.png",
   "lib/*.js",
+]
+"fmu.starter_sites" = [
+  "*.yaml",
+  "index.json",
+  "LICENSE",
+]
+"fmu.skill_website_to_cli" = [
+  "SKILL.md",
+  "LICENSE",
 ]
 
 [tool.pytest.ini_options]

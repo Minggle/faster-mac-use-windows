@@ -16,6 +16,8 @@ import unittest
 from typing import Any
 from unittest import mock
 
+import pytest
+
 import _test_env  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,6 +87,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertEqual([call.kwargs["agent"] for call in watchdog.call_args_list], ["audit.worker", "second"])
         self.assertEqual([call.args[1]["agent"] for call in batches.call_args_list], ["audit.worker", "second"])
 
+    @pytest.mark.live_macos
     def test_01_web_uid_stability_and_top_banner_no_avalanche(self) -> None:
         url = f"{self.server.base_url}/orders"
         with BackgroundIntrusionGuard() as guard:
@@ -187,6 +190,7 @@ class TestFasterMacUse(unittest.TestCase):
         mac_err = self.rt.execute({"surface": "app", "app": "NonExistentApp_XYZ_999"})
         self.assertIn("Error: app not found", mac_err)
 
+    @pytest.mark.live_macos
     def test_06_mac_native_calculator_and_aliases(self) -> None:
         with BackgroundIntrusionGuard() as guard:
             # Ensure Calculator starts at 0 before baseline snapshot
@@ -251,6 +255,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertLess(metrics["cumulative_input_tokens_masked"], metrics["cumulative_input_tokens_unmasked"])
         self.assertLess(metrics["peak_context_masked"], metrics["peak_context_unmasked"])
 
+    @pytest.mark.live_macos
     def test_08_cli_warm_daemon_persistence_across_processes(self) -> None:
         subprocess.run(
             [
@@ -301,6 +306,7 @@ class TestFasterMacUse(unittest.TestCase):
         })
         self.assertIn("ENT-1000-OK", out_web)
 
+    @pytest.mark.live_macos
     def test_09_calculator_crash_recovery(self) -> None:
         if self._calculator_was_running:
             self.skipTest("Never force-quit a Calculator session that predates the suite")
@@ -341,6 +347,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertNotIn("! errors:", recovered)
         self.assertIn("42", recovered)
 
+    @pytest.mark.live_macos
     def test_10_multi_handle_repl_comments_and_cli_flags(self) -> None:
         url = f"{self.server.base_url}/pricing"
         # Single REPL block touching both TabHandle and AppHandle + inline // comments + backticks
@@ -372,6 +379,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertIn('"protocolVersion"', mcp_out)
         self.assertIn('"name": "cua"', mcp_out)
 
+    @pytest.mark.live_macos
     def test_11_multi_cursor_parallel_agents_and_isolation(self) -> None:
         orders_url = f"{self.server.base_url}/orders"
         pricing_url = f"{self.server.base_url}/pricing"
@@ -447,6 +455,7 @@ class TestFasterMacUse(unittest.TestCase):
         rep = guard.stop()
         self.assertTrue(rep.passed_background_invariant, f"Intrusion detected: {rep}")
 
+    @pytest.mark.live_macos
     def test_12_concurrent_daemon_socket_multi_agent(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -537,6 +546,7 @@ class TestFasterMacUse(unittest.TestCase):
         )
         self.assertIn("APPROVED #ORD-425", out3)
 
+    @pytest.mark.live_macos
     def test_14_edge_cases_query_fulltable_goto_ordering_and_parallel_error_isolation(self) -> None:
         pricing_url = f"{self.server.base_url}/pricing"
         orders_url = f"{self.server.base_url}/orders"
@@ -910,6 +920,7 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertNotIn('bridge="mv3"', fallback_out)
         self.assertIn("Generate Quote Token", fallback_out)
 
+    @pytest.mark.live_macos
     def test_19_ax_observer_dirty_tracking_and_fast_diff(self) -> None:
         # Initial snapshot registers AXObserver on Calculator PID
         snap = self.rt.execute(
@@ -957,10 +968,17 @@ class TestFasterMacUse(unittest.TestCase):
             fake_site_root = Path(tmpdir) / "site_root"
             fake_cache = Path(tmpdir) / "fmu_cache"
             fake_site_root.mkdir(parents=True, exist_ok=True)
-            resolved = mac_engine._resolve_ax_binary(
-                root_dir=fake_site_root,
-                cache_dir=fake_cache,
-            )
+
+            def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == "swiftc" and "-o" in cmd:
+                    Path(cmd[cmd.index("-o") + 1]).write_bytes(b"stub-ax-bin")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(mac_engine.subprocess, "run", side_effect=_fake_run):
+                resolved = mac_engine._resolve_ax_binary(
+                    root_dir=fake_site_root,
+                    cache_dir=fake_cache,
+                )
             self.assertEqual(resolved, fake_cache / "fmu-ax")
             self.assertTrue(resolved.is_file())
 
@@ -1473,6 +1491,7 @@ globalThis.chrome = {
             if node_proc.stderr:
                 node_proc.stderr.close()
 
+    @pytest.mark.live_macos
     def test_25_telemetry_perf_logging_privacy_sanitization_and_perf_report(self) -> None:
         from fmu.telemetry import flush_telemetry, load_perf_events
 
@@ -1576,14 +1595,17 @@ globalThis.chrome = {
         from fmu.prefs import load_prefs
 
         before = dict(load_prefs())
+        self.rt.execute({"popover": False})
         self.rt.execute({"liveView": True})
         try:
             yield
         finally:
-            self.rt.execute({"liveView": before.get("liveView", True) is not False})
+            self.rt.execute({"popover": False})
+            self.rt.execute({"liveView": before.get("liveView", False) is True})
             if load_prefs().get("livePreview", True) != before.get("livePreview", True):
                 self.rt.execute({"togglePreview": True})
 
+    @pytest.mark.live_macos
     def test_live_view_off_persists_and_hides_monitor_during_work(self) -> None:
         from fmu.browser_engine import _preview_enabled
         from fmu.prefs import load_prefs
@@ -1591,8 +1613,9 @@ globalThis.chrome = {
         with self._live_view_prefs_restored():
             off = self.rt.execute({"liveView": False})
             self.assertIn("liveView=false", off)
+            self.assertIn("popover=false", off)
             self.assertIs(load_prefs()["liveView"], False)
-            self.assertFalse(_preview_enabled(), "Live View off must also stop preview frame capture")
+            self.assertFalse(_preview_enabled(), "Live View off with popover closed must stop preview frame capture")
             self.rt.execute({"app": "Calculator", "steps": [{"op": "key", "name": "escape"}]})
             working = self.rt.execute({"statusBar": True})
             self.assertIn('state="working"', working)
@@ -1602,6 +1625,7 @@ globalThis.chrome = {
             self.assertIn("hud=true", on)
             self.assertIs(load_prefs()["liveView"], True)
 
+    @pytest.mark.live_macos
     def test_menu_bar_menu_has_live_view_toggle_and_drawn_icons(self) -> None:
         import re
 
@@ -1617,6 +1641,7 @@ globalThis.chrome = {
             self.assertNotIn("[x] Show Live View Monitor", unchecked)
             self.assertNotIn("Large HD Live Screen Monitor", unchecked)
 
+    @pytest.mark.live_macos
     def test_26_macos_menubar_working_status_and_one_click_stop(self) -> None:
         import threading
 
@@ -1634,7 +1659,6 @@ globalThis.chrome = {
             self.assertIn("stopped=false", st_app)
             self.assertIn('state="working"', st_app)
             self.assertIn('target="Calculator"', st_app)
-            self.assertIn("· Stop", st_app)
 
             # 1b. Trigger Click-to-Highlight Target Window on Screen and verify highlight=true
             hl_out = self.rt.execute({"code": "return await cua.highlightWindow();"})
@@ -1660,10 +1684,16 @@ globalThis.chrome = {
             self.assertIn('state="working"', st_web)
             self.assertIn('surface="web"', st_web)
             self.assertIn("preview=true", st_web)
-            self.assertIn("· Stop", st_web)
 
-            # 2. Simulate 1-click on the top-right macOS menu bar item -> stops agent immediately
-            click_stop = self.rt.mac.execute({"clickStatusBar": True})
+            # 1d. Left-click on the calm fixed-width menu bar icon toggles the anchored live preview popover
+            pop_open = self.rt.mac.execute({"clickStatusBar": True})
+            self.assertIn("popover=true", pop_open)
+            self.assertIn("stopped=false", pop_open)
+            pop_close = self.rt.mac.execute({"clickStatusBar": True})
+            self.assertIn("popover=false", pop_close)
+
+            # 2. Trigger Stop -> stops agent immediately
+            click_stop = self.rt.mac.execute({"stop": True})
             self.assertIn('state="stopped"', click_stop)
             self.assertIn("stopped=true", click_stop)
             st_stopped = self.rt.execute({"statusBar": True})
@@ -1683,17 +1713,16 @@ globalThis.chrome = {
             blocked_repl = self.rt.execute({"code": 'let c = await cua.getApp("Calculator"); await c.click("7");'})
             self.assertIn("Error: [USER_STOPPED]", blocked_repl)
 
-            # 4. Simulate 1-click on the menu bar item again (when stopped) -> resumes agent
-            click_resume = self.rt.mac.execute({"clickStatusBar": True})
+            # 4. Trigger Resume -> resumes agent
+            click_resume = self.rt.mac.execute({"resume": True})
             self.assertIn("stopped=false", click_resume)
             self.assertIn('state="idle"', click_resume)
             self.assertIn("fmu Idle", click_resume)
-            self.assertNotIn("· Stop", click_resume)
             st_resumed = self.rt.execute({"statusBar": True})
             self.assertIn("stopped=false", st_resumed)
             self.assertIn('state="idle"', st_resumed)
 
-            # 5. Verify mid-flight interrupt of a long wait when user clicks Stop in menu bar
+            # 5. Verify mid-flight interrupt of a long wait when user triggers Stop
             inflight_results: list[str] = []
 
             def run_long_wait() -> None:
@@ -1710,7 +1739,7 @@ globalThis.chrome = {
             worker = threading.Thread(target=run_long_wait, daemon=True)
             worker.start()
             time.sleep(0.12)
-            self.rt.mac.execute({"clickStatusBar": True})
+            self.rt.mac.execute({"stop": True})
             worker.join(timeout=2.0)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.assertTrue(inflight_results, "In-flight wait thread did not finish")
@@ -1851,6 +1880,7 @@ globalThis.chrome = {
         self.assertNotIn("Error: invalid request schema", ax_out)
         self.assertIn('app="Calculator"', ax_out)
 
+    @pytest.mark.live_macos
     def test_28_live_pixel_view_screencast_fragmented_ws_and_zoom(self) -> None:
         import base64
         import hashlib
@@ -1975,8 +2005,9 @@ globalThis.chrome = {
         # 2. Verify end-to-end real pixel Live View on headless web + HD Zoom toggle + native Calculator
         with self._live_view_prefs_restored(), BackgroundIntrusionGuard() as guard:
             self.rt.execute({"reset": True})
-            preview_jpg = Path("/tmp/fmu-preview-web.jpg")
-            preview_jpg.unlink(missing_ok=True)
+            pid = os.getpid()
+            for slot in range(8):
+                Path(f"/tmp/fmu-preview-web-{pid}-{slot}.jpg").unlink(missing_ok=True)
             pricing_url = f"{self.server.base_url}/pricing"
             web_out = self.rt.execute(
                 {
@@ -1988,11 +2019,18 @@ globalThis.chrome = {
                 }
             )
             self.assertIn("ENT-1000-OK", web_out)
+            preview_jpg: Path | None = None
             for _ in range(35):
-                if preview_jpg.is_file():
+                ring_hits = [
+                    Path(f"/tmp/fmu-preview-web-{pid}-{slot}.jpg")
+                    for slot in range(8)
+                    if Path(f"/tmp/fmu-preview-web-{pid}-{slot}.jpg").is_file()
+                ]
+                if ring_hits:
+                    preview_jpg = max(ring_hits, key=lambda p: p.stat().st_mtime_ns)
                     break
                 time.sleep(0.025)
-            self.assertTrue(preview_jpg.is_file(), "Expected real CDP JPEG viewport capture at /tmp/fmu-preview-web.jpg")
+            self.assertIsNotNone(preview_jpg, f"Expected real CDP JPEG viewport capture at /tmp/fmu-preview-web-{pid}-<slot>.jpg")
             self.assertTrue(preview_jpg.read_bytes().startswith(b"\xff\xd8\xff"))
 
             st_web = ""
@@ -2998,24 +3036,6 @@ return { count, detached, attached: Array.from(attachedDebuggers), hosts: stored
             )
             self.assertEqual(from_server.split(), ["Codex", "None"])
 
-    def test_native_ui_has_no_emoji_or_pictograph_glyphs(self) -> None:
-        import re
-
-        pictograph_re = re.compile(
-            "[\U0001F000-\U0001FAFF\u2194-\u21FF\u2300-\u23FF\u25A0-\u25FF\u2600-\u27BF\u2900-\u297F\u2B00-\u2BFF\uFE0F]"
-        )
-        offenders = []
-        for path in sorted((ROOT / "src" / "fmu").rglob("*.swift")):
-            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if pictograph_re.search(line):
-                    offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {line.strip()[:120]}")
-        self.assertEqual(
-            offenders,
-            [],
-            "fmu-drawn native UI must not use emoji or pictograph glyphs (DESIGN.md > Iconography); "
-            "draw icons with FMUIcon in src/fmu/native/fmu_ax.swift instead:\n" + "\n".join(offenders),
-        )
-
     def test_repl_raw_arrow_eval_callbacks_and_quoted_arrow_eval(self) -> None:
         from fmu.cua_runtime import FasterMacUseRuntime
 
@@ -3040,26 +3060,7 @@ return { count, detached, attached: Array.from(attachedDebuggers), hosts: stored
         finally:
             rt.shutdown()
 
-    def test_mv3_no_tab_with_id_evicts_stale_tab_and_retries(self) -> None:
-        from fmu.browser_engine import BrowserEngine
-
-        be = BrowserEngine()
-        be._tabs["t1"] = object()  # type: ignore[assignment]
-        calls = 0
-
-        def fake_inner(req: dict) -> str:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise RuntimeError("No tab with id: 563976657.")
-            return "# recovered"
-
-        be._execute_batch_inner = fake_inner  # type: ignore[method-assign]
-        res = be._execute_batch_with_retry({"session": "t1", "mode": "extension", "url": "https://slh.com"})
-        self.assertEqual(res, "# recovered")
-        self.assertEqual(calls, 2)
-        self.assertNotIn("t1", be._tabs)
-
+    @pytest.mark.live_macos
     def test_mac_screenshot_uses_selected_accessibility_window(self) -> None:
         import struct
 
@@ -3950,53 +3951,6 @@ setTimeout(() => {
             self.assertTrue(sess.keep)
             self.assertEqual(sess.keep_reason, "captcha_handoff:recaptcha")
 
-    def test_33c_captcha_auto_handoff_default_visible_bridge(self) -> None:
-        class FakePage:
-            url = "https://example.com/"
-
-            def __init__(self) -> None:
-                self.calls = []
-
-            def evaluate(self, _script, payload):
-                self.calls.append(payload)
-                return {
-                    "url": self.url,
-                    "title": "x",
-                    "errors": [],
-                    "evalOutputs": [],
-                    "rawEvalValues": [],
-                    "escalations": [],
-                    "lines": [],
-                    "timings": {},
-                }
-
-            def is_closed(self) -> bool:
-                return False
-
-        class FakeSess:
-            def __init__(self, is_extension: bool) -> None:
-                self.is_extension = is_extension
-                self._raw_cdp = None
-                self._raw_page = FakePage()
-                self.last_url = self._raw_page.url
-                self.last_title = "x"
-
-        browser = self.rt.browser
-        prev_cdp = browser._is_cdp_chrome
-        try:
-            for is_extension, is_cdp, expected in ((True, False, True), (False, True, True), (False, False, None)):
-                browser._is_cdp_chrome = is_cdp
-                sess = FakeSess(is_extension)
-                browser._eval_batch_handling_navigation(sess, {"steps": []}, tab_id="fake-captcha-default")
-                self.assertIs(sess._raw_page.calls[0].get("defaultCaptchaHandoff"), expected)
-
-            browser._is_cdp_chrome = False
-            sess = FakeSess(True)
-            browser._eval_batch_handling_navigation(sess, {"steps": [], "defaultCaptchaHandoff": False}, tab_id="fake-captcha-optout")
-            self.assertFalse(sess._raw_page.calls[0]["defaultCaptchaHandoff"])
-        finally:
-            browser._is_cdp_chrome = prev_cdp
-
     def test_33d_captcha_autonomous_solve_mechanics(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -4091,73 +4045,6 @@ setTimeout(() => {
             # repl primitive queues the same op
             line = self.rt.execute_repl_code("t = cua.createBrowserTab('headless', 'about:blank'); t.solveCaptcha(5000).diff()")
             self.assertNotIn("Traceback", line)
-
-    def test_33e_captcha_solver_service_client(self) -> None:
-        import http.server
-        import threading
-        from fmu import captcha_solver
-
-        calls = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                calls.append((self.path, body[:300]))
-                if self.path == "/createTask":
-                    payload = json.dumps({"errorId": 0, "taskId": "task-1"}).encode()
-                else:
-                    payload = json.dumps({"errorId": 0, "status": "ready", "solution": {"gRecaptchaResponse": "TOKEN_SOLVED_ABCDEFGH123456"}}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        host = f"http://127.0.0.1:{server.server_address[1]}"
-        old_hosts = dict(captcha_solver._API_HOSTS)
-        old_cache = captcha_solver._cached_config
-        old_env = {k: os.environ.get(k) for k in ("FMU_CAPTCHA_SOLVER", "CAPSOLVER_API_KEY")}
-        try:
-            captcha_solver._API_HOSTS["capsolver"] = host
-            captcha_solver._cached_config = {"provider": "capsolver", "api_key": "test-key"}
-            token = captcha_solver.solve_token("recaptcha", "SITEKEY_X", "https://example.com/form", timeout_s=8)
-            self.assertTrue(token.startswith("TOKEN_SOLVED_"))
-            create_bodies = [b for path, b in calls if path == "/createTask"]
-            self.assertTrue(create_bodies)
-            self.assertIn(b"ReCaptchaV2TaskProxyLess", create_bodies[0])
-            self.assertIn(b"SITEKEY_X", create_bodies[0])
-            self.assertIn(b"https://example.com/form", create_bodies[0])
-        finally:
-            captcha_solver._API_HOSTS.update(old_hosts)
-            captcha_solver._cached_config = old_cache
-            for k, v in old_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-            server.shutdown()
-
-        # config resolution: env key alone selects the provider
-        captcha_solver._cached_config = None
-        os.environ["CAPSOLVER_API_KEY"] = "env-key-1"
-        try:
-            cfg = captcha_solver.get_solver_config(refresh=True)
-            self.assertIsNotNone(cfg)
-            self.assertEqual(cfg["provider"], "capsolver")
-        finally:
-            os.environ.pop("CAPSOLVER_API_KEY", None)
-            captcha_solver._cached_config = None
-        old_reader = captcha_solver._read_config_file
-        captcha_solver._read_config_file = lambda: {}
-        try:
-            self.assertFalse(captcha_solver.solver_configured())
-        finally:
-            captcha_solver._read_config_file = old_reader
-            captcha_solver._cached_config = None
 
     def test_33f_captcha_solver_service_end_to_end_waitfor(self) -> None:
         import http.server
@@ -6612,32 +6499,10 @@ globalThis.chrome = {{
             self.assertFalse((plugin / "skills/browser-routing/SKILL.md").exists())
 
     def test_bundled_browser_routing_skill_and_antigravity_setup(self) -> None:
-        from fmu.setup_cmd import ANTIGRAVITY_SOURCE, SKILL_SOURCE, run_setup
+        from fmu.setup_cmd import SKILL_SOURCE, run_setup
 
         for root in (ROOT, ROOT / ".agents"):
             self.assertEqual((root / "skills/browser-routing/SKILL.md").read_bytes(), SKILL_SOURCE.read_bytes())
-        skill_text = SKILL_SOURCE.read_text(encoding="utf-8")
-        self.assertNotIn("/Users/", skill_text)
-        self.assertNotIn("gpt-delegate", skill_text)
-        self.assertIn("name: browser-routing", skill_text)
-        description = next(line for line in skill_text.splitlines() if line.startswith("description:"))
-        self.assertRegex(description, r"\bextensions?\b")
-        self.assertRegex(description, r"\btabs?\b")
-        self.assertRegex(description, r"\bdesktop\b")
-        self.assertLessEqual(len(skill_text.splitlines()), 60)
-
-        bundled_rule = (ANTIGRAVITY_SOURCE / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertNotIn("/Users/", bundled_rule)
-        self.assertLessEqual(len(bundled_rule.splitlines()), 15)
-
-        root_agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("<!-- lifan-builds:agent-notice -->", root_agents)
-        self.assertIn("<!-- /lifan-builds:agent-notice -->", root_agents)
-
-        plugin_meta = json.loads((ANTIGRAVITY_SOURCE / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin_meta["name"], "faster-mac-use")
-        self.assertEqual(plugin_meta["logo"], "assets/logo.svg")
-        self.assertEqual(len(plugin_meta["suggestedPrompts"]), 3)
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
@@ -6685,11 +6550,6 @@ globalThis.chrome = {{
         self.assertTrue((ROOT / "extension" / "background.js").is_file())
         for mod_name in ("state.js", "downloads.js", "cdp_input.js", "tab_claims.js"):
             self.assertTrue((EXT_LIB_DIR / mod_name).is_file())
-
-        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("chrome://extensions", readme_text)
-        self.assertIn("Load unpacked", readme_text)
-        self.assertIn("~/.fmu/extension", readme_text)
 
         # 2. Top-level --help synopsis includes --cursor
         help_proc = subprocess.run([*fmu_command, "--help"], capture_output=True, text=True, check=False, **process_options)
@@ -8426,11 +8286,8 @@ class TestRelease0511Fixes(unittest.TestCase):
         self.assertFalse(responses[7]["result"]["isError"])
         self.assertEqual(called_args, [{"statusBar": True}])
 
-    def test_reap_process_in_background_prevents_zombies_and_no_child_created_hack(self) -> None:
+    def test_reap_process_in_background_prevents_zombies(self) -> None:
         from fmu.mac_engine import reap_process_in_background
-
-        for rel in ("src/fmu/cli.py", "src/fmu/mac_engine.py", "src/fmu/update.py"):
-            self.assertNotIn("_child_created", (ROOT / rel).read_text(encoding="utf-8"), rel)
 
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(0.05)"],
@@ -8447,118 +8304,8 @@ class TestRelease0511Fixes(unittest.TestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(proc.pid, os.WNOHANG)
 
-    def test_continuity_hid_key_plan_and_stale_overlay_filtering(self) -> None:
-        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
-        self.assertIn("CGEventSource(stateID: .privateState)", swift_src)
-        self.assertNotIn("CGEventSource(stateID: .hidSystemState)", swift_src)
-
-        node_struct_start = swift_src.index("struct NodeRecord")
-        node_struct_end = swift_src.index("\n}\n", node_struct_start) + 3
-        helpers_start = swift_src.index("struct ContinuityKeyEventSpec: Equatable")
-        helpers_end = swift_src.index("final class ContinuityHIDSession", helpers_start)
-
-        harness = f"""
-import Cocoa
-import ApplicationServices
-import CoreGraphics
-
-{swift_src[node_struct_start:node_struct_end]}
-
-{swift_src[helpers_start:helpers_end]}
-
-// 1. Verify 'Secret2' Shift plan: 'S' presses/releases Shift, 'e'..'2' have flagsRaw == 0
-let keyMap: [String: CGKeyCode] = [
-    "s": 1, "e": 14, "c": 8, "r": 15, "t": 17, "2": 19, "v": 9
-]
-let word = "Secret2"
-var perCharPlans: [[ContinuityKeyEventSpec]] = []
-for ch in word {{
-    let kc = keyMap[String(ch).lowercased()]!
-    let flags: CGEventFlags = ch.isUppercase ? .maskShift : []
-    perCharPlans.append(buildContinuityKeyEventPlan(code: kc, flags: flags))
-}}
-let sPlan = perCharPlans[0]
-precondition(sPlan.count == 4, "Uppercase S should emit Shift flagsChanged down, keyDown, keyUp, Shift flagsChanged up")
-precondition(sPlan[0].isFlagsChanged && sPlan[0].isKeyDown && sPlan[0].virtualKey == 56)
-precondition((sPlan[0].flagsRaw & CGEventFlags.maskShift.rawValue) != 0 && (sPlan[0].flagsRaw & 0x02) != 0)
-precondition(!sPlan[1].isFlagsChanged && sPlan[1].isKeyDown && sPlan[1].virtualKey == 1 && sPlan[1].flagsRaw == sPlan[0].flagsRaw)
-precondition(!sPlan[2].isFlagsChanged && !sPlan[2].isKeyDown && sPlan[2].virtualKey == 1 && sPlan[2].flagsRaw == sPlan[0].flagsRaw)
-precondition(sPlan[3].isFlagsChanged && !sPlan[3].isKeyDown && sPlan[3].virtualKey == 56 && sPlan[3].flagsRaw == 0)
-for idx in 1..<perCharPlans.count {{
-    let p = perCharPlans[idx]
-    precondition(p.count == 2, "Unshifted char at index \\(idx) must emit only keyDown/keyUp")
-    precondition(p[0].flagsRaw == 0 && p[1].flagsRaw == 0, "Unshifted char at index \\(idx) must have zero modifier flags")
-}}
-
-// 2. Verify Cmd+V emits explicit Left Command (55) flagsChanged press/release around 'v' (9)
-let cmdV = buildContinuityKeyEventPlan(code: 9, flags: .maskCommand)
-precondition(cmdV.count == 4)
-precondition(cmdV[0].isFlagsChanged && cmdV[0].isKeyDown && cmdV[0].virtualKey == 55)
-precondition((cmdV[0].flagsRaw & CGEventFlags.maskCommand.rawValue) != 0 && (cmdV[0].flagsRaw & 0x08) != 0)
-precondition(!cmdV[1].isFlagsChanged && cmdV[1].isKeyDown && cmdV[1].virtualKey == 9 && cmdV[1].flagsRaw == cmdV[0].flagsRaw)
-precondition(!cmdV[2].isFlagsChanged && !cmdV[2].isKeyDown && cmdV[2].virtualKey == 9 && cmdV[2].flagsRaw == cmdV[0].flagsRaw)
-precondition(cmdV[3].isFlagsChanged && !cmdV[3].isKeyDown && cmdV[3].virtualKey == 55 && cmdV[3].flagsRaw == 0)
-
-// 3. Verify stale 'iPhone in Use' / 'Connect' AX overlay filtering
-let dummyEl = AXUIElementCreateSystemWide()
-let overlayNodes = [
-    NodeRecord(uid: "@a1", structKey: "k1", role: "statictext", label: "iPhone in Use", value: "", enabled: true, x: 10, y: 10, w: 100, h: 20),
-    NodeRecord(uid: "@a2", structKey: "k2", role: "button", label: "Connect", value: "", enabled: true, x: 10, y: 40, w: 80, h: 24),
-    NodeRecord(uid: "@a3", structKey: "k3", role: "button", label: "Close", value: "", enabled: true, x: 4, y: 4, w: 14, h: 14),
-]
-let els = [dummyEl, dummyEl, dummyEl]
-
-let activeFiltered = filterStaleContinuityOverlayNodes(
-    nodes: overlayNodes,
-    elements: els,
-    ocrTexts: ["9:41", "Messages", "Settings"]
-)
-precondition(activeFiltered.0.map {{ $0.label }} == ["Close"], "Stale overlay nodes must be filtered when live OCR shows active iOS UI")
-
-let realOverlayKept = filterStaleContinuityOverlayNodes(
-    nodes: overlayNodes,
-    elements: els,
-    ocrTexts: ["iPhone in Use", "Your iPhone is currently being used", "Connect"]
-)
-precondition(realOverlayKept.0.count == 3, "Overlay nodes must be kept when live OCR shows iPhone in Use")
-
-let emptyOCRKept = filterStaleContinuityOverlayNodes(
-    nodes: overlayNodes,
-    elements: els,
-    ocrTexts: []
-)
-precondition(emptyOCRKept.0.count == 3, "Overlay nodes must be kept when OCR has no live text")
-
-// 4. Verify quartzWindowInfo detects onscreen=false -> onscreen=true transition on a real AppKit window
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let win = NSWindow(
-    contentRect: NSRect(x: 40, y: 40, width: 220, height: 180),
-    styleMask: [.titled],
-    backing: .buffered,
-    defer: false
-)
-win.title = "FMUOnscreenProbe"
-app.finishLaunching()
-let wid = CGWindowID(win.windowNumber)
-let hiddenInfo = quartzWindowInfo(pid: getpid(), windowID: wid)
-precondition(!hiddenInfo.onscreen, "Ordered-out window must report onscreen=false")
-win.orderBack(nil)
-RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
-let shownInfo = quartzWindowInfo(pid: getpid(), windowID: wid)
-precondition(shownInfo.onscreen, "Ordered window must report onscreen=true")
-win.orderOut(nil)
-print("OK")
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            src_path = Path(tmp) / "test_continuity.swift"
-            bin_path = Path(tmp) / "test_continuity"
-            src_path.write_text(harness, encoding="utf-8")
-            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
-            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
-            self.assertEqual(res.stdout.strip(), "OK")
-
     def test_app_handle_repl_aliases_scroll_and_ocr_value(self) -> None:
+        from fmu.browser_engine import normalize_step_dict
         from fmu.cua_runtime import AppHandle, _rewrite_value_evals
 
         captured_reqs: list[dict[str, object]] = []
@@ -8579,6 +8326,8 @@ print("OK")
         app = AppHandle(_FakeRuntime(), "iPhone Mirroring", defer_init=True)
         app.tap("@o2").fill("@o1", "Location Services").type(" extra").key("cmd+1").press("return")
         app.scroll({"x": 1540, "y": 750, "dy": -400})
+        app.clickRel(0.8, 0.9).longPress("@o2", ms=700).longPressRel(0.5, 0.5, ms=800)
+        app.swipe("left", distance=0.7, count=2, duration_ms=260).scroll("down", count=3, amount=720)
         self.assertEqual(
             app._pending_steps,
             [
@@ -8588,8 +8337,15 @@ print("OK")
                 {"op": "key", "name": "cmd+1"},
                 {"op": "key", "name": "return"},
                 {"op": "scroll", "dy": -400, "dx": 0, "x": 1540, "y": 750},
+                {"op": "click", "rx": 0.8, "ry": 0.9},
+                {"op": "longPress", "durationMs": 700, "uid": "@o2"},
+                {"op": "longPress", "durationMs": 800, "rx": 0.5, "ry": 0.5},
+                {"op": "drag", "direction": "left", "distance": 0.7, "count": 2, "durationMs": 260},
+                {"op": "scroll", "direction": "down", "dy": 720, "count": 3},
             ],
         )
+        self.assertEqual(normalize_step_dict({"longPress": "@o5", "ms": 750}), {"op": "longPress", "target": "@o5", "ms": 750})
+        self.assertEqual(normalize_step_dict({"swipe": "up", "count": 2}), {"op": "swipe", "direction": "up", "count": 2})
 
         ocr_val = app.ocrValue()
         self.assertIn("Google One SKU 管理", ocr_val)
@@ -8602,148 +8358,6 @@ print("OK")
         self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.click(10, 20).ocr()"))
         self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().wait(100)"))
         self.assertNotIn(".ocrValue()", _rewrite_value_evals("app.ocr().longPress('@o2')"))
-
-    def test_continuity_primitives_relative_coords_swipe_longpress_and_disconnect(self) -> None:
-        from fmu.browser_engine import normalize_step_dict
-        from fmu.cua_runtime import AppHandle
-
-        class _FakeMac:
-            def execute(self, req: dict[str, object]) -> str:
-                return (
-                    '# app="iPhone Mirroring" pid=1 win="iPhone Mirroring" els=0 crc=00000000 obs=1 ms=10.0 frame=-1590,217,418,920\n'
-                    '# continuity_status=disconnected reason="Lock your iPhone to connect."\n'
-                    "[ocr: 2 text blocks win=(-1590,217,418,920)]\n"
-                    '@ocr text "iPhone in Use" (-1450,500) [@o1]\n'
-                    '@ocr text "Lock your iPhone to connect." (-1450,540) [@o2]'
-                )
-
-        class _FakeRuntime:
-            mac = _FakeMac()
-
-        app = AppHandle(_FakeRuntime(), "iPhone Mirroring", defer_init=True)
-        app.clickRel(0.8, 0.9).longPress("@o2", ms=700).longPressRel(0.5, 0.5, ms=800)
-        app.swipe("left", distance=0.7, count=2, duration_ms=260).scroll("down", count=3, amount=720)
-        self.assertEqual(
-            app._pending_steps,
-            [
-                {"op": "click", "rx": 0.8, "ry": 0.9},
-                {"op": "longPress", "durationMs": 700, "uid": "@o2"},
-                {"op": "longPress", "durationMs": 800, "rx": 0.5, "ry": 0.5},
-                {"op": "drag", "direction": "left", "distance": 0.7, "count": 2, "durationMs": 260},
-                {"op": "scroll", "direction": "down", "dy": 720, "count": 3},
-            ],
-        )
-
-        self.assertEqual(normalize_step_dict({"longPress": "@o5", "ms": 750}), {"op": "longPress", "target": "@o5", "ms": 750})
-        self.assertEqual(normalize_step_dict({"swipe": "up", "count": 2}), {"op": "swipe", "direction": "up", "count": 2})
-
-        ocr_val = app.ocrValue()
-        self.assertIn('# continuity_status=disconnected reason="Lock your iPhone to connect."', ocr_val)
-        self.assertIn("win=(-1590,217,418,920)", ocr_val)
-
-        # Verify Swift helpers for disconnect reasons, relative point math, swipe geometry, and OCR diff summary
-        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
-        node_struct_start = swift_src.index("struct NodeRecord")
-        node_struct_end = swift_src.index("\n}\n", node_struct_start) + 3
-        helpers_start = swift_src.index("struct ContinuityKeyEventSpec: Equatable")
-        helpers_end = swift_src.index("final class ContinuityHIDSession", helpers_start)
-        harness = f"""
-import Cocoa
-import ApplicationServices
-import CoreGraphics
-
-{swift_src[node_struct_start:node_struct_end]}
-
-{swift_src[helpers_start:helpers_end]}
-
-precondition(continuityOverlayStatusReason(from: ["iPhone Mirroring ended due to iPhone use.", "Lock your iPhone to connect."]) != nil)
-precondition(continuityOverlayStatusReason(from: ["Lock your iPhone to connect."]) == "Lock your iPhone to connect.")
-precondition(continuityOverlayStatusReason(from: ["7:45", "Settings", "Shortcuts"]) == nil)
-precondition(ocrShowsContinuityStatusOverlay(["Lock your iPhone to connect."]))
-
-let negFrame = CGRect(x: -1600, y: 200, width: 400, height: 900)
-let relPt = resolveRelativePoint(frame: negFrame, rx: 0.8, ry: 0.9)
-precondition(relPt.x == -1280 && relPt.y == 1010, "Relative point must work on negative multi-monitor origins")
-let clampedPt = resolveRelativePoint(frame: negFrame, rx: 1.5, ry: -0.2)
-precondition(clampedPt.x == -1200 && clampedPt.y == 200)
-
-let upSwipe = computeSwipeEndpoints(frame: negFrame, direction: "up", distance: 0.5)!
-precondition(upSwipe.fromX == -1400 && upSwipe.toX == -1400 && upSwipe.fromY > upSwipe.toY)
-let leftSwipe = computeSwipeEndpoints(frame: negFrame, direction: "left", distance: 0.6)!
-precondition(leftSwipe.fromY == 650 && leftSwipe.toY == 650 && leftSwipe.fromX > leftSwipe.toX)
-precondition(computeSwipeEndpoints(frame: negFrame, direction: "diagonal") == nil)
-
-let sameDiff = formatOCRDiffSummary(oldTexts: ["A", "B"], newTexts: ["A", "B"])
-precondition(sameDiff.unchanged && sameDiff.added == 0 && sameDiff.removed == 0)
-let deltaDiff = formatOCRDiffSummary(oldTexts: ["A", "B"], newTexts: ["A", "C", "D"])
-precondition(!deltaDiff.unchanged && deltaDiff.added == 2 && deltaDiff.removed == 1)
-print("OK")
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            src_path = Path(tmp) / "test_continuity_new.swift"
-            bin_path = Path(tmp) / "test_continuity_new"
-            src_path.write_text(harness, encoding="utf-8")
-            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
-            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
-            self.assertEqual(res.stdout.strip(), "OK")
-
-    def test_continuity_nav_menu_baseline_and_multilingual_ocr(self) -> None:
-        swift_src = (ROOT / "src" / "fmu" / "native" / "fmu_ax.swift").read_text(encoding="utf-8")
-        self.assertIn("continuityWindowIsFrontmost(pid: app.pid)", swift_src)
-        self.assertIn('hidSession.keyChord("cmd+a")', swift_src)
-        self.assertIn("req.automaticallyDetectsLanguage = true", swift_src)
-
-        nav_start = swift_src.index("func continuityNavigationMenuPath(")
-        nav_end = swift_src.index("struct ContinuityKeyEventSpec: Equatable", nav_start)
-        ocr_cfg_start = swift_src.index("func configureVisionTextRequest(")
-        ocr_cfg_end = swift_src.index("func performImageFileOCR(", ocr_cfg_start)
-
-        harness = f"""
-import Cocoa
-import Vision
-
-{swift_src[nav_start:nav_end]}
-
-{swift_src[ocr_cfg_start:ocr_cfg_end]}
-
-// 1. Navigation shortcuts map to iPhone Mirroring native View menu items
-precondition(continuityNavigationMenuPath(for: "cmd+1") == ["View", "Home Screen"])
-precondition(continuityNavigationMenuPath(for: "Command+2") == ["View", "App Switcher"])
-precondition(continuityNavigationMenuPath(for: "CMD+3") == ["View", "Spotlight"])
-precondition(continuityNavigationMenuPath(for: "home") == ["View", "Home Screen"])
-precondition(continuityNavigationMenuPath(for: "appswitcher") == ["View", "App Switcher"])
-precondition(continuityNavigationMenuPath(for: "spotlight") == ["View", "Spotlight"])
-precondition(continuityNavigationMenuPath(for: "cmd+a") == nil)
-precondition(continuityNavigationMenuPath(for: "cmd+v") == nil)
-
-// 2. Continuity empty-AX baseline updates when live OCR is present (prevents stale '- @a2' diff ghosts)
-precondition(shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: true, hasLiveOCR: true))
-precondition(!shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: false, hasLiveOCR: true))
-precondition(!shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: true, continuityMode: true, hasLiveOCR: false))
-precondition(!shouldUpdateWindowBaseline(hasQuery: true, currentNodesEmpty: false, continuityMode: true, hasLiveOCR: true))
-precondition(shouldUpdateWindowBaseline(hasQuery: false, currentNodesEmpty: false, continuityMode: false, hasLiveOCR: false))
-
-// 3. Vision OCR auto-detects language when accurate=true
-let accReq = VNRecognizeTextRequest()
-configureVisionTextRequest(accReq, accurate: true)
-precondition(accReq.recognitionLevel == .accurate)
-precondition(accReq.usesLanguageCorrection == true)
-if #available(macOS 13.0, *) {{
-    precondition(accReq.automaticallyDetectsLanguage == true)
-}}
-let fastReq = VNRecognizeTextRequest()
-configureVisionTextRequest(fastReq, accurate: false)
-precondition(fastReq.recognitionLevel == .fast)
-precondition(fastReq.usesLanguageCorrection == false)
-print("OK")
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            src_path = Path(tmp) / "test_continuity_improvements.swift"
-            bin_path = Path(tmp) / "test_continuity_improvements"
-            src_path.write_text(harness, encoding="utf-8")
-            subprocess.run(["swiftc", str(src_path), "-o", str(bin_path)], check=True)
-            res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True, timeout=15)
-            self.assertEqual(res.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":

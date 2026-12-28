@@ -298,13 +298,22 @@ def _short_menubar_target(raw_url: str | None) -> str:
 _PREVIEW_FILE_LOCK = threading.Lock()
 _PREVIEW_SEQ = 0
 _SCREENSHOT_SEQ = 0
+DEFAULT_PREVIEW_WATCHING_FILE = "/tmp/fmu-preview-watching"
+
+
+def _preview_watching_file() -> Path:
+    return Path(os.environ.get("FMU_PREVIEW_WATCHING_FILE", DEFAULT_PREVIEW_WATCHING_FILE))
 
 
 def _preview_enabled() -> bool:
     if os.environ.get("FMU_PREVIEW") == "0" or os.environ.get("FMU_MENUBAR") == "0":
         return False
     prefs = load_prefs()
-    return prefs.get("liveView", sys.platform != "win32") is not False and prefs.get("livePreview", True) is not False
+    if prefs.get("livePreview", True) is False:
+        return False
+    if _preview_watching_file().exists():
+        return True
+    return prefs.get("liveView", False) is True
 
 
 def _write_web_preview_b64(b64_data: str | None) -> str | None:
@@ -315,13 +324,16 @@ def _write_web_preview_b64(b64_data: str | None) -> str | None:
         raw = base64.b64decode(b64_data)
         if len(raw) < 48:
             return None
-        final_path = get_platform_backend().status_notifier.preview_image_path()
-        if final_path is None:
+        base_path = get_platform_backend().status_notifier.preview_image_path()
+        if base_path is None:
             return None
-        final_path.parent.mkdir(parents=True, exist_ok=True)
+        base_path.parent.mkdir(parents=True, exist_ok=True)
         with _PREVIEW_FILE_LOCK:
             _PREVIEW_SEQ = (_PREVIEW_SEQ + 1) % 1_000_000
-            tmp_path = final_path.parent / f"fmu-preview-web-{os.getpid()}-{_PREVIEW_SEQ & 3}.tmp.jpg"
+            slot = _PREVIEW_SEQ & 7
+            pid = os.getpid()
+            tmp_path = base_path.parent / f"fmu-preview-web-{pid}-{slot}.tmp.jpg"
+            final_path = base_path.parent / f"fmu-preview-web-{pid}-{slot}.jpg"
             tmp_path.write_bytes(raw)
             os.replace(tmp_path, final_path)
             return str(final_path)

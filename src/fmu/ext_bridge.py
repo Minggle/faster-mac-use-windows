@@ -1281,7 +1281,7 @@ class ExtensionWebSocketBridge:
                 "filename": dest.name,
                 "bytes": len(raw),
             }
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
@@ -1343,7 +1343,7 @@ class ExtensionWebSocketBridge:
             with self._downloads_lock:
                 self._download_transfers[tid] = tr
             ack = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": True, "transferId": tid}
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
@@ -1371,7 +1371,7 @@ class ExtensionWebSocketBridge:
                 self._write_all(tr["fd"], raw)
                 tr["bytes"] += len(raw)
             ack = {"type": "saveAgentDownloadAck", "reqId": req_id, "ok": True, "bytes": tr["bytes"]}
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             ack["error"] = str(exc)
         try:
             self._send_ws_frame(conn, json.dumps(ack).encode("utf-8"), opcode=0x1, send_lock=send_lock)
@@ -1438,7 +1438,7 @@ class ExtensionWebSocketBridge:
                     "filename": dest.name,
                     "bytes": tr["bytes"],
                 }
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             if tr and isinstance(tr.get("tmp_path"), Path):
                 try:
                     tr["tmp_path"].unlink(missing_ok=True)
@@ -1507,7 +1507,7 @@ class ExtensionWebSocketBridge:
         payload = json.dumps({"id": req_id, "method": method, "params": send_params}).encode("utf-8")
         try:
             self._send_ws_frame(client.sock, payload, opcode=0x1, send_lock=client.send_lock)
-        except Exception as exc:
+        except OSError as exc:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
             if method == "createBrowserTab":
@@ -2101,7 +2101,7 @@ class ExtensionWebSocketBridge:
             for c in ordered_clients:
                 try:
                     res = self._call_rpc_on_client(c, method, probe_params, timeout, check_stopped=check_stopped)
-                except Exception as exc:
+                except (ConnectionError, TimeoutError, RuntimeError, OSError) as exc:
                     if first_err is None:
                         first_err = exc
                     continue
@@ -2733,7 +2733,7 @@ class _ExtensionPageAdapter:
                 timeout=30.0,
             )
             return res if isinstance(res, dict) else {"ok": True}
-        except Exception as exc:
+        except (ConnectionError, TimeoutError, RuntimeError, OSError) as exc:
             err_msg = str(exc)
             if "Allow access to file URLs" in err_msg:
                 paths = [Path(f) for f in file_list]
@@ -2774,7 +2774,7 @@ class _ExtensionPageAdapter:
                 rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
             try:
                 res = self._rpc("executeBatch", rpc_payload, timeout=rpc_timeout)
-            except Exception as exc:
+            except (ConnectionError, TimeoutError, RuntimeError, OSError) as exc:
                 if not guarded and "No runtimeJs available" in str(exc):
                     self._bridge.invalidate_runtime_js(tab_id=self.chrome_tab_id)
                     rpc_payload["runtimeJs"] = IN_PAGE_RUNTIME_JS
@@ -2818,7 +2818,7 @@ class _ExtensionPageAdapter:
                                 self.set_input_files(sel, flist)
                                 esc["handled"] = True
                                 did_host_upload = True
-                            except Exception as up_exc:
+                            except (OSError, RuntimeError, TimeoutError, ValueError) as up_exc:
                                 esc["handled"] = True
                                 errs_list = list(res.get("errors") or [])
                                 errs_list.append(str(up_exc))

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: wikipedia
+domain: en.wikipedia.org
+shareable: true
+rate_limit_ms: 300
+auto_learned: false
+actions:
+  random:
+    description: Summary of a random English Wikipedia article (0 tabs)
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://en.wikipedia.org/api/rest_v1/page/random/summary
+      auth:
+        kind: public
+    extract:
+      fields: [title, description, extract, content_urls.desktop.page, timestamp]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [title]
+    fallback: browser
+  summary:
+    description: Summary of an English Wikipedia article by title
+    side_effect: read
+    tier: http
+    args:
+      title:
+        type: string
+        required: true
+    request:
+      method: GET
+      url: https://en.wikipedia.org/api/rest_v1/page/summary/{{title}}
+      auth:
+        kind: public
+    extract:
+      fields: [title, description, extract, content_urls.desktop.page, timestamp]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [title]
+    fallback: browser
+  search:
+    description: Search English Wikipedia pages by keyword
+    side_effect: read
+    tier: http
+    args:
+      q:
+        type: string
+        required: true
+      limit:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://en.wikipedia.org/w/rest.php/v1/search/page
+      query:
+        q: '{{q}}'
+        limit: '{{limit}}'
+      auth:
+        kind: public
+    extract:
+      items: pages
+      fields: [id, key, title, description, excerpt]
+      strip_html: true
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [pages]
+    fallback: browser

@@ -130,6 +130,7 @@ class WindowsStatusTests(unittest.TestCase):
     def test_browser_frame_paths_keep_session_agent(self):
         import base64
         import io
+        import threading
         from types import SimpleNamespace
         from unittest.mock import patch
         from PIL import Image
@@ -145,6 +146,7 @@ class WindowsStatusTests(unittest.TestCase):
                 preview_agent='antigravity3',last_url='http://localhost/test',last_vw=100,
                 last_vh=80,last_preview_path=None)
             engine=BrowserEngine.__new__(BrowserEngine)
+            engine._state_lock=threading.Lock()
             engine._tabs={'antigravity3:t1':session}
             engine._on_extension_event({'type':'screencastFrame','tabId':42,'data':encoded})
             self.assertEqual(read_json(state_dir()/'status.json')['agent'],'antigravity3')

@@ -4,10 +4,10 @@
     {
       "slug": "github-api",
       "name": "GitHub REST API",
-      "description": "Fetch repository metadata and recent releases",
+      "description": "Fetch repository metadata, recent releases, or search public repositories",
       "domain": "api.github.com",
       "url": "api.github.com.yaml",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "hn-algolia",
@@ -20,10 +20,10 @@
     {
       "slug": "linux-do",
       "name": "Linux.do",
-      "description": "List latest and development topics or search Linux.do",
+      "description": "List topics, search Linux.do or read notifications",
       "domain": "linux.do",
       "url": "linux.do.yaml",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "lobsters",
@@ -68,18 +68,120 @@
     {
       "slug": "reddit-com",
       "name": "Reddit public JSON",
-      "description": "List subreddit posts",
+      "description": "List subreddit top/default posts and subreddit metadata via zero-tab MV3 fetch",
       "domain": "www.reddit.com",
       "url": "www.reddit.com.yaml",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "bilibili-api",
       "name": "Bilibili",
-      "description": "List popular videos",
+      "description": "List popular and ranking videos via public Bilibili API",
       "domain": "api.bilibili.com",
       "url": "api.bilibili.com.yaml",
+      "version": 2
+    },
+    {
+      "slug": "poe-ninja",
+      "name": "poe.ninja",
+      "description": "Read Path of Exile 1 and 2 league state and currency exchange rates",
+      "domain": "poe.ninja",
+      "url": "poe.ninja.yaml",
+      "version": 1
+    },
+    {
+      "slug": "wikipedia",
+      "name": "Wikipedia",
+      "description": "Read English Wikipedia article summaries, random articles and search results",
+      "domain": "en.wikipedia.org",
+      "url": "en.wikipedia.org.yaml",
+      "version": 1
+    },
+    {
+      "slug": "stackoverflow",
+      "name": "Stack Overflow",
+      "description": "List hot questions and search Stack Overflow",
+      "domain": "api.stackexchange.com",
+      "url": "api.stackexchange.com.yaml",
+      "version": 1
+    },
+    {
+      "slug": "crates-io",
+      "name": "crates.io",
+      "description": "Look up, search and rank Rust crates",
+      "domain": "crates.io",
+      "url": "crates.io.yaml",
+      "version": 1
+    },
+    {
+      "slug": "arxiv-org",
+      "name": "arXiv",
+      "description": "Search arXiv papers and list the newest submissions per category",
+      "domain": "export.arxiv.org",
+      "url": "export.arxiv.org.yaml",
+      "version": 1
+    },
+    {
+      "slug": "dev-to",
+      "name": "DEV Community",
+      "description": "List top and tagged DEV Community articles",
+      "domain": "dev.to",
+      "url": "dev.to.yaml",
       "version": 1
     }
-  ]
+  ],
+  "packs": {
+    "starter": [
+      "hn-algolia",
+      "github-api",
+      "linux-do",
+      "lobsters",
+      "pypi-org",
+      "npmjs-org",
+      "bluesky-public",
+      "v2ex-com",
+      "reddit-com",
+      "bilibili-api",
+      "poe-ninja",
+      "wikipedia",
+      "stackoverflow",
+      "crates-io",
+      "arxiv-org",
+      "dev-to"
+    ],
+    "dev": [
+      "github-api",
+      "hn-algolia",
+      "lobsters",
+      "pypi-org",
+      "npmjs-org",
+      "stackoverflow",
+      "crates-io",
+      "arxiv-org",
+      "dev-to"
+    ],
+    "cn": [
+      "linux-do",
+      "v2ex-com",
+      "bilibili-api"
+    ],
+    "all": [
+      "github-api",
+      "hn-algolia",
+      "linux-do",
+      "lobsters",
+      "pypi-org",
+      "npmjs-org",
+      "bluesky-public",
+      "v2ex-com",
+      "reddit-com",
+      "bilibili-api",
+      "poe-ninja",
+      "wikipedia",
+      "stackoverflow",
+      "crates-io",
+      "arxiv-org",
+      "dev-to"
+    ]
+  }
 }

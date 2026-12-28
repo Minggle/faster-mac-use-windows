@@ -6,11 +6,17 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-**Drive signed-in Chrome, 171+ zero-tab site CLIs, and native macOS apps in the background while you keep typing — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens.**
+**FMU × Site2CLI × Agent Autofill** — run a 16-site starter pack as zero-tab CLIs, reuse saved sign-ins safely, and drive Chrome or native macOS in the background while you keep typing.
 
 ```sh
 npx skills add lifan-builds/faster-mac-use   # 4 MIT agent skills for Claude Code, Cursor, Codex, OpenClaw
 uvx faster-mac-use mcp                       # start stdio MCP server (or: brew install lifan-builds/tap/fmu)
+```
+
+```sh
+fmu site install --pack starter  # 16 public adapters, bundled for offline install
+fmu learn https://example.com/api/items.json
+fmu bench hn-algolia front_page
 ```
 
 > **Copy Prompt for Claude Code / Cursor / Codex / Any Agent:**
@@ -19,6 +25,8 @@ uvx faster-mac-use mcp                       # start stdio MCP server (or: brew 
 **[▶ Watch 4-Way Live Race & Explore 186 Site CLIs (Zero Install) → clifan.com/faster-mac-use](https://clifan.com/faster-mac-use/)**
 
 [![Real 1×-speed Mac split-screen capture: live coding on the left while fmu drives signed-in Chrome and native macOS apps in the background with 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
+
+**[⭐ Star on GitHub](https://github.com/lifan-builds/faster-mac-use)** if `fmu` saves you a focus steal. It is the cheapest way to help other agent builders find it.
 
 > Local-tool AGPL note: running `fmu` locally as a CLI or MCP server [does not apply AGPL to your proprietary code](https://www.gnu.org/licenses/agpl-3.0.html#section2). Top-level [`skills/`](skills/), [`sites/*.yaml`](sites/), and the [`npx` launcher](npm/faster-mac-use/) are **MIT** and exempt from `CLA.md`.
 
@@ -218,30 +226,18 @@ fmu replay ~/.fmu/logs/perf-2026-11-26.jsonl   # perf logs render as a latency t
 
 ![fmu replay of example.com and Calculator 7 × 6 with @uid bounds and latency HUD](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/replay-demo.svg)
 
-## Headlessify repeated websites (`fmu headlessify` & `fmu site`)
+## Site2CLI x FMU
 
-Browser DOM interaction is great for discovery and fallback, not steady-state repetition. `fmu` automatically learns verified read-only JSON endpoints into shareable, secret-scrubbed site adapters (`~/.fmu/sites/<domain>.yaml`) across a 5-tier ladder (**T0** official CLI/WebMCP → **T1** direct `curl_cffi` HTTP → **T2** zero-tab Chrome MV3 `cua.fetch()` → **T3** in-tab `tab.fetch()` → **T4** compiled macro):
+Use `fmu learn <url>` to compile a verified read-only endpoint into a local adapter. Inspect it with `fmu site list` or `fmu site show`, run it with `fmu site <site> <action>`, repair drift with `fmu site heal <site>`, and expose selected adapters through `fmu site mcp`.
 
 ```bash
-# Rank repeated high-cost browser hosts from ~/.fmu/logs/perf-*.jsonl (suggests project-local vs global skills)
-fmu headlessify suggest --days 14
-
-# Probe an endpoint across T1 HTTP -> T2 zero-tab MV3 fetch -> T3 tab fetch and save a verified adapter
-fmu headlessify probe https://linux.do/latest.json
-
-# Watch a manual Chrome flow once, scrub secrets, and synthesize verified read-only site actions
-fmu headlessify watch https://example.com
-
-# Run a headlessified site action (write actions preview first and require --confirm-write)
+fmu learn https://linux.do/latest.json
 fmu site linux-do latest --limit 10 --json
-
-# Export/import shareable secret-audited adapters, or scaffold a user-approved skill into a project folder
-fmu site export linux-do -o linux-do.yaml
-fmu headlessify skill linux.do --project /path/to/your-project
+fmu site heal linux-do latest
 ```
 
-- **Automatic read-only learning, user-approved skills:** `fmu` auto-learns safe read-only JSON adapters in the background (strictly skipping banking/auth/checkout hosts and mutating requests), while recurring sites surface a skill suggestion (`# headlessify_skill_suggest`) and write `SKILL.md` + `adapter.yaml` + `scripts/run.py` into the user's project folder (or `~/.agents/skills/`) only after explicit approval.
-- **Zero-tab authenticated fetch:** Call `await cua.fetch(url)` inside the `cua` REPL to execute `fetch(url, { credentials: "include" })` inside Chrome's MV3 service worker with full Chrome cookies and TLS—zero tabs opened, zero DOM tokens.
+- Read-only adapters use T1 direct HTTP, T2 zero-tab Chrome MV3 fetch, or T3 in-tab fetch. Writes require explicit confirmation.
+- Authenticated fetch uses the existing Chrome MV3 extension service worker and opens zero tabs.
 
 ### Run 171+ OpenCLI adapters through FMU's existing MV3 extension (`fmu opencli`)
 

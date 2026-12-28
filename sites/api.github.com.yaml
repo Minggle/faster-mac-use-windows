@@ -3,7 +3,7 @@ schema_version: 1
 site: github-api
 domain: api.github.com
 shareable: true
-rate_limit_ms: 500
+rate_limit_ms: 350
 auto_learned: false
 actions:
   repo:
@@ -29,6 +29,8 @@ actions:
     contract:
       status: 200
       content_type: json
+      required_keys: [full_name]
+    verified: true
     fallback: browser
   releases:
     description: List recent releases for a GitHub repository
@@ -41,17 +43,69 @@ actions:
       repo:
         type: string
         required: true
+      per_page:
+        type: int
+        default: 10
+      page:
+        type: int
+        default: 1
     request:
       method: GET
       url: https://api.github.com/repos/{{owner}}/{{repo}}/releases
+      query:
+        per_page: '{{per_page}}'
+        page: '{{page}}'
       auth:
         kind: public
       headers:
         Accept: application/vnd.github+json
+    pagination:
+      mode: page
+      parameter: page
+      arg: page
     extract:
       items: $
       fields: [tag_name, name, published_at, html_url]
     contract:
       status: 200
       content_type: json
+    verified: true
+    fallback: browser
+  search_repos:
+    description: Search public GitHub repositories
+    side_effect: read
+    tier: http
+    args:
+      q:
+        type: string
+        required: true
+      per_page:
+        type: int
+        default: 10
+      page:
+        type: int
+        default: 1
+    request:
+      method: GET
+      url: https://api.github.com/search/repositories
+      query:
+        q: '{{q}}'
+        per_page: '{{per_page}}'
+        page: '{{page}}'
+      auth:
+        kind: public
+      headers:
+        Accept: application/vnd.github+json
+    pagination:
+      mode: page
+      parameter: page
+      arg: page
+    extract:
+      items: items
+      fields: [full_name, stargazers_count, forks_count, language, html_url, pushed_at]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [items]
+    verified: true
     fallback: browser

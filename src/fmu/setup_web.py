@@ -81,7 +81,7 @@ class SetupWorkbenchController:
     status_provider: Callable[[str], dict[str, Any]] | None = None
     action_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
     csrf_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
-    selected_task: str = "web"
+    selected_task: str = "site"
     skipped_tasks: set[str] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -1364,7 +1364,7 @@ code.inline-code {{
   function render() {{
     const perms = state.permissions || {{}};
     const tasks = state.tasks || [];
-    const selected = state.selected_task || "web";
+    const selected = state.selected_task || "site";
     const skipped = new Set(state.skipped_tasks || []);
 
     document.getElementById("ver-pill").textContent = `v${{state.version || "{__version__}"}}`;

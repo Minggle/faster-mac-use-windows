@@ -3,13 +3,13 @@ schema_version: 1
 site: bilibili-api
 domain: api.bilibili.com
 shareable: true
-rate_limit_ms: 1000
+rate_limit_ms: 350
 auto_learned: false
 actions:
   popular:
-    description: Fetch Bilibili popular videos (0 tabs via Chrome session or HTTP)
+    description: Fetch Bilibili popular videos via public T1 HTTP API (0 tabs)
     side_effect: read
-    tier: mv3_fetch
+    tier: http
     args:
       pn:
         type: int
@@ -24,7 +24,11 @@ actions:
         pn: '{{pn}}'
         ps: '{{ps}}'
       auth:
-        kind: chrome_session
+        kind: public
+    pagination:
+      mode: page
+      parameter: pn
+      arg: pn
     extract:
       items: data.list
       fields: [bvid, title, owner.name, stat.view, stat.like, stat.reply]
@@ -33,4 +37,34 @@ actions:
       content_type: json
       required_keys: [data.list]
       min_items: 1
+    verified: true
+    fallback: browser
+  ranking:
+    description: Fetch Bilibili top ranking videos via public T1 HTTP API (0 tabs)
+    side_effect: read
+    tier: http
+    args:
+      rid:
+        type: int
+        default: 0
+      limit:
+        type: int
+        default: 10
+    request:
+      method: GET
+      url: https://api.bilibili.com/x/web-interface/ranking/v2
+      query:
+        rid: '{{rid}}'
+        type: all
+      auth:
+        kind: public
+    extract:
+      items: data.list
+      fields: [bvid, title, owner.name, stat.view, stat.like, stat.reply]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [data.list]
+      min_items: 1
+    verified: true
     fallback: browser

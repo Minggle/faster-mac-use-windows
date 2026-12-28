@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT
+schema_version: 1
+site: poe-ninja
+domain: poe.ninja
+shareable: true
+rate_limit_ms: 350
+auto_learned: false
+actions:
+  poe2_leagues:
+    description: List active Path of Exile 2 economy leagues on poe.ninja (0 tabs)
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://poe.ninja/poe2/api/data/index-state
+      auth:
+        kind: public
+    extract:
+      items: economyLeagues
+      fields: [name, url, displayName, hardcore, indexed]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [economyLeagues]
+      min_items: 1
+    verified: true
+    fallback: browser
+  poe2_currency:
+    description: Read Path of Exile 2 currency exchange rates on poe.ninja (0 tabs)
+    side_effect: read
+    tier: http
+    args:
+      league:
+        type: string
+        default: Standard
+      type:
+        type: string
+        default: Currency
+      limit:
+        type: int
+        default: 15
+    request:
+      method: GET
+      url: https://poe.ninja/poe2/api/economy/exchange/current/overview
+      query:
+        league: '{{league}}'
+        type: '{{type}}'
+      auth:
+        kind: public
+    extract:
+      items: lines
+      fields: [id, primaryValue, volumePrimaryValue, maxVolumeCurrency, maxVolumeRate]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [lines]
+      min_items: 1
+    verified: true
+    fallback: browser
+  poe1_leagues:
+    description: List active Path of Exile 1 economy leagues on poe.ninja (0 tabs)
+    side_effect: read
+    tier: http
+    args: {}
+    request:
+      method: GET
+      url: https://poe.ninja/poe1/api/data/index-state
+      auth:
+        kind: public
+    extract:
+      items: economyLeagues
+      fields: [name, url, displayName, hardcore, indexed]
+    contract:
+      status: 200
+      content_type: json
+      required_keys: [economyLeagues]
+      min_items: 1
+    verified: true
+    fallback: browser

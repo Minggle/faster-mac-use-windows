@@ -180,4 +180,46 @@ REPORT_ISSUE_TOOL_SCHEMA = {
     },
 }
 
-MCP_TOOLS = [MCP_TOOL_SCHEMA, REPORT_ISSUE_TOOL_SCHEMA]
+SITE_LIST_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "List Site2CLI adapters",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "name": "site_list",
+    "description": (
+        "List installed zero-tab Site2CLI adapters (domain and actions). If empty, run `fmu site install --pack starter` "
+        "once to install the 16-site starter registry offline from the wheel."
+    ),
+    "inputSchema": {"type": "object", "properties": {"sites": {"type": "array", "items": {"type": "string"}}}},
+}
+
+SITE_CALL_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "Call a Site2CLI action",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "name": "site_call",
+    "description": (
+        "Call a read-only Site2CLI action with 0 browser tabs and 0 stored cookies (auto-selects a verified GET/GraphQL read "
+        "action when action is omitted). Prefer this over opening a tab for any site returned by site_list."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "required": ["site"],
+        "properties": {
+            "site": {"type": "string"},
+            "action": {"type": "string"},
+            "args": {"type": "object"},
+            "pages": {"type": "integer", "minimum": 1},
+            "max_chars": {"type": "integer", "minimum": 1024, "maximum": 100000},
+        },
+    },
+}
+
+MCP_TOOLS = [MCP_TOOL_SCHEMA, SITE_LIST_TOOL_SCHEMA, SITE_CALL_TOOL_SCHEMA, REPORT_ISSUE_TOOL_SCHEMA]

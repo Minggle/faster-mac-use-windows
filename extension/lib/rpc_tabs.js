@@ -97,7 +97,6 @@ export async function finishTabRecycle(id, { tabId, token, accepted }) {
 }
 
 export async function handleCreateBrowserTab(id, params, runSubRpc) {
-  clearPendingPreview();
   const {
     url = "about:blank",
     sessionName = "Agent",
@@ -484,6 +483,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
   if (trackDownloadAction) beginAgentDownloadAction(null, navUrl);
   let reuse = null;
   let recycled = false;
+  let screencastStartedTabId = null;
   try {
     let tab = null;
     if (recycle !== false && navUrl && navUrl !== "about:blank") {
@@ -575,6 +575,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     requireCurrent?.();
     if (!recycled) await bindSessionTab(sessionId, tab.id, owner, undefined, agent, effectiveCreateMeta);
     if (params.focusEmulation !== false && params.skipPreview !== true) {
+      screencastStartedTabId = tab.id;
       startLiveScreencast(tab.id);
     }
     if (navUrl && navUrl !== "about:blank") {
@@ -613,6 +614,7 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
     await applyCreateAudioPolicy(tab.id, latestTab);
     requireCurrent?.();
     rememberAgentTabUrl(tab.id, finalUrl);
+    if (screencastStartedTabId === tab.id) screencastStartedTabId = null;
     stopLiveScreencast(tab.id);
     const response = await finalizeCreateTabResult({
       tabId: tab.id,
@@ -638,17 +640,18 @@ export async function handleCreateBrowserTab(id, params, runSubRpc) {
   } catch (err) {
     if (!recycled) throw err;
     reuse.abandoned = true;
+    if (screencastStartedTabId === reuse.tid) screencastStartedTabId = null;
     stopLiveScreencast(reuse.tid);
     if (reuse.attached) await detachDebugger(reuse.tid);
     throw new Error("Tab reuse interrupted after navigation dispatch: " + (err.message || err));
   } finally {
+    if (screencastStartedTabId !== null) stopLiveScreencast(screencastStartedTabId);
     if (recycled) navigatingTabIds.delete(reuse.tid);
     if (trackDownloadAction) endAgentDownloadAction();
   }
 }
 
 export async function handleNavigate(id, params) {
-  clearPendingPreview();
   const { tabId, url, timeoutMs = 10000, skipPreview = false } = params;
   const navUrl = normalizeNavUrl(url);
   initializedRuntimeTabs.delete(tabId);
@@ -656,6 +659,7 @@ export async function handleNavigate(id, params) {
   const trackDownloadAction = Boolean(navUrl && navUrl !== "about:blank");
   if (trackDownloadAction) beginAgentDownloadAction(tabId, navUrl);
   navigatingTabIds.add(tabId);
+  let screencastStarted = false;
   try {
     let prevUrl = "";
     let prevTab = null;
@@ -693,6 +697,7 @@ export async function handleNavigate(id, params) {
       }
     }
     if (!skipPreview) {
+      screencastStarted = true;
       startLiveScreencast(tabId);
     }
     recycleChecks.get(tabId)?.();
@@ -716,12 +721,14 @@ export async function handleNavigate(id, params) {
       }
     }
     rememberAgentTabUrl(tabId, finalUrl);
+    screencastStarted = false;
     stopLiveScreencast(tabId);
     if (!skipPreview) {
       scheduleAsyncPreviewPush(tabId);
     }
     return { id, result: { tabId, url: finalUrl, title: tabTitle } };
   } finally {
+    if (screencastStarted) stopLiveScreencast(tabId);
     navigatingTabIds.delete(tabId);
     if (trackDownloadAction) endAgentDownloadAction();
   }

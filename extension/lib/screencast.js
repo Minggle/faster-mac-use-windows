@@ -130,7 +130,7 @@ export async function startLiveScreencast(tabId) {
   await transition;
 }
 
-export async function captureViewportPreview(tabId, maxWidth = 1440, expectedPreviewGen = null) {
+export async function captureViewportPreview(tabId, maxWidth = 1440, expectedPreviewGen = null, timeoutMs = 650) {
   if (!tabId || removedTabIds.has(tabId)) return null;
   const isStale = () => (
     removedTabIds.has(tabId)
@@ -183,7 +183,7 @@ export async function captureViewportPreview(tabId, maxWidth = 1440, expectedPre
     timeoutTimer = setTimeout(() => {
       timedOut = true;
       resolve(null);
-    }, 650);
+    }, timeoutMs);
     if (timeoutTimer && typeof timeoutTimer.unref === "function") timeoutTimer.unref();
   });
   try {
@@ -199,24 +199,48 @@ export function clearPendingPreview(tabId = undefined) {
   }
   extState.previewGeneration += 1;
   extState.pendingPreviewTabId = null;
+  if (tabId === undefined || extState.inFlightPreviewTabId === tabId) {
+    extState.inFlightPreviewTabId = null;
+  }
   if (extState.pendingPreviewTimer) {
     clearTimeout(extState.pendingPreviewTimer);
     extState.pendingPreviewTimer = null;
   }
 }
 
+const PREVIEW_THROTTLE_MS = 500;
+
 export function scheduleAsyncPreviewPush(tabId, delayMs = 30) {
   if (!tabId || removedTabIds.has(tabId)) return;
-  clearPendingPreview();
+  if (extState.pendingPreviewTabId !== null && extState.pendingPreviewTabId !== tabId) {
+    clearPendingPreview();
+  } else if (
+    extState.pendingPreviewTabId === tabId
+    && (extState.pendingPreviewTimer !== null || extState.inFlightPreviewTabId === tabId)
+  ) {
+    return;
+  }
+  const lastAt = extState.lastPreviewPushByTab.get(tabId) || 0;
+  const elapsed = Date.now() - lastAt;
+  const effectiveDelay = elapsed < PREVIEW_THROTTLE_MS
+    ? Math.max(delayMs, PREVIEW_THROTTLE_MS - elapsed)
+    : delayMs;
   const myPreviewGen = ++extState.previewGeneration;
   extState.pendingPreviewTabId = tabId;
   extState.pendingPreviewTimer = setTimeout(async () => {
     extState.pendingPreviewTimer = null;
     if (myPreviewGen !== extState.previewGeneration || removedTabIds.has(tabId)) return;
-    const prev = await captureViewportPreview(tabId, 1440, myPreviewGen);
+    extState.inFlightPreviewTabId = tabId;
+    let prev = null;
+    try {
+      prev = await captureViewportPreview(tabId, 1440, myPreviewGen, 1200);
+    } finally {
+      if (extState.inFlightPreviewTabId === tabId) extState.inFlightPreviewTabId = null;
+    }
     if (myPreviewGen !== extState.previewGeneration || removedTabIds.has(tabId)) return;
     if (extState.pendingPreviewTabId === tabId) extState.pendingPreviewTabId = null;
     if (prev && prev.jpeg) {
+      extState.lastPreviewPushByTab.set(tabId, Date.now());
       pushBridgeEvent({
         type: "screencastFrame",
         tabId,
@@ -226,7 +250,7 @@ export function scheduleAsyncPreviewPush(tabId, delayMs = 30) {
         ts: Date.now()
       });
     }
-  }, delayMs);
+  }, effectiveDelay);
   if (extState.pendingPreviewTimer && typeof extState.pendingPreviewTimer.unref === "function") {
     extState.pendingPreviewTimer.unref();
   }

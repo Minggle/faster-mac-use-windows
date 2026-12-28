@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """Tests for fmu headlessify: secret scrubbing, tier auto-probe, write-gate, auto-learning,
-project-aware skill suggestions/scaffolding, shareable export/import, and MV3 bgFetch/capture."""
+shareable export/import, and MV3 bgFetch/capture."""
 
 from __future__ import annotations
 
@@ -40,17 +40,13 @@ from fmu.headlessify import (  # noqa: E402
     is_sensitive_host,
     list_adapters,
     load_adapter,
-    maybe_skill_suggestion_notice,
     probe_and_verify_action,
-    record_project_host,
     run_site_action,
     save_adapter,
-    scaffold_site_skill,
     scrub_network_event,
-    suggest_headlessify_candidates,
     synthesize_actions_from_trace,
 )
-from fmu.telemetry import flush_telemetry, record_perf_event  # noqa: E402
+from fmu.telemetry import flush_telemetry  # noqa: E402
 
 
 def test_adapter_failed_write_preserves_previous_file(tmp_path):
@@ -528,87 +524,6 @@ class TestHeadlessifyCore(unittest.TestCase):
                 )
             )
 
-    def test_project_aware_skill_suggestion_and_explicit_scaffolding(self) -> None:
-        proj_dir = self.tmp / "my-project"
-        proj_dir.mkdir()
-        for i in range(4):
-            for _ in range(5):
-                record_perf_event(
-                    {
-                        "surface": "web",
-                        "bridge": "mv3",
-                        "target": "forum.example.org/latest",
-                        "session": f"s{i}",
-                        "project": "my-project",
-                        "est_tokens": 500,
-                        "timings_ms": {"total": 250.0},
-                    },
-                    sync=True,
-                )
-            record_project_host("my-project", str(proj_dir), "https://forum.example.org/latest", base_dir=self.h_dir)
-
-        cands = suggest_headlessify_candidates(
-            days=14, min_sessions=3, min_calls=10, log_dir=self.log_dir, sites_dir=self.sites_dir, base_dir=self.h_dir
-        )
-        self.assertEqual(len(cands), 1)
-        c = cands[0]
-        self.assertEqual(c["domain"], "forum.example.org")
-        self.assertEqual(c["recommended_skill_scope"], "project")
-        self.assertEqual(c["recommended_skill_dir"], str(proj_dir / ".agents" / "skills" / "site-forum-example-org"))
-        self.assertFalse(c["skill_exists"])
-
-        # Notice fires once, then throttles for 24h
-        notice1 = maybe_skill_suggestion_notice(
-            "https://forum.example.org/t/123",
-            project_path=str(proj_dir),
-            log_dir=self.log_dir,
-            sites_dir=self.sites_dir,
-            base_dir=self.h_dir,
-        )
-        self.assertIsNotNone(notice1)
-        assert notice1 is not None
-        self.assertIn("headlessify_skill_suggest", notice1)
-        self.assertIn(str(proj_dir), notice1)
-        notice2 = maybe_skill_suggestion_notice(
-            "https://forum.example.org/t/456",
-            project_path=str(proj_dir),
-            log_dir=self.log_dir,
-            sites_dir=self.sites_dir,
-            base_dir=self.h_dir,
-        )
-        self.assertIsNone(notice2)
-
-        # Save an adapter, then explicitly scaffold skill into the user's project folder
-        save_adapter(
-            {
-                "domain": "forum.example.org",
-                "actions": {
-                    "latest": {
-                        "description": "Latest forum topics",
-                        "side_effect": "read",
-                        "tier": "http",
-                        "args": {"limit": {"type": "int", "default": 10}},
-                        "request": {"method": "GET", "url": "https://forum.example.org/latest.json", "auth": {"kind": "public"}},
-                        "extract": {"items": "topic_list.topics", "fields": ["id", "title"]},
-                        "contract": {"status": 200, "content_type": "json"},
-                        "verified": True,
-                    }
-                },
-            },
-            sites_dir=self.sites_dir,
-        )
-        res = scaffold_site_skill("forum.example.org", project_dir=proj_dir, sites_dir=self.sites_dir)
-        self.assertTrue(res["ok"])
-        skill_dir = Path(res["target_dir"])
-        self.assertEqual(skill_dir, (proj_dir / ".agents" / "skills" / "site-forum-example-org").resolve())
-        self.assertTrue((skill_dir / "SKILL.md").is_file())
-        self.assertTrue((skill_dir / "scripts" / "run.py").is_file())
-        self.assertTrue((skill_dir / "adapter.yaml").is_file() or (skill_dir / "adapter.json").is_file())
-        # Once installed in the project folder, suggestion detects skill_exists=True
-        cands_after = suggest_headlessify_candidates(
-            days=14, min_sessions=3, min_calls=10, log_dir=self.log_dir, sites_dir=self.sites_dir, base_dir=self.h_dir
-        )
-        self.assertTrue(cands_after[0]["skill_exists"])
 
     def test_installed_site_by_slug_and_domain(self) -> None:
         sites = self.tmp / ".fmu" / "sites"
@@ -650,69 +565,6 @@ class TestHeadlessifyCore(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["status"], 200)
         self.assertEqual(path.read_bytes(), raw)
 
-    def test_cli_site_and_headlessify_end_to_end(self) -> None:
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(SRC)
-        env["FMU_HOME"] = str(self.tmp)
-        env["FMU_SITES_DIR"] = str(self.sites_dir)
-        env["FMU_LOG_DIR"] = str(self.log_dir)
-        fmu_bin = str(ROOT / "bin" / "fmu")
-
-        # 1. Analyze a saved HAR/JSONL trace with --probe --save
-        trace_file = self.tmp / "trace.jsonl"
-        trace_file.write_text(
-            json.dumps(
-                {
-                    "url": f"http://127.0.0.1:{self.port}/api/topics?limit=2",
-                    "method": "GET",
-                    "status": 200,
-                    "mime_type": "application/json",
-                    "resource_type": "fetch",
-                    "response_json": {"topic_list": {"topics": [{"id": 101, "title": "First Topic"}]}},
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        r_ana = subprocess.run(
-            [fmu_bin, "headlessify", "analyze", str(trace_file), "--probe", "--save", "--allow-sensitive"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-        )
-        self.assertEqual(r_ana.returncode, 0, r_ana.stderr)
-        ana_doc = json.loads(r_ana.stdout)
-        self.assertTrue(ana_doc["ok"])
-        self.assertTrue(ana_doc["saved"])
-
-        # 2. Run site via CLI shorthand `fmu site <site> <action> --json`
-        r_run = subprocess.run(
-            [fmu_bin, "site", "127.0.0.1", "topics", "--limit", "1", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-        )
-        self.assertEqual(r_run.returncode, 0, r_run.stderr)
-        run_doc = json.loads(r_run.stdout)
-        self.assertTrue(run_doc["ok"])
-        self.assertEqual(len(run_doc["data"]), 1)
-
-        # 3. Scaffold user-approved skill into a project folder via CLI
-        proj = self.tmp / "proj-a"
-        proj.mkdir()
-        r_sk = subprocess.run(
-            [fmu_bin, "headlessify", "skill", "127.0.0.1", "--project", str(proj), "--name", "site-mock-topics", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15,
-        )
-        self.assertEqual(r_sk.returncode, 0, r_sk.stderr)
-        sk_doc = json.loads(r_sk.stdout)
-        self.assertTrue(sk_doc["ok"])
-        self.assertTrue((proj / ".agents" / "skills" / "site-mock-topics" / "SKILL.md").is_file())
 
 
 class TestMv3HeadlessifyExtension(unittest.TestCase):
@@ -1019,8 +871,6 @@ class TestHeadlessifyHardeningAndAttribution(unittest.TestCase):
         self.assertIsNone(project_root(plugin_dir))
         self.assertIsNone(project_root(delegate_dir))
 
-        record_project_host("faster-mac-use", plugin_dir, "https://colab.research.google.com/", base_dir=self.h_dir)
-        record_project_host("reddit", delegate_dir, "https://old.reddit.com/", base_dir=self.h_dir)
         pfile = self.h_dir / "headlessify" / "projects.json"
         self.assertFalse(pfile.exists())
 

@@ -35,6 +35,10 @@ _daemon_boot_lock = threading.Lock()
 _STATUS_FIELD_RE = re.compile(r'(?:^|\s)(\w+)=(?:"[^"]*"|(\S+))(?=\s|$)')
 
 
+def _menubar_socket_path() -> str:
+    return os.environ.get("FMU_AX_SOCK") or _shim_attr("DEFAULT_SOCK", DEFAULT_SOCK)
+
+
 def default_ax_socket_path() -> str:
     explicit = os.environ.get("FMU_AX_SOCK", "").strip()
     if explicit:
@@ -419,23 +423,31 @@ class MacNativeEngine:
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         t0 = time.perf_counter()
-        is_control = "liveView" in req or "menuAction" in req or any(
-            req.get(k) is not None and req.get(k) is not False
-            for k in (
-                "reset",
-                "stop",
-                "resume",
-                "statusBar",
-                "requestAccessibility",
-                "requestScreenCapture",
-                "clickStatusBar",
-                "highlightWindow",
-                "togglePreview",
-                "toggleZoom",
-                "menuOutline",
-                "dumpUiSnapshots",
-                "statusUpdate",
-                "getCursors",
+        is_control = (
+            "liveView" in req
+            or "livePreview" in req
+            or "popover" in req
+            or "selectSession" in req
+            or "menuAction" in req
+            or "imagePath" in req
+            or any(
+                req.get(k) is not None and req.get(k) is not False
+                for k in (
+                    "reset",
+                    "stop",
+                    "resume",
+                    "statusBar",
+                    "requestAccessibility",
+                    "requestScreenCapture",
+                    "clickStatusBar",
+                    "highlightWindow",
+                    "togglePreview",
+                    "toggleZoom",
+                    "menuOutline",
+                    "dumpUiSnapshots",
+                    "statusUpdate",
+                    "getCursors",
+                )
             )
         )
         if not is_control and stop_control.is_user_stopped():
@@ -454,6 +466,9 @@ class MacNativeEngine:
         validate_execution(req, native=True)
         _other_payload = (
             "liveView" in req
+            or "livePreview" in req
+            or "popover" in req
+            or "selectSession" in req
             or "menuAction" in req
             or any(
                 req.get(k) is not None and req.get(k) is not False

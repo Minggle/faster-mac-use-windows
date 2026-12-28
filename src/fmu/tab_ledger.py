@@ -19,11 +19,13 @@ import time
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
+from fmu.orca_context import OrcaCardState, ledger_orca_fields, lookup_orca_card_states
 from fmu.platform import get_platform_backend
 from fmu.sessions import proc_info
 
 MISSING_DROP_SEC = 600.0
 DISCONNECTED_PROFILE_TTL = 24 * 3600
+_ORCA_FIELDS = ("orca_item", "orca_session_id", "orca_terminal_handle", "orca_dispatch_id", "orca_data_dir")
 
 
 def ledger_path() -> Path:
@@ -234,6 +236,7 @@ class TabLedger:
         keep_open: bool | None = None,
         keep_expires_at: float | None = None,
         group_title: str | None = None,
+        orca: dict[str, Any] | None = None,
         recycled: bool = False,
         opened_at: float | None = None,
         last_used_at: float | None = None,
@@ -267,8 +270,19 @@ class TabLedger:
                     keep_expires_at=keep_expires_at,
                     group_title=group_title or None,
                     last_used_at=cur if last_used_at is None else float(last_used_at),
+                    **ledger_orca_fields(orca),
                 )
             )
+
+    def attach_orca(self, key: str, orca: dict[str, Any] | None) -> None:
+        fields = ledger_orca_fields(orca)
+        if not fields:
+            return
+        with self._edit() as data:
+            entry = data["tabs"].get(key)
+            if entry is not None:
+                for k, v in fields.items():
+                    entry.setdefault(k, v)
 
     def reserved_labels(self, owner: str) -> set[str]:
         """Tab group titles still recorded for other owners, so a fresh session never merges into a stale group."""
@@ -402,6 +416,13 @@ class TabLedger:
                     keep_reason=str(t.get("keepReason") or ""),
                     last_used_at=used if used > entry.get("last_used_at", 0) else None,
                 )
+                parent_tid = int(entry.get("parent_tab_id") or 0)
+                if parent_tid > 0:
+                    parent = tabs.get(tab_key(entry["profile_id"], parent_tid))
+                    if parent is not None:
+                        for ofield in _ORCA_FIELDS:
+                            if ofield in parent and ofield not in entry:
+                                entry[ofield] = parent[ofield]
             if incremental:
                 return []
             for key, entry in list(tabs.items()):
@@ -450,8 +471,10 @@ class TabLedger:
         idle_sec: float,
         orphan_grace_sec: float,
         session_end_grace_sec: float,
+        card_close_grace_sec: float = 15.0,
         manual: bool = False,
         alive_fn: Callable[[int, int], bool | None] = owner_alive,
+        orca_card_fn: Callable[[list[dict[str, Any]]], dict[str, OrcaCardState]] = lookup_orca_card_states,
     ) -> list[dict[str, Any]]:
         """Label every ledger row active / idle / orphan-* and mark which rows are due for an orphan reap."""
         cur = time.time() if now is None else float(now)
@@ -459,7 +482,8 @@ class TabLedger:
         with self._edit() as data:
             ended = data["endedHosts"]
             alive_cache: dict[str, bool | None] = {}
-            for entry in data["tabs"].values():
+            card_states = orca_card_fn(list(data["tabs"].values()))
+            for tkey, entry in data["tabs"].items():
                 pid = int(entry.get("owner_pid") or 0)
                 start = _parse_start(entry.get("owner_pid_start_time"))
                 key = _host_key(pid, start)
@@ -470,7 +494,22 @@ class TabLedger:
                 idle = max(0.0, cur - last_used)
                 due = False
                 release_touch = False
-                if alive is False:
+                card = card_states.get(tkey)
+                if card is not None:
+                    if card.item_number > 0 and not entry.get("orca_item"):
+                        entry["orca_item"] = card.item_number
+                    if card.dispatch_id and not entry.get("orca_dispatch_id"):
+                        entry["orca_dispatch_id"] = card.dispatch_id
+                if card is not None and card.is_closed:
+                    closed_at = card.closed_at if card.closed_at > 0 else float(entry.setdefault("orca_card_closed_since", cur))
+                    status = "orphan-orca-card-closed"
+                    due = manual or cur - closed_at >= card_close_grace_sec
+                    if alive is False:
+                        entry.setdefault("owner_dead_since", cur)
+                    else:
+                        entry.pop("owner_dead_since", None)
+                elif alive is False:
+                    entry.pop("orca_card_closed_since", None)
                     since = float(entry.setdefault("owner_dead_since", cur))
                     status = "orphan-dead-owner"
                     due = manual or cur - since >= orphan_grace_sec
@@ -481,6 +520,7 @@ class TabLedger:
                         and cur >= max(since, expires) + orphan_grace_sec
                     )
                 else:
+                    entry.pop("orca_card_closed_since", None)
                     entry.pop("owner_dead_since", None)
                     ended_at = ended.get(key)
                     if ended_at is not None and last_used <= float(ended_at):
@@ -505,6 +545,7 @@ class TabLedger:
                         "keep_effective": keep_state == "held",
                         "release_touch": release_touch,
                         "release_keep": keep_state == "expired",
+                        "orca_card_status": card.status if card is not None else "",
                     }
                 )
             live_keys = {k for k, v in alive_cache.items() if v}

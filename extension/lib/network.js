@@ -31,13 +31,14 @@ export function registrableSiteFromUrl(rawUrl) {
   }
 }
 
-export function emitJsonEndpointHint(tabId, url, method, status, mimeType, pageUrl = "") {
+export function emitJsonEndpointHint(tabId, url, method, status, mimeType, pageUrl = "", extra = null) {
   if (!extState.ws || extState.ws.readyState !== WebSocket.OPEN || !url || !pageUrl || !pageUrl.startsWith("http")) return;
   const s1 = registrableSiteFromUrl(url);
   const s2 = registrableSiteFromUrl(pageUrl);
   if (!s1 || !s2 || s1 !== s2) return;
+  const dedupKey = extra && extra.requestBody ? `${method}:${url}:${String(extra.requestBody).slice(0, 120)}` : url;
   const now = Date.now();
-  const last = recentJsonHintUrls.get(url) || 0;
+  const last = recentJsonHintUrls.get(dedupKey) || 0;
   if (now - last < 60000) return;
   if (recentJsonHintUrls.size > 300) {
     for (const [k, ts] of recentJsonHintUrls.entries()) {
@@ -48,8 +49,49 @@ export function emitJsonEndpointHint(tabId, url, method, status, mimeType, pageU
       if (oldest !== undefined) recentJsonHintUrls.delete(oldest);
     }
   }
-  recentJsonHintUrls.set(url, now);
-  pushBridgeEvent({ type: "jsonEndpointHint", tabId, url, method, status, mimeType, pageUrl });
+  recentJsonHintUrls.set(dedupKey, now);
+  const payload = { type: "jsonEndpointHint", tabId, url, method, status, mimeType, pageUrl };
+  if (extra && typeof extra === "object") {
+    if (extra.requestBody !== undefined && extra.requestBody !== null) payload.requestBody = extra.requestBody;
+  }
+  pushBridgeEvent(payload);
+}
+
+export function isReadGuardAllowedRequest(method, postData) {
+  const m = String(method || "GET").toUpperCase();
+  if (m === "GET" || m === "HEAD" || m === "OPTIONS") return true;
+  if (m === "POST" && typeof postData === "string" && postData.trimStart().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(postData);
+      if (parsed && typeof parsed === "object") {
+        const q = String(parsed.query || "").trimStart();
+        if (q.startsWith("query") && !/\bmutation\b/i.test(q.slice(0, 120))) return true;
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function handleReadGuardFetchPaused(tabId, params) {
+  const reqId = params && params.requestId;
+  if (!reqId) return;
+  const req = (params && params.request) || {};
+  const allowed = isReadGuardAllowedRequest(req.method, req.postData);
+  const cap = capturingNetworkTabs.get(tabId);
+  if (!allowed) {
+    if (cap) {
+      cap.blockedWrites = cap.blockedWrites || [];
+      cap.blockedWrites.push({ method: String(req.method || ""), url: String(req.url || "") });
+    }
+    await chrome.debugger.sendCommand({ tabId }, "Fetch.failRequest", {
+      requestId: reqId,
+      errorReason: "BlockedByClient"
+    }).catch(() => {});
+    return;
+  }
+  await chrome.debugger.sendCommand({ tabId }, "Fetch.continueRequest", { requestId: reqId }).catch(() => {});
 }
 
 export function emitNetworkCaptureEntry(tabId, entry) {

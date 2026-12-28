@@ -188,6 +188,7 @@ class AgentClient:
     last_active: float = field(default_factory=time.time)
     in_flight: int = 0
     last_finished: float = 0.0
+    orca_context: dict[str, object] | None = None
 
     @property
     def owner(self) -> str:

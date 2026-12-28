@@ -16,12 +16,14 @@ from fmu.request import visual_request
 from test_native_reliability import native_fixture  # noqa: F401
 
 
+@pytest.mark.live_macos
 @pytest.mark.parametrize("scenario", ["annotations", "preview", "duplicateLabels"])
 def test_native_overlay(native_fixture, scenario, tmp_path):
     subprocess.run([native_fixture, scenario], check=True, timeout=10, cwd=tmp_path)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="AppKit required")
+@pytest.mark.live_macos
 def test_annotation_status_bursts(tmp_path):
     src = Path(__file__).parents[1] / "src/fmu/native/fmu_ax.swift"
     driver = Path(__file__).with_name("annotation_stress.swift")

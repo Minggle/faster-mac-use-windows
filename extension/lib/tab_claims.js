@@ -409,7 +409,8 @@ export function classifyAgentTab(tab, claim, groupTitle, now, ownerActivityMap =
   return { bucket: "B", reason: "idle-agent-tab", idleSec, ownerIdleSec };
 }
 
-export async function checkTabDomSafeToClose(tabId, tabObj) {
+export async function checkTabDomSafeToClose(tabId, tabObj, opts = {}) {
+  const allowProtectedPages = Boolean(opts && opts.allowProtectedPages);
   if (!tabObj) return { safe: false, reason: "missing-tab" };
   if (isDiscardedTab(tabObj)) return { safe: true, reason: "discarded" };
   const url = String(tabObj.url || tabObj.pendingUrl || "");
@@ -484,7 +485,7 @@ export async function checkTabDomSafeToClose(tabId, tabObj) {
       if (!first.safe) return first;
       // A human can pin the page or start a sign-in while the probe runs.
       const live = await chrome.tabs.get(tabId);
-      const reason = tabActivityReason(live) || protectedPageReason(live);
+      const reason = tabActivityReason(live) || (allowProtectedPages ? "" : protectedPageReason(live));
       if (reason) return { safe: false, reason };
       if (live.url !== tabObj.url || live.pendingUrl !== tabObj.pendingUrl || live.windowId !== tabObj.windowId) {
         return { safe: false, reason: "recheck-protected" };
@@ -931,6 +932,7 @@ export async function reapAgentTabs(opts = {}) {
   await loadAgentTabClaims();
   const keep = new Set((opts.keepTabIds || []).map(Number));
   const dryRun = Boolean(opts.dryRun);
+  const allowProtectedPages = Boolean(opts.allowProtectedPages);
   const reason = String(opts.reason || "orphan");
   const now = Date.now();
   const reapedTabs = [];
@@ -972,9 +974,11 @@ export async function reapAgentTabs(opts = {}) {
     }
     if (pendingGroupChecks.has(tid) || isTabInFlight(tid)) return skip("in-flight");
     if (hasActiveDownloadForTab(tid)) return skip("active-download");
-    const protectedReason = protectedPageReason(tab);
-    if (protectedReason) return skip(protectedReason);
-    const domCheck = await checkTabDomSafeToClose(tid, tab);
+    if (!allowProtectedPages) {
+      const protectedReason = protectedPageReason(tab);
+      if (protectedReason) return skip(protectedReason);
+    }
+    const domCheck = await checkTabDomSafeToClose(tid, tab, { allowProtectedPages });
     if (!domCheck.safe) return skip(domCheck.reason);
     const stillEligible = () => agentTabClaims.get(tid) === claim && claim.opened && claim.lastUsedAt === lastUsedAt
       && tabNavGenerations.get(tid) === generation && !hasActiveDownloadForTab(tid)
@@ -1149,7 +1153,7 @@ export async function ensureAgentGroup(tabId, sessionName = "Agent", color = "bl
 }
 
 export async function closeChromeTabIgnoringBeforeUnload(tabId, tabObj = null, canClose = null, force = false) {
-  if (tabId === undefined || tabId === null || (canClose && (isTabInFlight(tabId) || !canClose()))) return false;
+  if (tabId === undefined || tabId === null || (canClose && ((!force && isTabInFlight(tabId)) || !canClose()))) return false;
   closingTabIds.add(tabId);
   stopLiveScreencast(tabId);
   try {
