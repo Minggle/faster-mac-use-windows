@@ -14,40 +14,6 @@ import struct
 import sys
 
 HANDLE = re.compile(r"afh_v1_[A-Za-z0-9_-]+")
-STANDIN_RE = re.compile(r"hidden_[a-z0-9_]+_[0-9a-f]{10}")
-
-
-class LocalSecretVault:
-    """In-memory / env-backed local resolver for zero-plaintext `hidden_*` credential stand-ins."""
-
-    def __init__(self, initial: dict[str, str] | None = None) -> None:
-        self._by_standin: dict[str, str] = dict(initial or {})
-
-    def register(self, standin: str, secret_value: str) -> None:
-        if not STANDIN_RE.fullmatch(standin):
-            raise ValueError(f"Invalid credential stand-in format: {standin!r}")
-        self._by_standin[standin] = secret_value
-
-    def resolve(self, standin: str) -> str:
-        if standin in self._by_standin:
-            return self._by_standin[standin]
-        env_key = f"FMU_SECRET_{standin.upper()}"
-        if env_key in os.environ:
-            return os.environ[env_key]
-        raise KeyError(f"Unresolved credential stand-in: {standin}")
-
-    def resolve_tree(self, data):
-        if isinstance(data, str):
-            if STANDIN_RE.fullmatch(data):
-                return self.resolve(data)
-            if "hidden_" in data:
-                return STANDIN_RE.sub(lambda m: self.resolve(m.group(0)), data)
-            return data
-        if isinstance(data, list):
-            return [self.resolve_tree(v) for v in data]
-        if isinstance(data, dict):
-            return {k: self.resolve_tree(v) for k, v in data.items()}
-        return data
 
 
 def _peer_uid(peer: socket.socket) -> int:

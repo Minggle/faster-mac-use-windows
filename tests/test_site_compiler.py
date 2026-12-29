@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
-from fmu import headlessify
-from fmu.site_compiler import compile_har, compile_samples, heal_site, probe_site
-from fmu.site_mcp import TOOLS
+import pytest
+
+from fmu import cli, headlessify, site_mcp
+from fmu.site_compiler import coerce_args, compile_har, compile_samples, heal_site, probe_site
 
 
 def _sample(url: str, *, method: str = "GET", body: dict | None = None, response: dict | None = None, headers: dict | None = None) -> dict:
@@ -53,10 +55,67 @@ def test_compile_graphql_variables_and_cursor():
 
 def test_compile_har(tmp_path: Path):
     har = tmp_path / "capture.har"
-    har.write_text(json.dumps({"log": {"entries": [{"request": {"url": "https://har.example.test/api/search?q=a", "method": "GET", "headers": [{"name": "Cookie", "value": "sid=secret"}]}, "response": {"status": 200, "content": {"mimeType": "application/json", "text": json.dumps({"items": [{"id": 1}]})}}}]}}))
+    encoded = base64.b64encode(json.dumps({"items": [{"id": 1}]}).encode("utf-8")).decode("ascii")
+    wrapped = encoded[:12] + "\n" + encoded[12:]
+    har.write_text(json.dumps({"log": {"entries": [{
+        "request": {
+            "url": "https://har.example.test/api/search?q=a",
+            "method": "GET",
+            "headers": [
+                {"name": "Cookie", "value": "sid=secret"},
+                {"name": "Cookie", "value": "csrf=tok123456"},
+                {"name": "X-CSRF-Token", "value": "tok123456"},
+            ],
+        },
+        "response": {
+            "status": 200,
+            "content": {"mimeType": "application/json", "encoding": "base64", "text": wrapped},
+        },
+    }]}}))
     adapter = compile_har(har, name="har-demo")["har.example.test"]
     assert adapter["site"] == "har-demo"
+    assert adapter["actions"]["search"]["request"]["auth"] == {
+        "kind": "cookie_to_header",
+        "bindings": [{"header": "x-csrf-token", "cookie": "csrf"}],
+    }
     assert headlessify.audit_adapter_for_secrets(adapter) == []
+
+
+def test_compile_edge_cases_and_coerce_args():
+    compiled = compile_samples([
+        _sample(
+            "https://api.example.test/v1/feed?after=c0",
+            response={"@meta": {"v": 1}, "paging": {"nextCursor": "c1"}, "items": [{"id": 1}]},
+        ),
+        {
+            "url": "https://api.example.test/v1/telemetry",
+            "method": "POST",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "fetch",
+            "request_body": [{"event": "click"}],
+            "response_json": {"ok": True},
+        },
+        _sample(
+            "https://api.example.test/graphql",
+            method="POST",
+            body={"operationName": "RemovePost", "variables": {"id": 42}},
+            response={"data": {"removed": True}},
+        ),
+    ])["api.example.test"]
+    assert "feed" in compiled["actions"]
+    assert "post_telemetry" not in compiled["actions"]
+    assert compiled["actions"]["feed"]["pagination"]["next"] == "paging.nextCursor"
+    assert compiled["actions"]["gql_removepost"]["side_effect"] == "write"
+
+    act = {"args": {"limit": {"type": "int", "required": False}, "after": {"type": "string", "required": False}, "score": {"type": "float", "required": False}}}
+    assert coerce_args(act, {"limit": "10", "after": None}) == {"limit": 10, "after": None}
+    with pytest.raises(ValueError, match="Expected int for limit"):
+        coerce_args(act, {"limit": True})
+    with pytest.raises(ValueError, match="Expected float for score"):
+        coerce_args(act, {"score": False})
+    with pytest.raises(ValueError, match="Unknown site argument: bogus"):
+        coerce_args(act, {"bogus": 1})
 
 
 def test_run_site_action_pages_follows_cursor(tmp_path: Path):
@@ -86,14 +145,11 @@ def test_run_site_action_pages_follows_cursor(tmp_path: Path):
     assert result["data"] == [{"id": "start"}, {"id": "done"}]
 
 
-def test_mcp_two_tools_only():
-    assert [tool["name"] for tool in TOOLS] == ["site_list", "site_call"]
-
-
 def test_probe_accepts_full_post_action_spec_and_audits_headers():
     spec = {
         "domain": "example.test",
         "action": "search",
+        "save": False,
         "actionSpec": {
             "request": {
                 "url": "https://example.test/graphql",
@@ -113,7 +169,15 @@ def test_probe_accepts_full_post_action_spec_and_audits_headers():
     assert result["ok"]
     assert result["action"]["request"]["method"] == "POST"
     assert result["action"]["request"]["body"]["operationName"] == "Search"
-    assert headlessify.audit_adapter_for_secrets({"domain": "example.test", "request": {"headers": {"Authorization": "Bearer secret"}}})
+    bad_spec = {
+        **spec,
+        "actionSpec": {
+            **spec["actionSpec"],
+            "request": {**spec["actionSpec"]["request"], "headers": {"Authorization": "Bearer secret-token-123456"}},
+        },
+    }
+    with pytest.raises(ValueError, match="secret audit"):
+        probe_site(bad_spec, lambda u, o: {}, lambda d, u, o: {})
 
 
 def test_heal_site_l1_l2_l3_and_write_guard(tmp_path: Path):
@@ -121,7 +185,23 @@ def test_heal_site_l1_l2_l3_and_write_guard(tmp_path: Path):
         "read": {"side_effect": "read", "tier": "http", "request": {"method": "GET", "url": "https://heal.example.test/items"}},
         "write": {"side_effect": "write", "tier": "http", "request": {"method": "POST", "url": "https://heal.example.test/items"}},
     }}
-    headlessify.save_adapter(adapter, sites_dir=tmp_path, merge=False)
+    path = headlessify.save_adapter(adapter, sites_dir=tmp_path, merge=False)
+    before = path.read_bytes()
+
+    # Explicit unknown or write action fails cleanly without modifying the adapter.
+    missing = heal_site("heal.example.test", "nope", sites_dir=tmp_path)
+    assert not missing["ok"] and "Unknown action" in missing["error"]
+    write_err = heal_site("heal.example.test", "write", sites_dir=tmp_path)
+    assert not write_err["ok"] and "non-read" in write_err["error"]
+
+    # Unhealed drift preserves prior adapter byte-for-byte with diagnostics.
+    drift = heal_site("heal.example.test", "read", sites_dir=tmp_path, probe=lambda n, s: {"ok": False, "drift_detected": True})
+    assert not drift["ok"]
+    assert path.read_bytes() == before
+    assert drift["diagnostics"]["read"]["prior_preserved"] is True
+    assert "reprobe_command" in drift["diagnostics"]["read"]
+    assert "contract_diff" in drift["diagnostics"]["read"]
+
     calls = []
     def probe(name, spec):
         calls.append(name)
@@ -134,26 +214,6 @@ def test_heal_site_l1_l2_l3_and_write_guard(tmp_path: Path):
     result3 = heal_site("heal.example.test", "read", sites_dir=tmp_path, probe=lambda n, s: {"ok": False, "drift_detected": True}, rerecord=lambda d, n: {"side_effect": "read", "tier": "http", "request": {"method": "GET", "url": "https://heal.example.test/items-v2"}})
     assert result3["healed"]["read"]["level"] == "L3"
     assert (tmp_path / "heal.example.test.yaml.bak").is_file()
-
-
-def test_site_output_budget_preserves_rows_and_marks_truncation():
-    from fmu.headlessify import cap_site_output
-    rows, truncated = cap_site_output([{"id": i, "title": "x" * 100} for i in range(20)], 1024)
-    assert truncated
-    assert rows
-    assert len(str(rows)) <= 1024
-
-
-def test_heal_failure_preserves_prior_adapter(tmp_path: Path):
-    adapter = {"domain": "stable.example.test", "actions": {"read": {"side_effect": "read", "tier": "http", "request": {"method": "GET", "url": "https://stable.example.test/items"}}}}
-    path = headlessify.save_adapter(adapter, sites_dir=tmp_path, merge=False)
-    before = path.read_bytes()
-    result = heal_site("stable.example.test", sites_dir=tmp_path, probe=lambda n, s: {"ok": False, "drift_detected": True})
-    assert not result["ok"]
-    assert path.read_bytes() == before
-    assert result["diagnostics"]["read"]["prior_preserved"] is True
-    assert "reprobe_command" in result["diagnostics"]["read"]
-    assert "contract_diff" in result["diagnostics"]["read"]
 
 
 def test_compile_one_trace_pagination_pn_and_fingerprint():
@@ -172,6 +232,8 @@ def test_compile_one_trace_pagination_pn_and_fingerprint():
 
 def test_cap_site_output_oversized_row_and_auto_action_selection(tmp_path: Path):
     from fmu.headlessify import cap_site_output
+    multi_rows, multi_trunc = cap_site_output([{"id": i, "title": "x" * 100} for i in range(20)], 1024)
+    assert multi_trunc and multi_rows and len(json.dumps(multi_rows, ensure_ascii=False)) <= 1024
     rows, truncated = cap_site_output([{"id": 1, "body": "a" * 2500}], 1024)
     assert truncated
     assert isinstance(rows, list) and len(rows) == 1
@@ -249,8 +311,6 @@ def test_heal_preserves_sibling_actions_and_reports_contract_diff(tmp_path: Path
 
 
 def test_site_mcp_stdio_roundtrip(tmp_path: Path, monkeypatch):
-    from fmu.site_mcp import serve
-
     monkeypatch.setenv("FMU_SITES_DIR", str(tmp_path))
     adapter = {
         "domain": "mcp.example.test",
@@ -264,17 +324,78 @@ def test_site_mcp_stdio_roundtrip(tmp_path: Path, monkeypatch):
     }
     headlessify.save_adapter(adapter, sites_dir=tmp_path, merge=False)
     lines = iter([
+        "{bad json\n",
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n",
-        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n",
-        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "site_list", "arguments": {}}}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "site_list", "arguments": {}}}) + "\n",
+        json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "site_call", "arguments": {"site": "blocked.test", "action": "feed"}}}) + "\n",
         "",
     ])
     out: list[str] = []
-    serve(read_line=lambda: next(lines, ""), write_line=out.append)
+    site_mcp.serve(read_line=lambda: next(lines, ""), write_line=out.append, sites=["mcp.example.test"])
     replies = [json.loads(item) for item in out]
-    assert replies[0]["result"]["serverInfo"]["name"] == "fmu-site"
-    assert [t["name"] for t in replies[1]["result"]["tools"]] == ["site_list", "site_call"]
-    assert any(r["domain"] == "mcp.example.test" for r in replies[2]["result"]["structuredContent"])
+    assert replies[0]["error"]["code"] == -32700
+    assert replies[1]["result"]["serverInfo"]["name"] == "fmu-site"
+    assert replies[2]["result"] == {}
+    assert [t["name"] for t in replies[3]["result"]["tools"]] == [
+        "site_list", "site_call", "site_result", "site_program", "site_batch"
+    ]
+    listed = replies[4]["result"]["structuredContent"]
+    assert any(r["domain"] == "mcp.example.test" for r in listed)
+    assert all("_path" not in r for r in listed)
+    assert replies[5]["result"]["isError"] is True
+    assert "not enabled" in replies[5]["result"]["structuredContent"]["error"]
+
+
+def test_site_mcp_auto_action_routes_mv3_through_daemon(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("FMU_HOME", raising=False)
+    monkeypatch.delenv("FMU_SITES_DIR", raising=False)
+    adapter = {
+        "site": "mv3-demo",
+        "domain": "mv3.example.test",
+        "actions": {
+            "feed": {
+                "side_effect": "read", "tier": "mv3_fetch", "verified": True,
+                "request": {"method": "GET", "url": "https://mv3.example.test/feed", "auth": {"kind": "chrome_session"}},
+            }
+        },
+    }
+    monkeypatch.setattr(headlessify, "load_adapter", lambda site, **kw: adapter if site == "mv3-demo" else None)
+    monkeypatch.setattr(cli, "can_connect_runtime_daemon", lambda: False)
+    seen: list[dict] = []
+
+    def fake_exec(req, entry):
+        seen.append(req)
+        return json.dumps({"ok": True, "site": "mv3-demo", "action": "feed", "tier": "mv3_fetch", "data": []})
+
+    monkeypatch.setattr(cli, "execute_via_daemon", fake_exec)
+    res = site_mcp.site_call("mv3-demo", "")
+    assert res["ok"] is True
+    assert seen and seen[0]["runSite"]["site"] == "mv3-demo"
+
+
+def test_cli_heal_and_kv_flag_parsing(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("FMU_SITES_DIR", str(tmp_path))
+    seen: list[tuple] = []
+    from fmu import site_compiler
+
+    def fake_heal(site, action=None, **kw):
+        seen.append((site, action, kw.get("args"), kw.get("force")))
+        return {"ok": True, "domain": site, "healed": {}, "failed": {}}
+
+    monkeypatch.setattr(site_compiler, "heal_site", fake_heal)
+    rc = cli._run_site_cli(["heal", "demo.test", "--arg", "q", "hello", "--force", "--json"])
+    assert rc == 0 and seen[-1] == ("demo.test", None, {"q": "hello"}, True)
+    rc = cli._run_site_cli(["heal", "demo.test", "--q", "world", "feed"])
+    assert rc == 0 and seen[-1] == ("demo.test", "feed", {"q": "world"}, False)
+
+    args, opts = cli._parse_kv_flags(["--pages=3", "--max-chars=4096", "--arg", "tag", "news"])
+    assert opts["pages"] == 3 and opts["max_chars"] == 4096 and args == {"tag": "news"}
+    for bad in (["--pages"], ["--pages", "abc"], ["--arg", "onlykey"], ["--max-chars"]):
+        with pytest.raises(ValueError):
+            cli._parse_kv_flags(bad)
 
 
 def test_warm_site_tab_reuse_and_shutdown_cleanup():

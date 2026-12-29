@@ -41,7 +41,7 @@ from fmu.permissions import (
 
 
 STAR_HINT_LINE = (
-    "★ Saved you a focus steal? Star & grab 186 site recipes: "
+    "★ First verified bench: 0 tabs, 0 cookies. If fmu saved you time, star it: "
     "https://github.com/lifan-builds/faster-mac-use"
 )
 _STAR_HINT_SUPPRESS_ENVS = (
@@ -60,28 +60,30 @@ def maybe_print_star_hint(
     *,
     is_json: bool = False,
     dry_run: bool = False,
-    verified_bench_success: bool = False,
 ) -> bool:
-    """Persist and optionally print the one-time hint after a verified bench run."""
-    if dry_run or is_json or not verified_bench_success:
+    """Print a once-per-machine GitHub star hint to stderr, only on interactive human TTY runs.
+
+    Called solely after the first verified `fmu bench`; stdout stays untouched.
+    """
+    if is_json or dry_run:
         return False
     if any(
         os.environ.get(k, "").strip() not in ("", "0", "false", "False")
         for k in _STAR_HINT_SUPPRESS_ENVS
     ):
         return False
-    configured = os.environ.get("FMU_HOME", "").strip()
-    if home is None and configured:
-        base = Path(configured).expanduser()
-    else:
-        base = (home or Path.home()) / ".fmu"
+    try:
+        if not (sys.stdout.isatty() and sys.stdin.isatty()):
+            return False
+    except (OSError, ValueError):
+        return False
+    base = (home or Path.home()) / ".fmu"
     marker = base / ".star_hint_shown"
     if marker.exists():
         return False
     try:
         base.mkdir(parents=True, exist_ok=True)
-        with marker.open("x", encoding="utf-8") as handle:
-            handle.write(f"{__version__}\n")
+        marker.write_text(f"{__version__}\n", encoding="utf-8")
     except OSError:
         return False
     print(STAR_HINT_LINE, file=sys.stderr)

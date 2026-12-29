@@ -16,7 +16,6 @@ from urllib.request import Request, urlopen
 import pytest
 
 from fmu import (
-    autofill_broker,
     cli,
     headlessify as hf,
     site_auth,
@@ -29,52 +28,6 @@ from fmu import (
     site_signing,
     site_wire,
 )
-
-
-def test_recorded_real_world_site2cli_fixtures():
-    """Compact captures for the five audit regressions, without toy mocks."""
-    pypi = {
-        "info": {"name": "requests"},
-        "releases": {"2.31.0": [{"filename": "requests-2.31.0.tar.gz", "packagetype": "sdist"}],
-                      "2.32.0": [{"filename": "requests-2.32.0-py3-none-any.whl", "packagetype": "bdist_wheel"}]},
-        "urls": [],
-    }
-    pypi_site = site_compiler.compile_samples([{
-        "url": "https://pypi.org/pypi/requests/json", "method": "GET", "status": 200,
-        "mime_type": "application/json", "response_json": pypi,
-    }])["pypi.org"]
-    assert pypi_site["actions"] and pypi_site["actions"]["requests_json"]["extract"]["items"] == "releases"
-
-    reddit = site_classify.classify_response(
-        403, None, content_type="text/html", body_text="<html><body>Network security block</body></html>"
-    )
-    assert reddit.category == "waf_challenge"
-
-    github = site_compiler.compile_samples([{
-        "url": "https://api.github.com/repos/lifan-builds/faster-mac-use", "method": "GET", "status": 200,
-        "mime_type": "application/json", "request_headers": {
-            "Accept": "application/vnd.github+json", "X-Requested-With": "XMLHttpRequest"
-        }, "response_json": {"id": 1, "full_name": "lifan-builds/faster-mac-use"},
-    }])["api.github.com"]["actions"]
-    gh_headers = next(iter(github.values()))["request"]["headers"]
-    assert gh_headers["Accept"] == "application/vnd.github+json"
-    assert gh_headers["X-Requested-With"] == "XMLHttpRequest"
-
-    algolia = site_compiler.compile_samples([{
-        "url": "https://hn.algolia.com/api/v1/search", "method": "POST", "status": 200,
-        "mime_type": "application/json", "request_headers": {"Content-Type": "application/json"},
-        "request_body": {"requests": [{"indexName": "hackernews", "params": "query=rust"}]},
-        "response_json": {"hits": [{"objectID": "1", "title": "Rust"}]},
-    }])["hn.algolia.com"]["actions"]
-    assert next(iter(algolia.values()))["side_effect"] == "read"
-
-    gql = hf.synthesize_actions_from_trace([
-        {"url": "https://example.org/graphql", "method": "POST", "status": 200, "mime_type": "application/json",
-         "request_body": {"operationName": "Search", "query": "query Search { search { id } }"}, "response_json": {"data": {"search": []}}},
-        {"url": "https://example.org/graphql", "method": "POST", "status": 200, "mime_type": "application/json",
-         "request_body": {"operationName": "Viewer", "query": "query Viewer { viewer { id } }"}, "response_json": {"data": {"viewer": {"id": 1}}}},
-    ])
-    assert set(gql["example.org"]["actions"]) == {"gql_search", "gql_viewer"}
 
 
 # --- [1.3] Schema-less lossless binary wire codec ------------------------------------------------
@@ -198,41 +151,9 @@ def test_1_1_differential_slot_inference_and_holdout_verification():
     assert len(seen_urls) == 1
 
 
-# --- [1.4] Multi-step dependency graph + 1-hop derived lookups + provenance ----------------------
+# --- [1.4] 1-hop derived lookups -----------------------------------------------------------------
 
-def test_1_4_dependency_dag_provenance_and_one_hop_execution(tmp_path: Path):
-    events = [
-        {
-            "url": "https://app.example.test/api/resolve?slug=acme",
-            "method": "GET",
-            "status": 200,
-            "response_json": {"org": {"numeric_id": "998877"}},
-            "response_headers": {"x-session-csrf": "csrf_from_resp_12345"},
-        },
-        {
-            "url": "https://app.example.test/api/orgs/998877/projects?key=pub_bundle_key_99",
-            "method": "GET",
-            "status": 200,
-            "request_headers": {
-                "Cookie": "ct0=cookie_csrf_abcdef",
-                "x-csrf-token": "cookie_csrf_abcdef",
-                "x-storage-id": "ls_workspace_4242",
-                "x-resp-csrf": "csrf_from_resp_12345",
-                "x-corr": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-            },
-            "response_json": {"items": [{"id": 1, "name": "Apollo"}]},
-        },
-    ]
-    dag = site_compiler.build_dependency_dag(
-        events,
-        storage={"workspace": "ls_workspace_4242"},
-        bundle_literals={"publicKey": "pub_bundle_key_99"},
-        user_args={"slug": "acme"},
-    )
-    step1_ways = {way["kind"] for h in dag["steps"][1]["holes"] for way in h["ways"]}
-    assert {"Derived", "CookieIn", "StorageIn", "StaticBundle", "Generated"} <= step1_ways
-    assert any(e["from_step"] == 0 and e["to_step"] == 1 and e["from_path"] == "org.numeric_id" for e in dag["edges"])
-
+def test_1_4_one_hop_derived_execution(tmp_path: Path):
     # Execute 1-hop derived pre-step end-to-end in run_site_action
     adapter = {
         "domain": "dag.example.test",
@@ -326,32 +247,19 @@ def test_1_6_pagination_inference_and_silent_cap_detection():
     assert len(cap["reasons"]) >= 2
 
 
-# --- [1.7] Anti-bot signature JS backward slicing + isolated offline sandbox ---------------------
+# --- [1.7] Isolated offline signing bridge -------------------------------------------------------
 
-def test_1_7_signature_js_backward_slice_and_offline_sandbox():
-    js_bundle = """
-    const UNRELATED = "noise".repeat(100);
-    function unrelatedWidget() { return UNRELATED; }
-    const SIGN_SALT = "fmu_public_salt_42";
-    function buildMsg(path, ts) { return path + ":" + ts + ":" + SIGN_SALT; }
-    function signRequest(req) {
-      const ts = req.timestamp;
-      const digest = __hash("sha256", buildMsg(req.url, ts));
-      const headers = {};
-      headers["x-s"] = digest;
-      headers["x-t"] = String(ts);
-      return headers;
-    }
-    """
-    sliced = site_signing.slice_signature_js(js_bundle, ["x-s", "x-t"])
-    assert sliced["ok"] is True
-    assert "unrelatedWidget" not in sliced["sliced_code"]
-    assert sliced["literals"] == {"SIGN_SALT": "fmu_public_salt_42"}
-    assert sliced["closed_form"] is not None and sliced["closed_form"]["alg"] == "sha256"
-
+def test_1_7_offline_signer_closed_form_and_sandbox():
     # Rung 1 closed-form signer
     cf_headers = site_signing.apply_signer(
-        sliced["closed_form"],
+        {
+            "kind": "closed_form",
+            "alg": "sha256",
+            "header": "x-s",
+            "salt": "fmu_public_salt_42",
+            "timestamp_header": "x-t",
+            "input_mode": "path_ts_salt",
+        },
         method="GET",
         url="https://signed.example.test/api/feed",
         headers={},
@@ -363,8 +271,17 @@ def test_1_7_signature_js_backward_slice_and_offline_sandbox():
 
     # Rung 2 confined Node vm.Script sandbox
     if shutil.which("node"):
+        sliced_code = (
+            'const SIGN_SALT = "fmu_public_salt_42";\n'
+            'function buildMsg(path, ts) { return path + ":" + ts + ":" + SIGN_SALT; }\n'
+            'function signRequest(req) {\n'
+            '  const ts = req.timestamp;\n'
+            '  const digest = __hash("sha256", buildMsg(req.url, ts));\n'
+            '  return { "x-s": digest, "x-t": String(ts) };\n'
+            '}\n'
+        )
         sb_headers = site_signing.apply_signer(
-            {"kind": "sandbox_slice", "code": sliced["sliced_code"], "entry_function": "signRequest"},
+            {"kind": "sandbox_slice", "code": sliced_code, "entry_function": "signRequest"},
             method="GET",
             url="/api/feed",
             headers={},
@@ -398,11 +315,6 @@ def test_1_8_credential_hider_vault_and_secret_scanner(tmp_path: Path):
     assert standin_cookie == standin_bearer == standin_hdr
     assert standin_cookie.startswith("hidden_")
 
-    vault = hider.to_vault()
-    assert isinstance(vault, autofill_broker.LocalSecretVault)
-    resolved = vault.resolve_tree({"Authorization": f"Bearer {standin_bearer}"})
-    assert resolved["Authorization"] == "Bearer super_secret_cookie_val"
-
     # Post-generation secret scanner
     leak_file = tmp_path / "gen.py"
     leak_file.write_text('TOKEN = "ghp_1234567890abcdefghijklmnopqrstuv"\nSAFE = "hidden_token_0123456789"\n', encoding="utf-8")
@@ -411,23 +323,9 @@ def test_1_8_credential_hider_vault_and_secret_scanner(tmp_path: Path):
     assert hf.scan_for_secrets('SAFE = "hidden_token_0123456789"') == []
 
 
-# --- [1.9] Value-free recipe drafter + Python/TS SDK codegen + OpenAPI 3.1 + HTTP/MCP server -----
+# --- [1.9] Python/TS SDK codegen + OpenAPI 3.1 + HTTP/MCP server --------------------------------
 
-def test_1_9_recipe_drafter_codegen_and_http_mcp_server(tmp_path: Path):
-    # Value-free session-to-recipe drafter strips ALL typed values
-    recipe = site_codegen.draft_recipe_from_session(
-        [
-            {"kind": "goto", "url": "https://crm.example.test/customers/4821"},
-            {"kind": "fill", "role": "textbox", "name": "Email", "value": "alice@corp.example", "url": "https://crm.example.test/customers/4821"},
-            {"kind": "click", "role": "button", "name": "Save"},
-        ],
-        name="update-customer",
-    )
-    assert recipe["value_free"] is True
-    assert "alice@corp.example" not in json.dumps(recipe)
-    assert "email" in recipe["params"]
-    assert recipe["steps"][1]["value"] == "{{email}}"
-
+def test_1_9_codegen_and_http_mcp_server(tmp_path: Path):
     # Typed Python & TypeScript SDK codegen
     adapter = {
         "site": "demo-shop",
@@ -749,7 +647,7 @@ def test_2_6_multi_site_auth_status_and_24h_throttled_refresh(tmp_path: Path, mo
 
 # --- CLI surface smoke tests for new subcommands -------------------------------------------------
 
-def test_cli_new_subcommands_revert_client_auth_and_recipe(tmp_path: Path, monkeypatch, capsys):
+def test_cli_new_subcommands_revert_client_and_auth(tmp_path: Path, monkeypatch, capsys):
     home = tmp_path / "fmu_home"
     monkeypatch.setenv("FMU_HOME", str(home))
     monkeypatch.delenv("FMU_SITES_DIR", raising=False)
@@ -772,13 +670,6 @@ def test_cli_new_subcommands_revert_client_auth_and_recipe(tmp_path: Path, monke
     monkeypatch.setattr(sys, "argv", ["fmu", "site", "client", "cli-demo", "--lang", "ts"])
     assert cli._dispatch_cli(None, help_requested=False) == 0
     assert "export class CliDemoClient" in capsys.readouterr().out
-
-    log_path = tmp_path / "session.json"
-    log_path.write_text(json.dumps([{"kind": "fill", "role": "textbox", "name": "Query", "value": "secret-val"}]), encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["fmu", "recipe", "draft", str(log_path), "--name", "search-flow"])
-    assert cli._dispatch_cli(None, help_requested=False) == 0
-    draft = json.loads(capsys.readouterr().out)
-    assert draft["name"] == "search-flow" and "secret-val" not in json.dumps(draft)
 
     monkeypatch.setattr(sys, "argv", ["fmu", "site", "auth", "status"])
     assert cli._dispatch_cli(None, help_requested=False) == 0

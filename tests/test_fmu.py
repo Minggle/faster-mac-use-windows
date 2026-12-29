@@ -16,8 +16,6 @@ import unittest
 from typing import Any
 from unittest import mock
 
-import pytest
-
 import _test_env  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,7 +85,6 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertEqual([call.kwargs["agent"] for call in watchdog.call_args_list], ["audit.worker", "second"])
         self.assertEqual([call.args[1]["agent"] for call in batches.call_args_list], ["audit.worker", "second"])
 
-    @pytest.mark.live_macos
     def test_01_web_uid_stability_and_top_banner_no_avalanche(self) -> None:
         url = f"{self.server.base_url}/orders"
         with BackgroundIntrusionGuard() as guard:
@@ -190,7 +187,6 @@ class TestFasterMacUse(unittest.TestCase):
         mac_err = self.rt.execute({"surface": "app", "app": "NonExistentApp_XYZ_999"})
         self.assertIn("Error: app not found", mac_err)
 
-    @pytest.mark.live_macos
     def test_06_mac_native_calculator_and_aliases(self) -> None:
         with BackgroundIntrusionGuard() as guard:
             # Ensure Calculator starts at 0 before baseline snapshot
@@ -255,7 +251,6 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertLess(metrics["cumulative_input_tokens_masked"], metrics["cumulative_input_tokens_unmasked"])
         self.assertLess(metrics["peak_context_masked"], metrics["peak_context_unmasked"])
 
-    @pytest.mark.live_macos
     def test_08_cli_warm_daemon_persistence_across_processes(self) -> None:
         subprocess.run(
             [
@@ -306,7 +301,6 @@ class TestFasterMacUse(unittest.TestCase):
         })
         self.assertIn("ENT-1000-OK", out_web)
 
-    @pytest.mark.live_macos
     def test_09_calculator_crash_recovery(self) -> None:
         if self._calculator_was_running:
             self.skipTest("Never force-quit a Calculator session that predates the suite")
@@ -347,7 +341,6 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertNotIn("! errors:", recovered)
         self.assertIn("42", recovered)
 
-    @pytest.mark.live_macos
     def test_10_multi_handle_repl_comments_and_cli_flags(self) -> None:
         url = f"{self.server.base_url}/pricing"
         # Single REPL block touching both TabHandle and AppHandle + inline // comments + backticks
@@ -379,7 +372,6 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertIn('"protocolVersion"', mcp_out)
         self.assertIn('"name": "cua"', mcp_out)
 
-    @pytest.mark.live_macos
     def test_11_multi_cursor_parallel_agents_and_isolation(self) -> None:
         orders_url = f"{self.server.base_url}/orders"
         pricing_url = f"{self.server.base_url}/pricing"
@@ -455,7 +447,6 @@ class TestFasterMacUse(unittest.TestCase):
         rep = guard.stop()
         self.assertTrue(rep.passed_background_invariant, f"Intrusion detected: {rep}")
 
-    @pytest.mark.live_macos
     def test_12_concurrent_daemon_socket_multi_agent(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -546,7 +537,6 @@ class TestFasterMacUse(unittest.TestCase):
         )
         self.assertIn("APPROVED #ORD-425", out3)
 
-    @pytest.mark.live_macos
     def test_14_edge_cases_query_fulltable_goto_ordering_and_parallel_error_isolation(self) -> None:
         pricing_url = f"{self.server.base_url}/pricing"
         orders_url = f"{self.server.base_url}/orders"
@@ -920,7 +910,6 @@ class TestFasterMacUse(unittest.TestCase):
         self.assertNotIn('bridge="mv3"', fallback_out)
         self.assertIn("Generate Quote Token", fallback_out)
 
-    @pytest.mark.live_macos
     def test_19_ax_observer_dirty_tracking_and_fast_diff(self) -> None:
         # Initial snapshot registers AXObserver on Calculator PID
         snap = self.rt.execute(
@@ -1491,7 +1480,6 @@ globalThis.chrome = {
             if node_proc.stderr:
                 node_proc.stderr.close()
 
-    @pytest.mark.live_macos
     def test_25_telemetry_perf_logging_privacy_sanitization_and_perf_report(self) -> None:
         from fmu.telemetry import flush_telemetry, load_perf_events
 
@@ -1605,7 +1593,6 @@ globalThis.chrome = {
             if load_prefs().get("livePreview", True) != before.get("livePreview", True):
                 self.rt.execute({"togglePreview": True})
 
-    @pytest.mark.live_macos
     def test_live_view_off_persists_and_hides_monitor_during_work(self) -> None:
         from fmu.browser_engine import _preview_enabled
         from fmu.prefs import load_prefs
@@ -1625,7 +1612,6 @@ globalThis.chrome = {
             self.assertIn("hud=true", on)
             self.assertIs(load_prefs()["liveView"], True)
 
-    @pytest.mark.live_macos
     def test_menu_bar_menu_has_live_view_toggle_and_drawn_icons(self) -> None:
         import re
 
@@ -1641,7 +1627,6 @@ globalThis.chrome = {
             self.assertNotIn("[x] Show Live View Monitor", unchecked)
             self.assertNotIn("Large HD Live Screen Monitor", unchecked)
 
-    @pytest.mark.live_macos
     def test_26_macos_menubar_working_status_and_one_click_stop(self) -> None:
         import threading
 
@@ -1880,7 +1865,6 @@ globalThis.chrome = {
         self.assertNotIn("Error: invalid request schema", ax_out)
         self.assertIn('app="Calculator"', ax_out)
 
-    @pytest.mark.live_macos
     def test_28_live_pixel_view_screencast_fragmented_ws_and_zoom(self) -> None:
         import base64
         import hashlib
@@ -3060,7 +3044,6 @@ return { count, detached, attached: Array.from(attachedDebuggers), hosts: stored
         finally:
             rt.shutdown()
 
-    @pytest.mark.live_macos
     def test_mac_screenshot_uses_selected_accessibility_window(self) -> None:
         import struct
 

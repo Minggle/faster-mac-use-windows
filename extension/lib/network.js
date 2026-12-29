@@ -261,3 +261,47 @@ export async function handleBgFetch(params = {}) {
     if (timer) clearTimeout(timer);
   }
 }
+
+// [4.5] Single-IPC bounded concurrent batch fetch inside Chrome MV3 service worker.
+export async function handleBgFetchBatch(params = {}) {
+  const requests = Array.isArray(params.requests) ? params.requests : [];
+  if (requests.length === 0) {
+    return { ok: true, count: 0, ms: 0, results: [] };
+  }
+  const capped = requests.slice(0, 200);
+  const concurrency = Math.max(1, Math.min(6, Number(params.concurrency || 4)));
+  const t0 = Date.now();
+  const results = new Array(capped.length);
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= capped.length) return;
+      const item = capped[idx] || {};
+      try {
+        results[idx] = await handleBgFetch(item);
+      } catch (err) {
+        results[idx] = {
+          ok: false,
+          status: 0,
+          url: String(item.url || ""),
+          error: String((err && err.message) || err || "bgFetch failed"),
+          ms: 0
+        };
+      }
+    }
+  }
+
+  const workers = [];
+  for (let i = 0; i < Math.min(concurrency, capped.length); i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  return {
+    ok: results.every(r => r && r.ok),
+    count: results.length,
+    ms: Date.now() - t0,
+    results
+  };
+}

@@ -190,6 +190,53 @@ export const BLOB_REVOKE_DEFER_SCRIPT = `(() => {
   } catch (_) {}
 })();`;
 
+// [3.5] Zero-overhead single-injection stealth anti-detection patch.
+// Guards against double-injection via a non-enumerable property on EventTarget.prototype
+// (invisible to window key scans) and ensures navigator.webdriver === false (not undefined).
+export const STEALTH_PATCH_JS = `(() => {
+  try {
+    if (EventTarget.prototype.__lsn) return;
+    Object.defineProperty(EventTarget.prototype, "__lsn", {
+      value: 1,
+      enumerable: false,
+      configurable: false,
+      writable: false
+    });
+    const navProto = Object.getPrototypeOf(navigator);
+    if (navProto) {
+      Object.defineProperty(navProto, "webdriver", {
+        get: () => false,
+        configurable: true,
+        enumerable: true
+      });
+    }
+    if (typeof window.chrome === "undefined") {
+      Object.defineProperty(window, "chrome", {
+        value: { runtime: {}, app: { isInstalled: false } },
+        configurable: true,
+        enumerable: true
+      });
+    } else if (window.chrome && typeof window.chrome.runtime === "undefined") {
+      window.chrome.runtime = {};
+    }
+    if (Array.isArray(navigator.languages) && navigator.languages.length === 0) {
+      Object.defineProperty(navProto, "languages", {
+        get: () => ["en-US", "en"],
+        configurable: true
+      });
+    }
+    if (navigator.permissions && typeof navigator.permissions.query === "function") {
+      const origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = (params) => {
+        if (params && params.name === "notifications" && typeof Notification !== "undefined") {
+          return Promise.resolve({ state: Notification.permission });
+        }
+        return origQuery(params);
+      };
+    }
+  } catch (_) {}
+})();`;
+
 export function currentTabNavGeneration(tabId) {
   let gen = tabNavGenerations.get(tabId);
   if (!gen) {

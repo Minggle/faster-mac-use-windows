@@ -61,7 +61,8 @@ import {
   handleReadGuardFetchPaused,
   shouldCaptureNetworkCandidate,
   finalizeCapturedNetworkRequest,
-  handleBgFetch
+  handleBgFetch,
+  handleBgFetchBatch
 } from "./lib/network.js";
 import { readRecaptchaChallengeFrame, dispatchHumanizedClick } from "./lib/cdp_input.js";
 import { buildUploadCandidateSelectors, confirmUpload, FIND_FILE_INPUT_DEEP_JS, setInputFilesOnTab, streamFilesViaHttpOnTab } from "./lib/eval_upload.js";
@@ -1034,6 +1035,10 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
     }
     if (method === "bgFetch") {
       const res = await handleBgFetch(params);
+      return { id, result: res };
+    }
+    if (method === "bgFetchBatch") {
+      const res = await handleBgFetchBatch(params);
       return { id, result: res };
     }
     if (method === "startNetworkCapture") {

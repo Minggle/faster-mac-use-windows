@@ -88,13 +88,11 @@ def input_probe(tmp_path_factory):
     return binary
 
 
-@pytest.mark.live_macos
 @pytest.mark.parametrize("scenario", ["events", "layouts"])
 def test_native_events_and_layouts(input_probe, scenario):
     subprocess.run([input_probe, scenario], check=True, timeout=10)
 
 
-@pytest.mark.live_macos
 @pytest.mark.parametrize("scenario,signum", [
     ("stop", 0), ("exit", 0), ("signal", signal.SIGINT), ("signal", signal.SIGTERM), ("signal", signal.SIGHUP),
 ])

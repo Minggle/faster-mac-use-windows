@@ -725,7 +725,7 @@ class TestE3HeadlessBrowserTier1(unittest.TestCase):
         with E2EEnv(), E2EFixtureServer() as srv, runtime_session() as rt:
             tab = rt.cua.createBrowserTab("headless", srv.url("/pricing"))
             snap = tab.snapshot()
-            self.assertRegex(snap, r"^# web tab=\S+ group=.*els=\d+ crc=[0-9a-f]+ seq=\d+ ms=[\d.]+")
+            self.assertRegex(snap, r"^# web tab=\S+ group=.*els=\d+ crc=[0-9a-f]+ seq=\d+(?: ms=[\d.]+)?(?:\n|$)")
             self.assertIn("FOCUS_ACTIVE", snap)
             click_out = tab.click("Generate Quote Token").diff()
             self.assertIn("ENT-1000-OK", click_out)

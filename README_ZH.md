@@ -230,7 +230,3 @@ fmu opencli bilibili creator-stats BV1pFkrzkENm
 感谢 [LINUX DO](https://linux.do) 社区的开源氛围与技术交流支持。
 
 核心引擎与扩展基于 [AGPL-3.0-only](LICENSE) 开源，并附带 [ATTRIBUTION.md](ATTRIBUTION.md) 中的 Section 7 署名条款；仅修改核心代码（`src/`、`extension/`）的 PR 需一次性签署 [CLA](CLA.md)，站点配置 / 技能 / 文档 PR 无需签署。觉得顺手的话，欢迎点个 Star 支持一下。
-
-[![10-second Agent Autofill demo](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/agent-autofill-demo-10s.gif)](https://github.com/lifan-builds/agent-autofill)
-
-**[在 GitHub 给 Faster Mac Use 点 Star](https://github.com/lifan-builds/faster-mac-use)** · 搭配 **[Agent Autofill](https://github.com/lifan-builds/agent-autofill)**，安全完成表单填充和一次性登录交接。
