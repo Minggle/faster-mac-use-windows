@@ -726,7 +726,18 @@ class TestAuditFixes170CliGuardSessions(unittest.TestCase):
                         if not chunks:
                             continue
                         if json.loads(b"".join(chunks)).get("runtimeHandshake"):
-                            conn.sendall(json.dumps({"runtimeVersion": cli.__version__}).encode())
+                            conn.sendall(
+                                (
+                                    json.dumps(
+                                        {
+                                            "runtimeVersion": cli.__version__,
+                                            "conditionWaits": True,
+                                            "formTargets": True,
+                                        }
+                                    )
+                                    + "\n"
+                                ).encode()
+                            )
                         else:
                             conn.sendall(b"# web ok\n")
 

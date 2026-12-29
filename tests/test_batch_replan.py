@@ -611,6 +611,18 @@ def test_option1_multi_session_fifo_popover_and_stop_resume():
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=3)
+            # `fmu preview on` invokes MacNativeEngine.ensure_daemon(), which may replace `proc`
+            # with a launchctl-detached fmu-ax bound to `sock_path`. Always reap it so no orphan
+            # menu bar icon remains after the test exits.
+            from fmu.platform.macos.desktop import _pkill_daemon_pattern
+
+            subprocess.run(
+                ["pkill", "-f", _pkill_daemon_pattern(str(sock_path))],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
 
 
 def test_option1_browser_engine_profile_match_and_no_stale_done_preview(monkeypatch):
