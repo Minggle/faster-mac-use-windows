@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -76,6 +75,15 @@ def _init_orca_dbs(data_dir: Path) -> tuple[Path, Path]:
             owner_dispatch_id TEXT NOT NULL,
             terminal_handle TEXT NOT NULL,
             process_incarnation TEXT
+        );
+        CREATE TABLE dispatch_contexts (
+            id TEXT PRIMARY KEY,
+            assignee_handle TEXT,
+            assignee_orca_session_id TEXT,
+            process_incarnation TEXT,
+            retry_of_dispatch_id TEXT,
+            follow_up_of_dispatch_id TEXT,
+            creator_dispatch_id TEXT
         );
         """
     )
@@ -478,6 +486,153 @@ class OrcaCardTabCleanupTests(unittest.TestCase):
         self.assertEqual(skipped_by_id[2], "user-touched")
         self.assertEqual(skipped_by_id[3], "keep:handoff")
         self.assertEqual(skipped_by_id[4], "not-fmu-opened")
+
+    def test_cleanup_without_selector_splits_allow_protected_pages_by_card_closed(self) -> None:
+        self._add_item(777, "done", closed_at_s=3000.0, dispatch_id="ctx_777")
+        orca_closed = {"itemNumber": 777, "dispatchId": "ctx_777", "dataDir": str(self.orca_dir)}
+        with mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": str(self.ledger_path)}, clear=False):
+            self.ledger.record(101, profile_id="prof-1", owner=self.live_owner, url="https://card-closed.example.com/", orca=orca_closed, now=2900.0)
+            self.ledger.record(102, profile_id="prof-1", owner=self.live_owner, url="https://idle-protected.example.com/login", now=100.0)
+            tabs = [
+                _tab(101, "https://card-closed.example.com/", owner=self.live_owner, lastUsedAt=2_900_000, bucket="C", reason="auth-or-payment-title"),
+                _tab(102, "https://idle-protected.example.com/login", owner=self.live_owner, lastUsedAt=100_000, bucket="C", reason="auth-or-payment-title"),
+            ]
+            bridge = _FakeBridge(tabs)
+            engine = BrowserEngine()
+            engine._ext_bridge_inst = bridge  # type: ignore[assignment]
+            try:
+                rep = engine.agent_tabs_report(cleanup=True, dry_run=True, idle_minutes=30, now=5000.0)
+                self.assertEqual([r["tabId"] for r in rep["reaped"]], [101])
+                reap_calls = [(p["tabs"], bool(p.get("allowProtectedPages"))) for m, p in bridge.calls if m == "reapAgentTabs"]
+                self.assertEqual(
+                    [([t["tabId"] for t in ts], allow) for ts, allow in reap_calls],
+                    [([101], True)],
+                )
+                # Also verify when tab 102 is bucket B in report (reapable), it still passes allowProtectedPages=False
+                tabs[1]["bucket"] = "B"
+                tabs[1]["reason"] = "idle-agent-tab"
+                bridge.calls.clear()
+                engine.agent_tabs_report(cleanup=True, dry_run=True, idle_minutes=30, now=5000.0)
+                reap_calls2 = [(p["tabs"], bool(p.get("allowProtectedPages"))) for m, p in bridge.calls if m == "reapAgentTabs"]
+                self.assertEqual(
+                    [([t["tabId"] for t in ts], allow) for ts, allow in reap_calls2],
+                    [([102], False), ([101], True)],
+                )
+            finally:
+                engine.shutdown()
+
+    def test_dispatch_context_retry_and_subworker_chain_resolves_card_close(self) -> None:
+        self._add_item(960, "done", closed_at_s=5000.0, dispatch_id="ctx_root")
+        con = sqlite3.connect(self.orch_db)
+        con.execute(
+            "INSERT INTO dispatch_contexts(id, assignee_handle, assignee_orca_session_id, process_incarnation, retry_of_dispatch_id) VALUES (?, ?, ?, ?, ?)",
+            ("ctx_retry", "structworker_retry", "sess-retry", "structured:sess-retry", "ctx_root"),
+        )
+        con.execute(
+            "INSERT INTO dispatch_contexts(id, assignee_handle, assignee_orca_session_id, process_incarnation, creator_dispatch_id) VALUES (?, ?, ?, ?, ?)",
+            ("ctx_sub", "structworker_sub", "sess-sub", "structured:sess-sub", "ctx_retry"),
+        )
+        con.commit()
+        con.close()
+
+        # Sub-worker resolves item 960 through creator -> retry -> root item_links.
+        ctx = resolve_orca_context({"_orca": {"sessionId": "sess-sub", "dataDir": str(self.orca_dir)}})
+        self.assertIsNotNone(ctx)
+        assert ctx is not None
+        self.assertEqual(ctx["dispatchId"], "ctx_sub")
+        self.assertEqual(ctx["itemNumber"], 960)
+
+        # Ledger entry recorded with only dispatchId still detects closed card via dispatch_contexts chain.
+        self.ledger.record(
+            301,
+            profile_id="prof-1",
+            owner=self.live_owner,
+            url="https://subworker.example.com",
+            orca={"dispatchId": "ctx_sub", "dataDir": str(self.orca_dir)},
+            now=4990.0,
+        )
+        classified = {
+            r["tab_id"]: r
+            for r in self.ledger.classify(5020.0, idle_sec=1800, orphan_grace_sec=120, session_end_grace_sec=30, card_close_grace_sec=15)
+        }
+        self.assertEqual(classified[301]["status"], "orphan-orca-card-closed")
+        self.assertEqual(classified[301]["orca_item"], 960)
+        self.assertTrue(classified[301]["orphan_due"])
+
+        # resolve_item_match_keys expands downward to include retry + subworker dispatches.
+        dispatches, _ = resolve_item_match_keys(960, data_dirs=[self.orca_dir])
+        self.assertEqual(dispatches, {"ctx_root", "ctx_retry", "ctx_sub"})
+
+    def test_host_pid_fallback_recovers_stripped_mcp_orca_env(self) -> None:
+        self._add_dispatch("ctx_codex", "structworker_codex", "sess-codex")
+        self._add_item(965, "working", dispatch_id="ctx_codex")
+        fake_env = {
+            "sessionId": "sess-codex",
+            "terminalHandle": "structworker_codex",
+            "dataDir": str(self.orca_dir),
+        }
+        with mock.patch("fmu.orca_context.collect_orca_env_from_pid", return_value=fake_env) as p_fn:
+            resolved = resolve_orca_context({}, host_pid=42424)
+        p_fn.assert_called_once_with(42424)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved["dispatchId"], "ctx_codex")
+        self.assertEqual(resolved["itemNumber"], 965)
+
+    def test_extension_frozen_background_agent_tab_reaps_without_probe_timeout(self) -> None:
+        preamble = """
+            const tabs = new Map([
+              [1, { id: 1, windowId: 10, groupId: 1, active: false, pinned: false, audible: false, discarded: false, frozen: true, status: "complete", url: "https://closesnow.cv/storms", title: "CloseSnow" }],
+              [2, { id: 2, windowId: 10, groupId: 1, active: false, pinned: false, audible: false, discarded: false, frozen: true, status: "complete", url: "https://closesnow.cv/from/sea", title: "CloseSnow" }],
+              [3, { id: 3, windowId: 10, groupId: -1, active: false, pinned: false, audible: false, discarded: false, frozen: true, status: "complete", url: "https://human.example.com/", title: "Personal" }]
+            ]);
+            const removed = [];
+            let executeCalls = 0;
+            const noop = { addListener() {} };
+            globalThis.chrome = {
+              runtime: { getManifest: () => ({ version: "1.0.0" }), onStartup: noop, onInstalled: noop, onMessage: noop },
+              alarms: { create() {}, onAlarm: noop },
+              storage: { session: { async get() { return {}; }, async set() {} }, local: { async get() { return {}; }, async set() {} } },
+              tabs: {
+                onCreated: noop, onRemoved: noop, onActivated: noop, onUpdated: noop, onReplaced: noop,
+                async get(id) { return tabs.get(id) || null; },
+                async query() { return [...tabs.values()]; },
+                async remove(id) { removed.push(id); tabs.delete(id); }
+              },
+              tabGroups: { onUpdated: noop, onRemoved: noop, async query() { return []; } },
+              debugger: { onEvent: noop, onDetach: noop },
+              downloads: { onCreated: noop, onChanged: noop, onDeterminingFilename: noop },
+              scripting: {
+                async executeScript() {
+                  executeCalls += 1;
+                  return new Promise(() => {});
+                }
+              }
+            };
+        """
+        body = """
+            const mod = await import("./extension/lib/tab_claims.js");
+            await mod.claimTab(1, "codex:1:1:x", true, "t1");
+            await mod.claimTab(2, "codex:1:1:x", true, "t2", { userTouched: true });
+            const res = await mod.reapAgentTabs({
+              tabs: [1, 2, 3].map(tabId => ({ tabId, owner: "codex:1:1:x" })),
+              dryRun: false,
+              reason: "orphan-owner"
+            });
+            return {
+              reapedIds: res.reapedTabs.map(t => t.tabId),
+              skipped: res.skipped,
+              removed,
+              executeCalls
+            };
+        """
+        out = run_bg_json(preamble, body)
+        self.assertEqual(out["reapedIds"], [1])
+        self.assertEqual(out["removed"], [1])
+        self.assertEqual(out["executeCalls"], 0)
+        skipped_by_id = {s["tabId"]: s["reason"] for s in out["skipped"]}
+        self.assertEqual(skipped_by_id[2], "user-touched")
+        self.assertEqual(skipped_by_id[3], "not-fmu-opened")
 
 
 if __name__ == "__main__":

@@ -413,6 +413,7 @@ export async function checkTabDomSafeToClose(tabId, tabObj, opts = {}) {
   const allowProtectedPages = Boolean(opts && opts.allowProtectedPages);
   if (!tabObj) return { safe: false, reason: "missing-tab" };
   if (isDiscardedTab(tabObj)) return { safe: true, reason: "discarded" };
+  if (tabObj.frozen === true) return { safe: true, reason: "frozen" };
   const url = String(tabObj.url || tabObj.pendingUrl || "");
   if (BLANK_OR_ERROR_URL_RE.test(url)) return { safe: true, reason: "blank-or-error" };
   if (!isDebuggableTabUrl(url)) return { safe: false, reason: "non-web-url" };
@@ -493,13 +494,14 @@ export async function checkTabDomSafeToClose(tabId, tabObj, opts = {}) {
       return first;
     }
     return { safe: false, reason: "probe-empty" };
-  } catch (_) {
+  } catch (err) {
+    console.warn("[fmu] checkTabDomSafeToClose failed:", tabId, err && err.message ? err.message : err);
     return { safe: false, reason: "probe-failed" };
   }
 }
 
 export async function checkTabHasPlayingMedia(tabId, tabObj) {
-  if (!tabObj || isDiscardedTab(tabObj)) return false;
+  if (!tabObj || isDiscardedTab(tabObj) || tabObj.frozen === true) return false;
   const url = String(tabObj.url || tabObj.pendingUrl || "");
   if (BLANK_OR_ERROR_URL_RE.test(url) || !isDebuggableTabUrl(url)) return false;
   if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
@@ -827,6 +829,7 @@ export async function sweepAgentTabsImpl(opts = {}) {
       audible: Boolean(item.tab.audible),
       muted: Boolean(item.tab.mutedInfo && item.tab.mutedInfo.muted),
       discarded: Boolean(item.discarded),
+      frozen: Boolean(item.tab.frozen),
       url: String(item.tab.url || item.tab.pendingUrl || ""),
       title: String(item.tab.title || ""),
       bucket: item.bucket,

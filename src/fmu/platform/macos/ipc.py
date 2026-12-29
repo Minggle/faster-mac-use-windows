@@ -159,6 +159,7 @@ class UnixSocketIPC:
         stop_event: threading.Event,
         *,
         on_ready: Callable[[], None] | None = None,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         lock = FlockFileLock(self.daemon_lock_path())
         if not lock.acquire(timeout=0):
@@ -171,11 +172,16 @@ class UnixSocketIPC:
         srv.bind(self.socket_path)
         srv.listen(32)
         inspector = MacProcessInspector()
+        shutdown_done = threading.Event()
+        reply_sent = threading.Event()
+        waiter_lock = threading.Lock()
+        shutdown_waiters = 0
 
         if on_ready is not None:
             on_ready()
 
         def _handle_client(conn: socket.socket) -> None:
+            nonlocal shutdown_waiters
             try:
                 chunks: list[bytes] = []
                 while True:
@@ -197,14 +203,27 @@ class UnixSocketIPC:
                     if not allowed:
                         conn.sendall(((reason or "Error: refused shutdown_daemon") + "\n").encode("utf-8"))
                         return
-                    conn.sendall(b"# fmu daemon stopped\n")
+                    with waiter_lock:
+                        shutdown_waiters += 1
+                        reply_sent.clear()
                     stop_event.set()
                     try:
                         s_wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s_wake.settimeout(0.5)
                         s_wake.connect(self.socket_path)
                         s_wake.close()
                     except OSError:
                         pass
+                    try:
+                        if shutdown_done.wait(timeout=8.0):
+                            conn.sendall(b"# fmu daemon stopped\n")
+                        else:
+                            conn.sendall(b"Error: fmu daemon shutdown did not complete before timeout\n")
+                    finally:
+                        with waiter_lock:
+                            shutdown_waiters -= 1
+                            if shutdown_waiters == 0:
+                                reply_sent.set()
                     return
                 pid = inspector.resolve_peer_pid(conn)
                 resp = handler(req, pid)
@@ -231,5 +250,14 @@ class UnixSocketIPC:
         finally:
             srv.close()
             sock_file.unlink(missing_ok=True)
-            # Waiting daemons already hold descriptors for this inode; keep the lock file.
-            lock.release()
+            try:
+                if on_shutdown is not None:
+                    on_shutdown()
+            finally:
+                # Waiting daemons already hold descriptors for this inode; keep the lock file.
+                lock.release()
+                shutdown_done.set()
+                with waiter_lock:
+                    has_waiters = shutdown_waiters > 0
+                if has_waiters:
+                    reply_sent.wait(timeout=0.5)

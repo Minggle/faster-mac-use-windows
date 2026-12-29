@@ -40,7 +40,7 @@ try:
     import tiktoken as _tiktoken
 
     _ENC = _tiktoken.get_encoding("o200k_base")
-except Exception:
+except (ImportError, OSError, ValueError):
     _ENC = None
 
 
@@ -5175,25 +5175,42 @@ class FasterMacUseRuntime:
                 agent="parallel",
             )
 
-    def _close_warm_site_tabs(self, *, max_age: float | None = 60.0) -> None:
-        now = time.monotonic()
-        with self._global_lock:
-            expired: list[tuple[str, Any]] = []
-            for dom, (handle, ts) in list(self._site_warm_tabs.items()):
-                alive = self.browser._is_session_alive(self.browser._tabs.get(getattr(handle, "tab_id", "")))
-                if not alive or max_age is None or (now - ts) >= max_age:
-                    self._site_warm_tabs.pop(dom, None)
-                    if alive:
-                        expired.append((dom, handle))
-            while len(self._site_warm_tabs) > 4:
-                oldest_dom = min(self._site_warm_tabs, key=lambda k: self._site_warm_tabs[k][1])
-                handle, _ = self._site_warm_tabs.pop(oldest_dom)
-                expired.append((oldest_dom, handle))
-        for _dom, handle in expired:
-            try:
-                handle.close()
-            except (OSError, RuntimeError, ValueError):
-                pass
+    def _close_warm_site_tabs(self, *, max_age: float | None = 60.0, timeout_s: float | None = None) -> None:
+        if timeout_s == 0.0 and max_age is None:
+            with self._global_lock:
+                self._site_warm_tabs.clear()
+            return
+
+        def inspect_and_close() -> None:
+            now = time.monotonic()
+            with self._global_lock:
+                expired: list[tuple[str, Any]] = []
+                for dom, (handle, ts) in list(self._site_warm_tabs.items()):
+                    alive = self.browser._is_session_alive(
+                        self.browser._tabs.get(getattr(handle, "tab_id", ""))
+                    )
+                    if not alive or max_age is None or (now - ts) >= max_age:
+                        self._site_warm_tabs.pop(dom, None)
+                        if alive:
+                            expired.append((dom, handle))
+                while len(self._site_warm_tabs) > 4:
+                    oldest_dom = min(self._site_warm_tabs, key=lambda k: self._site_warm_tabs[k][1])
+                    handle, _ = self._site_warm_tabs.pop(oldest_dom)
+                    expired.append((oldest_dom, handle))
+            for _dom, handle in expired:
+                try:
+                    handle.close()
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+        if timeout_s is None:
+            inspect_and_close()
+            return
+        import threading
+
+        task = threading.Thread(target=inspect_and_close, name="fmu-warm-tab-close", daemon=True)
+        task.start()
+        task.join(timeout=max(0.0, float(timeout_s)))
 
     def _lazy_site_tab_fetch(self, domain: str, url: str, opts: dict[str, Any]) -> dict[str, Any]:
         """Reuse a warm per-host background Agent tab for T3 page_fetch without leaking tabs."""
@@ -5282,6 +5299,7 @@ class FasterMacUseRuntime:
             return json.dumps(res, ensure_ascii=False, indent=2)
 
         if op == "heal":
+            from fmu.headlessify import execute_http_tier1
             from fmu.site_compiler import heal_site
             from fmu.site_browser import login
             from fmu import site_heal
@@ -5299,11 +5317,11 @@ class FasterMacUseRuntime:
                 def relogin(endpoint: str) -> bool:
                     return login(login_cua, endpoint, login_url, service)
 
-            def rerecord():
+            def rerecord(_domain_name: str = "", current_action: str = ""):
                 if not adapter:
                     return {}
                 dom_h = str(adapter.get("domain") or site_arg)
-                target_action = action_arg or next(
+                target_action = current_action or action_arg or next(
                     (k for k, v in (adapter.get("actions") or {}).items() if isinstance(v, dict) and v.get("side_effect", "read") == "read"),
                     None,
                 )
@@ -5317,7 +5335,9 @@ class FasterMacUseRuntime:
                         self.browser.start_network_capture(tab.tab_id, capture_opts)
                         tab.goto(target_url).diff()
                         stopped = self.browser.stop_network_capture(tab.tab_id)
-                        return list(stopped.get("records") or [])
+                        records = list(stopped.get("records") or [])
+                        blocked_writes = list(stopped.get("blockedWrites") or [])
+                        return records + blocked_writes
                     finally:
                         tab.close()
 
@@ -5337,6 +5357,34 @@ class FasterMacUseRuntime:
                 rescan_fetch_fn=lambda u: execute_http_tier1(u, method="GET", timeout_s=10.0),
                 enforce_cooldown=not bool(spec.get("force")),
                 force=bool(spec.get("force")),
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self._lazy_site_tab_fetch,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if op in ("authstatus", "auth_status"):
+            from fmu.site_auth import auth_status
+
+            sites_filter = spec.get("sites") if isinstance(spec.get("sites"), list) else None
+            full = bool(spec.get("full"))
+            bg_fn = self.browser.bg_fetch if (full or self.browser.extension_connected()) else None
+            tab_fn = self._lazy_site_tab_fetch if full else None
+            rows = auth_status(
+                sites_filter,
+                full=full,
+                bg_fetch_fn=bg_fn,
+                tab_fetch_fn=tab_fn,
+            )
+            return json.dumps(rows, ensure_ascii=False, indent=2)
+
+        if op in ("authrefresh", "auth_refresh"):
+            from fmu.site_auth import auth_refresh
+
+            sites_filter = spec.get("sites") if isinstance(spec.get("sites"), list) else None
+            force = bool(spec.get("force"))
+            res = auth_refresh(
+                sites_filter,
+                force=force,
                 bg_fetch_fn=self.browser.bg_fetch,
                 tab_fetch_fn=self._lazy_site_tab_fetch,
             )
@@ -5404,7 +5452,7 @@ class FasterMacUseRuntime:
             TabLedger().end_host(ident.host_pid, ident.host_start)
             self._seen_hosts.discard((ident.host_pid, ident.host_start))
             return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
-        orca_ctx = resolve_orca_context(req)
+        orca_ctx = resolve_orca_context(req, host_pid=ident.host_pid if ident is not None else None)
         orca_tok = orca_context_var.set(orca_ctx)
         if ident is None:
             try:
@@ -5940,19 +5988,40 @@ class FasterMacUseRuntime:
     def shutdown(self) -> None:
         from fmu.telemetry import flush_telemetry
 
-        self._close_warm_site_tabs(max_age=None)
+        self._close_warm_site_tabs(max_age=None, timeout_s=0.0)
         self.browser.shutdown()
         self.desktop.shutdown()
+        self._pool.shutdown(wait=False, cancel_futures=True)
         flush_telemetry()
 
 
+class _DaemonStopSignal(BaseException):
+    """Raised in main-thread signal handler to interrupt accept() cleanly."""
+
+
 def serve_runtime_daemon(socket_path: str | None = None) -> None:
+    import signal
     import threading
 
     backend = get_platform_backend()
     ipc = backend.make_runtime_ipc(socket_path)
     runtime_box: list[FasterMacUseRuntime] = []
     stop_ev = threading.Event()
+    in_shutdown = False
+    shutdown_ran = False
+    prev_handlers: dict[int, Any] = {}
+
+    if threading.current_thread() is threading.main_thread():
+        def _on_stop_signal(_signum: int, _frame: Any) -> None:
+            if not in_shutdown:
+                raise _DaemonStopSignal()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_stop_signal)
+            except (OSError, ValueError):
+                pass
 
     def _on_ready() -> None:
         rt = FasterMacUseRuntime()
@@ -5980,6 +6049,14 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
 
         threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
 
+    def _on_shutdown() -> None:
+        nonlocal in_shutdown, shutdown_ran
+        in_shutdown = True
+        stop_ev.set()
+        if runtime_box and not shutdown_ran:
+            shutdown_ran = True
+            runtime_box[0].shutdown()
+
     def _handle_req(req: dict[str, Any], pid: int | None) -> dict[str, Any]:
         if req.get("runtimeHandshake"):
             from fmu import __version__
@@ -5999,8 +6076,13 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
             listener_deadline.reset(token)
 
     try:
-        ipc.serve(_handle_req, stop_ev, on_ready=_on_ready)
+        ipc.serve(_handle_req, stop_ev, on_ready=_on_ready, on_shutdown=_on_shutdown)
+    except _DaemonStopSignal:
+        pass
     finally:
-        stop_ev.set()
-        if runtime_box:
-            runtime_box[0].shutdown()
+        _on_shutdown()
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import os
 import json
 from pathlib import Path
 import sys
@@ -184,6 +185,27 @@ def test_bench_failure_exits_one_with_heal_hint(home, monkeypatch, capsys):
 def test_bench_unknown_site_reports_install_hint(home, monkeypatch, capsys):
     rc, captured = _run(monkeypatch, capsys, ["bench", "wikipedia", "--no-dom"])
     assert rc == 1 and "fmu site install wikipedia" in captured.err
+
+
+def test_bench_success_star_hint_is_once_and_json_clean(home, monkeypatch, capsys):
+    site_registry.install_adapter("hn-algolia")
+    monkeypatch.setattr(site_bench, "bench_site", lambda *args, **kwargs: _fake_report())
+    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0 and json.loads(captured.out)["ok"] is True
+    assert "Saved you a focus steal" not in captured.out and captured.err == ""
+    marker = Path(os.environ["FMU_HOME"]) / ".star_hint_shown"
+    assert not marker.exists()
+    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom"])
+    captured = capsys.readouterr()
+    assert rc == 0 and "Saved you a focus steal" in captured.err
+    assert marker.is_file()
+    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom"])
+    captured = capsys.readouterr()
+    assert rc == 0 and "Saved you a focus steal" not in captured.err
+    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom"])
+    assert "Saved you a focus steal" not in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", ["fmu"])
 
 
 def test_bench_cli_writes_svg_and_markdown(home, monkeypatch, capsys, tmp_path):

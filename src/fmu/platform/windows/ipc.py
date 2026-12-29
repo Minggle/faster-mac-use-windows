@@ -297,6 +297,7 @@ class LoopbackTcpIPC:
         stop_event: threading.Event,
         *,
         on_ready: Callable[[], None] | None = None,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         lock = WindowsFileLock(self.daemon_lock_path())
         if not lock.acquire(timeout=0):
@@ -424,6 +425,8 @@ class LoopbackTcpIPC:
                 self.discovery_file.unlink(missing_ok=True)
             except OSError:
                 pass
+            if on_shutdown is not None:
+                on_shutdown()
             lock.release()
             try:
                 lock.lock_path.unlink(missing_ok=True)

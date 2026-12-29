@@ -54,6 +54,9 @@ class RuntimeIPC(Protocol):
         self,
         handler: Callable[[dict[str, Any], int | None], dict[str, Any]],
         stop_event: threading.Event,
+        *,
+        on_ready: Callable[[], None] | None = None,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None: ...
 
 

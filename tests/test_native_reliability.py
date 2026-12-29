@@ -57,7 +57,7 @@ def test_cropped_image_and_ocr_handoff():
     assert mac.execute.call_args.args[0]["steps"] == [{"op": op, "clip": clip} for op in ("screenshot", "ocr")]
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def native_fixture(tmp_path_factory):
     if sys.platform != "darwin":
         pytest.skip("Swift macOS frameworks required")

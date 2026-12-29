@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -189,14 +188,19 @@ def verify_and_commit_adapter(
 
     # Archive previous adapter snapshot into ~/.fmu/sites/.history/<domain>/ before atomic swap
     sdir = hf.get_sites_dir(sites_dir)
-    active_path = sdir / f"{domain}.yaml"
+    raw_path = adapter.get("_path")
+    active_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else (sdir / f"{domain}.yaml")
     snapshot_path: Path | None = None
     if active_path.is_file():
         hdir = history_dir(domain, sites_dir=sdir)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%f")
         safe_reason = re.sub(r"[^a-zA-Z0-9_-]+", "_", reason)[:32] or "heal"
         snapshot_path = hdir / f"{stamp}_{safe_reason}.yaml"
-        hf._write_private_text(snapshot_path, active_path.read_text(encoding="utf-8"))
+        if active_path.suffix.lower() == ".json":
+            snap_text = hf._dump_adapter_text({k: v for k, v in adapter.items() if not str(k).startswith("_")})
+        else:
+            snap_text = active_path.read_text(encoding="utf-8")
+        hf._write_private_text(snapshot_path, snap_text)
 
     saved_path = hf.save_adapter(merged_adapter, sites_dir=sdir, merge=False, backup=active_path.is_file())
     append_heal_log(
@@ -542,13 +546,22 @@ def recapture_site_action(
     old_path = urlparse(str((action.get("request") or {}).get("url") or "")).path
 
     # Detect `becameWrite`: previously read endpoint now observed as mutating write
+    old_norm = old_path.rstrip("/")
+    old_tail = old_norm.rsplit("/", 1)[-1] if old_norm else ""
     safe_records: list[dict[str, Any]] = []
     for rec in raw_records:
         m = str(rec.get("method") or "GET").upper()
         u = str(rec.get("url") or "")
         b = rec.get("request_body")
         rec_path = urlparse(u).path
-        is_same_route = bool(old_path and (rec_path == old_path or rec_path.rstrip("/").endswith(old_path.rstrip("/").split("/")[-1])))
+        rec_norm = rec_path.rstrip("/")
+        is_same_route = bool(
+            old_path
+            and (
+                rec_norm == old_norm
+                or (old_tail and (rec_norm == f"/{old_tail}" or rec_norm.endswith(f"/{old_tail}")))
+            )
+        )
 
         if original_side_effect == "read":
             if not read_guard.check(m, u, b):

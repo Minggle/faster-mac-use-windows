@@ -354,8 +354,7 @@ def run_bench_cli(argv: list[str]) -> int:
         print(render_scorecard(report, color=color))
         if args.svg:
             print(f"SVG card: {args.svg}")
-        if report["ok"]:
-            from fmu.onboarding import maybe_print_star_hint
-
-            maybe_print_star_hint()
+    if report["ok"]:
+        from fmu.onboarding import maybe_print_star_hint
+        maybe_print_star_hint(is_json=args.as_json or args.markdown, verified_bench_success=True)
     return 0 if report["ok"] else 1
