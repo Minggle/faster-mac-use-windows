@@ -218,7 +218,13 @@ def _action(group, path, hints, sample_args):
         request["body"] = template(bodies, "body")
     payload = first["response_json"]
     extract, contract = hf._infer_extract_and_contract(payload, status=first["status"])
-    contract["content_type"] = "json"
+    mime_lower = str(first.get("mime_type") or "").lower()
+    if "text/event-stream" in mime_lower:
+        contract["content_type"] = "sse"
+    elif any(tok in mime_lower for tok in ("application/pdf", "application/octet-stream", "image/", "video/", "audio/")):
+        contract["content_type"] = "file"
+    else:
+        contract["content_type"] = "json"
     contract["fingerprint"] = _endpoint_fingerprint(method, path, operation)
     if operation:
         contract["operation_name"] = operation
@@ -226,6 +232,15 @@ def _action(group, path, hints, sample_args):
     for field in contract.get("required_keys", []):
         for part in field.split("."):
             _field(part)
+    # [4.1] Preserve goal-aware semantic business fields (titles, URLs, authors, prices, text)
+    if payload is not None and len(extract.get("fields") or []) < 2:
+        from fmu.site_extract import infer_fields
+
+        inferred = infer_fields(payload)
+        if inferred["selected_fields"]:
+            extract["fields"] = inferred["selected_fields"]
+            if inferred["items_path"] and not extract.get("items"):
+                extract["items"] = inferred["items_path"]
     safe_fields = []
     for field in extract.get("fields", []):
         parts = str(field).split(".")
@@ -236,6 +251,8 @@ def _action(group, path, hints, sample_args):
         "public": "http", "chrome_session": "mv3_fetch"
     }.get(kind, "page_fetch"), "request": request, "args": args, "extract": extract,
               "contract": contract, "samples": len(group), "compiled": True}
+    if contract["content_type"] in ("sse", "file"):
+        action["response"] = {"format": contract["content_type"]}
     if pagination:
         action["pagination"] = pagination
     elif len(group) >= 2:

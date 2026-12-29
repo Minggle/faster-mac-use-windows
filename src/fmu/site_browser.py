@@ -2,9 +2,25 @@
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """Chrome resources owned by a single site invocation."""
 import json
+from pathlib import Path
 import shutil
 import subprocess
 from urllib.parse import urlparse
+
+
+def load_site_helper(site: str, *, sites_dir: Path | str | None = None) -> str | None:
+    """[3.3] Load an optional per-site `_helper.js` script strictly within `sites_dir`."""
+    from fmu.headlessify import get_sites_dir, site_slug
+
+    slug = site_slug(site)
+    if not slug:
+        return None
+    root = get_sites_dir(sites_dir).resolve()
+    for name in (f"{slug}_helper.js", f"{slug}.helper.js", f"_{slug}_helper.js"):
+        cand = (root / name).resolve()
+        if cand.is_relative_to(root) and cand.is_file():
+            return cand.read_text(encoding="utf-8")
+    return None
 
 
 def autofill_command(service, which=None):

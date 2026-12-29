@@ -339,7 +339,9 @@ def test_site_mcp_stdio_roundtrip(tmp_path: Path, monkeypatch):
     assert replies[0]["error"]["code"] == -32700
     assert replies[1]["result"]["serverInfo"]["name"] == "fmu-site"
     assert replies[2]["result"] == {}
-    assert [t["name"] for t in replies[3]["result"]["tools"]] == ["site_list", "site_call"]
+    assert [t["name"] for t in replies[3]["result"]["tools"]] == [
+        "site_list", "site_call", "site_result", "site_program", "site_batch"
+    ]
     listed = replies[4]["result"]["structuredContent"]
     assert any(r["domain"] == "mcp.example.test" for r in listed)
     assert all("_path" not in r for r in listed)

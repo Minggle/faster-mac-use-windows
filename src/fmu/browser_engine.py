@@ -42,6 +42,7 @@ from fmu.telemetry import (
 )
 from fmu.browser_runtime_js import (
     IN_PAGE_RUNTIME_JS,
+    STEALTH_PATCH_JS,
     _FMU_RUNTIME_VERSION,
     _IFRAME_PROBE_JS as _IFRAME_PROBE_JS,
     _UID_BOXES_JS as _UID_BOXES_JS,
@@ -1376,6 +1377,7 @@ class BrowserEngine:
                 launch_kwargs["executable_path"] = chrome_bin
             self._raw_browser = self._pw.chromium.launch(**launch_kwargs)
             self._context = self._raw_browser.new_context(viewport={"width": 1280, "height": 800})
+            self._context.add_init_script(STEALTH_PATCH_JS)
             self._is_cdp_chrome = False
             self._sync_headless_empty_state()
             return self._raw_browser
@@ -4945,6 +4947,59 @@ class BrowserEngine:
         except _RPC_OR_IO_ERRORS as exc:
             return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
 
+    def bg_fetch_batch(self, requests: list[dict[str, Any]], concurrency: int = 4) -> dict[str, Any]:
+        """[4.5] Single-IPC bounded concurrent batch fetch inside Chrome MV3 service worker."""
+        bridge = self._ext_bridge
+        if not bridge.is_connected():
+            bridge.wait_connected(timeout=1.5)
+        if not bridge.is_connected():
+            return {"ok": False, "count": 0, "error": "Chrome MV3 extension bridge is not connected", "results": []}
+        try:
+            res = bridge.call_rpc("bgFetchBatch", {"requests": list(requests[:200]), "concurrency": max(1, min(6, int(concurrency)))}, timeout=60.0)
+            return res if isinstance(res, dict) else {"ok": False, "count": 0, "error": "invalid bgFetchBatch response", "results": []}
+        except _RPC_OR_IO_ERRORS as exc:
+            return {"ok": False, "count": 0, "error": f"{type(exc).__name__}: {exc}", "results": []}
+
+    def match_adapter_for_url(self, url: str) -> dict[str, Any] | None:
+        """[3.7] Match a concrete URL against installed Site2CLI adapters without regexes."""
+        from fmu.site_url_match import match_url
+
+        hits = match_url(url)
+        if not hits:
+            return None
+        top = hits[0]
+        return {"site": top.site, "domain": top.domain, "action": top.action, "args": top.args, "template": top.template}
+
+    def webmcp_op(self, op: str, *, tab_id: str | None = None, url: str = "", name: str = "", args: dict[str, Any] | None = None, invocation_id: str = "") -> dict[str, Any]:
+        """[3.2] Standalone WebMCP list/schema/invoke/cancel over a live tab."""
+        sess = self._find_session_for_tab_or_domain(tab_id or url) if (tab_id or url) else None
+        ephemeral_tid = ""
+        if sess is None and url:
+            sess = self.create_tab(url, mode="chrome", session_name="Agent", reuse_existing=False)
+            ephemeral_tid = sess.tab_id
+        if sess is None:
+            return {"ok": False, "error": "No live tab available (pass --tab or --url)"}
+        try:
+            sess.ensure_runtime()
+            if op == "list":
+                tools = evaluate_page(sess._raw_page, "() => { const t = window.__fmu.listWebMcpTools(); return { tools: Array.from(t), unverified: t.unverifiedTools || [], catalog: window.__fmu.buildWebMcpCatalog(4096, true) }; }")
+                return {"ok": True, "url": sess.last_url, **(tools if isinstance(tools, dict) else {"tools": []})}
+            if op == "schema":
+                tools = evaluate_page(sess._raw_page, "() => Array.from(window.__fmu.listWebMcpTools())")
+                found = next((t for t in (tools or []) if isinstance(t, dict) and t.get("name") == name), None)
+                if found is None:
+                    return {"ok": False, "error": f"WebMCP tool not found: {name}"}
+                return {"ok": True, "tool": found}
+            if op == "invoke":
+                res = evaluate_page(sess._raw_page, "([n, a]) => window.__fmu.invokeWebMcp(n, a)", [name, args or {}])
+                return {"ok": True, "tool": name, "result": res}
+            if op == "cancel":
+                return evaluate_page(sess._raw_page, "id => window.__fmu.cancelWebMcpInvocation(id)", invocation_id)
+            return {"ok": False, "error": f"Unknown webmcp op: {op}"}
+        finally:
+            if ephemeral_tid:
+                self.close_tab(ephemeral_tid, force=True)
+
     def _find_session_for_tab_or_domain(self, tab_or_domain: str) -> BrowserTabSession | None:
         key = str(tab_or_domain or "").strip()
         if not key:
@@ -4970,6 +5025,18 @@ class BrowserEngine:
         if sess is None:
             return {"ok": False, "status": 0, "url": str(url), "error": f"No live tab attached for '{tab_or_domain}'"}
         spec = dict(opts or {})
+        # [3.3] Inject optional per-site `_helper.js` when present before tap/page_fetch
+        if spec.get("site"):
+            from fmu.site_browser import load_site_helper
+
+            helper_js = load_site_helper(str(spec["site"]))
+            if helper_js:
+                evaluate_page(sess._raw_page, f"() => {{ {helper_js} }}")
+        # [3.3] SPA Store Action Bridge (Pinia/Vuex) when `tap` spec is provided
+        if isinstance(spec.get("tap"), dict):
+            sess.ensure_runtime()
+            res = evaluate_page(sess._raw_page, "tapSpec => window.__fmu.spaTap(tapSpec)", spec["tap"])
+            return res if isinstance(res, dict) else {"ok": False, "error": "invalid spaTap response"}
         method = str(spec.get("method") or "GET").upper()
         headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
         body = spec.get("body")
@@ -6868,14 +6935,23 @@ class BrowserEngine:
             header += f' agent="{agent_id}"'
         if (agent_id != "default" or has_move) and cur_info.get("uid"):
             header += f' cursor={cur_info["uid"]}@({cur_info.get("x", 0)},{cur_info.get("y", 0)})'
+        # [4.8] Deterministic jitter-free snapshot header by default (keeps ms= in perf logs / includeTiming=True)
         header += (
             f' els={res.get("count", 0)} crc={res.get("crc", "")} '
-            f'seq={res.get("seq", 0)} ms={elapsed_ms:.1f}'
+            f'seq={res.get("seq", 0)}'
         )
+        if req.get("includeTiming"):
+            header += f' ms={elapsed_ms:.1f}'
         if req.get("bounds"):
             header += f' vp={res.get("vw") or sess.last_vw}x{res.get("vh") or sess.last_vh}'
         if res.get("webMcpTools"):
             header += f' webmcp={json.dumps(res["webMcpTools"])}'
+        if isinstance(res.get("webMcpCatalog"), dict) and res["webMcpCatalog"].get("tools"):
+            meta_lines.append(
+                "<untrusted-webmcp-tools>"
+                + json.dumps(res["webMcpCatalog"]["tools"], ensure_ascii=False)
+                + "</untrusted-webmcp-tools>"
+            )
         compact_receipt = req.get("observe") == "verify" and receipt and not failed
         if not compact_receipt and sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
             try:
@@ -6999,6 +7075,21 @@ class BrowserEngine:
                 out = [receipt]
             elif req.get("observe") == "header":
                 out = [header.splitlines()[0]] + ([receipt] if receipt else [])
+            elif req.get("observe") == "article":
+                from fmu.site_extract import extract_article_markdown
+
+                art_raw = evaluate_page(sess._raw_page, "() => window.__fmu.collectArticleSnapshot()")
+                art = extract_article_markdown(
+                    str((art_raw or {}).get("html") or ""),
+                    base_url=str((art_raw or {}).get("url") or sess.last_url or ""),
+                )
+                art_lines = [header.splitlines()[0]]
+                if art.get("title"):
+                    art_lines.append(f"# {art['title']}")
+                if art.get("byline"):
+                    art_lines.append(f"_By {art['byline']}_")
+                art_lines.append(art["markdown"])
+                out = art_lines
         final_out = "\n".join(out)
 
         if res.get("unchanged") or any(isinstance(line, str) and line.startswith("= unchanged") for line in res_lines):

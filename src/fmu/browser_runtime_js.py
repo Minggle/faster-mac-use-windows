@@ -6,6 +6,44 @@ from __future__ import annotations
 
 from .autofill_extract import LIVE_DOM_EXTRACT_JS
 
+# [3.5] Zero-overhead single-injection stealth anti-detection patch (cached static JS).
+# Uses a non-enumerable guard on EventTarget.prototype (invisible to window key scans)
+# and guarantees navigator.webdriver === false (matching real Chrome; undefined is a bot signal).
+STEALTH_PATCH_JS = r"""(() => {
+  try {
+    if (EventTarget.prototype.__lsn) return;
+    Object.defineProperty(EventTarget.prototype, "__lsn", {
+      value: 1,
+      enumerable: false,
+      configurable: false,
+      writable: false
+    });
+    const navProto = Object.getPrototypeOf(navigator);
+    if (navProto) {
+      Object.defineProperty(navProto, "webdriver", {
+        get: () => false,
+        configurable: true,
+        enumerable: true
+      });
+    }
+    if (typeof window.chrome === "undefined") {
+      Object.defineProperty(window, "chrome", {
+        value: { runtime: {}, app: { isInstalled: false } },
+        configurable: true,
+        enumerable: true
+      });
+    } else if (window.chrome && typeof window.chrome.runtime === "undefined") {
+      window.chrome.runtime = {};
+    }
+    if (Array.isArray(navigator.languages) && navigator.languages.length === 0) {
+      Object.defineProperty(navProto, "languages", {
+        get: () => ["en-US", "en"],
+        configurable: true
+      });
+    }
+  } catch (_) {}
+})();"""
+
 _UID_BOXES_JS = """uids => {
   const out = {};
   const store = window.__fmuStore;
@@ -1312,6 +1350,40 @@ IN_PAGE_RUNTIME_JS = r"""
       let body = role;
       if (label) body += ` "${label}"`;
       if (val && val !== label) body += ` val="${val}"`;
+      // [4.6] One-shot expansion for high-failure compound controls (select, date/time, file)
+      const compoundTag = tagOf(el);
+      if (compoundTag === "select") {
+        const opts = Array.from(el.options || []);
+        const totalOpts = opts.length;
+        const preview = opts.slice(0, 16).map(o => {
+          const ol = String(o.textContent || "").trim().replace(/\s+/g, " ").slice(0, 32);
+          const ov = String(o.value || "");
+          const mark = o.selected ? "*" : "";
+          const dis = o.disabled ? "!" : "";
+          return ol && ol !== ov ? `${ol}(${ov})${mark}${dis}` : `${ov || ol}${mark}${dis}`;
+        });
+        body += ` opts=[${preview.join(", ")}] (total=${totalOpts})`;
+      } else if (compoundTag === "input") {
+        const itype = String(el.type || "text").toLowerCase();
+        const dtFormats = {
+          date: "YYYY-MM-DD",
+          time: "HH:MM",
+          "datetime-local": "YYYY-MM-DDTHH:MM",
+          month: "YYYY-MM",
+          week: "YYYY-Www"
+        };
+        if (dtFormats[itype]) {
+          body += ` fmt=${dtFormats[itype]}`;
+          if (el.min) body += ` min="${el.min}"`;
+          if (el.max) body += ` max="${el.max}"`;
+          if (el.step) body += ` step="${el.step}"`;
+        } else if (itype === "file") {
+          if (el.accept) body += ` accept="${String(el.accept).slice(0, 80)}"`;
+          if (el.multiple) body += " multiple";
+          const fnames = el.files ? Array.from(el.files).map(f => f.name).filter(Boolean) : [];
+          if (fnames.length) body += ` files=${JSON.stringify(fnames.slice(0, 5))}`;
+        }
+      }
       if (el.disabled) body += " [disabled]";
       const fullLine = `${uid} ${body}`;
       stagedItems.push({ el, uid, role, label, val, body, fullLine });
@@ -1353,6 +1425,42 @@ IN_PAGE_RUNTIME_JS = r"""
         if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
         return 0;
       });
+      // [4.7] Colliding-control disambiguation: append unique row/card context window when >=2 controls share (role, label)
+      const dupGroups = new Map();
+      for (const item of stagedItems) {
+        if (!item.label) continue;
+        const key = `${item.role}\x00${item.label.toLowerCase()}`;
+        let grp = dupGroups.get(key);
+        if (!grp) { grp = []; dupGroups.set(key, grp); }
+        grp.push(item);
+      }
+      for (const grp of dupGroups.values()) {
+        if (grp.length < 2) continue;
+        const rowHints = grp.map(item => {
+          const row = item.el.closest ? item.el.closest("tr, li, [role='row'], [role='listitem'], article, section, .card") : null;
+          const rawText = row ? String(row.innerText || row.textContent || "").replace(/\s+/g, " ").trim() : "";
+          const stripped = rawText.replace(item.label, "").replace(/\s+/g, " ").trim().slice(0, 48);
+          const iconAttr = item.el.getAttribute && (item.el.getAttribute("data-icon") || item.el.getAttribute("aria-keyshortcuts") || "");
+          return { stripped, iconAttr };
+        });
+        const seenHints = new Map();
+        for (let i = 0; i < grp.length; i++) {
+          const item = grp[i];
+          const h = rowHints[i];
+          let hint = "";
+          if (h.stripped) {
+            const count = (seenHints.get(h.stripped) || 0) + 1;
+            seenHints.set(h.stripped, count);
+            hint = count > 1 ? `in:"${h.stripped}" #${count}` : `in:"${h.stripped}"`;
+          } else if (h.iconAttr) {
+            hint = `key:"${h.iconAttr}"`;
+          } else {
+            hint = `#${i + 1}`;
+          }
+          item.body += ` ${hint}`;
+          item.fullLine = `${item.uid} ${item.body}`;
+        }
+      }
     }
 
     const currentMap = new Map();
@@ -3291,40 +3399,106 @@ ${expr}
     return [];
   }
 
+  const webMcpInvocations = new Map();
+  let webMcpInvSeq = 0;
+  let lastWebMcpCatalogHash = "";
+
   function listWebMcpTools() {
     const out = [];
+    const unverifiedTools = [];
     const seen = new Set();
-    const pushTool = (t, source) => {
+    const topOrigin = String(window.location && window.location.origin || "");
+    const frameId = window === window.top ? "main" : `child:${String(window.name || "frame")}`;
+    const pushTool = (t, source, claimedOrigin = topOrigin) => {
       if (!t || !t.name) return;
       const name = String(t.name);
       if (seen.has(name)) return;
       seen.add(name);
-      const entry = { name, source };
-      if (t.description) entry.description = String(t.description);
+      const origin = String(t.origin || claimedOrigin || topOrigin);
+      const verified = !origin || !topOrigin || origin === topOrigin;
+      const entry = {
+        name,
+        source,
+        origin,
+        frameId: String(t.frameId || frameId),
+        untrusted: true,
+        verified
+      };
+      if (t.description) entry.description = String(t.description).slice(0, 512);
       if (t.inputSchema) entry.inputSchema = t.inputSchema;
       if (source === "declarative") entry.autoSubmit = Boolean(t.autoSubmit);
-      out.push(entry);
+      if (verified) {
+        out.push(entry);
+      } else {
+        unverifiedTools.push(entry);
+      }
     };
     const testCtx = getWebMcpTestingContext();
     if (testCtx && typeof testCtx.listTools === "function") {
       try {
         const listed = testCtx.listTools();
         if (Array.isArray(listed)) {
-          for (const t of listed) pushTool(t, "modelContextTesting");
+          for (const t of listed) pushTool(t, "modelContextTesting", topOrigin);
         }
       } catch (_) {}
     }
     const ctx = getWebMcpContext();
     for (const t of readSyncModelContextTools(ctx)) {
-      pushTool(t, document && document.modelContext === ctx ? "document.modelContext" : "navigator.modelContext");
+      pushTool(t, document && document.modelContext === ctx ? "document.modelContext" : "navigator.modelContext", topOrigin);
     }
     for (const d of collectDeclarativeWebMcpForms()) {
-      pushTool(d, "declarative");
+      pushTool(d, "declarative", topOrigin);
     }
     for (const [name, vt] of virtualTools.entries()) {
-      pushTool({ name, description: vt && vt.description ? vt.description : "" }, "virtual");
+      pushTool({ name, description: vt && vt.description ? vt.description : "" }, "virtual", topOrigin);
     }
+    out.unverifiedTools = unverifiedTools;
     return out;
+  }
+
+  // [3.2] Byte-bounded proactive WebMCP catalog (<=4KB, full descriptions when <=4 tools,
+  // shortened when >4, re-advertised only on delta/navigation, marked untrusted).
+  function buildWebMcpCatalog(maxBytes = 4096, force = false) {
+    const tools = listWebMcpTools();
+    const unverified = Array.isArray(tools.unverifiedTools) ? tools.unverifiedTools : [];
+    const compact = tools.length > 4;
+    const rows = [];
+    let used = 0;
+    for (const t of tools) {
+      const rec = compact
+        ? { name: t.name, desc: String(t.description || "").slice(0, 80), untrusted: true }
+        : { name: t.name, desc: String(t.description || "").slice(0, 240), schema: t.inputSchema || null, untrusted: true };
+      const enc = JSON.stringify(rec);
+      if (used + enc.length > maxBytes) break;
+      rows.push(rec);
+      used += enc.length;
+    }
+    const loc = window.location || {};
+    const hash = crc32(String(loc.origin || "") + String(loc.pathname || "") + JSON.stringify(rows));
+    const changed = force || hash !== lastWebMcpCatalogHash;
+    if (changed) lastWebMcpCatalogHash = hash;
+    return {
+      changed,
+      hash,
+      count: tools.length,
+      unverifiedCount: unverified.length,
+      untrusted: true,
+      tools: rows
+    };
+  }
+
+  function cancelWebMcpInvocation(invocationId) {
+    const rec = webMcpInvocations.get(String(invocationId || ""));
+    if (!rec) return { ok: false, error: "invocation not found" };
+    if (rec.state === "pending") {
+      rec.state = "canceled";
+      rec.finishedAt = Date.now();
+    }
+    return { ok: true, invocation: rec };
+  }
+
+  function listWebMcpInvocations() {
+    return Array.from(webMcpInvocations.values()).slice(-32);
   }
 
   class FormValidationError extends Error {}
@@ -3391,6 +3565,45 @@ ${expr}
   async function invokeWebMcp(toolName, args, formTarget, writes = new Map()) {
     const targetName = String(toolName);
     const callArgs = args || {};
+    const invId = `wmcp_${++webMcpInvSeq}`;
+    const startLoc = window.location || {};
+    const startOrigin = String(startLoc.origin || "");
+    const startDoc = document;
+    const startWaitDoc = store.waitDocument;
+    let pageUnloaded = false;
+    const onUnload = () => { pageUnloaded = true; };
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", onUnload);
+    }
+    const invRec = {
+      id: invId,
+      tool: targetName,
+      state: "pending",
+      origin: startOrigin,
+      startedAt: Date.now(),
+      finishedAt: null,
+      untrusted: true
+    };
+    webMcpInvocations.set(invId, invRec);
+    const finishInv = (val) => {
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener("pagehide", onUnload);
+      }
+      if (invRec.state === "canceled") {
+        throw new Error(`WebMCP invocation '${invId}' was canceled`);
+      }
+      const curLoc = window.location || {};
+      const curOrigin = String(curLoc.origin || "");
+      const docChanged = pageUnloaded || document !== startDoc || store.waitDocument !== startWaitDoc || (startOrigin && curOrigin && curOrigin !== startOrigin);
+      if (docChanged) {
+        invRec.state = "webmcp_context_changed";
+        invRec.finishedAt = Date.now();
+        throw new Error("ERR_CONTEXT_CHANGED: page navigated during WebMCP invocation");
+      }
+      invRec.state = "completed";
+      invRec.finishedAt = Date.now();
+      return val;
+    };
     const testCtx = getWebMcpTestingContext();
     if (testCtx && typeof testCtx.executeTool === "function") {
       let testHas = false;
@@ -3405,9 +3618,9 @@ ${expr}
       if (testHas) {
         const rawRes = await testCtx.executeTool(targetName, JSON.stringify(callArgs));
         if (typeof rawRes === "string") {
-          try { return JSON.parse(rawRes); } catch (_) { return rawRes; }
+          try { return finishInv(JSON.parse(rawRes)); } catch (_) { return finishInv(rawRes); }
         }
-        return rawRes;
+        return finishInv(rawRes);
       }
     }
     const ctx = getWebMcpContext();
@@ -3421,22 +3634,22 @@ ${expr}
       }
       const found = tools.find(t => t && String(t.name) === targetName);
       if (found && typeof found.execute === "function") {
-        return await found.execute(callArgs);
+        return finishInv(await found.execute(callArgs));
       }
       const callFn = typeof ctx.callTool === "function"
         ? ctx.callTool.bind(ctx)
         : (typeof ctx.executeTool === "function" ? ctx.executeTool.bind(ctx) : null);
       if (callFn && (!virtualTools.has(targetName) || found)) {
         try {
-          return await callFn(targetName, callArgs);
+          return finishInv(await callFn(targetName, callArgs));
         } catch (err) {
-          if (!virtualTools.has(targetName)) throw err;
+          if (!virtualTools.has(targetName)) { invRec.state = "failed"; invRec.finishedAt = Date.now(); throw err; }
         }
       }
     }
     const decl = collectDeclarativeWebMcpForms().find(d => d.name === targetName);
     if (decl) {
-      return invokeDeclarativeWebMcpForm(decl, callArgs, writes, formTarget);
+      return finishInv(await invokeDeclarativeWebMcpForm(decl, callArgs, writes, formTarget));
     }
     const vTool = virtualTools.get(targetName);
     if (vTool) {
@@ -3450,15 +3663,19 @@ ${expr}
         settle: true
       }, writes);
       if (subRes.errors && subRes.errors.length > 0) {
+        invRec.state = "failed";
+        invRec.finishedAt = Date.now();
         throw new Error(`Virtual WebMCP macro '${targetName}' failed: ${subRes.errors.join("; ")}`);
       }
-      return {
+      return finishInv({
         ok: true,
         macro: targetName,
         stepsExecuted: interpolatedSteps.length,
         outputs: subRes.evalOutputs || []
-      };
+      });
     }
+    invRec.state = "failed";
+    invRec.finishedAt = Date.now();
     if (!ctx && !testCtx) {
       throw new Error("WebMCP (document.modelContext / navigator.modelContext / form[toolname]) not available on page and no virtual macro registered");
     }
@@ -4901,6 +5118,7 @@ ${expr}
     st.lastFoldTables = foldTables;
     st.lastFullPage = fullPage;
 
+    const webMcpCatalog = buildWebMcpCatalog(4096, false);
     const webMcpTools = listWebMcpTools().map(t => t.name);
 
     let useDiff = !(compact && verdict?.ok === false) && !forceFull && !query && (hadBaseline || steps.length > 0 || req.hadPreSteps) && (req.diff === true || ((steps.length > 0 || req.hadPreSteps) && hadBaseline));
@@ -4941,6 +5159,7 @@ ${expr}
       count: snap.totalCount,
       cursor: st.cursor,
       webMcpTools,
+      webMcpCatalog: webMcpCatalog.changed && webMcpCatalog.count > 0 ? webMcpCatalog : null,
       canvases: snap.canvases || [],
       layoutIssues: snap.layoutIssues || [],
       verdict,
@@ -5153,6 +5372,127 @@ ${expr}
     return measureIframeCdpTarget(el);
   }
 
+  // [3.3] Declarative SPA Store Action Bridge (Pinia/Vuex), Webpack module resolver, & React Fiber inspector
+  async function spaTap(spec = {}) {
+    const storeName = String(spec.store || "");
+    const actionName = String(spec.action || "");
+    const statePath = String(spec.statePath || spec.state || "");
+    const args = Array.isArray(spec.args) ? spec.args : (spec.args !== undefined ? [spec.args] : []);
+    const readPath = (obj, path) => {
+      if (!path) return obj;
+      return path.split(".").reduce((cur, k) => (cur && typeof cur === "object" ? cur[k] : undefined), obj);
+    };
+    const appEl = document.querySelector("#app, [data-v-app]") || document.body;
+    const vueApp = appEl && appEl.__vue_app__;
+    const pinia = (vueApp && vueApp.config && vueApp.config.globalProperties && vueApp.config.globalProperties.$pinia)
+      || (vueApp && vueApp._context && vueApp._context.provides && Object.values(vueApp._context.provides).find(v => v && v._s instanceof Map));
+    if (pinia && pinia._s instanceof Map) {
+      const st = storeName ? pinia._s.get(storeName) : pinia._s.values().next().value;
+      if (!st) return { ok: false, framework: "pinia", error: `Pinia store not found: ${storeName}` };
+      if (actionName) {
+        if (typeof st[actionName] !== "function") return { ok: false, framework: "pinia", error: `Action not found: ${actionName}` };
+        const res = await st[actionName](...args);
+        return { ok: true, framework: "pinia", store: storeName || st.$id, action: actionName, data: res !== undefined ? res : readPath(st.$state, statePath) };
+      }
+      return { ok: true, framework: "pinia", store: storeName || st.$id, data: readPath(st.$state || st, statePath) };
+    }
+    const vuex = (appEl && appEl.__vue__ && appEl.__vue__.$store)
+      || (vueApp && vueApp.config && vueApp.config.globalProperties && vueApp.config.globalProperties.$store);
+    if (vuex) {
+      if (actionName) {
+        const res = await vuex.dispatch(actionName, ...args);
+        return { ok: true, framework: "vuex", action: actionName, data: res !== undefined ? res : readPath(vuex.state, statePath) };
+      }
+      const rootObj = spec.getter && vuex.getters ? vuex.getters[spec.getter] : readPath(vuex.state, statePath);
+      return { ok: true, framework: "vuex", data: rootObj };
+    }
+    return { ok: false, error: "No Pinia or Vuex store detected on page" };
+  }
+
+  function findWebpackModule(spec = {}) {
+    const prefix = String(spec.chunkPrefix || "webpackChunk");
+    const exportKeys = Array.isArray(spec.exportKeys) ? spec.exportKeys.map(String) : [];
+    const chunkKey = Object.keys(window).find(k => k.startsWith(prefix) && Array.isArray(window[k]));
+    if (!chunkKey) return { ok: false, error: `No global array matching ${prefix}*` };
+    let wpRequire = null;
+    try {
+      const id = "__fmu_wp_" + Date.now();
+      window[chunkKey].push([[id], {}, (req) => { wpRequire = req; }]);
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) };
+    }
+    if (!wpRequire || !wpRequire.c) return { ok: false, error: "Webpack module cache unavailable" };
+    const matched = [];
+    for (const [modId, mod] of Object.entries(wpRequire.c)) {
+      const exp = mod && mod.exports;
+      if (!exp || (typeof exp !== "object" && typeof exp !== "function")) continue;
+      const keys = Object.keys(exp);
+      if (exportKeys.length === 0 || exportKeys.every(k => k in exp || (exp.default && typeof exp.default === "object" && k in exp.default))) {
+        matched.push({ id: modId, exports: keys.slice(0, 20) });
+        if (matched.length >= 25) break;
+      }
+    }
+    return { ok: true, chunk: chunkKey, matchedCount: matched.length, modules: matched };
+  }
+
+  // PICK_REACT_RENDERER skipping Next.js 16+ Turbopack RSC Flight renderer (ID 1 / Flight)
+  function inspectReactFiber(spec = {}) {
+    const maxDepth = Math.max(1, Math.min(20, Number(spec.maxDepth || 6)));
+    const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+    let rendererId = null;
+    let roots = [];
+    if (hook && hook.renderers && typeof hook.getFiberRoots === "function") {
+      for (const [id, r] of hook.renderers.entries()) {
+        const name = String((r && (r.rendererPackageName || r.bundleType)) || "").toLowerCase();
+        if (id === 1 && name.includes("flight")) continue;
+        const rset = hook.getFiberRoots(id);
+        if (rset && rset.size > 0) {
+          rendererId = id;
+          roots = Array.from(rset).map(rt => rt.current).filter(Boolean);
+          break;
+        }
+      }
+    }
+    if (roots.length === 0) {
+      const rootEl = spec.selector ? document.querySelector(spec.selector) : (document.querySelector("#__next, #root, #app") || document.body);
+      if (rootEl) {
+        const fKey = Object.keys(rootEl).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactContainer$"));
+        if (fKey && rootEl[fKey]) roots = [rootEl[fKey]];
+      }
+    }
+    if (roots.length === 0) return { ok: false, error: "No React Fiber root detected" };
+    const components = [];
+    const pendingSuspense = [];
+    const walk = (fiber, depth) => {
+      if (!fiber || depth > maxDepth || components.length >= 120) return;
+      const t = fiber.type;
+      const name = typeof t === "function" ? (t.displayName || t.name || "Anonymous") : (typeof t === "object" && t ? (t.displayName || t.$$typeof?.toString() || "") : "");
+      if (fiber.tag === 13) {
+        const suspended = Boolean(fiber.memoizedState);
+        if (suspended) pendingSuspense.push({ depth, fallback: Boolean(fiber.memoizedProps && fiber.memoizedProps.fallback) });
+      }
+      if (name && !name.startsWith("Symbol(")) {
+        const propKeys = fiber.memoizedProps && typeof fiber.memoizedProps === "object" ? Object.keys(fiber.memoizedProps).filter(k => k !== "children").slice(0, 10) : [];
+        components.push({ name, depth, propKeys });
+      }
+      walk(fiber.child, depth + 1);
+      walk(fiber.sibling, depth);
+    };
+    for (const r of roots) walk(r, 0);
+    return { ok: true, rendererId, componentCount: components.length, pendingSuspense, components };
+  }
+
+  // [4.8] Clean Readability-oriented article snapshot extractor
+  function collectArticleSnapshot() {
+    const main = document.querySelector("article, main, [role='main']") || document.body;
+    const loc = window.location || {};
+    return {
+      url: String(loc.href || ""),
+      title: document.title || "",
+      html: main ? String(main.innerHTML || "").slice(0, 262144) : ""
+    };
+  }
+
   window.__fmu = {
     version: FMU_RUNTIME_VERSION,
     conditionWaits: true,
@@ -5166,11 +5506,18 @@ ${expr}
     injectCaptchaToken,
     captchaClickTarget,
     collectSnapshot,
+    collectArticleSnapshot,
     collectCanvasImages,
     resolveEl,
     prepIframeTarget,
     invokeWebMcp,
     listWebMcpTools,
+    buildWebMcpCatalog,
+    cancelWebMcpInvocation,
+    listWebMcpInvocations,
+    spaTap,
+    findWebpackModule,
+    inspectReactFiber,
     registerVirtualTools,
     registerOcrTargets,
     resolveOcrTarget,

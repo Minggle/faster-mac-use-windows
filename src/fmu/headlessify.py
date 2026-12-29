@@ -1009,12 +1009,16 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
         _aux_names = {"users", "avatars", "groups", "badges", "flairs", "facets", "filters", "meta", "class", "typelist", "categories"}
         _content_keys = {"title", "subject", "headline", "name", "body", "text", "summary", "url", "permalink", "slug", "price", "score", "views", "posts_count"}
 
+        _ident_key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
+
         def _find_list(obj: Any, prefix: str, depth: int = 0) -> None:
             nonlocal best_path, best_list, best_score
             if depth > 3 or not isinstance(obj, dict):
                 return
             for k, v in obj.items():
-                p = f"{prefix}.{k}" if prefix else str(k)
+                if not isinstance(k, str) or not _ident_key_re.fullmatch(k):
+                    continue
+                p = f"{prefix}.{k}" if prefix else k
                 if isinstance(v, list) and v and isinstance(v[0], dict):
                     sample = v[0]
                     richness = sum(3 if ck in ("title", "subject", "headline", "body", "text") else 1 for ck in _content_keys if ck in sample)
@@ -1039,7 +1043,12 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
             extract["items"] = "data"
             extract["fields"] = _pick_fields(payload["data"])
         else:
-            extract["fields"] = _pick_fields(payload)
+            from fmu.site_extract import infer_fields
+
+            inferred = infer_fields(payload)
+            if inferred["items_path"]:
+                extract["items"] = inferred["items_path"]
+            extract["fields"] = inferred["selected_fields"] or _pick_fields(payload)
     return extract, contract
 
 
@@ -1224,7 +1233,9 @@ def extract_projection(payload: Any, extract_spec: dict[str, Any] | None, args: 
                 out[f] = _strip_html(v) if (strip_html and isinstance(v, str)) else v
         return out
 
-    target = _resolve_dotted(payload, items_path) if items_path else payload
+    target = _resolve_dotted(payload, items_path[:-2] if items_path.endswith("{}") else items_path) if items_path else payload
+    if items_path.endswith("{}") and isinstance(target, dict):
+        target = list(target.values())
     if isinstance(target, list):
         sliced = target[:limit] if (limit is not None and limit > 0) else target
         if not fields:
@@ -1505,11 +1516,10 @@ def execute_http_tier1(
             ct = str(resp.headers.get("content-type") or "")
             text = raw.decode("utf-8", errors="replace")
             parsed_json = None
-            if "json" in ct.lower() or text.lstrip().startswith(("{", "[")):
-                try:
-                    parsed_json = json.loads(text)
-                except ValueError:
-                    parsed_json = None
+            if "json" in ct.lower() or text.lstrip().startswith(("{", "[", ")]}'", "for (", "while(")):
+                from fmu.site_extract import parse_json_text
+
+                parsed_json = parse_json_text(text)
             ra = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
             return {
                 "ok": 200 <= int(resp.status_code) < 300,
@@ -1542,11 +1552,10 @@ def execute_http_tier1(
             ct = str(resp.headers.get("Content-Type") or "")
             text = raw.decode("utf-8", errors="replace")
             parsed_json = None
-            if "json" in ct.lower() or text.lstrip().startswith(("{", "[")):
-                try:
-                    parsed_json = json.loads(text)
-                except ValueError:
-                    parsed_json = None
+            if "json" in ct.lower() or text.lstrip().startswith(("{", "[", ")]}'", "for (", "while(")):
+                from fmu.site_extract import parse_json_text
+
+                parsed_json = parse_json_text(text)
             return {
                 "ok": 200 <= int(resp.status) < 300,
                 "status": int(resp.status),
@@ -1804,7 +1813,12 @@ def export_adapter(site_or_domain: str, *, sites_dir: Path | str | None = None, 
     return _dump_adapter_text(clean, fmt=fmt)
 
 
-def import_adapter(path_or_text: str | Path, *, sites_dir: Path | str | None = None) -> Path:
+def import_adapter(
+    path_or_text: str | Path,
+    *,
+    sites_dir: Path | str | None = None,
+    allow_sensitive: bool = False,
+) -> Path:
     raw: str
     if isinstance(path_or_text, Path):
         raw = path_or_text.expanduser().read_text(encoding="utf-8")
@@ -1819,6 +1833,11 @@ def import_adapter(path_or_text: str | Path, *, sites_dir: Path | str | None = N
         raise ValueError(f"Unsupported schema_version: {data.get('schema_version')}")
     if not isinstance(data.get("actions"), dict) or not data["actions"]:
         raise ValueError("Imported adapter must define at least one action")
+    from fmu.site_vet import vet_adapter
+
+    vet = vet_adapter(data, strict_pure_data=True, allow_sensitive_host=allow_sensitive)
+    if not vet.ok:
+        raise ValueError("Imported adapter failed security vetting: " + "; ".join(vet.violations[:4]))
     return save_adapter(data, sites_dir=sites_dir, merge=True)
 
 
@@ -1976,6 +1995,11 @@ def run_site_action(
     tab_fetch_fn=None,
     macro_fn=None,
     max_chars: int = 16000,
+    max_age_ms: int = 0,
+    changes_only: bool = False,
+    watch_id: str = "",
+    threshold: str = "",
+    out_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     if adapter_path:
         ap = Path(adapter_path).expanduser()
@@ -2003,6 +2027,29 @@ def run_site_action(
     if action.get("compiled"):
         from fmu.site_compiler import coerce_args
         current = coerce_args(action, current)
+
+    # [4.3] Rung 0 local sealed snapshot cache hit when max_age_ms > 0
+    if read and max_age_ms > 0 and not changes_only and not watch_id and pages == 1:
+        from fmu.site_snapshots import get_cached_snapshot
+
+        cached = get_cached_snapshot(adapter["site"], action_name, current, max_age_ms=max_age_ms)
+        if cached is not None:
+            data = cached["data"]
+            capped, trunc = cap_site_output(data, max_chars)
+            return {
+                "ok": True,
+                "domain": adapter["domain"],
+                "site": adapter["site"],
+                "action": action_name,
+                "tier": "snapshot_cache",
+                "cached": True,
+                "age_ms": cached["age_ms"],
+                "ms": 0.5,
+                "data": capped,
+                "output_truncated": trunc,
+                "output_limit_chars": max_chars,
+            }
+
     rows, attempts = [], []
     elapsed = 0.0
     seen = set()
@@ -2012,7 +2059,8 @@ def run_site_action(
         while True:
             result = _run_site_action_once(
                 adapter, action_name, current, tier=tier, confirm_write=confirm_write, raw=raw,
-                bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn, max_chars=max_chars,
+                bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn,
+                max_chars=max_chars, out_dir=out_dir,
             )
             elapsed += result.get("ms", 0)
             if result["ok"] or not auto_heal or not read:
@@ -2036,6 +2084,22 @@ def run_site_action(
             result["healing"] = attempts
         cursor = result.pop("_cursor", None)
         if not result["ok"] or pages == 1:
+            if result.get("ok") and read:
+                if max_age_ms > 0:
+                    from fmu.site_snapshots import put_snapshot
+                    put_snapshot(adapter["site"], action_name, current, result.get("data"))
+                if changes_only or watch_id:
+                    from fmu.site_snapshots import update_watch_baseline
+                    wid = watch_id or f"{adapter['site']}_{action_name}"
+                    delta = update_watch_baseline(
+                        wid,
+                        result.get("data"),
+                        source=f"{adapter['domain']}/{action_name}",
+                        threshold=threshold or None,
+                    )
+                    result["changes"] = delta
+                    if changes_only:
+                        result["data"] = delta
             return result
         data = result["data"]
         rows.extend(data if isinstance(data, list) and not raw else [data])
@@ -2055,7 +2119,12 @@ def run_site_action(
                 step = current.get("limit", (action.get("args") or {}).get("limit", {}).get("default", len(data)))
             base = (1 if pagination["mode"] == "page" else 0) if start is None else int(start)
             current[key] = base + int(step)
-    rows, output_truncated = cap_site_output(rows, max_chars)
+    full_rows = rows
+    rows, output_truncated = cap_site_output(full_rows, max_chars)
+    result_id = ""
+    if output_truncated:
+        from fmu.site_results import store_result
+        result_id = store_result(full_rows, site=adapter["site"], action=action_name)["result_id"]
     result.update(
         data=rows,
         pages=page + 1,
@@ -2064,14 +2133,40 @@ def run_site_action(
         output_truncated=output_truncated,
         output_limit_chars=max_chars,
     )
+    if result_id:
+        result["result_id"] = result_id
     return result
 
 
 def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, raw,
-                          bg_fetch_fn, tab_fetch_fn, macro_fn, max_chars=16000):
+                          bg_fetch_fn, tab_fetch_fn, macro_fn, max_chars=16000, out_dir=None):
     action = adapter["actions"][action_name]
     domain = adapter["domain"]
     side_effect = action.get("side_effect", "read")
+
+    if tier == "spa_tap":
+        if side_effect != "read" and not confirm_write:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "domain": domain,
+                "action": action_name,
+                "side_effect": side_effect,
+                "tier": tier,
+                "preview": {"tap": action.get("tap") or {}, "args": args or {}},
+                "message": "Write SPA store action requires explicit user confirmation (pass --confirm-write).",
+            }
+        if tab_fetch_fn is None:
+            return {"ok": False, "error": "Tier 3 spa_tap requires a live browser session"}
+        t0 = time.perf_counter()
+        tap_spec = render_template(action.get("tap") or {}, args or {})
+        res = tab_fetch_fn(domain, f"https://{domain}", {"tap": tap_spec})
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not res.get("ok"):
+            return {"ok": False, "domain": domain, "action": action_name, "tier": tier, "ms": elapsed_ms, "error": res.get("error", "spa_tap failed")}
+        data = res.get("data")
+        capped, trunc = cap_site_output(data, max_chars)
+        return {"ok": True, "domain": domain, "action": action_name, "tier": tier, "ms": elapsed_ms, "data": capped, "output_truncated": trunc}
 
     if tier == "dom_macro":
         if side_effect != "read" and not confirm_write:
@@ -2148,6 +2243,53 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
 
     req_spec = action.get("request") or {}
     auth = req_spec.get("auth") or {}
+    resp_spec = action.get("response") if isinstance(action.get("response"), dict) else {}
+    resp_format = str(resp_spec.get("format") or (action.get("contract") or {}).get("content_type") or "").lower()
+
+    # [3.6] bareCall credential isolation for untrusted/unreviewed adapters
+    from fmu.site_vet import requires_bare_call
+
+    bare_call = requires_bare_call(adapter, action)
+    if bare_call:
+        tier = "http"
+        headers = {k: v for k, v in headers.items() if k.lower() not in _SECRET_HEADER_NAMES}
+
+    # [3.4] First-class SSE streaming & binary file downloads
+    if resp_format == "sse":
+        from fmu.site_media import execute_sse_tier1
+
+        sse_res = execute_sse_tier1(
+            url,
+            method=method,
+            headers=headers,
+            body=body,
+            max_events=int(resp_spec.get("max_events") or 200),
+            max_bytes=int(resp_spec.get("max_bytes") or 262144),
+            timeout_s=float(resp_spec.get("timeout_s") or 15.0),
+        )
+        return {
+            **sse_res,
+            "domain": domain,
+            "action": action_name,
+            "tier": tier,
+            "bare_call": bare_call,
+            "data": sse_res["events"],
+        }
+    if resp_format == "file":
+        from fmu.site_media import download_file_tier1
+
+        target_dir = out_dir or merged_args.get("out_dir")
+        if not target_dir:
+            return {"ok": False, "error": "response.format='file' requires caller-specified out_dir"}
+        file_res = download_file_tier1(
+            url,
+            target_dir,
+            filename=merged_args.get("filename"),
+            method=method,
+            headers=headers,
+            body=body,
+        )
+        return {**file_res, "domain": domain, "action": action_name, "tier": tier, "bare_call": bare_call}
 
     # [1.7] Apply offline request signer (closed-form or confined JS sandbox) before T1/T2 dispatch
     signer_spec = req_spec.get("signer")
@@ -2296,7 +2438,18 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
     data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
-    data, output_truncated = cap_site_output(data, max_chars)
+    # [4.1] Attach omitted-fields catalog when projection dropped fields
+    other_fields: list[str] = []
+    ext_spec = action.get("extract") if isinstance(action.get("extract"), dict) else {}
+    if not raw and payload is not None and ext_spec.get("fields"):
+        from fmu.site_extract import list_omitted_fields
+        other_fields = list_omitted_fields(payload, list(ext_spec["fields"]), items_path=str(ext_spec.get("items") or ""))
+    full_data = data
+    data, output_truncated = cap_site_output(full_data, max_chars)
+    result_id = ""
+    if output_truncated:
+        from fmu.site_results import store_result
+        result_id = store_result(full_data, site=adapter.get("site") or domain, action=action_name)["result_id"]
     est_tokens = max(1, (len(json.dumps(data, ensure_ascii=False)) + 3) // 4)
     record_perf_event(
         {
@@ -2309,7 +2462,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             "timings_ms": {"total": elapsed_ms},
         }
     )
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "domain": domain,
         "action": action_name,
@@ -2323,6 +2476,142 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         "output_truncated": output_truncated,
         "output_limit_chars": max_chars,
     }
+    if bare_call:
+        out_payload["bare_call"] = True
+    if result_id:
+        out_payload["result_id"] = result_id
+    if other_fields:
+        out_payload["other_fields"] = other_fields
+    return out_payload
+
+
+# --- [4.5] Bounded batch & param fan-out (`each`) + single-IPC MV3 batch fast path --------------
+
+BATCH_MAX = 200
+BATCH_CONCURRENCY = 4
+SITE_WIDTH = 6
+
+
+def run_site_batch(
+    calls: list[dict[str, Any]],
+    *,
+    concurrency: int = BATCH_CONCURRENCY,
+    max_calls: int = BATCH_MAX,
+    sites_dir: Path | str | None = None,
+    bg_fetch_fn=None,
+    bg_fetch_batch_fn=None,
+    tab_fetch_fn=None,
+    max_chars: int = 16000,
+) -> dict[str, Any]:
+    """Execute up to 200 read-only site calls with bounded concurrency and single-IPC MV3 batching."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    t0 = time.perf_counter()
+    if not isinstance(calls, list):
+        raise ValueError("calls must be a list of {site, action, args} objects")
+    capped = calls[: max(1, min(BATCH_MAX, int(max_calls)))]
+    if not capped:
+        return {"ok": True, "count": 0, "ms": 0.0, "results": []}
+
+    # Single-IPC fast path: when bg_fetch_batch_fn is available and all calls are mv3_fetch reads
+    if bg_fetch_batch_fn is not None:
+        prepared: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
+        can_ipc_batch = True
+        for item in capped:
+            ad = load_adapter(str(item.get("site") or ""), sites_dir=sites_dir)
+            if not ad:
+                can_ipc_batch = False
+                break
+            aname = str(item.get("action") or "") or (select_default_read_action(ad) or "")
+            spec = (ad.get("actions") or {}).get(aname)
+            if not spec or spec.get("tier") != "mv3_fetch" or spec.get("side_effect", "read") != "read":
+                can_ipc_batch = False
+                break
+            m, u, h, b, merged = _build_request_url_and_payload(spec, item.get("args") or {})
+            prepared.append((ad, aname, {"url": u, "method": m, "headers": h, "body": b}, merged))
+        if can_ipc_batch and prepared:
+            batch_res = bg_fetch_batch_fn(
+                [p[2] for p in prepared],
+                min(SITE_WIDTH, max(1, int(concurrency))),
+            )
+            raw_results = batch_res.get("results") or []
+            out_items: list[dict[str, Any]] = []
+            for (ad, aname, _req, merged), r in zip(prepared, raw_results):
+                spec = ad["actions"][aname]
+                payload = r.get("json")
+                data = extract_projection(payload, spec.get("extract"), merged) if payload is not None else r.get("body")
+                capped_data, trunc = cap_site_output(data, max_chars)
+                out_items.append({
+                    "ok": bool(r.get("ok")),
+                    "site": ad["site"],
+                    "action": aname,
+                    "tier": "mv3_fetch",
+                    "status": int(r.get("status") or 0),
+                    "data": capped_data,
+                    "output_truncated": trunc,
+                })
+            return {
+                "ok": all(x["ok"] for x in out_items),
+                "count": len(out_items),
+                "single_ipc": True,
+                "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "results": out_items,
+            }
+
+    workers = max(1, min(SITE_WIDTH, int(concurrency)))
+
+    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        return run_site_action(
+            str(item.get("site") or ""),
+            str(item.get("action") or ""),
+            dict(item.get("args") or {}),
+            sites_dir=sites_dir,
+            bg_fetch_fn=bg_fetch_fn,
+            tab_fetch_fn=tab_fetch_fn,
+            max_chars=max_chars,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_run_one, capped))
+    return {
+        "ok": all(r.get("ok") for r in results),
+        "count": len(results),
+        "single_ipc": False,
+        "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "results": results,
+    }
+
+
+def run_site_each(
+    site: str,
+    action: str,
+    param: str,
+    values: list[Any],
+    *,
+    base_args: dict[str, Any] | None = None,
+    concurrency: int = BATCH_CONCURRENCY,
+    sites_dir: Path | str | None = None,
+    bg_fetch_fn=None,
+    bg_fetch_batch_fn=None,
+    tab_fetch_fn=None,
+    max_chars: int = 16000,
+) -> dict[str, Any]:
+    """Fan one site action out over N values of `param` in a single compact call."""
+    calls = [
+        {"site": site, "action": action, "args": {**(base_args or {}), param: val}}
+        for val in values[:BATCH_MAX]
+    ]
+    res = run_site_batch(
+        calls,
+        concurrency=concurrency,
+        sites_dir=sites_dir,
+        bg_fetch_fn=bg_fetch_fn,
+        bg_fetch_batch_fn=bg_fetch_batch_fn,
+        tab_fetch_fn=tab_fetch_fn,
+        max_chars=max_chars,
+    )
+    res["each_param"] = param
+    return res
 
 
 class AutoHeadlessifier:

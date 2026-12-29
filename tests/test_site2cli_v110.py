@@ -211,8 +211,12 @@ def test_learned_summary_lists_tier_latency_tokens_and_security(home, monkeypatc
 # --- unified MCP ---------------------------------------------------------------------------------
 
 def test_mcp_tool_list_is_unified():
-    assert [t["name"] for t in MCP_TOOLS] == ["cua", "site_list", "site_call", "report_issue"]
-    assert [t["name"] for t in site_mcp.TOOLS] == ["site_list", "site_call"]
+    assert [t["name"] for t in MCP_TOOLS] == [
+        "cua", "site_list", "site_call", "site_result", "site_program", "site_batch", "report_issue"
+    ]
+    assert [t["name"] for t in site_mcp.TOOLS] == [
+        "site_list", "site_call", "site_result", "site_program", "site_batch"
+    ]
 
 
 def test_unified_mcp_serves_site_tools(home, monkeypatch):
@@ -228,7 +232,9 @@ def test_unified_mcp_serves_site_tools(home, monkeypatch):
     monkeypatch.setattr(sys, "stdout", out)
     cli._serve_mcp_loop(ROOT / "src" / "fmu" / "cli.py")
     replies = {json.loads(line)["id"]: json.loads(line)["result"] for line in out.getvalue().splitlines()}
-    assert [t["name"] for t in replies[1]["tools"]] == ["cua", "site_list", "site_call", "report_issue"]
+    assert [t["name"] for t in replies[1]["tools"]] == [
+        "cua", "site_list", "site_call", "site_result", "site_program", "site_batch", "report_issue"
+    ]
     assert not replies[2].get("isError") and "hn-algolia" in replies[2]["content"][0]["text"]
     assert not replies[3].get("isError") and "front_page" in replies[3]["content"][0]["text"]
 

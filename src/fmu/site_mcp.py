@@ -9,9 +9,21 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from fmu.mcp_schema import SITE_CALL_TOOL_SCHEMA, SITE_LIST_TOOL_SCHEMA
+from fmu.mcp_schema import (
+    SITE_BATCH_TOOL_SCHEMA,
+    SITE_CALL_TOOL_SCHEMA,
+    SITE_LIST_TOOL_SCHEMA,
+    SITE_PROGRAM_TOOL_SCHEMA,
+    SITE_RESULT_TOOL_SCHEMA,
+)
 
-TOOLS: list[dict[str, Any]] = [SITE_LIST_TOOL_SCHEMA, SITE_CALL_TOOL_SCHEMA]
+TOOLS: list[dict[str, Any]] = [
+    SITE_LIST_TOOL_SCHEMA,
+    SITE_CALL_TOOL_SCHEMA,
+    SITE_RESULT_TOOL_SCHEMA,
+    SITE_PROGRAM_TOOL_SCHEMA,
+    SITE_BATCH_TOOL_SCHEMA,
+]
 
 
 def site_list(sites: list[str] | None = None) -> list[dict[str, Any]]:
@@ -37,12 +49,15 @@ def site_call(
     confirm_write: bool = False,
     auto_heal: bool = False,
     raw: bool = False,
+    max_age_ms: int = 0,
+    changes_only: bool = False,
+    watch_id: str = "",
     sites_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     from fmu.headlessify import load_adapter, run_site_action, select_default_read_action
 
     custom_env = bool(sites_dir is not None or os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
-    if not custom_env:
+    if not custom_env and not max_age_ms and not changes_only and not watch_id:
         from fmu.cli import can_connect_runtime_daemon, execute_via_daemon
 
         adapter = load_adapter(site)
@@ -80,6 +95,9 @@ def site_call(
         confirm_write=confirm_write,
         auto_heal=auto_heal,
         raw=raw,
+        max_age_ms=max_age_ms,
+        changes_only=changes_only,
+        watch_id=watch_id,
         sites_dir=sites_dir,
     )
 
@@ -118,6 +136,9 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
             if req_sites:
                 wanted = {str(item) for item in req_sites}
                 rows = [row for row in rows if str(row.get("site")) in wanted or str(row.get("domain")) in wanted]
+        if arguments.get("signatures"):
+            from fmu.site_program import format_signatures
+            return {"signatures": format_signatures(rows)}
         return rows
     if name == "site_call":
         site_name = str(arguments.get("site") or "").strip()
@@ -130,13 +151,82 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
             raise ValueError("'args' must be a JSON object")
         pages = _parse_int_arg(arguments.get("pages"), 1, "pages")
         max_chars = _parse_int_arg(arguments.get("max_chars"), 16000, "max_chars")
+        max_age_ms = _parse_int_arg(arguments.get("max_age_ms"), 0, "max_age_ms")
         return site_call(
             site_name,
             str(arguments.get("action") or ""),
             call_args,
             pages=pages,
             max_chars=max_chars,
+            max_age_ms=max_age_ms,
+            changes_only=bool(arguments.get("changes_only")),
+            watch_id=str(arguments.get("watch_id") or ""),
         )
+    if name == "site_result":
+        from fmu.site_results import query_result
+
+        rid = str(arguments.get("result_id") or "").strip()
+        if not rid:
+            raise ValueError("'result_id' is required")
+        return query_result(
+            rid,
+            where=arguments.get("where"),
+            sort=arguments.get("sort"),
+            fields=arguments.get("fields"),
+            jq=arguments.get("jq"),
+            offset=_parse_int_arg(arguments.get("offset"), 0, "offset"),
+            limit=_parse_int_arg(arguments.get("limit"), 0, "limit") or None,
+            fmt=str(arguments.get("format") or "json"),
+        )
+    if name == "site_program":
+        from fmu.site_program import load_kept_program, run_program, save_kept_program
+
+        code = str(arguments.get("code") or "")
+        prog_name = str(arguments.get("name") or "").strip()
+        if not code and prog_name:
+            code = str(load_kept_program(prog_name)["code"])
+        if not code:
+            raise ValueError("Provide 'code' or a saved 'name'")
+        keep_name = str(arguments.get("keep") or "").strip()
+        if keep_name:
+            save_kept_program(keep_name, code)
+        max_calls = _parse_int_arg(arguments.get("max_calls"), 200, "max_calls")
+
+        def _mcp_call(s: str, a: str, ca: dict[str, Any] | None) -> dict[str, Any]:
+            if not _site_is_allowed(s, sites):
+                raise ValueError(f"Site '{s}' is not enabled on this MCP server")
+            return site_call(s, a, ca or {})
+
+        res = run_program(code, call_fn=_mcp_call, max_calls=max_calls)
+        if keep_name:
+            res["kept"] = keep_name
+        return res
+    if name == "site_batch":
+        from fmu.headlessify import run_site_batch, run_site_each
+
+        conc = _parse_int_arg(arguments.get("concurrency"), 4, "concurrency")
+        if arguments.get("each"):
+            s = str(arguments.get("site") or "").strip()
+            if not s or not _site_is_allowed(s, sites):
+                raise ValueError(f"Site '{s}' is required and must be enabled")
+            vals = arguments.get("values")
+            if not isinstance(vals, list):
+                raise ValueError("'values' must be a list")
+            return run_site_each(
+                s,
+                str(arguments.get("action") or ""),
+                str(arguments["each"]),
+                vals,
+                base_args=arguments.get("args") if isinstance(arguments.get("args"), dict) else None,
+                concurrency=conc,
+            )
+        calls = arguments.get("calls")
+        if not isinstance(calls, list):
+            raise ValueError("'calls' must be a list of {site, action, args} objects")
+        for c in calls:
+            if isinstance(c, dict) and not _site_is_allowed(str(c.get("site") or ""), sites):
+                raise ValueError(f"Site '{c.get('site')}' is not enabled on this MCP server")
+        return run_site_batch(calls, concurrency=conc)
     raise ValueError(f"Unknown site MCP tool: {name}")
 
 

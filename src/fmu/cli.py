@@ -656,13 +656,15 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 sys.stdout.flush()
                 continue
             tool_name = params.get("name")
-            if not isinstance(tool_name, str) or tool_name not in ("cua", "report_issue", "site_list", "site_call"):
+            if not isinstance(tool_name, str) or tool_name not in (
+                "cua", "report_issue", "site_list", "site_call", "site_result", "site_program", "site_batch",
+            ):
                 resp = {
                     "jsonrpc": "2.0",
                     "id": mid,
                     "error": {
                         "code": -32602,
-                        "message": f"Unknown tool: {tool_name!r} (expected 'cua', 'site_list', 'site_call' or 'report_issue')",
+                        "message": f"Unknown tool: {tool_name!r} (expected 'cua', 'site_list', 'site_call', 'site_result', 'site_program', 'site_batch' or 'report_issue')",
                     },
                 }
                 sys.stdout.write(json.dumps(resp) + "\n")
@@ -692,7 +694,7 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 except IssueReportValidationError as exc:
                     text = json.dumps(exc.to_dict(), ensure_ascii=False)
                     is_err = True
-            elif tool_name in ("site_list", "site_call"):
+            elif tool_name in ("site_list", "site_call", "site_result", "site_program", "site_batch"):
                 from fmu.site_mcp import call_tool
 
                 try:
@@ -1099,7 +1101,11 @@ def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> 
 def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split arbitrary --arg val flags into (action_args, runner_opts)."""
     args: dict[str, Any] = {}
-    opts: dict[str, Any] = {"json": False, "raw": False, "confirm_write": False, "adapter": None, "pages": 1, "auto_heal": False, "max_chars": 16000, "force": False}
+    opts: dict[str, Any] = {
+        "json": False, "raw": False, "confirm_write": False, "adapter": None,
+        "pages": 1, "auto_heal": False, "max_chars": 16000, "force": False,
+        "max_age_ms": 0, "changes_only": False, "watch_id": "", "threshold": "", "out_dir": None,
+    }
 
     def _coerce_cli_value(v_str: str, *, allow_json: bool = False) -> Any:
         if v_str.isdigit():
@@ -1139,6 +1145,21 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
         elif tok == "--force":
             opts["force"] = True
             i += 1
+        elif tok == "--changes-only":
+            opts["changes_only"] = True
+            i += 1
+        elif tok == "--max-age-ms" or tok.startswith("--max-age-ms="):
+            raw_val, i = _take_value("--max-age-ms", i)
+            try:
+                opts["max_age_ms"] = max(0, int(raw_val))
+            except ValueError:
+                raise ValueError(f"--max-age-ms must be an integer, got {raw_val!r}") from None
+        elif tok == "--watch-id" or tok.startswith("--watch-id="):
+            opts["watch_id"], i = _take_value("--watch-id", i)
+        elif tok == "--threshold" or tok.startswith("--threshold="):
+            opts["threshold"], i = _take_value("--threshold", i)
+        elif tok == "--out-dir" or tok.startswith("--out-dir="):
+            opts["out_dir"], i = _take_value("--out-dir", i)
         elif tok == "--max-chars" or tok.startswith("--max-chars="):
             raw_val, i = _take_value("--max-chars", i)
             try:
@@ -1611,6 +1632,187 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         sys.stdout.write(f'# fmu-site deleted site="{rest[0]}" ok={str(ok).lower()}\n')
         return 0 if ok else 1
 
+    # --- Batch 2 Site2CLI subcommands ([3.6], [3.7], [4.2], [4.3], [4.4], [4.5], [4.8]) ---
+    if sub == "result":
+        import argparse
+        from fmu.site_results import query_result
+
+        p = argparse.ArgumentParser(prog="fmu site result")
+        p.add_argument("result_id")
+        p.add_argument("--where", action="append", default=None)
+        p.add_argument("--sort", default=None)
+        p.add_argument("--fields", default=None)
+        p.add_argument("--jq", default=None)
+        p.add_argument("--offset", type=int, default=0)
+        p.add_argument("--limit", type=int, default=None)
+        p.add_argument("--format", dest="fmt", default="json")
+        p.add_argument("--out", default=None)
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(rest)
+        try:
+            res = query_result(
+                a.result_id, where=a.where, sort=a.sort, fields=a.fields, jq=a.jq,
+                offset=a.offset, limit=a.limit, fmt=a.fmt, out_path=a.out,
+            )
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if a.json_output:
+            sys.stdout.write(json.dumps({k: v for k, v in res.items() if k != "rendered"}, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(res["rendered"] + "\n")
+        return 0
+
+    if sub == "watch":
+        if len(rest) < 2:
+            sys.stderr.write("Usage: fmu site watch <site> <action> --watch-id <name> [--threshold EXPR] [--arg k v] [--json]\n")
+            return 2
+        from fmu.headlessify import run_site_action
+
+        w_site, w_act, w_flags = rest[0], rest[1], rest[2:]
+        try:
+            w_args, w_opts = _parse_kv_flags(w_flags)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+        wid = w_opts["watch_id"] or f"{w_site}_{w_act}"
+        res = run_site_action(
+            w_site, w_act, w_args,
+            changes_only=True, watch_id=wid, threshold=w_opts["threshold"],
+            max_chars=w_opts["max_chars"],
+        )
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
+
+    if sub == "signatures":
+        from fmu.site_program import format_signatures
+
+        want_json = "--json" in rest
+        sites_arg = [tok for tok in rest if not tok.startswith("--")]
+        sigs = format_signatures(sites=sites_arg or None)
+        if want_json:
+            sys.stdout.write(json.dumps({"signatures": sigs, "count": len(sigs)}, ensure_ascii=False, indent=2) + "\n")
+        else:
+            for line in sigs:
+                sys.stdout.write(line + "\n")
+        return 0
+
+    if sub == "run-program":
+        import argparse
+        from fmu.headlessify import run_site_action, run_site_batch
+        from fmu.site_program import SandboxError, list_kept_programs, load_kept_program, run_program, save_kept_program
+
+        p = argparse.ArgumentParser(prog="fmu site run-program")
+        p.add_argument("name", nargs="?", default="")
+        p.add_argument("--code", default="")
+        p.add_argument("--file", dest="code_file", default="")
+        p.add_argument("--keep", default="")
+        p.add_argument("--list", action="store_true", dest="list_all")
+        p.add_argument("--max-calls", type=int, default=200)
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(rest)
+        if a.list_all:
+            progs = list_kept_programs()
+            sys.stdout.write(json.dumps(progs, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        try:
+            code = a.code
+            if a.code_file:
+                code = Path(a.code_file).expanduser().read_text(encoding="utf-8")
+            elif not code and a.name:
+                code = str(load_kept_program(a.name)["code"])
+            if not code:
+                sys.stderr.write("Error: provide a saved program name, --code, or --file\n")
+                return 2
+            if a.keep:
+                save_kept_program(a.keep, code)
+            res = run_program(
+                code,
+                call_fn=lambda s, act, ca: run_site_action(s, act, ca or {}),
+                batch_fn=lambda calls: run_site_batch(calls).get("results", []),
+                max_calls=a.max_calls,
+            )
+            if a.keep:
+                res["kept"] = a.keep
+        except (OSError, ValueError, SandboxError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if sub in ("batch", "each"):
+        import argparse
+        from fmu.headlessify import run_site_batch, run_site_each
+
+        if sub == "each":
+            p = argparse.ArgumentParser(prog="fmu site each")
+            p.add_argument("site")
+            p.add_argument("action")
+            p.add_argument("--param", required=True)
+            p.add_argument("--values", required=True, help="Comma-separated values or JSON array")
+            p.add_argument("--args", default="{}")
+            p.add_argument("--concurrency", type=int, default=4)
+            p.add_argument("--json", action="store_true", dest="json_output")
+            a = p.parse_args(rest)
+            vals = json.loads(a.values) if a.values.lstrip().startswith("[") else [v.strip() for v in a.values.split(",") if v.strip()]
+            base_args = json.loads(a.args) if a.args else {}
+            res = run_site_each(a.site, a.action, a.param, vals, base_args=base_args, concurrency=a.concurrency)
+        else:
+            p = argparse.ArgumentParser(prog="fmu site batch")
+            p.add_argument("--calls", required=True, help="JSON array of {site, action, args}")
+            p.add_argument("--concurrency", type=int, default=4)
+            p.add_argument("--json", action="store_true", dest="json_output")
+            a = p.parse_args(rest)
+            res = run_site_batch(json.loads(a.calls), concurrency=a.concurrency)
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
+
+    if sub == "vet":
+        from fmu.headlessify import _parse_adapter_text, load_adapter
+        from fmu.site_vet import vet_adapter
+
+        if not rest:
+            sys.stderr.write("Usage: fmu site vet <site-or-file> [--json]\n")
+            return 2
+        target = rest[0]
+        p_file = Path(target).expanduser()
+        adapter = _parse_adapter_text(p_file.read_text(encoding="utf-8"), suffix=p_file.suffix) if p_file.is_file() else load_adapter(target)
+        if not adapter:
+            sys.stderr.write(f"Error: adapter not found: {target}\n")
+            return 1
+        res = vet_adapter(adapter, strict_pure_data=True).to_dict()
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res["ok"] else 1
+
+    if sub == "match":
+        from fmu.site_url_match import match_url
+
+        if not rest:
+            sys.stderr.write("Usage: fmu site match <url> [--json]\n")
+            return 2
+        hits = [
+            {"site": m.site, "domain": m.domain, "action": m.action, "args": m.args, "template": m.template, "score": m.score}
+            for m in match_url(rest[0])
+        ]
+        sys.stdout.write(json.dumps({"url": rest[0], "matches": hits}, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
+    if sub == "shapes":
+        import argparse
+        from fmu.site_extract import filter_network_shapes
+
+        p = argparse.ArgumentParser(prog="fmu site shapes")
+        p.add_argument("capture_file", help="JSON file of captured network events")
+        p.add_argument("--filter", dest="fields", default="")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(rest)
+        events = json.loads(Path(a.capture_file).expanduser().read_text(encoding="utf-8"))
+        if isinstance(events, dict) and isinstance(events.get("events"), list):
+            events = events["events"]
+        matches = filter_network_shapes(events, a.fields)
+        sys.stdout.write(json.dumps(matches, ensure_ascii=False, indent=2) + "\n")
+        return 0
+
     # Either `fmu site run <site> <action> ...` or shorthand `fmu site <site> <action> ...`
     if sub == "run":
         if len(rest) < 2:
@@ -1632,7 +1834,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     # Fast path: when the warm daemon is already running (and no custom FMU_HOME/FMU_SITES_DIR override is set),
     # forward directly without loading YAML/curl_cffi locally. Reuses mtime-cached adapters, HTTP/2 TLS pool, and MV3 WS.
     custom_env = bool(os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
-    use_daemon = (not custom_env) and can_connect_runtime_daemon()
+    needs_local_opts = bool(opts["max_age_ms"] or opts["changes_only"] or opts["watch_id"] or opts["threshold"] or opts["out_dir"])
+    use_daemon = (not custom_env) and (not needs_local_opts) and can_connect_runtime_daemon()
     if not use_daemon:
         from fmu.headlessify import _read_adapter_cached, load_adapter, run_site_action, select_default_read_action
 
@@ -1664,6 +1867,11 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 "pages": opts["pages"],
                 "maxChars": opts["max_chars"],
                 "autoHeal": opts["auto_heal"],
+                "maxAgeMs": opts["max_age_ms"],
+                "changesOnly": opts["changes_only"],
+                "watchId": opts["watch_id"],
+                "threshold": opts["threshold"],
+                "outDir": opts["out_dir"],
             }
         }
         out_str = execute_via_daemon(req, entry)
@@ -1683,6 +1891,11 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             pages=opts["pages"],
             max_chars=opts["max_chars"],
             auto_heal=opts["auto_heal"],
+            max_age_ms=opts["max_age_ms"],
+            changes_only=opts["changes_only"],
+            watch_id=opts["watch_id"],
+            threshold=opts["threshold"],
+            out_dir=opts["out_dir"],
         )
 
     if opts["auto_heal"] and (int(result.get("status") or 0) in (401, 403) or result.get("drift_detected")):
@@ -2151,6 +2364,24 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
 def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     args = ["--help"] if help_requested else sys.argv[2:]
+    if command == "diff" and args[:1] == ["screenshot"]:
+        import argparse
+        from fmu.visual_diff import diff_screenshots
+
+        p = argparse.ArgumentParser(prog="fmu diff screenshot")
+        p.add_argument("before")
+        p.add_argument("after")
+        p.add_argument("--out", default=None)
+        p.add_argument("--threshold", type=int, default=10)
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(args[1:])
+        try:
+            res = diff_screenshots(a.before, a.after, out_path=a.out, threshold=a.threshold)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0
     if command in _SHELL_VERBS:
         return _run_shell(command, args, bin_path or Path(__file__).resolve())
     if command in ("doctor", "extension", "onboard"):
@@ -2167,6 +2398,67 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         return run_setup(args)
     if command in ("autofill-plan", "--autofill-plan"):
         return _run_autofill_plan_cli(args, bin_path=bin_path)
+    if command == "do":
+        import argparse
+        from fmu.site_router import route_goal
+
+        p = argparse.ArgumentParser(prog="fmu do")
+        p.add_argument("target", help="Target URL or installed site slug")
+        p.add_argument("goal", nargs="?", default="", help="Natural-language goal or action name")
+        p.add_argument("--action", default="")
+        p.add_argument("--args", default="{}")
+        p.add_argument("--max-age-ms", type=int, default=0)
+        p.add_argument("--max-chars", type=int, default=16000)
+        p.add_argument("--confirm-write", action="store_true")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(args)
+        parsed_args = json.loads(a.args) if a.args else {}
+        if can_connect_runtime_daemon() and not (os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR")):
+            entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+            out_str = execute_via_daemon({
+                "do": {
+                    "target": a.target, "goal": a.goal, "action": a.action,
+                    "args": parsed_args, "maxAgeMs": a.max_age_ms,
+                    "maxChars": a.max_chars, "confirmWrite": a.confirm_write,
+                }
+            }, entry)
+            sys.stdout.write(out_str + "\n")
+            try:
+                return 0 if json.loads(out_str).get("ok") else 1
+            except ValueError:
+                return 0 if not out_str.startswith("Error:") else 1
+        res = route_goal(
+            a.target, a.goal, action=a.action, args=parsed_args,
+            max_age_ms=a.max_age_ms, max_chars=a.max_chars, confirm_write=a.confirm_write,
+        )
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
+
+    if command == "webmcp":
+        import argparse
+
+        p = argparse.ArgumentParser(prog="fmu webmcp")
+        p.add_argument("op", choices=("list", "schema", "invoke", "cancel"))
+        p.add_argument("--url", default="")
+        p.add_argument("--tab", default="")
+        p.add_argument("--name", default="")
+        p.add_argument("--args", default="{}")
+        p.add_argument("--id", dest="inv_id", default="")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(args)
+        entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
+        out_str = execute_via_daemon({
+            "webmcp": {
+                "op": a.op, "url": a.url, "tabId": a.tab or None,
+                "name": a.name, "args": json.loads(a.args) if a.args else {}, "id": a.inv_id,
+            }
+        }, entry)
+        sys.stdout.write(out_str + "\n")
+        try:
+            return 0 if json.loads(out_str).get("ok") else 1
+        except ValueError:
+            return 0 if not out_str.startswith("Error:") else 1
+
     if command in ("learn", "--learn"):
         return _run_site_cli(["learn", *args], bin_path=bin_path)
     if command in ("bench", "--bench"):
