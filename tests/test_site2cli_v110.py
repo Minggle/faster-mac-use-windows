@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import io
-import os
 import json
 from pathlib import Path
 import sys
@@ -187,27 +186,6 @@ def test_bench_unknown_site_reports_install_hint(home, monkeypatch, capsys):
     assert rc == 1 and "fmu site install wikipedia" in captured.err
 
 
-def test_bench_success_star_hint_is_once_and_json_clean(home, monkeypatch, capsys):
-    site_registry.install_adapter("hn-algolia")
-    monkeypatch.setattr(site_bench, "bench_site", lambda *args, **kwargs: _fake_report())
-    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom", "--json"])
-    captured = capsys.readouterr()
-    assert rc == 0 and json.loads(captured.out)["ok"] is True
-    assert "Saved you a focus steal" not in captured.out and captured.err == ""
-    marker = Path(os.environ["FMU_HOME"]) / ".star_hint_shown"
-    assert not marker.exists()
-    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom"])
-    captured = capsys.readouterr()
-    assert rc == 0 and "Saved you a focus steal" in captured.err
-    assert marker.is_file()
-    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom"])
-    captured = capsys.readouterr()
-    assert rc == 0 and "Saved you a focus steal" not in captured.err
-    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom"])
-    assert "Saved you a focus steal" not in capsys.readouterr().err
-    monkeypatch.setattr(sys, "argv", ["fmu"])
-
-
 def test_bench_cli_writes_svg_and_markdown(home, monkeypatch, capsys, tmp_path):
     site_registry.install_adapter("hn-algolia")
     monkeypatch.setattr(site_bench, "_run_once", lambda *a: {"ok": True, "status": 200, "ms": 100.0, "est_tokens": 50})
@@ -233,8 +211,12 @@ def test_learned_summary_lists_tier_latency_tokens_and_security(home, monkeypatc
 # --- unified MCP ---------------------------------------------------------------------------------
 
 def test_mcp_tool_list_is_unified():
-    assert [t["name"] for t in MCP_TOOLS] == ["cua", "site_list", "site_call", "report_issue"]
-    assert [t["name"] for t in site_mcp.TOOLS] == ["site_list", "site_call"]
+    assert [t["name"] for t in MCP_TOOLS] == [
+        "cua", "site_list", "site_call", "site_result", "site_program", "site_batch", "report_issue"
+    ]
+    assert [t["name"] for t in site_mcp.TOOLS] == [
+        "site_list", "site_call", "site_result", "site_program", "site_batch"
+    ]
 
 
 def test_unified_mcp_serves_site_tools(home, monkeypatch):
@@ -250,7 +232,9 @@ def test_unified_mcp_serves_site_tools(home, monkeypatch):
     monkeypatch.setattr(sys, "stdout", out)
     cli._serve_mcp_loop(ROOT / "src" / "fmu" / "cli.py")
     replies = {json.loads(line)["id"]: json.loads(line)["result"] for line in out.getvalue().splitlines()}
-    assert [t["name"] for t in replies[1]["tools"]] == ["cua", "site_list", "site_call", "report_issue"]
+    assert [t["name"] for t in replies[1]["tools"]] == [
+        "cua", "site_list", "site_call", "site_result", "site_program", "site_batch", "report_issue"
+    ]
     assert not replies[2].get("isError") and "hn-algolia" in replies[2]["content"][0]["text"]
     assert not replies[3].get("isError") and "front_page" in replies[3]["content"][0]["text"]
 

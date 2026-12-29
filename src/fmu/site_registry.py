@@ -184,6 +184,8 @@ def audit_adapter_for_secrets(adapter: dict[str, Any]) -> list[str]:
 
 
 def _community_adapter(adapter: dict[str, Any], slug: str) -> dict[str, Any]:
+    from fmu.site_vet import vet_adapter
+
     if audit_adapter_for_secrets(adapter):
         # Even a finding's key path may contain PII.
         raise SiteRegistryError("adapter failed secret audit, remove credentials or personal data")
@@ -199,6 +201,9 @@ def _community_adapter(adapter: dict[str, Any], slug: str) -> dict[str, Any]:
     actions = adapter.get("actions")
     if not isinstance(actions, dict) or not actions or not all(isinstance(a, dict) for a in actions.values()):
         raise SiteRegistryError("adapter requires a mapping of actions")
+    vet = vet_adapter(adapter, strict_pure_data=True)
+    if not vet.ok:
+        raise SiteRegistryError("adapter failed security vetting: " + "; ".join(vet.violations[:4]))
     clean = {key: value for key, value in adapter.items() if not key.startswith("_")}
     clean["site"] = slug
     return clean

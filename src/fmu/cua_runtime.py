@@ -40,7 +40,7 @@ try:
     import tiktoken as _tiktoken
 
     _ENC = _tiktoken.get_encoding("o200k_base")
-except (ImportError, OSError, ValueError):
+except Exception:
     _ENC = None
 
 
@@ -2751,7 +2751,7 @@ class CuaNamespace:
     def runSite(
         self,
         site: str,
-        action: str,
+        action: str = "auto",
         args: dict[str, Any] | None = None,
         opts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2762,12 +2762,46 @@ class CuaNamespace:
             site,
             action,
             args or {},
+            pages=max(1, int(o.get("pages") or 1)),
+            max_chars=max(1024, int(o.get("maxChars") or o.get("max_chars") or 16000)),
+            auto_heal=bool(o.get("autoHeal") or o.get("auto_heal")),
             confirm_write=bool(o.get("confirmWrite") or o.get("confirm_write")),
             raw=bool(o.get("raw")),
             adapter_path=o.get("adapterPath") or o.get("adapter_path"),
+            max_age_ms=int(o.get("maxAgeMs") or o.get("max_age_ms") or 0),
+            changes_only=bool(o.get("changesOnly") or o.get("changes_only")),
+            watch_id=str(o.get("watchId") or o.get("watch_id") or ""),
             bg_fetch_fn=self.runtime.browser.bg_fetch,
-            tab_fetch_fn=self.runtime.browser.tab_fetch,
+            tab_fetch_fn=self.runtime._lazy_site_tab_fetch,
         )
+
+    def do(self, target: str, goal: str = "", opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """[3.1] Goal-first unified routing across Rungs 0..5 with transparent fallback receipt."""
+        from fmu.site_router import route_goal
+
+        o = dict(opts or {})
+        return route_goal(
+            target,
+            goal,
+            action=str(o.get("action") or ""),
+            args=o.get("args") if isinstance(o.get("args"), dict) else None,
+            max_age_ms=int(o.get("maxAgeMs") or o.get("max_age_ms") or 0),
+            max_chars=max(1024, int(o.get("maxChars") or o.get("max_chars") or 16000)),
+            bg_fetch_fn=self.runtime.browser.bg_fetch,
+            tab_fetch_fn=self.runtime._lazy_site_tab_fetch,
+            webmcp_fn=self.runtime._route_webmcp_fallback,
+            browser_fn=self.runtime._route_browser_fallback,
+            allow_browser_fallback=bool(o.get("allowBrowserFallback", True)),
+            confirm_write=bool(o.get("confirmWrite") or o.get("confirm_write")),
+        )
+
+    def fetchBatch(self, requests: list[dict[str, Any]], concurrency: int = 4) -> dict[str, Any]:
+        """[4.5] Single-IPC bounded concurrent MV3 batch fetch."""
+        return self.runtime.browser.bg_fetch_batch(requests, concurrency=concurrency)
+
+    def matchSiteUrl(self, url: str) -> dict[str, Any] | None:
+        """[3.7] Match a concrete URL against installed Site2CLI adapters without regexes."""
+        return self.runtime.browser.match_adapter_for_url(url)
 
     def opencli(
         self,
@@ -5233,6 +5267,37 @@ class FasterMacUseRuntime:
         self._close_warm_site_tabs(max_age=60.0)
         return self.browser.tab_fetch(domain, url, opts)
 
+    def _route_webmcp_fallback(self, url: str, goal: str, call_args: dict[str, Any]) -> dict[str, Any]:
+        """Rung 3 WebMCP fallback over an already-attached tab for `url`."""
+        if not goal or self.browser._find_session_for_tab_or_domain(url) is None:
+            return {"ok": False, "error": "no_live_webmcp_tab"}
+        listed = self.browser.webmcp_op("list", url=url)
+        tools = [t for t in (listed.get("tools") or []) if isinstance(t, dict) and t.get("name")]
+        if not tools:
+            return {"ok": False, "error": "no_webmcp_tools"}
+        goal_l = goal.lower()
+        chosen = next((t for t in tools if str(t["name"]).lower() == goal_l), None) or next(
+            (t for t in tools if any(tok in str(t["name"]).lower() or tok in str(t.get("description") or "").lower() for tok in goal_l.split() if len(tok) > 2)),
+            None,
+        )
+        if chosen is None:
+            return {"ok": False, "error": "no_matching_webmcp_tool"}
+        inv = self.browser.webmcp_op("invoke", url=url, name=str(chosen["name"]), args=call_args)
+        return {"ok": bool(inv.get("ok")), "tool": chosen["name"], "data": inv.get("result"), "error": inv.get("error", "")}
+
+    def _route_browser_fallback(self, target: str, goal: str, call_args: dict[str, Any]) -> dict[str, Any]:
+        """Rung 4 background Chrome CUA fallback with guaranteed ephemeral tab cleanup."""
+        sess = self.browser.create_tab(target, mode="chrome", session_name="Agent", reuse_existing=False)
+        try:
+            obs = "article" if ("article" in goal.lower() or "read" in goal.lower()) else "snapshot"
+            req: dict[str, Any] = {"tab": sess.tab_id, "steps": []}
+            if obs == "article":
+                req["observe"] = "article"
+            text = self.browser.execute_batch(req)
+            return {"ok": True, "url": sess.last_url, "observe": obs, "data": text}
+        finally:
+            self.browser.close_tab(sess.tab_id, force=True)
+
     def _handle_headlessify_request(self, spec: Any) -> str:
         from fmu.headlessify import (
             load_adapter,
@@ -5247,13 +5312,15 @@ class FasterMacUseRuntime:
         op = str(spec.get("op") or "suggest").strip().lower()
 
         if op == "probe":
-            url = str(spec.get("url") or "").strip()
+            action_spec = spec.get("actionSpec") if isinstance(spec.get("actionSpec"), dict) else None
+            spec_req = action_spec.get("request") if isinstance(action_spec, dict) and isinstance(action_spec.get("request"), dict) else {}
+            url = str(spec.get("url") or spec_req.get("url") or "").strip()
             dom = normalize_domain(spec.get("domain") or url)
             if not url:
                 return json.dumps({"ok": False, "error": "headlessify probe requires 'url'"})
-            if isinstance(spec.get("actionSpec"), dict):
+            if action_spec is not None:
                 from fmu.site_compiler import probe_site
-                return json.dumps(probe_site({**spec, "domain": dom, "url": url}, self.browser.bg_fetch, self.browser.tab_fetch), ensure_ascii=False, indent=2)
+                return json.dumps(probe_site({**spec, "domain": dom, "url": url}, self.browser.bg_fetch, self._lazy_site_tab_fetch), ensure_ascii=False, indent=2)
             probe_event = {
                 "url": url,
                 "method": str(spec.get("method") or "GET").upper(),
@@ -5401,11 +5468,7 @@ class FasterMacUseRuntime:
                 }
                 if spec.get("ephemeral"):
                     tab_opts["ephemeral"] = True
-                # Create an about:blank tab and attach CDP capture before the
-                # first navigation. Starting on the target URL loses the
-                # initial document XHR/fetch traffic.
-                target_url = str(spec["url"])
-                th = agent_s.cua.createBrowserTab(mode, "about:blank", tab_opts)
+                th = agent_s.cua.createBrowserTab(mode, str(spec["url"]), tab_opts)
                 tab_ref = th.tab_id
             elif tab_ref and str(tab_ref).isdigit():
                 agent_s = self._get_agent_session("default")
@@ -5414,9 +5477,6 @@ class FasterMacUseRuntime:
             if not tab_ref:
                 return json.dumps({"ok": False, "error": "startCapture requires 'tabId' or 'url'"})
             res = self.browser.start_network_capture(str(tab_ref), spec)
-            if spec.get("url") and not spec.get("tabId") and not spec.get("tab"):
-                agent_s = self._get_agent_session("default")
-                agent_s.cua.getTab(str(tab_ref)).goto(target_url).diff()
             return json.dumps(res, ensure_ascii=False)
 
         if op in ("stopcapture", "stop_capture"):
@@ -5427,7 +5487,7 @@ class FasterMacUseRuntime:
                 res = self.browser.stop_network_capture(tab_ref)
             finally:
                 if spec.get("closeTab"):
-                    self.browser.close_tab(tab_ref, force=True)
+                    self.browser.close_tab(tab_ref)
             return json.dumps(res, ensure_ascii=False)
 
         return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})
@@ -5806,6 +5866,46 @@ class FasterMacUseRuntime:
             res = self.browser.bg_fetch(str(bf.get("url") or ""), bf)
             return json.dumps(res, ensure_ascii=False)
 
+        if req.get("bgFetchBatch"):
+            bfb = req["bgFetchBatch"] if isinstance(req["bgFetchBatch"], dict) else {}
+            res = self.browser.bg_fetch_batch(
+                bfb.get("requests") if isinstance(bfb.get("requests"), list) else [],
+                concurrency=int(bfb.get("concurrency") or 4),
+            )
+            return json.dumps(res, ensure_ascii=False)
+
+        if req.get("do"):
+            from fmu.site_router import route_goal
+
+            d = req["do"] if isinstance(req["do"], dict) else {"target": str(req["do"])}
+            res = route_goal(
+                str(d.get("target") or d.get("url") or d.get("site") or ""),
+                str(d.get("goal") or ""),
+                action=str(d.get("action") or ""),
+                args=d.get("args") if isinstance(d.get("args"), dict) else None,
+                max_age_ms=int(d.get("maxAgeMs") or d.get("max_age_ms") or 0),
+                max_chars=max(1024, int(d.get("maxChars") or d.get("max_chars") or 16000)),
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self._lazy_site_tab_fetch,
+                webmcp_fn=self._route_webmcp_fallback,
+                browser_fn=self._route_browser_fallback,
+                allow_browser_fallback=bool(d.get("allowBrowserFallback", True)),
+                confirm_write=bool(d.get("confirmWrite") or d.get("confirm_write")),
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if req.get("webmcp"):
+            wm = req["webmcp"] if isinstance(req["webmcp"], dict) else {"op": str(req["webmcp"])}
+            res = self.browser.webmcp_op(
+                str(wm.get("op") or "list"),
+                tab_id=wm.get("tabId") or wm.get("tab_id"),
+                url=str(wm.get("url") or ""),
+                name=str(wm.get("name") or ""),
+                args=wm.get("args") if isinstance(wm.get("args"), dict) else None,
+                invocation_id=str(wm.get("id") or wm.get("invocationId") or ""),
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
         if req.get("runSite"):
             from fmu.headlessify import run_site_action
 
@@ -5836,6 +5936,11 @@ class FasterMacUseRuntime:
                 confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
                 raw=bool(rs.get("raw")),
                 adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
+                max_age_ms=int(rs.get("maxAgeMs") or rs.get("max_age_ms") or 0),
+                changes_only=bool(rs.get("changesOnly") or rs.get("changes_only")),
+                watch_id=str(rs.get("watchId") or rs.get("watch_id") or ""),
+                threshold=str(rs.get("threshold") or ""),
+                out_dir=rs.get("outDir") or rs.get("out_dir"),
                 bg_fetch_fn=self.browser.bg_fetch,
                 tab_fetch_fn=self._lazy_site_tab_fetch,
             )

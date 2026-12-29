@@ -461,7 +461,9 @@ class TestTwoStepConfirmation:
 
 class TestMcpExposureAndCliParity:
     def test_mcp_schema_annotations_and_isolation(self) -> None:
-        assert [t["name"] for t in MCP_TOOLS] == ["cua", "site_list", "site_call", "report_issue"]
+        assert [t["name"] for t in MCP_TOOLS] == [
+            "cua", "site_list", "site_call", "site_result", "site_program", "site_batch", "report_issue",
+        ]
         assert REPORT_ISSUE_TOOL_SCHEMA["annotations"] == {
             "title": "Report Faster Mac Use Issue",
             "readOnlyHint": False,
@@ -523,7 +525,9 @@ class TestMcpExposureAndCliParity:
         assert len(replies) == 3
 
         tool_names = [t["name"] for t in replies[0]["result"]["tools"]]
-        assert tool_names == ["cua", "site_list", "site_call", "report_issue"]
+        assert tool_names == [
+            "cua", "site_list", "site_call", "site_result", "site_program", "site_batch", "report_issue",
+        ]
 
         assert replies[1]["result"]["isError"] is False
         draft_payload = json.loads(replies[1]["result"]["content"][0]["text"])

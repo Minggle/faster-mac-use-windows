@@ -1899,6 +1899,7 @@ class ExtensionWebSocketBridge:
                 "setExtensionEnabled",
                 "reloadExtension",
                 "bgFetch",
+                "bgFetchBatch",
                 "reopenTab",
                 "closeTabGroup",
             ):
@@ -1929,7 +1930,7 @@ class ExtensionWebSocketBridge:
             if (
                 explicit_tid is not None
                 and self._should_wait_for_reconnect(clients, allow_cold_window=False)
-                and (method in _TAB_TARGETED_METHODS or method in ("closeTab", "getTab", "createBrowserTab", "bgFetch", "reopenTab"))
+                and (method in _TAB_TARGETED_METHODS or method in ("closeTab", "getTab", "createBrowserTab", "bgFetch", "bgFetchBatch", "reopenTab"))
             ):
                 with self._route_lock:
                     owner_cid = self._tab_to_client.get(explicit_tid)
@@ -1945,7 +1946,7 @@ class ExtensionWebSocketBridge:
                         return res
 
             if (
-                method in ("createBrowserTab", "bgFetch")
+                method in ("createBrowserTab", "bgFetch", "bgFetchBatch")
                 and explicit_wid is None
                 and explicit_tid is None
                 and c0.profile_id
@@ -2389,7 +2390,7 @@ class ExtensionWebSocketBridge:
                 "clientCount": len(ordered_clients),
             }
 
-        if method in ("bgFetch", "reopenTab"):
+        if method in ("bgFetch", "bgFetchBatch", "reopenTab"):
             tid_i = self._as_int_or_none(p.get("tabId"))
             wid_i = self._as_int_or_none(p.get("windowId"))
             target = None

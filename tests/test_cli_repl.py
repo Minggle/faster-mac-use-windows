@@ -177,6 +177,7 @@ def test_required_wait_structured_listener_delivers_one_late_reply(verb, timeout
     with (
         patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
         patch("fmu.request.peer_pid", return_value=42),
+        patch("fmu.orca_context.collect_orca_env", return_value={}),
         patch.object(cli.socket, "socket") as sock,
         patch.object(cli.time, "perf_counter", side_effect=[0, 50]),
     ):
@@ -228,6 +229,7 @@ def test_required_wait_declared_total_reaches_listener_and_peer_once(body):
     with (
         patch.object(cli, "_daemon_handshake", return_value=(cli.__version__, 42)),
         patch("fmu.request.peer_pid", return_value=42),
+        patch("fmu.orca_context.collect_orca_env", return_value={}),
         patch.object(cli.socket, "socket") as sock,
         patch.object(cli.time, "perf_counter", side_effect=[0, 50]),
     ):

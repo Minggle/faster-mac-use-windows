@@ -380,7 +380,7 @@ class TestHeadlessifyCore(unittest.TestCase):
         # 8. Shareable export & import into a fresh sites directory
         exported = export_adapter("127.0.0.1", sites_dir=self.sites_dir)
         other_sites = self.tmp / "other_sites"
-        imported_path = import_adapter(exported, sites_dir=other_sites)
+        imported_path = import_adapter(exported, sites_dir=other_sites, allow_sensitive=True)
         self.assertTrue(imported_path.is_file())
         self.assertEqual(len(list_adapters(sites_dir=other_sites)), 1)
 

@@ -83,8 +83,8 @@ MCP_TOOL_SCHEMA = {
             "diff": {"type": "boolean"},
             "fullTable": {"type": "boolean"},
             "fullPage": {"type": "boolean"},
-            "observe": {"type": "string", "enum": ["header", "verify", "diff"],
-                        "description": "Use verify with expect for a one-line receipt, or header for a compact result."},
+            "observe": {"type": "string", "enum": ["header", "verify", "diff", "article"],
+                        "description": "Use verify with expect for a one-line receipt, header for a compact result, or article for a clean Readability Markdown view."},
             "annotate": {"type": "array", "items": {"type": "object"},
                          "description": "app/tab.annotate(items) draws box, circle, arrow, step, label or card. Each item has kind, target {uid|selector|x,y,w,h|rx,ry}, optional text (omitted automatically when it duplicates the target's visible label), step, id, color, ttlMs (8000, 0 keeps)."},
             "clearAnnotations": {"type": ["boolean", "array"], "items": {"type": "string"},
@@ -218,8 +218,97 @@ SITE_CALL_TOOL_SCHEMA = {
             "args": {"type": "object"},
             "pages": {"type": "integer", "minimum": 1},
             "max_chars": {"type": "integer", "minimum": 1024, "maximum": 100000},
+            "max_age_ms": {"type": "integer", "minimum": 0},
+            "changes_only": {"type": "boolean"},
+            "watch_id": {"type": "string"},
         },
     },
 }
 
-MCP_TOOLS = [MCP_TOOL_SCHEMA, SITE_LIST_TOOL_SCHEMA, SITE_CALL_TOOL_SCHEMA, REPORT_ISSUE_TOOL_SCHEMA]
+SITE_RESULT_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "Query a sealed Site2CLI resultId",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "name": "site_result",
+    "description": (
+        "Filter, sort, project, run `--jq`, or format a truncated Site2CLI resultId with zero extra network calls."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "required": ["result_id"],
+        "properties": {
+            "result_id": {"type": "string"},
+            "where": {"type": "string"},
+            "sort": {"type": "string"},
+            "fields": {"type": "string"},
+            "jq": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1},
+            "format": {"type": "string", "enum": ["json", "jsonl", "csv", "tsv"]},
+        },
+    },
+}
+
+SITE_PROGRAM_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "Run sandboxed multi-read Site2CLI program",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "name": "site_program",
+    "description": (
+        "Execute a sandboxed multi-read orchestration script (zero OS/net/import access; exposes call/batch/each) "
+        "or a saved kept-program name to aggregate up to 200 reads into one compact result."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string"},
+            "name": {"type": "string"},
+            "keep": {"type": "string"},
+            "max_calls": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    },
+}
+
+SITE_BATCH_TOOL_SCHEMA = {
+    "annotations": {
+        "title": "Run bounded batch or param fan-out Site2CLI reads",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "name": "site_batch",
+    "description": (
+        "Run up to 200 read-only Site2CLI calls concurrently (`calls`), or fan 1 action over N values (`site`, `action`, `each`, `values`)."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "calls": {"type": "array", "items": {"type": "object"}},
+            "site": {"type": "string"},
+            "action": {"type": "string"},
+            "each": {"type": "string"},
+            "values": {"type": "array"},
+            "args": {"type": "object"},
+            "concurrency": {"type": "integer", "minimum": 1, "maximum": 6},
+        },
+    },
+}
+
+MCP_TOOLS = [
+    MCP_TOOL_SCHEMA,
+    SITE_LIST_TOOL_SCHEMA,
+    SITE_CALL_TOOL_SCHEMA,
+    SITE_RESULT_TOOL_SCHEMA,
+    SITE_PROGRAM_TOOL_SCHEMA,
+    SITE_BATCH_TOOL_SCHEMA,
+    REPORT_ISSUE_TOOL_SCHEMA,
+]
