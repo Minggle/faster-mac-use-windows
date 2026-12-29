@@ -1,128 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-"""Value-free CUA session-to-recipe drafter and typed Python/TypeScript SDK codegen ([1.9])."""
+"""Typed Python and TypeScript SDK codegen ([1.9])."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 from typing import Any
-from urllib.parse import urlparse
 
 from fmu import headlessify as hf
 
 _IDENT_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
-_SENSITIVE_FIELD_KEYS = frozenset({"value", "text", "input", "password", "passcode", "secret", "token", "keys", "typed", "fill"})
-
-
-# --- Value-Free CUA Session Action Log & Recipe Drafter ------------------------------------------
-
-def record_value_free_action(action: dict[str, Any]) -> dict[str, Any]:
-    """Strip all typed input values from a CUA session step, retaining ONLY kind/role/name/context."""
-    kind = str(action.get("kind") or action.get("op") or "action").strip().lower()
-    url = str(action.get("url") or "")
-    parsed = urlparse(url) if url else None
-    url_template = ""
-    if parsed and parsed.scheme:
-        path_tpl, _ = hf._normalize_path_template(parsed.path or "/")
-        url_template = f"{parsed.scheme}://{parsed.netloc}{path_tpl}"
-
-    entry: dict[str, Any] = {
-        "ts": action.get("ts") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "kind": kind,
-    }
-    if url_template:
-        entry["url_template"] = url_template
-    for meta_key in ("role", "name", "label", "selector_hint", "site", "site_action", "tag"):
-        val = action.get(meta_key)
-        if isinstance(val, str) and val.strip() and not hf._looks_like_secret_value(val):
-            entry[meta_key] = val.strip()[:120]
-
-    has_input = any(action.get(k) not in (None, "") for k in _SENSITIVE_FIELD_KEYS)
-    if has_input or kind in ("fill", "type", "input", "select", "upload"):
-        raw_param = str(action.get("param") or action.get("name") or action.get("label") or action.get("role") or "input")
-        param_name = _to_snake(raw_param) or "input"
-        entry["param"] = param_name
-        entry["has_value"] = True
-    return entry
-
-
-def draft_recipe_from_session(
-    session_events: list[dict[str, Any]],
-    *,
-    name: str = "draft-recipe",
-    description: str = "",
-) -> dict[str, Any]:
-    """Convert a recorded CUA session (with zero stored input values) into a parameterized DOM+API hybrid recipe draft."""
-    steps: list[dict[str, Any]] = []
-    params: dict[str, dict[str, Any]] = {}
-    used_params: set[str] = set()
-    domains: set[str] = set()
-
-    for raw in session_events:
-        if not isinstance(raw, dict):
-            continue
-        clean = record_value_free_action(raw)
-        if clean.get("url_template"):
-            dom = hf.normalize_domain(clean["url_template"])
-            if dom:
-                domains.add(dom)
-        step: dict[str, Any] = {"kind": clean["kind"]}
-        if clean.get("site") and clean.get("site_action"):
-            step["mode"] = "site_api"
-            step["site"] = clean["site"]
-            step["action"] = clean["site_action"]
-        else:
-            step["mode"] = "dom"
-            for k in ("url_template", "role", "name", "label", "selector_hint"):
-                if k in clean:
-                    step[k] = clean[k]
-
-        if clean.get("param"):
-            base = clean["param"]
-            pname = base
-            idx = 2
-            while pname in used_params:
-                pname = f"{base}_{idx}"
-                idx += 1
-            used_params.add(pname)
-            step["value"] = "{{" + pname + "}}"
-            params[pname] = {
-                "type": "string",
-                "required": True,
-                "description": f"Input for {clean.get('role') or clean['kind']} '{clean.get('name') or clean.get('label') or pname}'",
-            }
-        steps.append(step)
-
-    recipe = {
-        "schema_version": 1,
-        "name": hf.site_slug(name),
-        "description": description or f"Parameterized value-free recipe draft ({len(steps)} step(s))",
-        "domains": sorted(domains),
-        "value_free": True,
-        "review_required": True,
-        "params": params,
-        "steps": steps,
-    }
-    findings = hf.scan_for_secrets(json.dumps(recipe, ensure_ascii=False))
-    if findings:
-        raise ValueError(f"Recipe draft failed secret scan: {findings[0]['kind']}")
-    return recipe
-
-
-def draft_recipe_from_file(path: Path | str, *, name: str | None = None) -> dict[str, Any]:
-    p = Path(path).expanduser()
-    text = p.read_text(encoding="utf-8")
-    stripped = text.strip()
-    if stripped.startswith("["):
-        events = json.loads(stripped)
-    elif stripped.startswith("{"):
-        obj = json.loads(stripped)
-        events = obj.get("events") or obj.get("actions") or obj.get("steps") or [obj]
-    else:
-        events = [json.loads(line) for line in text.splitlines() if line.strip()]
-    return draft_recipe_from_session(events, name=name or p.stem)
 
 
 # --- Typed Python & TypeScript SDK Codegen -------------------------------------------------------

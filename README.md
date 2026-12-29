@@ -24,9 +24,7 @@ fmu bench hn-algolia front_page
 
 [![Real 1×-speed Mac split-screen capture: live coding on the left while fmu drives signed-in Chrome and native macOS apps in the background with 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
 
-[![10-second Agent Autofill demo](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/agent-autofill-demo-10s.gif)](https://github.com/lifan-builds/agent-autofill)
-
-**[Star Faster Mac Use on GitHub](https://github.com/lifan-builds/faster-mac-use)** · Pair it with **[Agent Autofill](https://github.com/lifan-builds/agent-autofill)** for review-first form filling and one-time login handoffs.
+**[⭐ Star on GitHub](https://github.com/lifan-builds/faster-mac-use)** if `fmu` saves you a focus steal. It is the cheapest way to help other agent builders find it.
 
 > Local-tool AGPL note: running `fmu` locally as a CLI or MCP server [does not apply AGPL to your proprietary code](https://www.gnu.org/licenses/agpl-3.0.html#section2). Top-level [`skills/`](skills/), [`sites/*.yaml`](sites/), and the [`npx` launcher](npm/faster-mac-use/) are **MIT** and exempt from `CLA.md`.
 

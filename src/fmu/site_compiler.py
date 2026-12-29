@@ -19,7 +19,6 @@ from fmu import site_codec
 
 # Only protocol constants have defaults. Even an invariant search term is private.
 _COUNTS = {"offset", "page", "pn", "page_num", "first", "limit", "size", "ps", "pagesize", "page_size", "per_page", "skip"}
-_SEARCH_KEYS = {"q", "query", "search", "keyword", "search_query", "searchterm"}
 _CURSORS = {"cursor", "after", "next_cursor", "end_cursor"}
 _CURSOR_KEY_RE = re.compile(r"(?:next|cursor|after|token|continu|endcursor|nextcursor|pagetoken|scroll)", re.I)
 _TOTAL_KEY_RE = re.compile(r"^(?:total|total_?count|total_?results|count|nbhits|total_?items)$", re.I)
@@ -122,8 +121,6 @@ def _action(group, path, hints, sample_args):
     read = method in {"GET", "HEAD"} or (
         method == "POST" and (graphql or op_read) and not re.search(r"\b(mutation|subscription)\b", str(query or ""))
     )
-    if method == "POST" and isinstance(body, dict) and any(key in body for key in ("requests", "indexName", "params", "search", "searchQuery")):
-        read = True
     auth = first["auth"]
     kind = auth["kind"]
     descriptor = {"kind": kind}
@@ -133,12 +130,8 @@ def _action(group, path, hints, sample_args):
     request = {"method": method, "url": f"{parsed.scheme}://{parsed.netloc}{path}", "auth": descriptor}
     if "json" in first["safe_headers"].get("content-type", ""):
         request["headers"] = {"Content-Type": "application/json"}
-    for header_name in ("accept", "accept-language"):
-        value = first["safe_headers"].get(header_name)
-        if value:
-            request.setdefault("headers", {})[header_name.title() if header_name != "accept-language" else "Accept-Language"] = value
-    if first["safe_headers"].get("x-requested-with"):
-        request.setdefault("headers", {})["X-Requested-With"] = first["safe_headers"]["x-requested-with"]
+    if first["safe_headers"].get("x-requested-with") == "XMLHttpRequest":
+        request.setdefault("headers", {})["X-Requested-With"] = "XMLHttpRequest"
 
     def variable(key, values, parent=""):
         _field(key)
@@ -152,13 +145,6 @@ def _action(group, path, hints, sample_args):
         value = values[0]
         if sample_args is not None:
             sample_args[key] = value
-        if (
-            len(values) == 1
-            and (key_lower == "id" or key_lower.startswith("id_"))
-            and str(value) not in hints
-            and not _PRIVATE.search(key)
-        ):
-            spec.update(default=value, required=False)
         if key_lower in _CURSORS:
             spec.update(type="string", default=None, required=False)
             pagination.update(mode="cursor", arg=key, parameter=key_lower)
@@ -173,8 +159,6 @@ def _action(group, path, hints, sample_args):
                 if key_lower == "offset" and len(values) > 1 and isinstance(values[1], int) and values[1] > value:
                     pagination["step"] = values[1] - value
         elif isinstance(value, bool) and all(v == value for v in values) and not _PRIVATE.search(key):
-            spec.update(default=value, required=False)
-        elif key_lower in _SEARCH_KEYS and isinstance(value, str) and value and not _PRIVATE.search(key):
             spec.update(default=value, required=False)
         return "{{" + key + "}}"
 
@@ -708,7 +692,7 @@ def verify_holdout(
         return {"ok": False, "classification": clf.to_dict(), "status": status, "reason": clf.reason}
 
     # Check that output isn't frozen to an identical constant payload if holdout args differ
-    changed_from_prior = not prior_payloads or all(payload != p for p in prior_payloads)
+    changed_from_prior = not prior_payloads or any(payload != p for p in prior_payloads)
     return {
         "ok": True,
         "status": status,
@@ -804,169 +788,6 @@ def compile_differential(
     if hf.audit_adapter_for_secrets(adapter):
         raise ValueError("Differentially compiled adapter failed secret audit")
     return adapter
-
-
-# --- [1.4] Multi-Step Data-Flow Dependency Graph + Provenance Classification ---------------------
-
-def _search_value_in_payload(payload: Any, needle: str, prefix: str = "", depth: int = 0) -> str | None:
-    if depth > 6 or not needle or len(needle) < 3:
-        return None
-    if isinstance(payload, dict):
-        for k, v in payload.items():
-            sub = f"{prefix}.{k}" if prefix else str(k)
-            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v) == needle:
-                return sub
-            found = _search_value_in_payload(v, needle, sub, depth + 1)
-            if found:
-                return found
-    elif isinstance(payload, list):
-        for idx, item in enumerate(payload[:40]):
-            sub = f"{prefix}.{idx}" if prefix else str(idx)
-            if isinstance(item, (str, int, float)) and not isinstance(item, bool) and str(item) == needle:
-                return sub
-            found = _search_value_in_payload(item, needle, sub, depth + 1)
-            if found:
-                return found
-    return None
-
-
-def classify_provenance(
-    value: Any,
-    *,
-    cookies: dict[str, str] | None = None,
-    storage: dict[str, str] | None = None,
-    bundle_literals: dict[str, str] | None = None,
-    prior_responses: list[dict[str, Any]] | None = None,
-    prior_requests: list[dict[str, Any]] | None = None,
-) -> dict[str, Any] | None:
-    """Classify the provenance of a non-user-arg request value into Derived / CookieIn / StorageIn / StaticBundle / Generated."""
-    if value is None:
-        return None
-    sval = str(value).strip()
-    if len(sval) < 3:
-        return None
-
-    # 1. Derived from an earlier response (1-hop lookup: JSON body or response headers)
-    for idx, resp in enumerate(prior_responses or []):
-        r_headers = resp.get("response_headers") or resp.get("headers") or {}
-        for hk, hv in r_headers.items():
-            if str(hv).strip() == sval:
-                return {"kind": "Derived", "from_step": idx, "from_source": "header", "from_path": str(hk)}
-        r_json = resp.get("response_json")
-        if r_json is not None:
-            path = _search_value_in_payload(r_json, sval)
-            if path:
-                return {"kind": "Derived", "from_step": idx, "from_source": "json", "from_path": path}
-
-    # 2. CookieIn (cookie-to-header/param echo)
-    for ck, cv in (cookies or {}).items():
-        if len(str(cv)) >= 4 and str(cv) == sval:
-            return {"kind": "CookieIn", "cookie": str(ck)}
-
-    # 3. StorageIn (localStorage / sessionStorage)
-    for sk, sv in (storage or {}).items():
-        if len(str(sv)) >= 4 and str(sv) == sval:
-            return {"kind": "StorageIn", "storage_key": str(sk)}
-
-    # 4. StaticBundle (public API key / literal in JS bundle)
-    for bk, bv in (bundle_literals or {}).items():
-        if len(str(bv)) >= 4 and str(bv) == sval:
-            return {"kind": "StaticBundle", "bundle_key": str(bk)}
-
-    # 5. Generated (client-minted UUID/timestamp/nonce or correlation ID linking steps)
-    gen_kind: str | None = None
-    if _UUID_VAL_RE.fullmatch(sval):
-        gen_kind = "uuid"
-    elif _EPOCH_MS_RE.fullmatch(sval):
-        gen_kind = "timestamp_ms"
-    elif _EPOCH_S_RE.fullmatch(sval):
-        gen_kind = "timestamp_s"
-    elif _HEX_NONCE_RE.fullmatch(sval):
-        gen_kind = "nonce_hex"
-
-    if gen_kind is not None:
-        linked_step = None
-        for idx, preq in enumerate(prior_requests or []):
-            for _, pv in site_codec.walk_slots(_request_view_from_event(preq)):
-                if str(pv) == sval:
-                    linked_step = idx
-                    break
-            if linked_step is not None:
-                break
-        out: dict[str, Any] = {"kind": "Generated", "gen": gen_kind}
-        if linked_step is not None:
-            out["linked_step"] = linked_step
-        return out
-
-    return None
-
-
-def build_dependency_dag(
-    events: list[dict[str, Any]],
-    *,
-    cookies: dict[str, str] | None = None,
-    storage: dict[str, str] | None = None,
-    bundle_literals: dict[str, str] | None = None,
-    user_args: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Compile a multi-step recorded trace into a declarative ordered DAG with ranked cheapest-rung holes."""
-    user_vals = {str(v): k for k, v in (user_args or {}).items() if v is not None}
-    steps_out: list[dict[str, Any]] = []
-    edges: list[dict[str, Any]] = []
-
-    for idx, ev in enumerate(events):
-        req_view = _request_view_from_event(ev)
-        ev_cookies = dict(cookies or {})
-        raw_hdrs = ev.get("request_headers") or ev.get("headers") or {}
-        for hk, hv in raw_hdrs.items():
-            if str(hk).lower() == "cookie":
-                ev_cookies.update(hf._parse_cookie_header(str(hv)))
-
-        holes: list[dict[str, Any]] = []
-        # Check non-cookie headers + all walked request slots
-        candidates: list[tuple[list[str], Any]] = list(site_codec.walk_slots(req_view))
-        for hk, hv in raw_hdrs.items():
-            kl = str(hk).lower()
-            if kl in ("cookie", "host", "user-agent", "accept", "accept-language", "content-length", "content-type"):
-                continue
-            candidates.append(([f"header:{hk}"], hv))
-
-        for slot_path, val in candidates:
-            sval = str(val)
-            if sval in user_vals:
-                holes.append({
-                    "path": slot_path,
-                    "ways": [{"kind": "UserArg", "arg": user_vals[sval]}],
-                })
-                continue
-            prov = classify_provenance(
-                val,
-                cookies=ev_cookies,
-                storage=storage,
-                bundle_literals=bundle_literals,
-                prior_responses=events[:idx],
-                prior_requests=events[:idx],
-            )
-            if prov is not None:
-                holes.append({"path": slot_path, "ways": [prov]})
-                if prov["kind"] == "Derived":
-                    edges.append({
-                        "from_step": prov["from_step"],
-                        "to_step": idx,
-                        "from_path": prov["from_path"],
-                        "to_slot": slot_path,
-                    })
-
-        scrubbed = hf.scrub_network_event(ev)
-        steps_out.append({
-            "step": idx,
-            "method": scrubbed["method"],
-            "url": scrubbed["url"],
-            "auth": scrubbed["auth"],
-            "holes": holes,
-        })
-
-    return {"steps": steps_out, "edges": edges}
 
 
 # --- [1.6] Automatic Pagination Protocol Inference + Silent Result-Cap Detection -----------------

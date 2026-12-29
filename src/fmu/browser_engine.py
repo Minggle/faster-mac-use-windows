@@ -4066,10 +4066,7 @@ class BrowserEngine:
         human handoff as the final fallback. Returns a structured result."""
         t0 = time.monotonic()
         timeout_ms = float(spec.get("timeoutMs") or 120000)
-        # Honor an explicitly injected test or caller timeout. The previous five-second
-        # floor made short deterministic CAPTCHA regressions spend the full checkbox
-        # grace period even after their requested deadline had elapsed.
-        deadline = t0 + max(0.1, min(timeout_ms, 180000.0)) / 1000.0
+        deadline = t0 + max(5.0, min(timeout_ms, 180000.0)) / 1000.0
         use_solver = bool(spec.get("useSolver", True))
         out: dict[str, Any] = {"solved": False, "method": "", "ms": 0.0, "detail": ""}
 
@@ -4083,7 +4080,7 @@ class BrowserEngine:
             if isinstance(click_t, dict) and click_t.get("x") is not None:
                 try:
                     self._dispatch_captcha_click(sess, float(click_t["x"]), float(click_t["y"]))
-                    grace_end = min(time.monotonic() + 8.0, deadline)
+                    grace_end = time.monotonic() + 8.0
                     challenge_open_since = 0.0
                     while time.monotonic() < grace_end:
                         time.sleep(0.25)

@@ -193,7 +193,6 @@ _ANALYTICS_HOST_SUBSTRS = (
     "fullstory.com",
     "datadoghq.com",
     "newrelic.com",
-    "telemetry.algolia.com",
     "intercom.io",
     "connect.facebook.net",
     "ads-twitter.com",
@@ -457,10 +456,7 @@ class CredentialHider:
                     pass
         return out
 
-    def to_vault(self):
-        from fmu.autofill_broker import LocalSecretVault
 
-        return LocalSecretVault(self.vault)
 _PREFERRED_SUMMARY_FIELDS = (
     "id", "slug", "title", "link_title", "name", "username", "author", "handle", "subreddit",
     "status", "state", "url", "permalink", "path", "price", "score", "ups", "views", "likes",
@@ -948,10 +944,6 @@ def _classify_side_effect(method: str, body: Any = None) -> str:
         q = str(body.get("query") or "").lstrip()
         if q.startswith("query") and "mutation" not in q[:80].lower():
             return "read"
-        # Search APIs commonly use POST for a read-only query. Algolia's
-        # batch request envelope is the main example seen in SPA captures.
-        if any(key in body for key in ("requests", "indexName", "params", "search", "searchQuery")):
-            return "read"
     return "write"
 
 
@@ -1017,8 +1009,6 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
         _aux_names = {"users", "avatars", "groups", "badges", "flairs", "facets", "filters", "meta", "class", "typelist", "categories"}
         _content_keys = {"title", "subject", "headline", "name", "body", "text", "summary", "url", "permalink", "slug", "price", "score", "views", "posts_count"}
 
-        version_key_re = re.compile(r"^v?\d+(?:\.\d+){1,3}(?:[-+].*)?$", re.I)
-
         def _find_list(obj: Any, prefix: str, depth: int = 0) -> None:
             nonlocal best_path, best_list, best_score
             if depth > 3 or not isinstance(obj, dict):
@@ -1035,17 +1025,6 @@ def _infer_extract_and_contract(payload: Any, status: int = 200) -> tuple[dict[s
                         best_path = p
                         best_list = v
                 elif isinstance(v, dict):
-                    # Version-keyed maps (for example PyPI's ``releases``) are
-                    # dynamic dictionaries. Treat the map itself as the
-                    # extract target instead of descending into an arbitrary
-                    # version key and emitting an unsafe dotted path.
-                    keys = [str(key) for key in v]
-                    if keys and sum(bool(version_key_re.fullmatch(key)) for key in keys) >= max(1, len(keys) // 2):
-                        if best_score < 0:
-                            best_path = p
-                            best_list = []
-                            best_score = 0
-                        continue
                     _find_list(v, p, depth + 1)
 
         _find_list(payload, "")
@@ -1084,7 +1063,7 @@ def synthesize_actions_from_trace(
             action_inputs[int(seq)] = vals
 
     by_domain: dict[str, dict[str, Any]] = {}
-    seen_shapes: set[tuple[str, str, str, str]] = set()
+    seen_shapes: set[tuple[str, str, str]] = set()
 
     for ev in filtered:
         dom = ev.get("host") or ""
@@ -1092,9 +1071,7 @@ def synthesize_actions_from_trace(
             continue
         method = ev["method"]
         path_tpl, path_args = _normalize_path_template(ev["path"])
-        body = ev.get("request_body")
-        operation = str(body.get("operationName") or "") if isinstance(body, dict) else ""
-        shape_key = (dom, method, path_tpl, operation)
+        shape_key = (dom, method, path_tpl)
         if shape_key in seen_shapes:
             continue
         seen_shapes.add(shape_key)
