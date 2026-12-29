@@ -182,7 +182,7 @@ def generate_python_client(adapter: dict[str, Any]) -> str:
         "from __future__ import annotations",
         "",
         "from typing import Any",
-        "from fmu.headlessify import run_site_action",
+        "from fmu.site_mcp import site_call",
         "",
         "",
         f"class {class_name}:",
@@ -243,7 +243,7 @@ def generate_python_client(adapter: dict[str, Any]) -> str:
         ]
         if is_write:
             call_kw.append("confirm_write=confirm_write")
-        lines.append(f"        return run_site_action({', '.join(call_kw)})")
+        lines.append(f"        return site_call({', '.join(call_kw)})")
         lines.append("")
 
     code = "\n".join(lines).rstrip() + "\n"

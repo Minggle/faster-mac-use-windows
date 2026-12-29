@@ -55,12 +55,12 @@ class TestCaptchaPreSubmit(unittest.TestCase):
         )
 
     def test_submit_waits_for_solve_then_clicks_with_token(self) -> None:
-        out = self._run("solves", "setTimeout(() => { document.querySelector('[name=g-recaptcha-response]').value = 'TOKEN_1234567890ABCDEF'; }, 1200);", 15000)
+        out = self._run("solves", "setTimeout(() => { document.querySelector('[name=g-recaptcha-response]').value = 'TOKEN_1234567890ABCDEF'; }, 120);", 3000)
         self.assertIn("solveCaptcha (before submit): solved via", out)
         self.assertIn("SUBMITTED_WITH_TOKEN", out)
 
     def test_submit_is_withheld_while_captcha_stays_unsolved(self) -> None:
-        out = self._run("stuck", "", 5000)
+        out = self._run("stuck", "", 1000)
         self.assertIn("did not click Submit past the unsolved CAPTCHA", out)
         self.assertNotIn("SUBMITTED_WITH", out)
 

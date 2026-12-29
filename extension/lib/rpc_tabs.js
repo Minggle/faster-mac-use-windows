@@ -782,6 +782,7 @@ export async function handleListTabs(id, params) {
       audible: Boolean(t.audible),
       muted: Boolean(t.mutedInfo && t.mutedInfo.muted),
       discarded: isDiscardedTab(t),
+      frozen: Boolean(t.frozen),
       status: String(t.status || ""),
       url: u,
       title
@@ -937,6 +938,7 @@ export async function handleGetTabInfo(id, params) {
         audible: Boolean(t.audible),
         muted: Boolean(t.mutedInfo && t.mutedInfo.muted),
         discarded: isDiscardedTab(t),
+        frozen: Boolean(t.frozen),
         url: liveUrl,
         pendingUrl: String(t.pendingUrl || ""),
         title: String(t.title || "")

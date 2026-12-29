@@ -171,10 +171,17 @@ def detect_waf_vendor(status: int, headers: dict[str, str], body_text: str) -> s
     for vendor, hdr_names, body_res in WAF_SIGNATURES:
         for h in hdr_names:
             val = hdr_ci.get(h, "")
-            if val and (h != "cf-mitigated" or "challenge" in val.lower()):
-                return vendor
-            if h == "x-amzn-waf-action" and val.lower() in ("challenge", "captcha", "block"):
-                return vendor
+            if not val:
+                continue
+            if h == "cf-mitigated":
+                if "challenge" in val.lower():
+                    return vendor
+                continue
+            if h == "x-amzn-waf-action":
+                if val.lower() in ("challenge", "captcha", "block"):
+                    return vendor
+                continue
+            return vendor
         for pat in body_res:
             if pat.search(sample):
                 return vendor
@@ -276,7 +283,8 @@ def classify_response(
     """Classify any Site2CLI response into one of 8 states (ok + 7 distinct failure classes)."""
     hdrs = headers or {}
     text = str(body_text or "")
-    ct = str(content_type or hdrs.get("content-type") or hdrs.get("Content-Type") or "").lower()
+    hdr_ct = next((str(v) for k, v in hdrs.items() if str(k).lower() == "content-type"), "")
+    ct = str(content_type or hdr_ct).lower()
     expected_ct = str((contract or {}).get("content_type") or "json").lower()
 
     # 1. Rate limiting (HTTP 429 or vendor JSON/header rate limit)
@@ -325,7 +333,7 @@ def classify_response(
     # send these responses down the login/autofill recovery route.
     if status == 403 and payload is None and ("html" in ct or "<html" in text[:512].lower()):
         sample = text[:16384]
-        if _GENERIC_BLOCK_RE.search(sample) or expected_ct == "json":
+        if _GENERIC_BLOCK_RE.search(sample) or (expected_ct == "json" and not _LOGIN_WALL_RE.search(sample)):
             return FailureClassification(
                 category="waf_challenge",
                 reason="Generic HTML bot-block/WAF response returned for API request",

@@ -21,7 +21,7 @@ from typing import Any
 
 from fmu import headlessify as hf
 from fmu import site_classify
-from fmu.site_compiler import compile_samples, project
+from fmu.site_compiler import compile_samples
 
 
 SITES: tuple[dict[str, Any], ...] = (
@@ -85,6 +85,16 @@ def _tab_status() -> tuple[str, int | None]:
     return json.dumps(parsed, ensure_ascii=False, sort_keys=True), 0
 
 
+def _has_meaningful_data(data: Any) -> bool:
+    if data is None:
+        return False
+    if isinstance(data, dict):
+        return any(v not in (None, "", [], {}) for v in data.values())
+    if isinstance(data, list):
+        return any(_has_meaningful_data(item) for item in data)
+    return bool(data)
+
+
 def run(*, sites_dir: Path) -> dict[str, Any]:
     sites_dir.mkdir(parents=True, exist_ok=True)
     os.environ["FMU_SITES_DIR"] = str(sites_dir)
@@ -125,15 +135,17 @@ def run(*, sites_dir: Path) -> dict[str, Any]:
             except (OSError, RuntimeError, ValueError) as exc:
                 replay = {"ok": False, "reason": f"compile/replay: {exc}"}
         projected = replay.get("data") if replay.get("ok") else None
+        meaningful = _has_meaningful_data(projected) if replay.get("ok") else False
+        passed = bool(replay.get("ok")) and meaningful
         projected_chars = len(json.dumps(projected, ensure_ascii=False)) if projected is not None else raw_chars
         rows.append({
             "site": site["name"], "url": site["url"], "status": status,
-            "classification": classify.category, "pass": bool(replay.get("ok")),
+            "classification": classify.category, "pass": passed,
             "latency_ms": replay.get("elapsed_ms", observed.get("elapsed_ms")),
             "raw_chars": raw_chars, "projected_chars": projected_chars,
             "char_savings": max(0, raw_chars - projected_chars),
             "token_savings": max(0, (raw_chars - projected_chars + 3) // 4),
-            "reason": replay.get("reason") or classify.reason,
+            "reason": replay.get("reason") or ("" if passed else ("empty projected payload" if replay.get("ok") else classify.reason)),
         })
     tab_output, leaked = _tab_status()
     return {"sites": rows, "passed": sum(row["pass"] for row in rows), "total": len(rows),

@@ -5,12 +5,136 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
+import ctypes.util
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any, Iterable, Mapping
 
 CLOSED_ITEM_STATUSES = frozenset(("done", "canceled"))
+_CTL_KERN = 1
+_KERN_PROCARGS2 = 49
+_ORCA_ENV_KEYS = frozenset(
+    (
+        "ORCA_AGENT_SESSION_ID",
+        "ORCA_TERMINAL_HANDLE",
+        "ORCA_DISPATCH_ID",
+        "ORCA_ITEM_NUMBER",
+        "ORCA_ITEM_ID",
+        "ORCA_USER_DATA_PATH",
+    )
+)
+_libc: Any = None
+_PROC_ENV_CACHE: dict[tuple[int, int], dict[str, Any]] = {}
+
+
+def _get_libc() -> Any:
+    global _libc
+    if _libc is None and sys.platform == "darwin":
+        _libc = ctypes.CDLL(ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib")
+    return _libc
+
+
+def _read_proc_orca_env(pid: int) -> dict[str, str]:
+    """Read ORCA_* env vars from a macOS process via sysctl KERN_PROCARGS2 (zero-subprocess, exact NUL parsing)."""
+    if sys.platform != "darwin" or pid <= 1:
+        return {}
+    libc = _get_libc()
+    if libc is None:
+        return {}
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, int(pid))
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return {}
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return {}
+    raw = buf.raw[: size.value]
+    argc = int.from_bytes(raw[:4], "little")
+    nul = raw.find(b"\0", 4)
+    if nul < 0:
+        return {}
+    pos = nul
+    while pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    for _ in range(argc):
+        nul = raw.find(b"\0", pos)
+        if nul < 0:
+            return {}
+        pos = nul + 1
+    found: dict[str, str] = {}
+    while pos < len(raw):
+        if raw[pos] == 0:
+            pos += 1
+            continue
+        nul = raw.find(b"\0", pos)
+        if nul < 0:
+            break
+        if raw[pos : pos + 5] == b"ORCA_":
+            item = raw[pos:nul].decode("utf-8", "replace")
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k in _ORCA_ENV_KEYS and v:
+                    found[k] = v
+        pos = nul + 1
+    return found
+
+
+def _extract_orca_env(src: Mapping[str, str]) -> dict[str, Any]:
+    session_id = str(src.get("ORCA_AGENT_SESSION_ID") or "").strip()
+    terminal_handle = str(src.get("ORCA_TERMINAL_HANDLE") or "").strip()
+    dispatch_id = str(src.get("ORCA_DISPATCH_ID") or "").strip()
+    item_number = _parse_int(src.get("ORCA_ITEM_NUMBER") or src.get("ORCA_ITEM_ID"))
+    if not (session_id or terminal_handle or dispatch_id or item_number):
+        return {}
+    out: dict[str, Any] = {}
+    if item_number:
+        out["itemNumber"] = item_number
+    if session_id:
+        out["sessionId"] = session_id
+    if terminal_handle:
+        out["terminalHandle"] = terminal_handle
+    if dispatch_id:
+        out["dispatchId"] = dispatch_id
+    data_dir = str(src.get("ORCA_USER_DATA_PATH") or "").strip()
+    if data_dir:
+        out["dataDir"] = data_dir
+    return out
+
+
+def collect_orca_env_from_pid(start_pid: int, *, max_hops: int = 12) -> dict[str, Any]:
+    """Walk ancestor processes from `start_pid` to recover ORCA_* env stripped by MCP hosts like Codex."""
+    if sys.platform != "darwin" or start_pid <= 1:
+        return {}
+    from fmu.sessions import proc_info
+
+    cur = proc_info(int(start_pid))
+    if cur is None:
+        return {}
+    cache_key = (cur.pid, cur.start)
+    cached = _PROC_ENV_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    result: dict[str, Any] = {}
+    seen: set[int] = set()
+    node = cur
+    for _ in range(max_hops):
+        if node is None or node.pid <= 1 or node.pid in seen:
+            break
+        seen.add(node.pid)
+        extracted = _extract_orca_env(_read_proc_orca_env(node.pid))
+        if extracted:
+            result = extracted
+            break
+        if node.ppid <= 1:
+            break
+        node = proc_info(node.ppid)
+    if len(_PROC_ENV_CACHE) >= 256:
+        _PROC_ENV_CACHE.clear()
+    _PROC_ENV_CACHE[cache_key] = dict(result)
+    return result
 
 
 @dataclass(frozen=True)
@@ -66,25 +190,10 @@ def _parse_int(value: Any) -> int:
 def collect_orca_env(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Capture caller-side Orca env vars once at the CLI/MCP request boundary."""
     src = os.environ if env is None else env
-    session_id = str(src.get("ORCA_AGENT_SESSION_ID") or "").strip()
-    terminal_handle = str(src.get("ORCA_TERMINAL_HANDLE") or "").strip()
-    dispatch_id = str(src.get("ORCA_DISPATCH_ID") or "").strip()
-    item_number = _parse_int(src.get("ORCA_ITEM_NUMBER") or src.get("ORCA_ITEM_ID"))
-    if not (session_id or terminal_handle or dispatch_id or item_number):
-        return {}
-    out: dict[str, Any] = {}
-    if item_number:
-        out["itemNumber"] = item_number
-    if session_id:
-        out["sessionId"] = session_id
-    if terminal_handle:
-        out["terminalHandle"] = terminal_handle
-    if dispatch_id:
-        out["dispatchId"] = dispatch_id
-    data_dir = str(src.get("ORCA_USER_DATA_PATH") or "").strip()
-    if data_dir:
-        out["dataDir"] = data_dir
-    return out
+    out = _extract_orca_env(src)
+    if out or env is not None:
+        return out
+    return collect_orca_env_from_pid(os.getppid())
 
 
 def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection | None:
@@ -96,48 +205,92 @@ def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection | None:
         return None
 
 
-def _resolve_dispatch_id(con: sqlite3.Connection, terminal_handle: str, session_id: str) -> str:
+def _query_first_str(con: sqlite3.Connection, sql: str, params: tuple[Any, ...]) -> str:
     try:
-        if terminal_handle:
-            row = con.execute(
-                "SELECT dispatch_id FROM worker_dispatches WHERE agent_terminal_handle = ? ORDER BY rowid DESC LIMIT 1",
-                (terminal_handle,),
-            ).fetchone()
-            if row and row[0]:
-                return str(row[0])
-            row = con.execute(
-                "SELECT owner_dispatch_id FROM worker_terminal_resources WHERE terminal_handle = ? ORDER BY rowid DESC LIMIT 1",
-                (terminal_handle,),
-            ).fetchone()
-            if row and row[0]:
-                return str(row[0])
-        if session_id:
-            row = con.execute(
-                "SELECT owner_dispatch_id FROM worker_terminal_resources WHERE process_incarnation = ? ORDER BY rowid DESC LIMIT 1",
-                (f"structured:{session_id}",),
-            ).fetchone()
-            if row and row[0]:
-                return str(row[0])
+        row = con.execute(sql, params).fetchone()
     except sqlite3.Error:
         return ""
+    return str(row[0]) if row and row[0] else ""
+
+
+def _resolve_dispatch_id(con: sqlite3.Connection, terminal_handle: str, session_id: str) -> str:
+    if terminal_handle:
+        for sql in (
+            "SELECT dispatch_id FROM worker_dispatches WHERE agent_terminal_handle = ? ORDER BY rowid DESC LIMIT 1",
+            "SELECT owner_dispatch_id FROM worker_terminal_resources WHERE terminal_handle = ? ORDER BY rowid DESC LIMIT 1",
+            "SELECT id FROM dispatch_contexts WHERE assignee_handle = ? ORDER BY rowid DESC LIMIT 1",
+        ):
+            hit = _query_first_str(con, sql, (terminal_handle,))
+            if hit:
+                return hit
+    if session_id:
+        inc = f"structured:{session_id}"
+        for sql, params in (
+            (
+                "SELECT owner_dispatch_id FROM worker_terminal_resources WHERE process_incarnation = ? ORDER BY rowid DESC LIMIT 1",
+                (inc,),
+            ),
+            (
+                "SELECT id FROM dispatch_contexts WHERE assignee_orca_session_id = ? OR process_incarnation = ? ORDER BY rowid DESC LIMIT 1",
+                (session_id, inc),
+            ),
+        ):
+            hit = _query_first_str(con, sql, params)
+            if hit:
+                return hit
     return ""
 
 
-def _resolve_item_for_dispatch(con: sqlite3.Connection, dispatch_id: str) -> tuple[int, str, float] | None:
+def _dispatch_ancestry(orch_con: sqlite3.Connection | None, dispatch_id: str, *, limit: int = 16) -> list[str]:
+    """Return `[dispatch_id, ...ancestors]` walking retry/follow-up/creator links in `dispatch_contexts`."""
+    ordered = [dispatch_id]
+    if orch_con is None or not dispatch_id:
+        return ordered
+    seen = {dispatch_id}
+    queue = [dispatch_id]
+    while queue and len(ordered) < limit:
+        cur = queue.pop(0)
+        try:
+            row = orch_con.execute(
+                "SELECT retry_of_dispatch_id, follow_up_of_dispatch_id, creator_dispatch_id "
+                "FROM dispatch_contexts WHERE id = ? LIMIT 1",
+                (cur,),
+            ).fetchone()
+        except sqlite3.Error:
+            break
+        if not row:
+            continue
+        for parent in row:
+            p = str(parent or "").strip()
+            if p and p not in seen:
+                seen.add(p)
+                ordered.append(p)
+                queue.append(p)
+                if len(ordered) >= limit:
+                    break
+    return ordered
+
+
+def _resolve_item_for_dispatch(
+    con: sqlite3.Connection,
+    dispatch_id: str,
+    orch_con: sqlite3.Connection | None = None,
+) -> tuple[int, str, float] | None:
     if not dispatch_id:
         return None
-    try:
-        row = con.execute(
-            "SELECT i.number, i.status, COALESCE(i.closed_at, i.updated_at, 0) "
-            "FROM item_links l JOIN items i ON i.uid = l.item_uid "
-            "WHERE l.kind = 'dispatch' AND l.ref = ? ORDER BY i.number DESC LIMIT 1",
-            (dispatch_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    if not row:
-        return None
-    return int(row[0]), str(row[1]), float(row[2] or 0) / 1000.0
+    for cand in _dispatch_ancestry(orch_con, dispatch_id):
+        try:
+            row = con.execute(
+                "SELECT i.number, i.status, COALESCE(i.closed_at, i.updated_at, 0) "
+                "FROM item_links l JOIN items i ON i.uid = l.item_uid "
+                "WHERE l.kind = 'dispatch' AND l.ref = ? ORDER BY i.number DESC LIMIT 1",
+                (cand,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row:
+            return int(row[0]), str(row[1]), float(row[2] or 0) / 1000.0
+    return None
 
 
 def _resolve_dedicated_chat_item(con: sqlite3.Connection, session_id: str, *, open_only: bool) -> tuple[int, str, float] | None:
@@ -163,10 +316,13 @@ def resolve_orca_context(
     req: Mapping[str, Any] | None = None,
     *,
     env: Mapping[str, str] | None = None,
+    host_pid: int | None = None,
 ) -> dict[str, Any] | None:
     """Resolve Orca item/session/dispatch metadata from request payload + local Orca DBs."""
     raw = req.get("_orca") if isinstance(req, Mapping) and isinstance(req.get("_orca"), Mapping) else {}
     env_ctx = collect_orca_env(env) if not raw and env is not None else {}
+    if not raw and not env_ctx and host_pid:
+        env_ctx = collect_orca_env_from_pid(host_pid)
     req_map = req if isinstance(req, Mapping) else {}
     item_number = _parse_int(
         req_map.get("orcaItem")
@@ -199,25 +355,27 @@ def resolve_orca_context(
         return None
 
     data_path = Path(raw_dir) if raw_dir else default_orca_data_dir(env)
-    if not dispatch_id and (terminal_handle or session_id):
+    orch_con: sqlite3.Connection | None = None
+    if (not dispatch_id and (terminal_handle or session_id)) or (not item_number and dispatch_id):
         orch_con = _open_ro_sqlite(data_path / "orchestration.db")
-        if orch_con is not None:
-            try:
-                dispatch_id = _resolve_dispatch_id(orch_con, terminal_handle, session_id)
-            finally:
-                orch_con.close()
+    try:
+        if not dispatch_id and orch_con is not None and (terminal_handle or session_id):
+            dispatch_id = _resolve_dispatch_id(orch_con, terminal_handle, session_id)
 
-    if not item_number and (dispatch_id or session_id):
-        items_con = _open_ro_sqlite(data_path / "bot-items.sqlite")
-        if items_con is not None:
-            try:
-                found = _resolve_item_for_dispatch(items_con, dispatch_id) if dispatch_id else None
-                if found is None and session_id:
-                    found = _resolve_dedicated_chat_item(items_con, session_id, open_only=True)
-                if found is not None:
-                    item_number = found[0]
-            finally:
-                items_con.close()
+        if not item_number and (dispatch_id or session_id):
+            items_con = _open_ro_sqlite(data_path / "bot-items.sqlite")
+            if items_con is not None:
+                try:
+                    found = _resolve_item_for_dispatch(items_con, dispatch_id, orch_con) if dispatch_id else None
+                    if found is None and session_id:
+                        found = _resolve_dedicated_chat_item(items_con, session_id, open_only=True)
+                    if found is not None:
+                        item_number = found[0]
+                finally:
+                    items_con.close()
+    finally:
+        if orch_con is not None:
+            orch_con.close()
 
     return OrcaContext(
         item_number=item_number,
@@ -278,7 +436,8 @@ def lookup_orca_card_states(entries: Iterable[Mapping[str, Any]]) -> dict[str, O
             continue
         orch_con: sqlite3.Connection | None = None
         need_orch = any(
-            not e.get("orca_item") and not e.get("orca_dispatch_id") and (e.get("orca_terminal_handle") or e.get("orca_session_id"))
+            not e.get("orca_item")
+            and (e.get("orca_dispatch_id") or e.get("orca_terminal_handle") or e.get("orca_session_id"))
             for _, e in items
         )
         if need_orch:
@@ -319,7 +478,7 @@ def lookup_orca_card_states(entries: Iterable[Mapping[str, Any]]) -> dict[str, O
                     )
                 if dispatch_id:
                     if dispatch_id not in dispatch_cache:
-                        dispatch_cache[dispatch_id] = _resolve_item_for_dispatch(items_con, dispatch_id)
+                        dispatch_cache[dispatch_id] = _resolve_item_for_dispatch(items_con, dispatch_id, orch_con)
                     hit_d = dispatch_cache[dispatch_id]
                     if hit_d is not None:
                         num, status, closed_at = hit_d
@@ -350,6 +509,28 @@ def lookup_orca_card_states(entries: Iterable[Mapping[str, Any]]) -> dict[str, O
     return results
 
 
+def _expand_descendant_dispatches(orch_con: sqlite3.Connection, seeds: set[str], *, max_rounds: int = 8) -> set[str]:
+    all_ids = set(seeds)
+    frontier = set(seeds)
+    for _ in range(max_rounds):
+        if not frontier:
+            break
+        placeholders = ",".join("?" for _ in frontier)
+        params = tuple(frontier) * 3
+        try:
+            rows = orch_con.execute(
+                f"SELECT id FROM dispatch_contexts WHERE retry_of_dispatch_id IN ({placeholders}) "
+                f"OR follow_up_of_dispatch_id IN ({placeholders}) OR creator_dispatch_id IN ({placeholders})",
+                params,
+            ).fetchall()
+        except sqlite3.Error:
+            break
+        nxt = {str(r[0]) for r in rows if r and r[0] and str(r[0]) not in all_ids}
+        all_ids.update(nxt)
+        frontier = nxt
+    return all_ids
+
+
 def resolve_item_match_keys(
     item_number: int,
     *,
@@ -366,6 +547,7 @@ def resolve_item_match_keys(
         con = _open_ro_sqlite(data_path / "bot-items.sqlite")
         if con is None:
             continue
+        local_dispatches: set[str] = set()
         try:
             row = con.execute("SELECT uid, chat_id FROM items WHERE number = ?", (num,)).fetchone()
             if not row:
@@ -376,7 +558,7 @@ def resolve_item_match_keys(
                 (uid,),
             ):
                 if ref:
-                    dispatches.add(str(ref))
+                    local_dispatches.add(str(ref))
             if chat_id:
                 cnt = con.execute("SELECT COUNT(*) FROM items WHERE chat_id = ?", (chat_id,)).fetchone()
                 if cnt and int(cnt[0]) == 1:
@@ -385,4 +567,12 @@ def resolve_item_match_keys(
             continue
         finally:
             con.close()
+        if local_dispatches:
+            orch_con = _open_ro_sqlite(data_path / "orchestration.db")
+            if orch_con is not None:
+                try:
+                    local_dispatches = _expand_descendant_dispatches(orch_con, local_dispatches)
+                finally:
+                    orch_con.close()
+            dispatches.update(local_dispatches)
     return dispatches, chats

@@ -1386,8 +1386,12 @@ def detect_soft_api_error(payload: Any) -> str | None:
     if str(payload.get("status") or "").lower() in ("error", "fail", "failed", "unauthorized"):
         msg = str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()[:80]
         return f"soft API error (status={payload.get('status')}{': ' + msg if msg else ''})"
-    if isinstance(payload.get("errors"), list) and payload["errors"] and not payload.get("data") and len(payload) <= 3:
-        return f"soft API error (errors={str(payload['errors'][0])[:80]})"
+    if isinstance(payload.get("errors"), list) and payload["errors"]:
+        data_val = payload.get("data")
+        if not data_val or (isinstance(data_val, dict) and all(v is None for v in data_val.values())):
+            first_err = payload["errors"][0]
+            err_msg = str(first_err.get("message") if isinstance(first_err, dict) else first_err)[:80]
+            return f"soft API error (errors={err_msg})"
     has_data = bool(payload.get("data"))
     if not has_data and len(payload) <= 5:
         combined = " ".join(
@@ -1462,6 +1466,14 @@ def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) 
                 check_target = cand
         if isinstance(check_target, list) and len(check_target) < min_items:
             return False, f"expected >= {min_items} items, got {len(check_target)}"
+    baseline_shape = contract.get("shape_baseline")
+    if isinstance(baseline_shape, dict) and payload is not None:
+        from fmu.site_classify import compare_shapes, shape_of
+
+        cur_shape = shape_of(payload, items_path=baseline_shape.get("list_path"))
+        regressions = compare_shapes(baseline_shape, cur_shape)
+        if regressions:
+            return False, "Silent structural quality degradation: " + "; ".join(r["message"] for r in regressions[:3])
     return True, ""
 
 
@@ -1725,20 +1737,42 @@ def save_adapter(
     # Hold a stable lock across the merge, including CLI and daemon writers.
     with (sdir / f".{dom}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if merge:
-            existing = load_adapter(dom, sites_dir=sdir)
-            if existing:
-                merged_actions = dict(existing.get("actions") or {})
-                merged_actions.update(clean.get("actions") or {})
-                clean["actions"] = merged_actions
-                if existing.get("auto_learned") is False:
-                    clean["auto_learned"] = False
+        existing = load_adapter(dom, sites_dir=sdir)
+        if existing is None and adapter.get("_path") and Path(adapter["_path"]).is_file():
+            try:
+                existing = _read_adapter_cached(Path(adapter["_path"]))
+            except (OSError, ValueError):
+                existing = None
+        if merge and existing:
+            merged_actions = dict(existing.get("actions") or {})
+            merged_actions.update(clean.get("actions") or {})
+            clean["actions"] = merged_actions
+            if existing.get("auto_learned") is False:
+                clean["auto_learned"] = False
 
         if merge and existing and audit_adapter_for_secrets(clean):
             raise ValueError("Merged adapter failed secret audit")
-        if backup:
-            _write_private_text(dest.with_suffix(".yaml.bak"), dest.read_text(encoding="utf-8"))
+        prev_path = (
+            Path(existing["_path"])
+            if existing and existing.get("_path") and Path(existing["_path"]).is_file()
+            else (dest if dest.is_file() else None)
+        )
+        if backup and prev_path is not None:
+            if prev_path.suffix.lower() == ".json" and existing is not None:
+                prev_clean = {k: v for k, v in existing.items() if not str(k).startswith("_")}
+                bak_text = _dump_adapter_text(prev_clean)
+            else:
+                bak_text = prev_path.read_text(encoding="utf-8")
+            _write_private_text(dest.with_suffix(".yaml.bak"), bak_text)
         _write_private_text(dest, _dump_adapter_text(clean))
+        if (
+            prev_path is not None
+            and prev_path.resolve() != dest.resolve()
+            and prev_path.parent.resolve() == sdir.resolve()
+        ):
+            prev_path.unlink(missing_ok=True)
+            with _ADAPTER_CACHE_LOCK:
+                _ADAPTER_CACHE.pop(str(prev_path), None)
         with _ADAPTER_CACHE_LOCK:
             _ADAPTER_CACHE.pop(str(dest), None)
     return dest
@@ -2240,6 +2274,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         return {
             "ok": False,
             "drift_detected": True,
+            "should_heal": clf.should_heal,
             "failure_class": clf.category,
             "recovery": clf.recovery,
             "waf_vendor": clf.waf_vendor,
@@ -2265,11 +2300,13 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             info = _resolve_dotted(payload, path.rpartition(".")[0])
             if info.get("hasNextPage") is not False:
                 cursor = _resolve_dotted(payload, path)
-    if action.get("compiled"):
+    if raw:
+        data = payload
+    elif action.get("compiled"):
         from fmu.site_compiler import project
         data = project(payload, action["extract"], merged_args)
     else:
-        data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
+        data = extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
     data, output_truncated = cap_site_output(data, max_chars)
@@ -2397,6 +2434,8 @@ class AutoHeadlessifier:
         with self._lock:
             first = self._drafts.get(key)
             if first is None:
+                if len(self._drafts) >= 256:
+                    self._drafts.pop(next(iter(self._drafts)), None)
                 self._drafts[key] = {"event": event, "scrubbed": scrubbed, "args": dict(args_hint or {})}
                 return {"status": "draft", "domain": dom, "endpoint": f"{method} {path_tpl}"}
             if first["scrubbed"]["url"] == scrubbed["url"] and first["scrubbed"].get("request_body") == body:
@@ -2409,6 +2448,8 @@ class AutoHeadlessifier:
         a2 = dict(args_hint or {}) or self._derive_diff_args(first["scrubbed"], scrubbed, which=1)
         adapter = compile_differential((first["event"], a1), (event, a2), allow_sensitive=False)
         action_name, action = next(iter(adapter["actions"].items()))
+        if "json" in mime.lower():
+            action.setdefault("contract", {})["content_type"] = "json"
 
         checker = clean_call_fn or self.clean_call
         is_public = bool(checker(
@@ -2594,10 +2635,26 @@ class AutoHeadlessifier:
         except ValueError:
             return None
 
+    def enqueue_exchange(
+        self,
+        event: dict[str, Any],
+        *,
+        page_url: str | None = None,
+    ) -> bool:
+        """O(1) non-blocking intake for passive POST/body exchanges from WS/Playwright listeners."""
+        if not self.enabled or not event.get("url"):
+            return False
+        self._ensure_worker()
+        self._queue.put_nowait({"kind": "exchange", "event": event, "page_url": page_url})
+        return True
+
     def _worker_loop(self) -> None:
         while True:
             hint = self._queue.get()
             try:
-                self.process_hint_sync(hint)
+                if hint.get("kind") == "exchange":
+                    self.record_exchange(hint["event"], page_url=hint.get("page_url"))
+                else:
+                    self.process_hint_sync(hint)
             except (OSError, RuntimeError, ValueError):
                 continue

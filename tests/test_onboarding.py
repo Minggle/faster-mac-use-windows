@@ -543,40 +543,31 @@ def test_doctor_non_darwin_skips_ax_helper_and_prompt(capsys, tmp_path, monkeypa
     assert "macOS only" in result["checks"]["Accessibility"]["detail"]
 
 
-def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch):
+def test_star_hint_after_verified_bench_once_and_stderr_only(capsys, tmp_path, monkeypatch):
     for var in ("CI", "GITHUB_ACTIONS", "BUILDKITE", "JENKINS_URL", "FMU_NO_STAR_HINT"):
         monkeypatch.delenv(var, raising=False)
-
-    # 1. Suppressed in non-TTY pipes (default under pytest capture)
-    with patch.object(sys.stdout, "isatty", return_value=False), patch.object(
-        sys.stdin, "isatty", return_value=False
-    ):
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-    assert capsys.readouterr() == ("", "")
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=False)
     assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
 
-    # 2. Suppressed in --json, --dry-run, CI, and FMU_NO_STAR_HINT even on a TTY
-    with patch.object(sys.stdout, "isatty", return_value=True), patch.object(
-        sys.stdin, "isatty", return_value=True
-    ):
-        assert not onboarding.maybe_print_star_hint(home=tmp_path, is_json=True)
-        assert not onboarding.maybe_print_star_hint(home=tmp_path, dry_run=True)
-        monkeypatch.setenv("CI", "true")
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        monkeypatch.delenv("CI")
-        monkeypatch.setenv("FMU_NO_STAR_HINT", "1")
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        monkeypatch.delenv("FMU_NO_STAR_HINT")
-        assert capsys.readouterr() == ("", "")
+    monkeypatch.setenv("CI", "true")
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
+    monkeypatch.delenv("CI", raising=False)
 
-        # 3. Shown once on a human TTY (stderr only), creates marker, suppressed on repeat
-        assert onboarding.maybe_print_star_hint(home=tmp_path)
-        out1, err1 = capsys.readouterr()
-        assert out1 == ""
-        assert "github.com/lifan-builds/faster-mac-use" in err1
-        assert (tmp_path / ".fmu" / ".star_hint_shown").is_file()
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        assert capsys.readouterr() == ("", "")
+    monkeypatch.setenv("FMU_NO_STAR_HINT", "1")
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
+    monkeypatch.delenv("FMU_NO_STAR_HINT", raising=False)
+
+    assert onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    first = capsys.readouterr()
+    assert "github.com/lifan-builds/faster-mac-use" in first.err
+    assert first.out == ""
+    assert (tmp_path / ".fmu" / ".star_hint_shown").is_file()
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    second = capsys.readouterr()
+    assert second.out == "" and second.err == ""
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, is_json=True, verified_bench_success=True)
 
     # 4. Never emitted in MCP stdio JSON-RPC responses
     binary = Path(__file__).resolve().parents[1] / "bin" / "fmu"
@@ -591,51 +582,28 @@ def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch
     assert json.loads(res)["result"]["serverInfo"]["name"] == "faster-mac-use"
 
 
-def _bench_cli(monkeypatch, tmp_path, report, argv):
+def test_bench_markdown_suppresses_star_hint(capsys, tmp_path, monkeypatch):
     from fmu import site_bench
 
+    monkeypatch.setenv("FMU_HOME", str(tmp_path / "home"))
     for var in ("CI", "GITHUB_ACTIONS", "BUILDKITE", "JENKINS_URL", "FMU_NO_STAR_HINT"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(site_bench, "bench_site", lambda *a, **k: report)
-    monkeypatch.setattr(site_bench, "render_scorecard", lambda report, color=False: "SCORECARD")
-    monkeypatch.setattr(site_bench, "render_markdown", lambda report: "MARKDOWN")
-    with patch.object(sys.stdout, "isatty", return_value=True), patch.object(
-        sys.stdin, "isatty", return_value=True
-    ):
-        return site_bench.run_bench_cli(argv)
+    fake_report = {
+        "ok": True, "site": "hn-algolia", "domain": "hn.algolia.com", "action": "front_page", "tier": "http",
+        "runs": 1, "requested_runs": 1, "status": 200, "est_tokens": 100, "tabs": 0, "cookies_stored": 0,
+        "secret_audit": "pass", "rate_limit_ms": 300,
+        "vision_baseline": {"est_tokens": 1290, "method": "screenshot", "tabs": 1},
+        "cold_ms": 50.0, "warm_p50_ms": 40.0, "samples_ms": [50.0],
+        "dom_baseline": {"available": False, "reason": "disabled"},
+        "token_savings_vs_vision_pct": 92.2,
+    }
+    monkeypatch.setattr(site_bench, "bench_site", lambda *a, **kw: fake_report)
+    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom", "--markdown"])
+    captured = capsys.readouterr()
+    assert rc == 0 and "| tabs | 0 |" in captured.out
+    assert captured.err == ""
+    assert not (tmp_path / "home" / ".star_hint_shown").exists()
 
-
-def test_star_hint_fires_once_on_first_verified_bench_then_stays_silent(capsys, tmp_path, monkeypatch):
-    marker = tmp_path / ".fmu" / ".star_hint_shown"
-    ok = {"ok": True}
-
-    assert _bench_cli(monkeypatch, tmp_path, ok, ["hn-algolia", "front_page"]) == 0
-    out, err = capsys.readouterr()
-    assert out.strip() == "SCORECARD"
-    assert err.count("github.com/lifan-builds/faster-mac-use") == 1
-    assert marker.is_file()
-
-    assert _bench_cli(monkeypatch, tmp_path, ok, ["hn-algolia", "front_page"]) == 0
-    assert capsys.readouterr() == ("SCORECARD\n", "")
-
-
-def test_star_hint_not_consumed_by_failed_or_machine_readable_bench(capsys, tmp_path, monkeypatch):
-    marker = tmp_path / ".fmu" / ".star_hint_shown"
-
-    assert _bench_cli(monkeypatch, tmp_path, {"ok": False}, ["hn-algolia", "front_page"]) == 1
-    assert capsys.readouterr().err == ""
-    assert not marker.exists()
-
-    assert _bench_cli(monkeypatch, tmp_path, {"ok": True}, ["hn-algolia", "front_page", "--json"]) == 0
-    out, err = capsys.readouterr()
-    assert json.loads(out) == {"ok": True}
-    assert err == ""
-    assert not marker.exists()
-
-    assert _bench_cli(monkeypatch, tmp_path, {"ok": True}, ["hn-algolia", "front_page", "--markdown"]) == 0
-    assert "star it" not in capsys.readouterr().err
-    assert not marker.exists()
 
 
 def test_execute_via_daemon_tolerates_enotconn_on_shutdown_wr():

@@ -149,7 +149,7 @@ def create_site_http_server(
     """Create a local HTTP + OpenAPI 3.1 + Streamable-MCP server backed by FMU's Site2CLI adapters."""
     selected = list(sites) if sites else None
     runner = run_action_fn or (
-        lambda site, action, args, **kw: hf.run_site_action(site, action, args, sites_dir=sites_dir, **kw)
+        lambda site, action, args, **kw: site_mcp.site_call(site, action, args, sites_dir=sites_dir, **kw)
     )
 
     def _filtered_adapters() -> list[dict[str, Any]]:
@@ -159,18 +159,37 @@ def create_site_http_server(
         wanted = set(selected)
         return [r for r in rows if r.get("site") in wanted or r.get("domain") in wanted]
 
+    def _is_site_allowed(site_name: str, extra_sites: list[str] | None = None) -> bool:
+        wanted = set(selected or [])
+        if extra_sites:
+            wanted = (wanted & set(extra_sites)) if wanted else set(extra_sites)
+        if not wanted:
+            return True
+        if site_name in wanted:
+            return True
+        adapter = hf.load_adapter(site_name, sites_dir=sites_dir)
+        return bool(adapter and (adapter.get("site") in wanted or adapter.get("domain") in wanted))
+
     def _call_mcp_tool(name: str, arguments: dict[str, Any], tool_sites: list[str] | None) -> Any:
         if name == "site_list":
             rows = _filtered_adapters()
             wanted = {str(x) for x in (arguments.get("sites") or tool_sites or [])}
             return [r for r in rows if not wanted or r.get("site") in wanted or r.get("domain") in wanted]
         if name == "site_call":
+            site_name = str(arguments.get("site") or "")
+            if not _is_site_allowed(site_name, tool_sites):
+                raise ValueError(f"Site '{site_name}' is not enabled on this server")
+            try:
+                pages = int(arguments.get("pages") or 1)
+                max_chars = int(arguments.get("max_chars") or 16000)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid integer parameter for 'pages' or 'max_chars'") from exc
             return runner(
-                str(arguments.get("site") or ""),
+                site_name,
                 str(arguments.get("action") or ""),
                 arguments.get("args") or {},
-                pages=int(arguments.get("pages") or 1),
-                max_chars=int(arguments.get("max_chars") or 16000),
+                pages=pages,
+                max_chars=max_chars,
             )
         raise ValueError(f"Unknown site MCP tool: {name}")
 
@@ -252,12 +271,15 @@ def create_site_http_server(
                     self._send_json(400, {"ok": False, "error": "Expected /v1/call/<site>/<action>"})
                     return
                 site_name, action_name = parts
+                if not _is_site_allowed(site_name):
+                    self._send_json(403, {"ok": False, "error": f"Site '{site_name}' is not enabled on this server"})
+                    return
                 args = body.get("args") if isinstance(body.get("args"), dict) else {}
-                pages = int(body.get("pages") or 1)
                 confirm_write = bool(body.get("confirmWrite") or body.get("confirm_write"))
                 try:
+                    pages = int(body.get("pages") or 1)
                     result = runner(site_name, action_name, args, pages=pages, confirm_write=confirm_write)
-                except ValueError as exc:
+                except (TypeError, ValueError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 status = 403 if result.get("requires_confirmation") else (200 if result.get("ok") else 400)
