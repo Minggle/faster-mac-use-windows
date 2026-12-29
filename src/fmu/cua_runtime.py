@@ -2745,7 +2745,7 @@ class CuaNamespace:
     def runSite(
         self,
         site: str,
-        action: str,
+        action: str = "auto",
         args: dict[str, Any] | None = None,
         opts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2756,11 +2756,14 @@ class CuaNamespace:
             site,
             action,
             args or {},
+            pages=max(1, int(o.get("pages") or 1)),
+            max_chars=max(1024, int(o.get("maxChars") or o.get("max_chars") or 16000)),
+            auto_heal=bool(o.get("autoHeal") or o.get("auto_heal")),
             confirm_write=bool(o.get("confirmWrite") or o.get("confirm_write")),
             raw=bool(o.get("raw")),
             adapter_path=o.get("adapterPath") or o.get("adapter_path"),
             bg_fetch_fn=self.runtime.browser.bg_fetch,
-            tab_fetch_fn=self.runtime.browser.tab_fetch,
+            tab_fetch_fn=self.runtime._lazy_site_tab_fetch,
         )
 
     def opencli(
@@ -5219,13 +5222,15 @@ class FasterMacUseRuntime:
         op = str(spec.get("op") or "suggest").strip().lower()
 
         if op == "probe":
-            url = str(spec.get("url") or "").strip()
+            action_spec = spec.get("actionSpec") if isinstance(spec.get("actionSpec"), dict) else None
+            spec_req = action_spec.get("request") if isinstance(action_spec, dict) and isinstance(action_spec.get("request"), dict) else {}
+            url = str(spec.get("url") or spec_req.get("url") or "").strip()
             dom = normalize_domain(spec.get("domain") or url)
             if not url:
                 return json.dumps({"ok": False, "error": "headlessify probe requires 'url'"})
-            if isinstance(spec.get("actionSpec"), dict):
+            if action_spec is not None:
                 from fmu.site_compiler import probe_site
-                return json.dumps(probe_site({**spec, "domain": dom, "url": url}, self.browser.bg_fetch, self.browser.tab_fetch), ensure_ascii=False, indent=2)
+                return json.dumps(probe_site({**spec, "domain": dom, "url": url}, self.browser.bg_fetch, self._lazy_site_tab_fetch), ensure_ascii=False, indent=2)
             probe_event = {
                 "url": url,
                 "method": str(spec.get("method") or "GET").upper(),

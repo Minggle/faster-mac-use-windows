@@ -16,7 +16,11 @@ TOOLS: list[dict[str, Any]] = [SITE_LIST_TOOL_SCHEMA, SITE_CALL_TOOL_SCHEMA]
 
 def site_list(sites: list[str] | None = None) -> list[dict[str, Any]]:
     from fmu.headlessify import list_adapters
-    rows = list_adapters()
+
+    rows = [
+        {k: v for k, v in row.items() if not str(k).startswith("_")}
+        for row in list_adapters()
+    ]
     wanted = {str(item) for item in (sites or [])}
     if not wanted:
         return rows
@@ -35,14 +39,17 @@ def site_call(
     raw: bool = False,
     sites_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    from fmu.headlessify import load_adapter, run_site_action
+    from fmu.headlessify import load_adapter, run_site_action, select_default_read_action
 
     custom_env = bool(sites_dir is not None or os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
     if not custom_env:
         from fmu.cli import can_connect_runtime_daemon, execute_via_daemon
 
         adapter = load_adapter(site)
-        act_spec = ((adapter or {}).get("actions") or {}).get(action) if action else None
+        resolved_action = action
+        if adapter and (not resolved_action or resolved_action == "auto"):
+            resolved_action = select_default_read_action(adapter) or ""
+        act_spec = ((adapter or {}).get("actions") or {}).get(resolved_action) if resolved_action else None
         tier = str((act_spec or {}).get("tier") or "").lower()
         if can_connect_runtime_daemon() or tier in ("mv3_fetch", "page_fetch", "dom_macro"):
             payload: dict[str, Any] = {
@@ -59,7 +66,11 @@ def site_call(
             if raw:
                 payload["raw"] = True
             out = execute_via_daemon({"runSite": payload}, Path(__file__).resolve())
-            return json.loads(out)
+            try:
+                parsed = json.loads(out)
+            except ValueError:
+                return {"ok": False, "error": out}
+            return parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}
     return run_site_action(
         site,
         action,
@@ -85,20 +96,47 @@ def _site_is_allowed(site: str, allowed_sites: list[str] | None) -> bool:
     return bool(adapter and (str(adapter.get("site")) in wanted or str(adapter.get("domain")) in wanted))
 
 
+def _parse_int_arg(raw: Any, default: int, name: str) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid integer parameter for '{name}'")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer parameter for '{name}'") from exc
+
+
 def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = None) -> Any:
     """Run one site tool. Shared by `fmu site mcp` and the unified `fmu mcp`."""
     if name == "site_list":
         rows = site_list(sites)
         req_sites = arguments.get("sites")
-        if req_sites:
-            wanted = {str(item) for item in req_sites}
-            rows = [row for row in rows if str(row.get("site")) in wanted or str(row.get("domain")) in wanted]
+        if req_sites is not None:
+            if not isinstance(req_sites, list):
+                raise ValueError("'sites' must be a list of site slugs or domains")
+            if req_sites:
+                wanted = {str(item) for item in req_sites}
+                rows = [row for row in rows if str(row.get("site")) in wanted or str(row.get("domain")) in wanted]
         return rows
     if name == "site_call":
-        site_name = str(arguments.get("site") or "")
+        site_name = str(arguments.get("site") or "").strip()
+        if not site_name:
+            raise ValueError("'site' is required")
         if not _site_is_allowed(site_name, sites):
             raise ValueError(f"Site '{site_name}' is not enabled on this MCP server")
-        return site_call(site_name, str(arguments.get("action") or ""), arguments.get("args"), pages=int(arguments.get("pages") or 1), max_chars=int(arguments.get("max_chars") or 16000))
+        call_args = arguments.get("args")
+        if call_args is not None and not isinstance(call_args, dict):
+            raise ValueError("'args' must be a JSON object")
+        pages = _parse_int_arg(arguments.get("pages"), 1, "pages")
+        max_chars = _parse_int_arg(arguments.get("max_chars"), 16000, "max_chars")
+        return site_call(
+            site_name,
+            str(arguments.get("action") or ""),
+            call_args,
+            pages=pages,
+            max_chars=max_chars,
+        )
     raise ValueError(f"Unknown site MCP tool: {name}")
 
 
@@ -106,31 +144,70 @@ def _result(request_id: Any, value: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "result": value}
 
 
+def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
 def serve(read_line: Callable[[], str] = sys.stdin.readline, write_line: Callable[[str], Any] = sys.stdout.write, sites: list[str] | None = None) -> None:
     """Serve MCP JSON-RPC over stdin/stdout until EOF."""
+    use_stdout = write_line is sys.stdout.write
+
+    def _emit(payload: dict[str, Any]) -> None:
+        write_line(json.dumps(payload, ensure_ascii=False) + "\n")
+        if use_stdout:
+            sys.stdout.flush()
+
     for raw in iter(read_line, ""):
         line = raw.strip()
         if not line:
             continue
-        request = json.loads(line)
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError as exc:
+            _emit(_error(None, -32700, f"Parse error: {exc}"))
+            continue
+        if not isinstance(request, dict):
+            _emit(_error(None, -32600, "Invalid Request: expected JSON object"))
+            continue
         method = str(request.get("method") or "")
+        has_id = "id" in request
         request_id = request.get("id")
         params = request.get("params") if isinstance(request.get("params"), dict) else {}
         if method == "initialize":
-            value = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "fmu-site", "version": "1", "description": "Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)"}}
-        elif method in ("notifications/initialized", "initialized"):
+            value: Any = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "fmu-site",
+                    "version": "1",
+                    "description": "Based on Faster Mac Use by lifan-builds (https://github.com/lifan-builds/faster-mac-use)",
+                },
+            }
+        elif method in ("notifications/initialized", "initialized") or (not has_id and method.startswith("notifications/")):
             continue
+        elif method == "ping":
+            value = {}
         elif method == "tools/list":
             value = {"tools": TOOLS}
         elif method == "tools/call":
             name = str(params.get("name") or "")
-            arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            payload = call_tool(name, arguments, sites)
-            value = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "structuredContent": payload}
+            raw_args = params.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                _emit(_error(request_id, -32602, "Invalid params: tool arguments must be an object"))
+                continue
+            try:
+                payload = call_tool(name, raw_args or {}, sites)
+                is_err = isinstance(payload, dict) and payload.get("ok") is False
+            except (ValueError, OSError) as exc:
+                payload = {"ok": False, "error": str(exc)}
+                is_err = True
+            value = {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "structuredContent": payload,
+                "isError": is_err,
+            }
         else:
-            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
-            write_line(json.dumps(response, ensure_ascii=False) + "\n")
+            if has_id:
+                _emit(_error(request_id, -32601, f"Method not found: {method}"))
             continue
-        write_line(json.dumps(_result(request_id, value), ensure_ascii=False) + "\n")
-        if hasattr(sys.stdout, "flush"):
-            sys.stdout.flush()
+        _emit(_result(request_id, value))

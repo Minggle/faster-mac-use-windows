@@ -39,14 +39,24 @@ def compile_har(path, *, name=None, url=None, observations=None):
     events = []
     for entry in har["log"]["entries"]:
         request, response = entry["request"], entry["response"]
-        content = response.get("content", {})
+        content = response.get("content") or {}
         text = content.get("text")
         if text and content.get("encoding") == "base64":
-            text = base64.b64decode(text, validate=True).decode("utf-8", errors="replace")
+            text = base64.b64decode("".join(str(text).split()), validate=True).decode("utf-8", errors="replace")
+        headers: dict[str, str] = {}
+        for h in request.get("headers") or []:
+            hname = str(h["name"])
+            hval = str(h["value"])
+            existing_key = next((k for k in headers if k.lower() == hname.lower()), None)
+            if existing_key is not None:
+                sep = "; " if hname.lower() == "cookie" else ", "
+                headers[existing_key] = f"{headers[existing_key]}{sep}{hval}"
+            else:
+                headers[hname] = hval
         events.append({
             "url": request["url"], "method": request["method"], "status": response["status"], "ms": entry.get("time"),
-            "request_headers": {h["name"]: h["value"] for h in request.get("headers", [])},
-            "request_body": request.get("postData", {}).get("text"), "response_body": text,
+            "request_headers": headers,
+            "request_body": (request.get("postData") or {}).get("text"), "response_body": text,
             "mime_type": content.get("mimeType", ""), "resource_type": "fetch",
         })
     return compile_samples(events, name=name, url=url, observations=observations)
@@ -87,8 +97,8 @@ def _cursor_path(value, prefix=""):
             if key in value and not isinstance(value[key], (dict, list)):
                 return prefix + key
         for key, child in value.items():
-            if isinstance(child, dict):
-                found = _cursor_path(child, prefix + _field(key) + ".")
+            if isinstance(child, dict) and _IDENTIFIER.fullmatch(str(key)) and not hf._is_opaque_blob_value(str(key)):
+                found = _cursor_path(child, prefix + str(key) + ".")
                 if found:
                     return found
     return None
@@ -110,14 +120,21 @@ def _action(group, path, hints, sample_args):
     body = bodies[0]
     query = body.get("query") if isinstance(body, dict) else None
     operation = body.get("operationName") if isinstance(body, dict) else None
-    # Opaque persisted operations and batches can be mutations. Only an explicit
-    # GraphQL query document can be automatically replayed as a POST.
+    # Allow read classification only for explicit GraphQL query documents or
+    # persisted operations whose operationName has no mutating verb.
     graphql = isinstance(query, str) and re.match(r"^\s*query\b", query)
     if graphql and ('"' in query or '#' in query or re.search(r'\b\d{5,}\b', query)):
         raise ValueError("Use GraphQL variables instead of inline literals")
     if operation:
         _field(operation)
-    op_read = bool(operation and not re.search(r"(?:mutation|create|update|delete|write)", str(operation), re.I))
+    op_read = bool(
+        operation
+        and not re.search(
+            r"(?:mutation|create|update|delete|remove|destroy|write|submit|publish|send|pay|transfer|cancel)",
+            str(operation),
+            re.I,
+        )
+    )
     read = method in {"GET", "HEAD"} or (
         method == "POST" and (graphql or op_read) and not re.search(r"\b(mutation|subscription)\b", str(query or ""))
     )
@@ -139,7 +156,15 @@ def _action(group, path, hints, sample_args):
         if key in streams:
             if values == streams[key]:
                 return "{{" + key + "}}"
-            key = parent + "_" + key
+            base = f"{parent}_{key}" if parent else key
+            cand = base
+            idx = 2
+            while cand in streams:
+                if values == streams[cand]:
+                    return "{{" + cand + "}}"
+                cand = f"{base}_{idx}"
+                idx += 1
+            key = cand
         streams[key] = values
         spec = args[key] = {"type": _kind(values), "required": True}
         value = values[0]
@@ -151,12 +176,12 @@ def _action(group, path, hints, sample_args):
             cursor = _cursor_path(first["response_json"])
             if cursor:
                 pagination["next"] = cursor
-        elif key_lower in _COUNTS and isinstance(value, int) and 0 <= value <= 10000 and str(value) not in hints:
+        elif key_lower in _COUNTS and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10000 and str(value) not in hints:
             spec.update(default=value, required=False)
             if key_lower in {"offset", "page", "pn", "page_num"} and not pagination:
                 mode = "offset" if key_lower == "offset" else "page"
                 pagination.update(mode=mode, parameter=key_lower, arg=key)
-                if key_lower == "offset" and len(values) > 1 and isinstance(values[1], int) and values[1] > value:
+                if key_lower == "offset" and len(values) > 1 and isinstance(values[1], int) and not isinstance(values[1], bool) and values[1] > value:
                     pagination["step"] = values[1] - value
         elif isinstance(value, bool) and all(v == value for v in values) and not _PRIVATE.search(key):
             spec.update(default=value, required=False)
@@ -229,7 +254,11 @@ def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=N
         parsed = urlparse(event["url"])
         if parsed.username is not None or (url and not hf.is_same_site(event["url"], url)):
             continue
-        if sample_args is None and (event["response_json"] is None or not event["status"]):
+        if sample_args is None and (
+            event["response_json"] is None
+            or not event["status"]
+            or (event["request_body"] is not None and not isinstance(event["request_body"], dict))
+        ):
             continue
         path, event["path_args"] = _route(event["path"], hints)
         body = event["request_body"]
@@ -248,7 +277,7 @@ def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=N
             key = f"{stem}_{index}"
         site["actions"][key] = action
         if observations is not None:
-            data = project(rows[0]["response_json"], action["extract"], {})
+            data = hf.extract_projection(rows[0]["response_json"], action["extract"], {})
             observations[host, key] = {
                 "ms": rows[0]["ms"],
                 "est_tokens": max(1, (len(json.dumps(data, ensure_ascii=False)) + 3) // 4),
@@ -263,23 +292,29 @@ def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=N
     return sites
 
 
-def project(payload, extract, args):
-    """Project a response payload using the compiled adapter's extract spec."""
-    return hf.extract_projection(payload, extract, args)
-
-
 def coerce_args(action, args):
+    arg_defs = action.get("args") or {}
     out = {}
     for key, value in args.items():
-        if key not in action["args"]:
-            raise ValueError("Unknown site argument")
-        kind = action["args"][key]["type"]
+        if key not in arg_defs:
+            raise ValueError(f"Unknown site argument: {key}")
+        spec = arg_defs[key]
+        if value is None:
+            if spec.get("required"):
+                raise ValueError(f"Expected {spec['type']} for {key}")
+            out[key] = None
+            continue
+        kind = spec["type"]
         try:
             if kind == "string":
                 value = str(value)
             elif kind == "int":
+                if isinstance(value, bool):
+                    raise ValueError
                 value = int(str(value))
             elif kind == "float":
+                if isinstance(value, bool):
+                    raise ValueError
                 value = float(value)
             elif isinstance(value, str):
                 value = json.loads(value)
@@ -298,7 +333,9 @@ def probe_site(spec, bg_fetch, tab_fetch):
     if isinstance(spec.get("action"), dict):
         supplied = spec["action"]
     req = supplied.get("request", supplied) or spec
-    url = req["url"]
+    url = req.get("url") or spec.get("url")
+    if not url:
+        raise ValueError("Probe requires an endpoint URL")
     domain = hf.normalize_domain(url)
     if not domain or (spec.get("domain") and hf.normalize_domain(spec["domain"]) != domain):
         raise ValueError("Expected a matching endpoint domain")
@@ -312,19 +349,25 @@ def probe_site(spec, bg_fetch, tab_fetch):
         raise ValueError("Endpoint excluded from probe")
     site = sites[domain]
     name, action = next(iter(site["actions"].items()))
-    if isinstance(spec.get("action"), str):
-        name = _field(spec["action"])
+    if isinstance(spec.get("action"), str) and spec["action"].strip():
+        name = _field(spec["action"].strip())
     if supplied.get("side_effect") == "write":
         action["side_effect"] = "write"
     elif spec.get("readSearch") and action["request"]["method"] == "POST" and urlparse(url).path.rstrip("/").endswith("/search"):
         action["side_effect"] = "read"
     auth = req.get("auth")
     if auth:
-        if auth.get("kind") not in ("public", "chrome_session", "cookie_to_header", "page_signer"):
+        kind = auth.get("kind")
+        if kind not in ("public", "chrome_session", "cookie_to_header", "page_signer"):
             raise ValueError("Unknown auth descriptor")
-        action["request"]["auth"] = {"kind": auth["kind"], "bindings": [
-            {"header": _field(b["header"]), "cookie": _field(b["cookie"])} for b in auth.get("bindings", [])
-        ]}
+        auth_desc: dict[str, Any] = {"kind": kind}
+        bindings = [
+            {"header": _field(b["header"]), "cookie": _field(b["cookie"])}
+            for b in auth.get("bindings", [])
+        ]
+        if bindings or kind in ("cookie_to_header", "page_signer"):
+            auth_desc["bindings"] = bindings
+        action["request"]["auth"] = auth_desc
     if supplied.get("request"):
         action.update(args=supplied.get("args", {}), contract=supplied.get("contract", action["contract"]))
         for field in ("url", "body", "query", "headers", "method"):
@@ -367,6 +410,11 @@ def heal_site(
     if not adapter:
         return {"ok": False, "error": "Site not found"}
     domain = adapter["domain"]
+    if action:
+        if action not in adapter["actions"]:
+            return {"ok": False, "domain": domain, "error": f"Unknown action '{action}'", "healed": {}, "failed": {}}
+        if adapter["actions"][action].get("side_effect", "read") != "read":
+            return {"ok": False, "domain": domain, "error": f"Refusing to auto-heal non-read action '{action}'", "healed": {}, "failed": {}}
     if enforce_cooldown and not force:
         cd = site_heal.check_heal_cooldown(domain, action, sites_dir=sites_dir)
         if cd["cooling_down"]:
@@ -389,7 +437,7 @@ def heal_site(
         has_varargs = any(p.kind == p.VAR_POSITIONAL for p in params.values())
         return callback(domain_name, action_name) if has_varargs or len(positional) >= 2 else callback()
     for key, spec in adapter["actions"].items():
-        if (action and key != action) or spec.get("side_effect") != "read":
+        if (action and key != action) or spec.get("side_effect", "read") != "read":
             continue
         req_url = str((spec.get("request") or {}).get("url") or f"https://{domain}/")
         if callable(probe):

@@ -1638,7 +1638,13 @@ def _build_request_url_and_payload(action: dict[str, Any], user_args: dict[str, 
                 view = site_codec.set_at(view, path, merged_args[arg_key])
         return method, view["url"], view["headers"], view["body"], merged_args
 
-    url = _TEMPLATE_VAR_RE.sub(lambda m: quote(str(merged_args[m[1]]), safe=""), req.get("url") or "")
+    def _sub_url_var(match: re.Match[str]) -> str:
+        key = match[1]
+        if key not in merged_args or merged_args[key] is None:
+            raise ValueError(f"Missing required URL parameter: {key}")
+        return quote(str(merged_args[key]), safe="")
+
+    url = _TEMPLATE_VAR_RE.sub(_sub_url_var, req.get("url") or "")
     query_spec = req.get("query") or {}
     if query_spec:
         rendered_q = render_template(query_spec, merged_args)
@@ -1892,11 +1898,7 @@ def probe_and_verify_action(
                 updated["extract"] = inferred_extract
             if not updated.get("contract") or not updated["contract"].get("shape_hash"):
                 updated["contract"] = inferred_contract
-            if action.get("compiled"):
-                from fmu.site_compiler import project
-                projected = project(payload, updated["extract"], merged_args)
-            else:
-                projected = extract_projection(payload, updated.get("extract"), merged_args)
+            projected = extract_projection(payload, updated.get("extract"), merged_args)
             proj_chars = len(json.dumps(projected, ensure_ascii=False)) if projected is not None else 0
             raw_chars = int(res.get("rawBytes") or len(str(res.get("body") or "")) or proj_chars)
             updated["bench"] = {
@@ -1975,7 +1977,13 @@ def run_site_action(
     macro_fn=None,
     max_chars: int = 16000,
 ) -> dict[str, Any]:
-    adapter = _read_adapter_cached(Path(adapter_path).expanduser()) if adapter_path else load_adapter(site_or_domain, sites_dir=sites_dir)
+    if adapter_path:
+        ap = Path(adapter_path).expanduser()
+        if not ap.is_file():
+            return {"ok": False, "error": f"Site adapter file not found: {ap}"}
+        adapter = _read_adapter_cached(ap)
+    else:
+        adapter = load_adapter(site_or_domain, sites_dir=sites_dir)
     if not adapter:
         from fmu.site_registry import install_hint
 
@@ -2034,7 +2042,8 @@ def run_site_action(
         if page + 1 == pages or data == []:
             break
         key = pagination["arg"]
-        start = current.get(key, action["args"][key].get("default"))
+        arg_default = ((action.get("args") or {}).get(key) or {}).get("default")
+        start = current.get(key, arg_default)
         if pagination["mode"] == "cursor":
             if not cursor or cursor == start or cursor in seen:
                 break
@@ -2043,10 +2052,18 @@ def run_site_action(
         else:
             step = pagination.get("step", 1)
             if pagination["mode"] == "offset" and "step" not in pagination:
-                step = current.get("limit", action["args"].get("limit", {}).get("default", len(data)))
-            current[key] = int(start) + step
+                step = current.get("limit", (action.get("args") or {}).get("limit", {}).get("default", len(data)))
+            base = (1 if pagination["mode"] == "page" else 0) if start is None else int(start)
+            current[key] = base + int(step)
     rows, output_truncated = cap_site_output(rows, max_chars)
-    result.update(data=rows, pages=page + 1, ms=round(elapsed, 2), est_tokens=(len(json.dumps(rows)) + 3) // 4, output_truncated=output_truncated, output_limit_chars=max_chars)
+    result.update(
+        data=rows,
+        pages=page + 1,
+        ms=round(elapsed, 2),
+        est_tokens=max(1, (len(json.dumps(rows, ensure_ascii=False)) + 3) // 4),
+        output_truncated=output_truncated,
+        output_limit_chars=max_chars,
+    )
     return result
 
 
@@ -2121,8 +2138,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             "action": action_name,
             "side_effect": side_effect,
             "tier": tier,
-            "preview": action["request"] if action.get("compiled") else
-                       {"method": method, "url": url, "headers": headers, "body": body},
+            "preview": {"method": method, "url": url, "headers": headers, "body": body},
             "message": "Write action blocked pending explicit user confirmation (re-run with --confirm-write / confirmWrite=true).",
         }
 
@@ -2184,7 +2200,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
     if status in (429, 502, 503, 504) or status == 0:
         is_rl = status == 429
         trans_label = "RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"
-        trans_msg = f"HTTP {status}" if action.get("compiled") else str(res.get("error") or f"HTTP {status}")
+        trans_msg = str(res.get("error") or f"HTTP {status}")
         record_perf_event(
             {
                 "surface": "headlessify",
@@ -2234,7 +2250,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             contract=action.get("contract"),
             baseline_shape=(action.get("contract") or {}).get("shape_baseline"),
         )
-        drift_msg = "HTTP or schema mismatch" if action.get("compiled") else reason or str(res.get("error") or f"HTTP {status}")
+        drift_msg = reason or str(res.get("error") or f"HTTP {status}")
         cdiff = diff_contract(status, payload, action.get("contract"), content_type=actual_ct, reason=drift_msg)
         record_perf_event(
             {
@@ -2269,21 +2285,15 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         }
 
     cursor = None
-    pagination = action.get("pagination", {})
+    pagination = action.get("pagination") or {}
     if pagination.get("mode") == "cursor":
         from fmu.site_compiler import _cursor_path
         path = pagination.get("next") or _cursor_path(payload)
         if path:
             info = _resolve_dotted(payload, path.rpartition(".")[0])
-            if info.get("hasNextPage") is not False:
+            if not (isinstance(info, dict) and info.get("hasNextPage") is False):
                 cursor = _resolve_dotted(payload, path)
-    if raw:
-        data = payload
-    elif action.get("compiled"):
-        from fmu.site_compiler import project
-        data = project(payload, action["extract"], merged_args)
-    else:
-        data = extract_projection(payload, action.get("extract"), merged_args)
+    data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
     data, output_truncated = cap_site_output(data, max_chars)
