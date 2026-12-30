@@ -78,8 +78,8 @@ MCP_TOOL_SCHEMA = {
             "diff": {"type": "boolean"},
             "fullTable": {"type": "boolean"},
             "fullPage": {"type": "boolean"},
-            "observe": {"type": "string", "enum": ["header", "verify", "diff", "article"],
-                        "description": "Use verify with expect for a one-line receipt, header for a compact result, or article for a clean Readability Markdown view."},
+            "observe": {"type": "string", "enum": ["header", "verify", "diff", "article", "none"],
+                        "description": "Use verify with expect for a one-line receipt, header for a compact result, none for quiet programmatic navigation/waits, or article for a clean Readability Markdown view."},
             "annotate": {"type": "array", "items": {"type": "object"},
                          "description": "app/tab.annotate(items) draws box, circle, arrow, step, label or card. Each item has kind, target {uid|selector|x,y,w,h|rx,ry}, optional text (omitted automatically when it duplicates the target's visible label), step, id, color, ttlMs (8000, 0 keeps)."},
             "clearAnnotations": {"type": ["boolean", "array"], "items": {"type": "string"},
@@ -185,10 +185,21 @@ SITE_LIST_TOOL_SCHEMA = {
     },
     "name": "site_list",
     "description": (
-        "List installed zero-tab Site2CLI adapters (domain and actions). If empty, run `fmu site install --pack starter` "
-        "once to install the 16-site starter registry offline from the wheel."
+        "List installed zero-tab Site2CLI adapters (compact summary by default; pass signatures=true for 1-line "
+        "signatures or full=true for full YAML specs). If empty, run `fmu site install --pack starter` once to "
+        "install the 16-site starter registry offline from the wheel."
     ),
-    "inputSchema": {"type": "object", "properties": {"sites": {"type": "array", "items": {"type": "string"}}}},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "sites": {"type": "array", "items": {"type": "string"}, "description": "Filter by exact site slug or domain."},
+            "signatures": {"type": "boolean", "description": "Return compact 1-line TS-style action signatures instead of site summaries."},
+            "query": {"type": "string", "description": "Case-insensitive substring filter over site slug, domain, and action names/descriptions."},
+            "curated_only": {"type": "boolean", "description": "Exclude auto-learned adapters (auto_learned: true)."},
+            "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of adapters or signatures to return."},
+            "full": {"type": "boolean", "default": False, "description": "Return full raw adapter specs instead of compact summaries."},
+        },
+    },
 }
 
 SITE_CALL_TOOL_SCHEMA = {
@@ -212,7 +223,8 @@ SITE_CALL_TOOL_SCHEMA = {
             "action": {"type": "string"},
             "args": {"type": "object"},
             "pages": {"type": "integer", "minimum": 1},
-            "max_chars": {"type": "integer", "minimum": 1024, "maximum": 100000},
+            "max_chars": {"type": "integer", "minimum": 0, "maximum": 1000000},
+            "raw": {"type": "boolean", "description": "Return full raw response without field projection (untruncated by default when max_chars is omitted or 0)."},
             "max_age_ms": {"type": "integer", "minimum": 0},
             "changes_only": {"type": "boolean"},
             "watch_id": {"type": "string"},

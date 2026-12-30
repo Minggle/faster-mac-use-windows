@@ -26,17 +26,64 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def site_list(sites: list[str] | None = None) -> list[dict[str, Any]]:
+def _compact_adapter_summary(row: dict[str, Any]) -> dict[str, Any]:
+    actions = row.get("actions") if isinstance(row.get("actions"), dict) else {}
+    return {
+        "site": row.get("site"),
+        "domain": row.get("domain"),
+        "auto_learned": bool(row.get("auto_learned")),
+        "actions": sorted(str(k) for k in actions.keys()),
+    }
+
+
+def _filter_adapter_rows(
+    rows: list[dict[str, Any]],
+    *,
+    sites: list[str] | None = None,
+    query: str = "",
+    curated_only: bool = False,
+) -> list[dict[str, Any]]:
+    wanted = {str(item) for item in (sites or [])}
+    q = str(query or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if wanted and str(row.get("site")) not in wanted and str(row.get("domain")) not in wanted:
+            continue
+        if curated_only and bool(row.get("auto_learned")):
+            continue
+        if q:
+            haystack_parts = [str(row.get("site") or ""), str(row.get("domain") or "")]
+            actions = row.get("actions") if isinstance(row.get("actions"), dict) else {}
+            for aname, aspec in actions.items():
+                haystack_parts.append(str(aname))
+                if isinstance(aspec, dict) and aspec.get("description"):
+                    haystack_parts.append(str(aspec["description"]))
+            if q not in " ".join(haystack_parts).lower():
+                continue
+        out.append(row)
+    return out
+
+
+def site_list(
+    sites: list[str] | None = None,
+    *,
+    query: str = "",
+    curated_only: bool = False,
+    limit: int | None = None,
+    full: bool = False,
+) -> list[dict[str, Any]]:
     from fmu.headlessify import list_adapters
 
     rows = [
         {k: v for k, v in row.items() if not str(k).startswith("_")}
         for row in list_adapters()
     ]
-    wanted = {str(item) for item in (sites or [])}
-    if not wanted:
+    rows = _filter_adapter_rows(rows, sites=sites, query=query, curated_only=curated_only)
+    if limit is not None and limit > 0:
+        rows = rows[:limit]
+    if full:
         return rows
-    return [row for row in rows if str(row.get("site")) in wanted or str(row.get("domain")) in wanted]
+    return [_compact_adapter_summary(row) for row in rows]
 
 
 def site_call(
@@ -45,7 +92,7 @@ def site_call(
     args: dict[str, Any] | None = None,
     *,
     pages: int = 1,
-    max_chars: int = 16000,
+    max_chars: int | None = None,
     confirm_write: bool = False,
     auto_heal: bool = False,
     raw: bool = False,
@@ -56,6 +103,7 @@ def site_call(
 ) -> dict[str, Any]:
     from fmu.headlessify import load_adapter, run_site_action, select_default_read_action
 
+    eff_max_chars = (0 if raw else 16000) if max_chars is None else int(max_chars)
     custom_env = bool(sites_dir is not None or os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
     if not custom_env and not max_age_ms and not changes_only and not watch_id:
         from fmu.cli import can_connect_runtime_daemon, execute_via_daemon
@@ -72,7 +120,7 @@ def site_call(
                 "action": action,
                 "args": args or {},
                 "pages": pages,
-                "maxChars": max_chars,
+                "maxChars": eff_max_chars,
             }
             if confirm_write:
                 payload["confirmWrite"] = True
@@ -91,7 +139,7 @@ def site_call(
         action,
         args or {},
         pages=pages,
-        max_chars=max_chars,
+        max_chars=eff_max_chars,
         confirm_write=confirm_write,
         auto_heal=auto_heal,
         raw=raw,
@@ -99,6 +147,91 @@ def site_call(
         changes_only=changes_only,
         watch_id=watch_id,
         sites_dir=sites_dir,
+    )
+
+
+def site_batch(
+    calls: list[dict[str, Any]] | None = None,
+    *,
+    site: str = "",
+    action: str = "",
+    each: str = "",
+    values: list[Any] | None = None,
+    base_args: dict[str, Any] | None = None,
+    concurrency: int = 4,
+    max_chars: int = 16000,
+    sites_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    from fmu.headlessify import (
+        load_adapter,
+        run_site_batch,
+        run_site_each,
+        select_default_read_action,
+    )
+
+    custom_env = bool(sites_dir is not None or os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
+    if not custom_env:
+        from fmu.cli import can_connect_runtime_daemon, execute_via_daemon
+
+        needs_daemon = can_connect_runtime_daemon()
+        if not needs_daemon:
+            inspect_items = (
+                [{"site": site, "action": action}] if each else (calls or [])
+            )
+            for item in inspect_items:
+                if not isinstance(item, dict):
+                    continue
+                ad = load_adapter(str(item.get("site") or ""))
+                if not ad:
+                    continue
+                aname = str(item.get("action") or "")
+                if not aname or aname == "auto":
+                    aname = select_default_read_action(ad) or ""
+                spec = (ad.get("actions") or {}).get(aname) if aname else None
+                tier = str((spec or {}).get("tier") or "").lower()
+                if tier in ("mv3_fetch", "page_fetch", "dom_macro"):
+                    needs_daemon = True
+                    break
+        if needs_daemon:
+            payload: dict[str, Any] = {
+                "concurrency": concurrency,
+                "maxChars": max_chars,
+            }
+            if each:
+                payload.update(
+                    {
+                        "site": site,
+                        "action": action,
+                        "each": each,
+                        "values": list(values or []),
+                        "args": base_args or {},
+                    }
+                )
+            else:
+                payload["calls"] = list(calls or [])
+            out = execute_via_daemon({"runSiteBatch": payload}, Path(__file__).resolve())
+            try:
+                parsed = json.loads(out)
+            except ValueError:
+                return {"ok": False, "error": out}
+            return parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}
+
+    if each:
+        return run_site_each(
+            site,
+            action,
+            each,
+            list(values or []),
+            base_args=base_args,
+            concurrency=concurrency,
+            sites_dir=sites_dir,
+            max_chars=max_chars,
+        )
+    return run_site_batch(
+        list(calls or []),
+        concurrency=concurrency,
+        sites_dir=sites_dir,
+        max_chars=max_chars,
     )
 
 
@@ -128,18 +261,28 @@ def _parse_int_arg(raw: Any, default: int, name: str) -> int:
 def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = None) -> Any:
     """Run one site tool. Shared by `fmu site mcp` and the unified `fmu mcp`."""
     if name == "site_list":
-        rows = site_list(sites)
         req_sites = arguments.get("sites")
-        if req_sites is not None:
-            if not isinstance(req_sites, list):
-                raise ValueError("'sites' must be a list of site slugs or domains")
-            if req_sites:
-                wanted = {str(item) for item in req_sites}
-                rows = [row for row in rows if str(row.get("site")) in wanted or str(row.get("domain")) in wanted]
+        if req_sites is not None and not isinstance(req_sites, list):
+            raise ValueError("'sites' must be a list of site slugs or domains")
+        query = str(arguments.get("query") or "")
+        curated_only = bool(arguments.get("curated_only"))
+        raw_limit = arguments.get("limit")
+        limit = _parse_int_arg(raw_limit, 0, "limit") if raw_limit is not None else None
+        if limit is not None and limit <= 0:
+            raise ValueError("'limit' must be a positive integer")
+        full = bool(arguments.get("full"))
+        rows = site_list(sites, query=query, curated_only=curated_only, full=True)
+        if req_sites:
+            rows = _filter_adapter_rows(rows, sites=req_sites)
         if arguments.get("signatures"):
             from fmu.site_program import format_signatures
-            return {"signatures": format_signatures(rows)}
-        return rows
+            sigs = format_signatures(rows)
+            if limit is not None:
+                sigs = sigs[:limit]
+            return {"signatures": sigs}
+        if limit is not None:
+            rows = rows[:limit]
+        return rows if full else [_compact_adapter_summary(r) for r in rows]
     if name == "site_call":
         site_name = str(arguments.get("site") or "").strip()
         if not site_name:
@@ -150,7 +293,9 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
         if call_args is not None and not isinstance(call_args, dict):
             raise ValueError("'args' must be a JSON object")
         pages = _parse_int_arg(arguments.get("pages"), 1, "pages")
-        max_chars = _parse_int_arg(arguments.get("max_chars"), 16000, "max_chars")
+        raw_flag = bool(arguments.get("raw"))
+        raw_mc = arguments.get("max_chars")
+        max_chars = _parse_int_arg(raw_mc, 0 if raw_flag else 16000, "max_chars") if raw_mc is not None else (0 if raw_flag else 16000)
         max_age_ms = _parse_int_arg(arguments.get("max_age_ms"), 0, "max_age_ms")
         return site_call(
             site_name,
@@ -158,6 +303,7 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
             call_args,
             pages=pages,
             max_chars=max_chars,
+            raw=raw_flag,
             max_age_ms=max_age_ms,
             changes_only=bool(arguments.get("changes_only")),
             watch_id=str(arguments.get("watch_id") or ""),
@@ -202,8 +348,6 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
             res["kept"] = keep_name
         return res
     if name == "site_batch":
-        from fmu.headlessify import run_site_batch, run_site_each
-
         conc = _parse_int_arg(arguments.get("concurrency"), 4, "concurrency")
         if arguments.get("each"):
             s = str(arguments.get("site") or "").strip()
@@ -212,11 +356,11 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
             vals = arguments.get("values")
             if not isinstance(vals, list):
                 raise ValueError("'values' must be a list")
-            return run_site_each(
-                s,
-                str(arguments.get("action") or ""),
-                str(arguments["each"]),
-                vals,
+            return site_batch(
+                site=s,
+                action=str(arguments.get("action") or ""),
+                each=str(arguments["each"]),
+                values=vals,
                 base_args=arguments.get("args") if isinstance(arguments.get("args"), dict) else None,
                 concurrency=conc,
             )
@@ -226,7 +370,7 @@ def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = No
         for c in calls:
             if isinstance(c, dict) and not _site_is_allowed(str(c.get("site") or ""), sites):
                 raise ValueError(f"Site '{c.get('site')}' is not enabled on this MCP server")
-        return run_site_batch(calls, concurrency=conc)
+        return site_batch(calls, concurrency=conc)
     raise ValueError(f"Unknown site MCP tool: {name}")
 
 

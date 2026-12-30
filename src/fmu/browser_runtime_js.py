@@ -551,6 +551,60 @@ IN_PAGE_RUNTIME_JS = r"""
     return base;
   }
 
+  const PRIMARY_INTERACTIVE_ROLES = new Set([
+    "button", "link", "menuitem", "menuitemcheckbox", "menuitemradio",
+    "tab", "option", "switch", "checkbox", "radio"
+  ]);
+  const SECONDARY_INTERACTIVE_ROLES = new Set([
+    "textbox", "searchbox", "combobox", "listbox", "slider",
+    "spinbutton", "treeitem", "select"
+  ]);
+  const STATIC_NONINTERACTIVE_ROLES = new Set([
+    "heading", "paragraph", "text", "status", "alert", "img",
+    "figure", "banner", "main", "region", "note", "presentation", "none"
+  ]);
+
+  function interactiveClickRank(el) {
+    if (!el || el.nodeType !== 1) return 0;
+    const tag = tagOf(el);
+    const explicitRole = String((el.getAttribute && el.getAttribute("role")) || "").trim().toLowerCase();
+    const role = explicitRole || getRole(el);
+    if (PRIMARY_INTERACTIVE_ROLES.has(role)) return 3;
+    if (tag === "button" || tag === "summary") return 3;
+    if (tag === "a" && (el.hasAttribute("href") || explicitRole === "button" || explicitRole === "link")) return 3;
+    if (tag === "input") {
+      const tp = String(el.getAttribute("type") || "text").toLowerCase();
+      if (tp === "submit" || tp === "button" || tp === "reset" || tp === "checkbox" || tp === "radio") return 3;
+      if (tp !== "hidden") return 2;
+    }
+    if (SECONDARY_INTERACTIVE_ROLES.has(role) || tag === "select" || tag === "textarea" || isContentEditableEl(el)) return 2;
+    if (/^h[1-6]$/.test(tag) || STATIC_NONINTERACTIVE_ROLES.has(role) || tag === "p" || tag === "legend") {
+      // Headings/static text only become clickable if they explicitly carry an interactive handler/role
+      if (el.onclick || (el.hasAttribute && el.hasAttribute("onclick"))) return 2;
+      return 0;
+    }
+    if (el.onclick || (el.hasAttribute && (el.hasAttribute("onclick") || el.getAttribute("tabindex") === "0"))) return 2;
+    try {
+      if (window.getComputedStyle(el).cursor === "pointer") return 2;
+    } catch (_) {}
+    if (tag === "label") return 1;
+    return 1;
+  }
+
+  function pickBestNamedCandidate(matches) {
+    let best = null;
+    let bestScore = -1;
+    for (const el of matches) {
+      const vis = isVisible(el) ? 10 : 0;
+      const score = vis + interactiveClickRank(el);
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
   function resolvePlaywrightSelector(sel) {
     const raw = String(sel || "").trim();
     if (!raw) return null;
@@ -668,14 +722,18 @@ IN_PAGE_RUNTIME_JS = r"""
     if (byId) return byId;
     const lower = t.toLowerCase();
     const candidates = getSearchCandidates();
+    const exactMatches = [];
+    const partialMatches = [];
     for (const el of candidates) {
       const aliases = getCandidateAliases(el);
-      if (aliases.includes(lower)) return el;
+      if (aliases.includes(lower)) {
+        exactMatches.push(el);
+      } else if (aliases.some(a => a.includes(lower))) {
+        partialMatches.push(el);
+      }
     }
-    for (const el of candidates) {
-      const aliases = getCandidateAliases(el);
-      if (aliases.some(a => a.includes(lower))) return el;
-    }
+    if (exactMatches.length > 0) return pickBestNamedCandidate(exactMatches);
+    if (partialMatches.length > 0) return pickBestNamedCandidate(partialMatches);
     return null;
   }
 

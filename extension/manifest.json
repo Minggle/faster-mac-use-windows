@@ -19,7 +19,8 @@
     "storage",
     "management",
     "downloads",
-    "downloads.ui"
+    "downloads.ui",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "<all_urls>"

@@ -1103,7 +1103,7 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
     args: dict[str, Any] = {}
     opts: dict[str, Any] = {
         "json": False, "raw": False, "confirm_write": False, "adapter": None,
-        "pages": 1, "auto_heal": False, "max_chars": 16000, "force": False,
+        "pages": 1, "auto_heal": False, "max_chars": 16000, "max_chars_set": False, "force": False,
         "max_age_ms": 0, "changes_only": False, "watch_id": "", "threshold": "", "out_dir": None,
         "dry_run": False,
     }
@@ -1167,7 +1167,9 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
         elif tok == "--max-chars" or tok.startswith("--max-chars="):
             raw_val, i = _take_value("--max-chars", i)
             try:
-                opts["max_chars"] = max(1024, int(raw_val))
+                mc_int = int(raw_val)
+                opts["max_chars"] = 0 if mc_int <= 0 else max(1024, mc_int)
+                opts["max_chars_set"] = True
             except ValueError:
                 raise ValueError(f"--max-chars must be an integer, got {raw_val!r}") from None
         elif tok == "--pages" or tok.startswith("--pages="):
@@ -1202,6 +1204,8 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
             args[k.replace("-", "_")] = _coerce_cli_value(v_str)
         else:
             i += 1
+    if opts["raw"] and not opts["max_chars_set"]:
+        opts["max_chars"] = 0
     return args, opts
 
 
@@ -1249,8 +1253,12 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         p = argparse.ArgumentParser(prog=f"fmu site {sub}")
         p.add_argument("--captures", action="store_true", help="List saved redacted HAR captures")
         p.add_argument("--all", action="store_true", dest="include_all", help="List both site adapters and saved HAR captures")
-        p.add_argument("--domain", default=None, help="Filter captures by domain")
-        p.add_argument("--query", "-q", default=None, help="Search captures by run_id, URL, domain, or path")
+        p.add_argument("--domain", default=None, help="Filter adapters or captures by domain")
+        p.add_argument("--query", "-q", default=None, help="Search adapters or captures by slug, domain, action, or path")
+        p.add_argument("--curated-only", action="store_true", dest="curated_only", help="Exclude auto-learned adapters")
+        p.add_argument("--limit", type=int, default=None, help="Maximum number of adapters or signatures to return")
+        p.add_argument("--signatures", action="store_true", help="Print compact 1-line TS-style action signatures")
+        p.add_argument("--full", action="store_true", help="Emit full raw adapter specs in --json mode")
         p.add_argument("--json", action="store_true", dest="json_output")
         a = p.parse_args(rest)
 
@@ -1271,11 +1279,37 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 )
             return 0
 
-        items = list_adapters()
+        from fmu.site_mcp import _compact_adapter_summary, _filter_adapter_rows
+
+        items = _filter_adapter_rows(
+            list_adapters(),
+            sites=[a.domain] if a.domain else None,
+            query=a.query or "",
+            curated_only=bool(a.curated_only),
+        )
+        if a.signatures:
+            from fmu.site_program import format_signatures
+
+            sigs = format_signatures(items)
+            if a.limit is not None and a.limit > 0:
+                sigs = sigs[: a.limit]
+            if a.json_output:
+                sys.stdout.write(json.dumps({"signatures": sigs}, ensure_ascii=False, indent=2) + "\n")
+            else:
+                for line in sigs:
+                    sys.stdout.write(line + "\n")
+            return 0
+        if a.limit is not None and a.limit > 0:
+            items = items[: a.limit]
+        json_items = (
+            [{k: v for k, v in row.items() if not str(k).startswith("_")} for row in items]
+            if a.full
+            else [_compact_adapter_summary(row) for row in items]
+        )
         if a.include_all:
             caps = list_captures(domain=a.domain, query=a.query)
             if a.json_output:
-                sys.stdout.write(json.dumps({"adapters": items, "captures": caps}, ensure_ascii=False, indent=2) + "\n")
+                sys.stdout.write(json.dumps({"adapters": json_items, "captures": caps}, ensure_ascii=False, indent=2) + "\n")
                 return 0
             sys.stdout.write(f"# fmu-sites count={len(items)} captures={len(caps)}\n")
             for ad in items:
@@ -1288,7 +1322,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 0
 
         if a.json_output:
-            sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+            sys.stdout.write(json.dumps(json_items, ensure_ascii=False, indent=2) + "\n")
             return 0
         sys.stdout.write(f"# fmu-sites count={len(items)}\n")
         if not items:

@@ -214,8 +214,13 @@ def detect_soft_error_envelope(payload: Any) -> tuple[bool, str, bool]:
     if not isinstance(payload, dict):
         return False, "", False
 
-    # GraphQL errors (full or partial)
+    # GraphQL errors (full, auth-coded, anonymous-viewer, or partial null data)
     if isinstance(payload.get("errors"), list) and payload["errors"]:
+        from fmu.headlessify import _detect_graphql_auth_error
+
+        gql_auth = _detect_graphql_auth_error(payload)
+        if gql_auth:
+            return True, gql_auth, True
         first_err = payload["errors"][0]
         err_msg = str(first_err.get("message") if isinstance(first_err, dict) else first_err)[:120]
         is_auth = bool(_LOGIN_WALL_RE.search(err_msg))
