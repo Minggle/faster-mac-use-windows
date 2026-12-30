@@ -5460,6 +5460,20 @@ class FasterMacUseRuntime:
             finally:
                 if spec.get("closeTab"):
                     self.browser.close_tab(tab_ref)
+            save_har = spec.get("saveHar") or spec.get("save_har")
+            if save_har and isinstance(res, dict) and res.get("records"):
+                from fmu.site_har import save_capture
+
+                out_p = save_har if isinstance(save_har, str) and save_har.lower() not in ("1", "true", "auto") else None
+                meta = save_capture(
+                    res.get("records") or [],
+                    source_url=spec.get("url") or None,
+                    name=spec.get("name") or None,
+                    out_path=out_p,
+                )
+                res["harRunId"] = meta["run_id"]
+                res["harPath"] = meta["path"]
+                res["harMeta"] = meta
             return json.dumps(res, ensure_ascii=False)
 
         return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})

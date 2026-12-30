@@ -732,11 +732,11 @@ USAGE_TEXT = """Usage:
 
 Site2CLI (0-tab)
   fmu site install --pack starter|dev|cn|all   Install the 16-site starter pack offline from the wheel
-  fmu site <slug> [action] [--arg NAME VALUE]  Run an installed site CLI (0 tabs, 0 cookies stored)
-  fmu site list|show|search|install|share|export|import|delete   Manage site adapters
+  fmu site <slug> [action] [--arg NAME VALUE] [--dry-run]  Run (or preflight) an installed site CLI (0 tabs, 0 cookies stored)
+  fmu site list|show|captures|re-engineer|preflight|search|install|share|export|import|delete   Manage site adapters & HAR captures
   fmu site heal           Recheck read actions after drift
   fmu site mcp            Serve only site_list/site_call over stdio (`fmu mcp` already includes them)
-  fmu learn <url>         Capture a workflow or compile a HAR into a local Site2CLI adapter
+  fmu learn <url> [--save-har] [--dry-run]     Capture a workflow (with redacted HAR) or compile a HAR into a local Site2CLI adapter
   fmu bench <site> [action] [--arg k v] [--runs 3] [--json|--markdown|--svg out.svg]
                           Prove speed, tokens, 0 tabs and 0 cookies vs real Browser-DOM and Vision baselines
   fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
@@ -1105,6 +1105,7 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
         "json": False, "raw": False, "confirm_write": False, "adapter": None,
         "pages": 1, "auto_heal": False, "max_chars": 16000, "force": False,
         "max_age_ms": 0, "changes_only": False, "watch_id": "", "threshold": "", "out_dir": None,
+        "dry_run": False,
     }
 
     def _coerce_cli_value(v_str: str, *, allow_json: bool = False) -> Any:
@@ -1147,6 +1148,9 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
             i += 1
         elif tok == "--changes-only":
             opts["changes_only"] = True
+            i += 1
+        elif tok == "--dry-run":
+            opts["dry_run"] = True
             i += 1
         elif tok == "--max-age-ms" or tok.startswith("--max-age-ms="):
             raw_val, i = _take_value("--max-age-ms", i)
@@ -1204,13 +1208,16 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
 def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     usage = (
         "Usage:\n"
-        "  fmu learn <url> [--name NAME] [--from-har FILE] [--json]\n"
+        "  fmu learn <url> [--name NAME] [--from-har FILE] [--save-har [PATH]] [--dry-run] [--json]\n"
         "  fmu site search [query] [--registry file|url] [--json]\n"
         "  fmu site install <slug> | --pack starter|dev|cn|all [--registry file|url] [--sites-dir dir] [--force] [--json]\n"
         "  fmu site share <slug> [--sites-dir dir] [--out dir] [--json]\n"
-        "  fmu site list [--json]\n"
-        "  fmu site show <site> [--json]\n"
-        "  fmu site [run] <site> <action> [--arg NAME VALUE ...] [--pages N] [--max-chars N] [--auto-heal] [--adapter path] [--json] [--raw] [--confirm-write]\n"
+        "  fmu site list [--captures | --all] [--domain DOMAIN] [--query Q] [--json]\n"
+        "  fmu site captures [--domain DOMAIN] [--query Q] [--json]\n"
+        "  fmu site show <site|run_id> [--capture] [--entries] [--json]\n"
+        "  fmu site re-engineer <har_or_run_id> [--name NAME] [--domain DOMAIN] [--endpoint SUBSTR] [--action NAME] [--no-merge] [--no-save] [--dry-run] [-o FILE] [--json]\n"
+        "  fmu site preflight <url|site> [action] [--arg NAME VALUE ...] [--adapter path] [--json]\n"
+        "  fmu site [run] <site> <action> [--arg NAME VALUE ...] [--pages N] [--max-chars N] [--auto-heal] [--adapter path] [--dry-run] [--json] [--raw] [--confirm-write]\n"
         "  fmu site export <site> [--format yaml|json] [-o file]\n"
         "  fmu site import <file>\n"
         "  fmu site delete <site>\n"
@@ -1234,11 +1241,53 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
 
         return run_registry_cli(sub, rest)
 
-    if sub == "list":
+    if sub in ("list", "captures"):
+        import argparse
         from fmu.headlessify import list_adapters
+        from fmu.site_har import list_captures
+
+        p = argparse.ArgumentParser(prog=f"fmu site {sub}")
+        p.add_argument("--captures", action="store_true", help="List saved redacted HAR captures")
+        p.add_argument("--all", action="store_true", dest="include_all", help="List both site adapters and saved HAR captures")
+        p.add_argument("--domain", default=None, help="Filter captures by domain")
+        p.add_argument("--query", "-q", default=None, help="Search captures by run_id, URL, domain, or path")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(rest)
+
+        want_captures = (sub == "captures") or a.captures
+        if want_captures and not a.include_all:
+            caps = list_captures(domain=a.domain, query=a.query)
+            if a.json_output:
+                sys.stdout.write(json.dumps(caps, ensure_ascii=False, indent=2) + "\n")
+                return 0
+            sys.stdout.write(f"# fmu-site-captures count={len(caps)}\n")
+            if not caps:
+                sys.stdout.write("No saved HAR captures yet. Record one with: fmu learn <url> --save-har\n")
+            for c in caps:
+                doms = ",".join(c.get("domains") or []) or "-"
+                sys.stdout.write(
+                    f"- {c.get('run_id')} ({doms}): entries={c.get('entry_count', 0)} "
+                    f"endpoints={c.get('endpoint_count', 0)} scrubbed={str(bool(c.get('scrubbed'))).lower()}\n"
+                )
+            return 0
 
         items = list_adapters()
-        if "--json" in rest:
+        if a.include_all:
+            caps = list_captures(domain=a.domain, query=a.query)
+            if a.json_output:
+                sys.stdout.write(json.dumps({"adapters": items, "captures": caps}, ensure_ascii=False, indent=2) + "\n")
+                return 0
+            sys.stdout.write(f"# fmu-sites count={len(items)} captures={len(caps)}\n")
+            for ad in items:
+                acts = sorted((ad.get("actions") or {}).keys())
+                auto_tag = " auto" if ad.get("auto_learned") else ""
+                sys.stdout.write(f"- {ad.get('site')} ({ad.get('domain')}){auto_tag}: actions={json.dumps(acts)}\n")
+            for c in caps:
+                doms = ",".join(c.get("domains") or []) or "-"
+                sys.stdout.write(f"- [capture] {c.get('run_id')} ({doms}): entries={c.get('entry_count', 0)}\n")
+            return 0
+
+        if a.json_output:
             sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
             return 0
         sys.stdout.write(f"# fmu-sites count={len(items)}\n")
@@ -1248,25 +1297,154 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 "  fmu site install --pack starter\n"
                 "Then try: fmu site hn-algolia front_page   |   fmu bench hn-algolia front_page\n"
             )
-        for a in items:
-            acts = sorted((a.get("actions") or {}).keys())
-            auto_tag = " auto" if a.get("auto_learned") else ""
-            sys.stdout.write(f"- {a.get('site')} ({a.get('domain')}){auto_tag}: actions={json.dumps(acts)}\n")
+        for ad in items:
+            acts = sorted((ad.get("actions") or {}).keys())
+            auto_tag = " auto" if ad.get("auto_learned") else ""
+            sys.stdout.write(f"- {ad.get('site')} ({ad.get('domain')}){auto_tag}: actions={json.dumps(acts)}\n")
         return 0
 
     if sub == "show":
+        import argparse
         from fmu.headlessify import export_adapter
+        from fmu.site_har import show_capture
 
-        if not rest:
-            sys.stderr.write("Usage: fmu site show <site> [--json]\n")
-            return 2
-        fmt = "json" if "--json" in rest else "yaml"
-        try:
-            sys.stdout.write(export_adapter(rest[0], fmt=fmt))
+        p = argparse.ArgumentParser(prog="fmu site show")
+        p.add_argument("target", help="Site adapter slug/domain or saved capture run_id / .har path")
+        p.add_argument("--capture", action="store_true", help="Force lookup as a saved HAR capture")
+        p.add_argument("--entries", action="store_true", help="Include redacted HAR entries when showing a capture")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(rest)
+        fmt = "json" if a.json_output else "yaml"
+        if not a.capture:
+            try:
+                sys.stdout.write(export_adapter(a.target, fmt=fmt))
+                return 0
+            except ValueError as site_exc:
+                try:
+                    cap = show_capture(a.target, include_entries=a.entries)
+                except (OSError, ValueError):
+                    sys.stderr.write(f"Error: {site_exc}\n")
+                    return 1
+        else:
+            try:
+                cap = show_capture(a.target, include_entries=a.entries)
+            except (OSError, ValueError) as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 1
+        if a.json_output:
+            sys.stdout.write(json.dumps(cap, ensure_ascii=False, indent=2) + "\n")
             return 0
-        except ValueError as exc:
+        doms = ",".join(cap.get("domains") or []) or "-"
+        sys.stdout.write(
+            f'# fmu-site-capture run_id="{cap.get("run_id")}" domains="{doms}" '
+            f'entries={cap.get("entry_count", 0)} scrubbed={str(bool(cap.get("scrubbed"))).lower()}\n'
+        )
+        for ep in cap.get("endpoints") or []:
+            sys.stdout.write(
+                f"- {ep.get('method')} https://{ep.get('host')}{ep.get('path')} "
+                f"status={ep.get('status')} auth={ep.get('auth_scheme')}\n"
+            )
+        sys.stdout.write(f"# Re-engineer offline: fmu site re-engineer {cap.get('run_id')}\n")
+        return 0
+
+    if sub == "re-engineer":
+        import argparse
+        from fmu.site_har import reengineer_from_har
+
+        p = argparse.ArgumentParser(prog="fmu site re-engineer")
+        p.add_argument("har_or_run_id", help="Saved capture run_id or path to a .har file")
+        p.add_argument("--name", default=None, help="Override site slug name")
+        p.add_argument("--domain", default=None, help="Filter HAR entries to a specific API domain")
+        p.add_argument("--url", default=None, help="Filter HAR entries to the same registrable site as URL")
+        p.add_argument("--endpoint", default=None, help="Filter HAR entries whose path contains SUBSTR")
+        p.add_argument("--action", default=None, help="Comma-separated action name(s) to keep")
+        p.add_argument("--no-merge", action="store_true", help="Replace existing adapter instead of merging actions")
+        p.add_argument("--no-save", action="store_true", help="Compile without writing adapters to disk")
+        p.add_argument("--dry-run", action="store_true", help="Preview offline re-engineering & diff without writing")
+        p.add_argument("--allow-sensitive", action="store_true", help="Allow localhost/sensitive host compilation")
+        p.add_argument("-o", "--out", default=None, help="Write compiled adapter to an explicit YAML/JSON file")
+        p.add_argument("--sites-dir", default=None, help="Override target sites directory")
+        p.add_argument("--json", action="store_true", dest="json_output")
+        a = p.parse_args(rest)
+        try:
+            res = reengineer_from_har(
+                a.har_or_run_id,
+                name=a.name,
+                domain=a.domain,
+                url=a.url,
+                endpoint_filter=a.endpoint,
+                action_filter=a.action,
+                merge=not a.no_merge,
+                save=not a.no_save,
+                dry_run=a.dry_run,
+                allow_sensitive=a.allow_sensitive,
+                out_path=a.out,
+                sites_dir=a.sites_dir,
+            )
+        except (OSError, ValueError) as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1
+        if a.json_output or a.dry_run or a.no_save:
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        sys.stdout.write(
+            f'# fmu-site re-engineered offline=true tabs=0 network=0 ms={res["ms"]} '
+            f'sites={json.dumps(res["sites"])} saved={json.dumps(res["saved"])}\n'
+        )
+        for dom, acts in res["actions"].items():
+            diff = res["diff"].get(dom) or {}
+            sys.stdout.write(
+                f"- {dom}: actions={json.dumps(acts)} "
+                f"added={json.dumps(diff.get('added', []))} updated={json.dumps(diff.get('updated', []))}\n"
+            )
+        return 0
+
+    if sub == "preflight":
+        from fmu.site_preflight import preflight_call, preflight_capture
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write(
+                "Usage:\n"
+                "  fmu site preflight <url> [--name NAME] [--from-har FILE] [--save-har [PATH]] [--allow-sensitive] [--json]\n"
+                "  fmu site preflight <site> [action] [--arg NAME VALUE ...] [--adapter path] [--confirm-write] [--json]\n"
+            )
+            return 0 if rest else 2
+        target = rest[0]
+        if target.startswith(("http://", "https://")):
+            import argparse
+
+            p = argparse.ArgumentParser(prog="fmu site preflight")
+            p.add_argument("url")
+            p.add_argument("--name", default=None)
+            p.add_argument("--from-har", dest="from_har", default=None)
+            p.add_argument("--save-har", dest="save_har", nargs="?", const="auto", default=None)
+            p.add_argument("--allow-sensitive", action="store_true")
+            p.add_argument("--json", action="store_true", dest="json_output")
+            a = p.parse_args(rest)
+            res = preflight_capture(
+                a.url,
+                name=a.name,
+                from_har=a.from_har,
+                save_har=a.save_har,
+                allow_sensitive=a.allow_sensitive,
+            )
+        else:
+            pf_action = rest[1] if (len(rest) >= 2 and not rest[1].startswith("--")) else "auto"
+            pf_flags = rest[2:] if (len(rest) >= 2 and not rest[1].startswith("--")) else rest[1:]
+            try:
+                pf_args, pf_opts = _parse_kv_flags(pf_flags)
+            except ValueError as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 2
+            res = preflight_call(
+                target,
+                pf_action,
+                pf_args,
+                adapter_path=pf_opts["adapter"],
+                confirm_write=pf_opts["confirm_write"],
+            )
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
 
     if sub == "export":
         from fmu.headlessify import export_adapter
@@ -1310,16 +1488,41 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     if sub == "learn":
         import argparse
         parser = argparse.ArgumentParser(prog="fmu learn")
-        parser.add_argument("url")
+        parser.add_argument("url", nargs="?", default=None)
         parser.add_argument("--name", default=None)
         parser.add_argument("--from-har", dest="from_har", default=None)
         parser.add_argument("--diff-runs", dest="diff_runs", default=None)
+        parser.add_argument("--save-har", dest="save_har", nargs="?", const="auto", default=None, help="Save redacted HAR capture to ~/.fmu/captures/<run_id>.har or PATH")
+        parser.add_argument("--dry-run", action="store_true", dest="dry_run", help="Preflight validation without opening Chrome or hitting the target")
+        parser.add_argument("--allow-sensitive", action="store_true", dest="allow_sensitive")
         parser.add_argument("--json", action="store_true", dest="json_output")
         args = parser.parse_args(rest)
+        if args.url is None and isinstance(args.save_har, str) and args.save_har.startswith(("http://", "https://")):
+            args.url = args.save_har
+            args.save_har = "auto"
+
+        if args.dry_run:
+            from fmu.site_preflight import preflight_capture
+
+            pf = preflight_capture(
+                args.url,
+                name=args.name,
+                from_har=args.from_har,
+                save_har=args.save_har,
+                allow_sensitive=args.allow_sensitive,
+            )
+            sys.stdout.write(json.dumps(pf, ensure_ascii=False, indent=2) + "\n")
+            return 0 if pf.get("ok") else 1
+
+        if not args.url and not args.from_har and not args.diff_runs:
+            parser.error("Provide a target URL, --from-har FILE, or --diff-runs FILE")
+
         from fmu.headlessify import execute_http_tier1, save_adapter
         from fmu.site_compiler import compile_differential, compile_har, compile_samples
+        from fmu.site_har import save_capture
 
         observations = {}
+        saved_har_meta: dict[str, Any] | None = None
         try:
             if args.diff_runs:
                 spec = json.loads(Path(args.diff_runs).expanduser().read_text(encoding="utf-8"))
@@ -1329,12 +1532,28 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                     holdout_args=spec.get("holdout"),
                     execute_fn=(lambda m, u, h, b: execute_http_tier1(u, method=m, headers=h, body=b)) if spec.get("holdout") else None,
                     name=args.name,
+                    allow_sensitive=args.allow_sensitive,
                 )
                 compiled = {adapter["domain"]: adapter}
                 for act_name in adapter["actions"]:
                     observations[adapter["domain"], act_name] = {"ms": 0, "est_tokens": 1}
+                if args.save_har is not None:
+                    saved_har_meta = save_capture(
+                        [spec["run1"]["event"], spec["run2"]["event"]],
+                        source_url=args.url,
+                        name=args.name,
+                        out_path=args.save_har,
+                    )
             elif args.from_har:
-                compiled = compile_har(args.from_har, name=args.name, observations=observations)
+                if args.save_har is not None:
+                    raw_har = json.loads(Path(args.from_har).expanduser().read_text(encoding="utf-8"))
+                    saved_har_meta = save_capture(
+                        raw_har,
+                        source_url=args.url,
+                        name=args.name,
+                        out_path=args.save_har,
+                    )
+                compiled = compile_har(args.from_har, name=args.name, url=args.url, observations=observations)
             else:
                 # Fast zero-tab path when URL is already a direct JSON endpoint (T1 HTTP -> T2 MV3 bgFetch).
                 entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
@@ -1365,7 +1584,20 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                             "response_json": t2["json"], "ms": t2.get("ms"),
                         }
                 if direct_event is not None:
-                    compiled = compile_samples([direct_event], name=args.name, url=args.url, observations=observations)
+                    if args.save_har is not None:
+                        saved_har_meta = save_capture(
+                            [direct_event],
+                            source_url=args.url,
+                            name=args.name,
+                            out_path=args.save_har,
+                        )
+                    compiled = compile_samples(
+                        [direct_event],
+                        name=args.name,
+                        url=args.url,
+                        allow_sensitive=args.allow_sensitive,
+                        observations=observations,
+                    )
                 else:
                     # Capture in an isolated ephemeral Agent tab and always close it cleanly.
                     started = json.loads(
@@ -1394,11 +1626,21 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                                 execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id, "closeTab": True}}, entry)
                             except OSError:
                                 pass
+                    records = stopped.get("records") or []
+                    if args.save_har is not None:
+                        saved_har_meta = save_capture(
+                            records,
+                            source_url=args.url,
+                            name=args.name,
+                            out_path=args.save_har,
+                        )
                     compiled = compile_samples(
-                        stopped.get("records") or [],
+                        records,
                         name=args.name,
                         url=args.url,
-                        ui_actions=stopped.get("actions") or [], observations=observations,
+                        ui_actions=stopped.get("actions") or [],
+                        allow_sensitive=args.allow_sensitive,
+                        observations=observations,
                     )
             saved = [str(save_adapter(adapter, merge=True)) for adapter in compiled.values()]
         except (OSError, ValueError) as exc:
@@ -1414,6 +1656,10 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 for action in (adapter.get("actions") or {}).values()
             ),
         }
+        if saved_har_meta is not None:
+            result["har_run_id"] = saved_har_meta["run_id"]
+            result["har_path"] = saved_har_meta["path"]
+            result["har_scrubbed"] = saved_har_meta["scrubbed"]
         from fmu.site_bench import describe_learned, render_learned
 
         summary = describe_learned(compiled, observations)
@@ -1421,7 +1667,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         if args.json_output:
             sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         else:
-            sys.stdout.write(f"# fmu-learn sites={len(saved)} saved={json.dumps(saved)}\n{render_learned(summary)}\n")
+            har_note = f' har_run_id="{saved_har_meta["run_id"]}"' if saved_har_meta else ""
+            sys.stdout.write(f"# fmu-learn sites={len(saved)} saved={json.dumps(saved)}{har_note}\n{render_learned(summary)}\n")
         return 0 if saved else 1
 
     if sub == "mcp":
@@ -1831,6 +2078,19 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
 
+    if opts["dry_run"]:
+        from fmu.site_preflight import preflight_call
+
+        pf = preflight_call(
+            site_name,
+            action_name,
+            action_args,
+            adapter_path=opts["adapter"],
+            confirm_write=opts["confirm_write"],
+        )
+        sys.stdout.write(json.dumps(pf, ensure_ascii=False, indent=2) + "\n")
+        return 0 if pf.get("ok") else 1
+
     # Fast path: when the warm daemon is already running (and no custom FMU_HOME/FMU_SITES_DIR override is set),
     # forward directly without loading YAML/curl_cffi locally. Reuses mtime-cached adapters, HTTP/2 TLS pool, and MV3 WS.
     custom_env = bool(os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
@@ -2062,8 +2322,8 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
 
     usage = (
         "Usage:\n"
-        "  fmu headlessify probe <url> [--domain <dom>] [--action <name>] [--no-save] [--allow-sensitive] [--json]\n"
-        "  fmu headlessify watch [url_or_tab] [--mode chrome|headless] [--out trace.jsonl] [--no-save] [--json]\n"
+        "  fmu headlessify probe <url> [--domain <dom>] [--action <name>] [--no-save] [--allow-sensitive] [--dry-run] [--json]\n"
+        "  fmu headlessify watch [url_or_tab] [--mode chrome|headless] [--out trace.jsonl] [--save-har [PATH]] [--no-save] [--dry-run] [--json]\n"
         "  fmu headlessify analyze <trace.jsonl> [--probe] [--save] [--allow-sensitive] [--json]\n"
     )
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -2086,6 +2346,7 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         p.add_argument("--auth", default=None, help="JSON auth descriptor")
         p.add_argument("--no-save", action="store_true")
         p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--dry-run", action="store_true")
         p.add_argument("--json", action="store_true", dest="json_output")
         args = p.parse_args(rest)
         def _json_option(raw: str | None, label: str, *, expect_dict: bool = False) -> Any:
@@ -2106,6 +2367,25 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         except ValueError as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 2
+        if args.dry_run:
+            from fmu.site_preflight import preflight_capture
+
+            extra: dict[str, Any] = {"request": {"method": args.method, "url": args.url}}
+            if body is not None:
+                extra["request"]["body"] = body
+            if query is not None:
+                extra["request"]["query"] = query
+            if headers is not None:
+                extra["request"]["headers"] = headers
+            if auth is not None:
+                extra["request"]["auth"] = auth
+            pf = preflight_capture(
+                args.url,
+                allow_sensitive=args.allow_sensitive,
+                extra_spec=extra,
+            )
+            sys.stdout.write(json.dumps(pf, ensure_ascii=False, indent=2) + "\n")
+            return 0 if pf.get("ok") else 1
         req = {
             "headlessify": {
                 "op": "probe",
@@ -2142,10 +2422,25 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         p.add_argument("target", nargs="?", default=None, help="URL to open or numeric Chrome tab ID to attach")
         p.add_argument("--mode", choices=("chrome", "headless"), default="chrome")
         p.add_argument("--out", default=None, help="Optional path to save captured trace JSONL")
+        p.add_argument("--save-har", dest="save_har", nargs="?", const="auto", default=None, help="Save redacted HAR capture to ~/.fmu/captures/<run_id>.har or PATH")
         p.add_argument("--no-save", action="store_true")
         p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--dry-run", action="store_true")
         p.add_argument("--json", action="store_true", dest="json_output")
         args = p.parse_args(rest)
+        if args.dry_run:
+            from fmu.site_preflight import preflight_capture
+
+            target_url = None
+            if args.target and not str(args.target).isdigit() and ("://" in str(args.target) or "." in str(args.target)):
+                target_url = args.target if "://" in str(args.target) else f"https://{args.target}"
+            pf = preflight_capture(
+                target_url,
+                save_har=args.save_har,
+                allow_sensitive=args.allow_sensitive,
+            )
+            sys.stdout.write(json.dumps(pf, ensure_ascii=False, indent=2) + "\n")
+            return 0 if pf.get("ok") else 1
         start_spec: dict[str, Any] = {"op": "startCapture", "mode": args.mode}
         if args.target:
             if str(args.target).isdigit():
@@ -2172,6 +2467,15 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         stopped = json.loads(stopped_raw)
         records = stopped.get("records") or []
         actions = stopped.get("actions") or []
+        har_meta: dict[str, Any] | None = None
+        if args.save_har is not None:
+            from fmu.site_har import save_capture
+
+            har_meta = save_capture(
+                records,
+                source_url=start_spec.get("url"),
+                out_path=args.save_har,
+            )
         if args.out:
             out_p = Path(args.out).expanduser()
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2206,7 +2510,11 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
                             saved_paths.append(str(pres["saved_path"]))
                     except ValueError:
                         pass
-        summary = {"ok": True, "captured_records": len(records), "domains": sorted(synthesized.keys()), "saved": sorted(set(saved_paths))}
+        summary: dict[str, Any] = {"ok": True, "captured_records": len(records), "domains": sorted(synthesized.keys()), "saved": sorted(set(saved_paths))}
+        if har_meta is not None:
+            summary["har_run_id"] = har_meta["run_id"]
+            summary["har_path"] = har_meta["path"]
+            summary["har_scrubbed"] = har_meta["scrubbed"]
         sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
         return 0
 
@@ -2466,7 +2774,10 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
 
         return run_bench_cli(args)
     if command in ("site", "--site"):
-        if help_requested and sys.argv[2:3] in (["heal"], ["mcp"], ["search"], ["install"], ["share"]):
+        if help_requested and sys.argv[2:3] in (
+            ["heal"], ["mcp"], ["search"], ["install"], ["share"],
+            ["re-engineer"], ["captures"], ["preflight"], ["list"], ["show"],
+        ):
             args = [sys.argv[2], "--help"]
         return _run_site_cli(args, bin_path=bin_path)
     if command in ("opencli", "--opencli"):
