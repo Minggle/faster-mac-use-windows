@@ -18,7 +18,7 @@ from urllib.parse import urlencode, urlparse, urlunparse
 from typing import Any
 
 from .autofill_extract import normalize_target_origin
-from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+from .cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK, execute_via_daemon
 from .ext_bridge import _skip_summary
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
@@ -6262,6 +6262,29 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 record_perf_event({"surface": "maintenance", "op": "sweepTabs", "errors": [sanitize_error(error)]})
 
     threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
+
+    raw_parent_pid = os.environ.get("FMU_PARENT_PID", "").strip()
+    if sys.platform != "win32" and socket_path != SHARED_RUNTIME_SOCK and raw_parent_pid.isdigit() and int(raw_parent_pid) > 1:
+        watch_parent_pid = int(raw_parent_pid)
+
+        def _parent_watchdog() -> None:
+            while not stop_ev.wait(0.5):
+                try:
+                    os.kill(watch_parent_pid, 0)
+                except ProcessLookupError:
+                    stop_ev.set()
+                    try:
+                        s_wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s_wake.settimeout(0.5)
+                        s_wake.connect(socket_path)
+                        s_wake.close()
+                    except OSError:
+                        pass
+                    return
+                except PermissionError:
+                    pass
+
+        threading.Thread(target=_parent_watchdog, name="fmu-parent-watchdog", daemon=True).start()
 
     def _handle_client(conn: socket.socket) -> None:
         try:

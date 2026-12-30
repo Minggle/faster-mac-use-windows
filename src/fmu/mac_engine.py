@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -308,6 +309,52 @@ def _pkill_daemon_pattern(socket_path: str) -> str:
     return rf"(^|/)fmu-ax --daemon {re.escape(socket_path)}$"
 
 
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip().splitlines()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    tok = raw[0].strip()
+    if tok.isdigit():
+        pid = int(tok)
+        if pid > 1 and pid != os.getpid():
+            return pid
+    return None
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_and_wait_pid(pid: int, timeout_s: float = 2.0) -> None:
+    if not _pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.02)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return
+    kill_deadline = time.monotonic() + 0.5
+    while time.monotonic() < kill_deadline and _pid_alive(pid):
+        time.sleep(0.02)
+
+
 def engage_user_stop(
     reason: str = "User stopped fmu",
     socket_path: str = DEFAULT_SOCK,
@@ -592,6 +639,7 @@ class MacNativeEngine:
                 lock_fp.seek(0)
                 if not force_restart and self._can_connect() and lock_fp.read() == identity:
                     return False
+                old_pid = _read_lock_pid(Path(f"{self.socket_path}.lock"))
                 if self._daemon_proc and self._daemon_proc.poll() is None:
                     self._daemon_proc.terminate()
                 subprocess.run(
@@ -600,11 +648,19 @@ class MacNativeEngine:
                     stderr=subprocess.DEVNULL,
                     check=False,
                 )
+                if self._daemon_proc is not None and self._daemon_proc.poll() is None:
+                    try:
+                        self._daemon_proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        self._daemon_proc.kill()
+                        self._daemon_proc.wait(timeout=0.5)
+                if old_pid is not None:
+                    _terminate_and_wait_pid(old_pid)
                 sock_path.unlink(missing_ok=True)
                 launchctl_bin = Path("/bin/launchctl")
                 spawn_cmd = (
                     [str(launchctl_bin), "asuser", str(os.getuid()), str(ax_bin), "--daemon", self.socket_path]
-                    if launchctl_bin.is_file()
+                    if self.socket_path == LIVE_SOCK and launchctl_bin.is_file()
                     else [str(ax_bin), "--daemon", self.socket_path]
                 )
                 spawn_env = None
@@ -612,7 +668,7 @@ class MacNativeEngine:
                     spawn_env = {
                         k: v
                         for k, v in os.environ.items()
-                        if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE")
+                        if k not in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE", "FMU_PARENT_PID", "PYTEST_CURRENT_TEST")
                     }
                 proc = subprocess.Popen(
                     spawn_cmd,

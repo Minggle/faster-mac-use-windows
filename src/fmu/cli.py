@@ -436,8 +436,16 @@ def execute_via_daemon(
                         raise TimeoutError("Stale fmu daemon did not shut down")
                 if version != __version__ and not (version and _version_is_older(__version__, version)):
                     t_spawn0 = time.perf_counter()
+                    daemon_env = None
+                    if socket_path == SHARED_RUNTIME_SOCK:
+                        daemon_env = {
+                            k: v
+                            for k, v in os.environ.items()
+                            if k not in ("FMU_PARENT_PID", "PYTEST_CURRENT_TEST")
+                        }
                     proc = subprocess.Popen(
                         [sys.executable, str(fmu_bin_path), "--daemon", socket_path],
+                        env=daemon_env,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         stdin=subprocess.DEVNULL,
