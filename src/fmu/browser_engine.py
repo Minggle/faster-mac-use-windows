@@ -1580,7 +1580,13 @@ class BrowserEngine:
         )
         if must_use_ext:
             if not self._ext_bridge.is_connected():
-                self._ext_bridge.wait_connected_if_cold(fallback_timeout=0.35)
+                recent_conn = (
+                    hasattr(self._ext_bridge, "had_recent_connection")
+                    and self._ext_bridge.had_recent_connection(30.0)
+                )
+                self._ext_bridge.wait_connected_if_cold(
+                    fallback_timeout=1.8 if recent_conn else 0.35
+                )
             if not self._ext_bridge.is_connected():
                 raise RuntimeError(self._extension_diagnostic_error())
             return True
@@ -4991,30 +4997,43 @@ class BrowserEngine:
         """Tier 2 zero-tab authenticated fetch inside Chrome's MV3 service worker."""
         bridge = self._ext_bridge
         if not bridge.is_connected():
-            bridge.wait_connected_if_cold(fallback_timeout=1.5)
+            bridge.wait_connected_if_cold(fallback_timeout=2.0)
         if not bridge.is_connected():
             return {"ok": False, "status": 0, "url": str(url), "error": "Chrome MV3 extension bridge is not connected"}
         spec = dict(opts or {})
         spec["url"] = str(url)
         timeout_s = max(5.0, min(65.0, float(spec.get("timeoutMs", 15000)) / 1000.0 + 3.0))
-        try:
-            res = bridge.call_rpc("bgFetch", spec, timeout=timeout_s)
-            return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "invalid bgFetch response"}
-        except _RPC_OR_IO_ERRORS as exc:
-            return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
+        for attempt in range(2):
+            try:
+                res = bridge.call_rpc("bgFetch", spec, timeout=timeout_s)
+                return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "invalid bgFetch response"}
+            except ConnectionError as exc:
+                if attempt == 0 and bridge.wait_connected(timeout=1.8):
+                    continue
+                return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
+            except _RPC_OR_IO_ERRORS as exc:
+                return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "status": 0, "url": str(url), "error": "Chrome MV3 extension bridge is not connected"}
 
     def bg_fetch_batch(self, requests: list[dict[str, Any]], concurrency: int = 4) -> dict[str, Any]:
         """[4.5] Single-IPC bounded concurrent batch fetch inside Chrome MV3 service worker."""
         bridge = self._ext_bridge
         if not bridge.is_connected():
-            bridge.wait_connected(timeout=1.5)
+            bridge.wait_connected(timeout=2.0)
         if not bridge.is_connected():
             return {"ok": False, "count": 0, "error": "Chrome MV3 extension bridge is not connected", "results": []}
-        try:
-            res = bridge.call_rpc("bgFetchBatch", {"requests": list(requests[:200]), "concurrency": max(1, min(6, int(concurrency)))}, timeout=60.0)
-            return res if isinstance(res, dict) else {"ok": False, "count": 0, "error": "invalid bgFetchBatch response", "results": []}
-        except _RPC_OR_IO_ERRORS as exc:
-            return {"ok": False, "count": 0, "error": f"{type(exc).__name__}: {exc}", "results": []}
+        payload = {"requests": list(requests[:200]), "concurrency": max(1, min(6, int(concurrency)))}
+        for attempt in range(2):
+            try:
+                res = bridge.call_rpc("bgFetchBatch", payload, timeout=60.0)
+                return res if isinstance(res, dict) else {"ok": False, "count": 0, "error": "invalid bgFetchBatch response", "results": []}
+            except ConnectionError as exc:
+                if attempt == 0 and bridge.wait_connected(timeout=1.8):
+                    continue
+                return {"ok": False, "count": 0, "error": f"{type(exc).__name__}: {exc}", "results": []}
+            except _RPC_OR_IO_ERRORS as exc:
+                return {"ok": False, "count": 0, "error": f"{type(exc).__name__}: {exc}", "results": []}
+        return {"ok": False, "count": 0, "error": "Chrome MV3 extension bridge is not connected", "results": []}
 
     def match_adapter_for_url(self, url: str) -> dict[str, Any] | None:
         """[3.7] Match a concrete URL against installed Site2CLI adapters without regexes."""
@@ -5171,7 +5190,7 @@ class BrowserEngine:
                 },
                 timeout=10.0,
             )
-            return {"ok": True, "tabId": tab_id, "chromeTabId": int(chrome_tid), **(res if isinstance(res, dict) else {})}
+            return {**(res if isinstance(res, dict) else {}), "ok": True, "tabId": tab_id, "chromeTabId": int(chrome_tid), "capturing": True}
         return {"ok": True, "tabId": tab_id, "capturing": True, "bridge": "playwright"}
 
     def stop_network_capture(self, tab_id: str) -> dict[str, Any]:
@@ -5294,7 +5313,7 @@ class BrowserEngine:
 
     def autofill(
         self, session: str, tab_id: int, origin: str, token: str, document_id: str,
-        targets: list[dict[str, str]], handle: str,
+        targets: list[dict[str, str]], handle: str, *, deferred_fields: list[str] | None = None,
     ) -> str:
         """One attempt on an existing MV3 document, outside batch replay and recording."""
         from fmu.autofill_broker import redeem
@@ -5326,7 +5345,14 @@ class BrowserEngine:
             fields = redeem(handle, origin, probe["origin"])
             check_tab()
             names = [t["field"] for t in targets]
-            if set(fields) != set(names) or not all(fields.values()):
+            deferred = [str(f) for f in (deferred_fields or []) if f]
+            if deferred:
+                if (not set(deferred) <= {"username", "password"}
+                        or not set(names).issubset(set(fields))
+                        or (set(names) | set(deferred)) != set(fields)
+                        or not all(fields[n] for n in names)):
+                    raise RuntimeError("Unexpected Agent Autofill fields")
+            elif set(fields) != set(names) or not all(fields.values()):
                 raise RuntimeError("Unexpected Agent Autofill fields")
             split = names.count("code") > 1
             if split and names.count("code") != len(fields["code"]):
@@ -5342,6 +5368,8 @@ class BrowserEngine:
                 result = None
             if not result or result != {**probe, "filled": True}:
                 raise RuntimeError("Autofill not confirmed. Check the form before requesting a new handle.")
+            if deferred:
+                return f"# autofill filled={len(values)} fields={','.join(names)} deferred={','.join(deferred)} [redacted]"
             return f"# autofill filled={len(values)} [redacted]"
 
     def _visual_batch(self, req: dict[str, Any]) -> str:
@@ -5476,6 +5504,13 @@ class BrowserEngine:
             ):
                 raise
             if "MV3 extension not connected on ws://" in msg:
+                recent_conn = (
+                    hasattr(self._ext_bridge, "had_recent_connection")
+                    and self._ext_bridge.had_recent_connection(30.0)
+                )
+                if recent_conn and self._ext_bridge.wait_connected(timeout=2.0):
+                    with _tab_request(self):
+                        return self._execute_batch_inner(req)
                 raw_steps = req.get("steps")
                 record_perf_event(
                     {
@@ -6985,7 +7020,7 @@ class BrowserEngine:
                 if not verdict["ok"]:
                     receipt = f'# verified ok=false missing={verdict["missing"]} ms={verdict["ms"]}'
                     res.setdefault("errors", []).append(f'expect mismatch: {verdict["missing"]}')
-                    if req.get("observe") in ("header", "verify") and not res.get("lines"):
+                    if req.get("observe") in ("header", "verify", "none") and not res.get("lines"):
                         snap = sess._raw_page.evaluate("req => window.__fmu.executeBatch(req)", {
                             "agent": agent_id, "steps": [], "diff": False, "skipPreview": True,
                         })
@@ -7025,7 +7060,10 @@ class BrowserEngine:
                 + json.dumps(res["webMcpCatalog"]["tools"], ensure_ascii=False)
                 + "</untrusted-webmcp-tools>"
             )
-        compact_receipt = req.get("observe") == "verify" and receipt and not failed
+        compact_receipt = (
+            (req.get("observe") == "verify" and receipt and not failed)
+            or (req.get("observe") == "none" and not failed)
+        )
         if not compact_receipt and sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
             try:
                 from fmu.headlessify import get_sites_dir, load_adapter, is_sensitive_host, normalize_domain
@@ -7144,7 +7182,10 @@ class BrowserEngine:
         if receipt:
             out.insert(0, receipt)
         if not res.get("errors") and not captcha_handoff_line:
-            if req.get("observe") == "verify" and receipt:
+            if req.get("observe") == "none":
+                quiet_line = f'# ok tab={sess.tab_id} url={json.dumps(str(sess.last_url or ""))}'
+                out = [quiet_line] + ([receipt] if receipt else [])
+            elif req.get("observe") == "verify" and receipt:
                 out = [receipt]
             elif req.get("observe") == "header":
                 out = [header.splitlines()[0]] + ([receipt] if receipt else [])

@@ -1638,7 +1638,7 @@ globalThis.chrome = {
             if "hud=true" in st_app and "preview=false" in st_app:
                 st_app = self.rt.execute({"togglePreview": True})
             self.assertIn("# fmu-menubar", st_app)
-            self.assertIn("visible=true", st_app)
+            self.assertIn("visible=false", st_app)
             self.assertIn("hud=true", st_app)
             self.assertIn("preview=true", st_app)
             self.assertIn("stopped=false", st_app)

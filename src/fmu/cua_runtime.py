@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urlparse, urlunparse
 from typing import Any
 
 from .autofill_extract import normalize_target_origin
-from .cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+from .cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK, execute_via_daemon
 from .ext_bridge import _skip_summary
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
@@ -715,8 +715,10 @@ class TabHandle(_AnnotationActions):
         self.allow_audio = allow_audio
         self.profile = profile
         self._autofill_receipt = ""
+        self._autofill_result: dict[str, Any] | None = None
         self._pending_steps: list[dict[str, Any]] = []
         self._pending_macros: list[dict[str, Any]] = []
+        self._pending_observe: str | None = None
         self._guarded_next = False
         self._force_ocr: bool = False
         init_req: dict[str, Any] = {
@@ -851,10 +853,14 @@ class TabHandle(_AnnotationActions):
         self._flush_pending_for_read()
         return _CallableStr(self._live_title())
 
-    def goto(self, url: str) -> TabHandle:
+    def goto(self, url: str, *, quiet: bool = False, observe: str | None = None) -> TabHandle:
         self._fresh = False
         self._requested_origin = normalize_target_origin(_normalize_nav_url(url))
         self._pending_steps.append({"op": "goto", "url": str(url)})
+        if quiet:
+            self._pending_observe = "none"
+        elif observe:
+            self._pending_observe = str(observe)
         return self
 
     navigate = goto
@@ -997,12 +1003,19 @@ class TabHandle(_AnnotationActions):
         self,
         condition: str | list[str] | dict[str, Any] | None = None,
         timeoutMs: int | float | dict[str, Any] | None = None,
+        *,
+        quiet: bool = False,
+        observe: str | None = None,
         **kwargs: Any,
     ) -> TabHandle:
         step = self._wait_step(condition, timeoutMs, kwargs)
         if step.get("required"):
             raise ValueError("[WAIT_FAILED] use tab.requireWait(...) for a required condition")
         self._pending_steps.append(step)
+        if quiet:
+            self._pending_observe = "none"
+        elif observe:
+            self._pending_observe = str(observe)
         return self
 
     wait_for = waitFor
@@ -1727,11 +1740,22 @@ class TabHandle(_AnnotationActions):
                 raise ValueError("Autofill tab mismatch")
             for step in steps:
                 step["formField"] = plan["formFields"][step["uid"]]
+            requested_fields = list(delivery.get("fields") or [])
+            matched_fields = [s["field"] for s in steps]
+            deferred_fields = [f for f in requested_fields if f not in matched_fields]
             self._flush_pending_for_read()
             self._fresh = False
             self._autofill_receipt = self.runtime.browser.autofill(
-                self.tab_id, tab, target, plan["documentToken"], plan["documentId"], steps, delivery["handle"]
+                self.tab_id,
+                tab,
+                target,
+                plan["documentToken"],
+                plan["documentId"],
+                steps,
+                delivery["handle"],
+                deferred_fields=deferred_fields or None,
             )
+            self._autofill_result = {"filled": matched_fields, "deferred": deferred_fields}
             return self
         if self._autofill_document and not (isinstance(rows_or_plan, dict) and rows_or_plan.get("formDocument")):
             for step in steps:
@@ -1854,9 +1878,11 @@ class TabHandle(_AnnotationActions):
         full_table: bool = False,
         query: str = "",
         full_page: bool = False,
-        *, observe: str | None = None, abortOnModal: bool = True,
+        *, observe: str | None = None, quiet: bool = False, abortOnModal: bool = True,
     ) -> str:
         self._fresh = False
+        pending_obs, self._pending_observe = self._pending_observe, None
+        eff_observe = "none" if quiet else (observe or pending_obs)
         receipt, self._autofill_receipt = self._autofill_receipt, ""
         if receipt and diff and not self.has_pending() and not (full_table or query or full_page):
             return receipt
@@ -1909,7 +1935,7 @@ class TabHandle(_AnnotationActions):
         if self._guarded_next:
             payload["_guarded"] = True
             self._guarded_next = False
-        _execution_options(payload, observe, abortOnModal)
+        _execution_options(payload, eff_observe, abortOnModal)
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
             self._initial_state = out
@@ -2758,21 +2784,61 @@ class CuaNamespace:
         from fmu.headlessify import run_site_action
 
         o = dict(opts or {})
+        raw_flag = bool(o.get("raw"))
+        raw_mc = o.get("maxChars") if "maxChars" in o else o.get("max_chars")
+        if raw_mc is None:
+            eff_max_chars = 0 if raw_flag else 16000
+        else:
+            mc_int = int(raw_mc)
+            eff_max_chars = 0 if mc_int <= 0 else max(1024, mc_int)
         return run_site_action(
             site,
             action,
             args or {},
             pages=max(1, int(o.get("pages") or 1)),
-            max_chars=max(1024, int(o.get("maxChars") or o.get("max_chars") or 16000)),
+            max_chars=eff_max_chars,
             auto_heal=bool(o.get("autoHeal") or o.get("auto_heal")),
             confirm_write=bool(o.get("confirmWrite") or o.get("confirm_write")),
-            raw=bool(o.get("raw")),
+            raw=raw_flag,
             adapter_path=o.get("adapterPath") or o.get("adapter_path"),
             max_age_ms=int(o.get("maxAgeMs") or o.get("max_age_ms") or 0),
             changes_only=bool(o.get("changesOnly") or o.get("changes_only")),
             watch_id=str(o.get("watchId") or o.get("watch_id") or ""),
             bg_fetch_fn=self.runtime.browser.bg_fetch,
             tab_fetch_fn=self.runtime._lazy_site_tab_fetch,
+        )
+
+    def runSiteBatch(
+        self,
+        calls: list[dict[str, Any]] | None = None,
+        opts: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from fmu.headlessify import run_site_batch, run_site_each
+
+        o = dict(opts or {})
+        conc = max(1, min(6, int(o.get("concurrency") or 4)))
+        raw_mc = o.get("maxChars") if "maxChars" in o else o.get("max_chars")
+        eff_max_chars = 16000 if raw_mc is None else (0 if int(raw_mc) <= 0 else max(1024, int(raw_mc)))
+        if o.get("each"):
+            return run_site_each(
+                str(o.get("site") or ""),
+                str(o.get("action") or ""),
+                str(o["each"]),
+                list(o.get("values") or []),
+                base_args=o.get("args") if isinstance(o.get("args"), dict) else None,
+                concurrency=conc,
+                bg_fetch_fn=self.runtime.browser.bg_fetch,
+                bg_fetch_batch_fn=self.runtime.browser.bg_fetch_batch,
+                tab_fetch_fn=self.runtime._lazy_site_tab_fetch,
+                max_chars=eff_max_chars,
+            )
+        return run_site_batch(
+            list(calls or o.get("calls") or []),
+            concurrency=conc,
+            bg_fetch_fn=self.runtime.browser.bg_fetch,
+            bg_fetch_batch_fn=self.runtime.browser.bg_fetch_batch,
+            tab_fetch_fn=self.runtime._lazy_site_tab_fetch,
+            max_chars=eff_max_chars,
         )
 
     def do(self, target: str, goal: str = "", opts: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2878,6 +2944,7 @@ class CuaNamespace:
 
     list_sites = listSites
     run_site = runSite
+    run_site_batch = runSiteBatch
     headlessify_probe = headlessifyProbe
 
     def getCursors(self) -> str:
@@ -5488,6 +5555,20 @@ class FasterMacUseRuntime:
             finally:
                 if spec.get("closeTab"):
                     self.browser.close_tab(tab_ref)
+            save_har = spec.get("saveHar") or spec.get("save_har")
+            if save_har and isinstance(res, dict) and res.get("records"):
+                from fmu.site_har import save_capture
+
+                out_p = save_har if isinstance(save_har, str) and save_har.lower() not in ("1", "true", "auto") else None
+                meta = save_capture(
+                    res.get("records") or [],
+                    source_url=spec.get("url") or None,
+                    name=spec.get("name") or None,
+                    out_path=out_p,
+                )
+                res["harRunId"] = meta["run_id"]
+                res["harPath"] = meta["path"]
+                res["harMeta"] = meta
             return json.dumps(res, ensure_ascii=False)
 
         return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})
@@ -5906,12 +5987,50 @@ class FasterMacUseRuntime:
             )
             return json.dumps(res, ensure_ascii=False, indent=2)
 
+        if req.get("runSiteBatch"):
+            from fmu.headlessify import run_site_batch, run_site_each
+
+            rb = req["runSiteBatch"] if isinstance(req["runSiteBatch"], dict) else {}
+            conc = max(1, min(6, int(rb.get("concurrency") or 4)))
+            raw_mc = rb.get("maxChars") if "maxChars" in rb else rb.get("max_chars")
+            eff_max_chars = 16000 if raw_mc is None else (0 if int(raw_mc) <= 0 else max(1024, int(raw_mc)))
+            if rb.get("each"):
+                res = run_site_each(
+                    str(rb.get("site") or ""),
+                    str(rb.get("action") or ""),
+                    str(rb["each"]),
+                    rb.get("values") if isinstance(rb.get("values"), list) else [],
+                    base_args=rb.get("args") if isinstance(rb.get("args"), dict) else None,
+                    concurrency=conc,
+                    bg_fetch_fn=self.browser.bg_fetch,
+                    bg_fetch_batch_fn=self.browser.bg_fetch_batch,
+                    tab_fetch_fn=self._lazy_site_tab_fetch,
+                    max_chars=eff_max_chars,
+                )
+            else:
+                res = run_site_batch(
+                    rb.get("calls") if isinstance(rb.get("calls"), list) else [],
+                    concurrency=conc,
+                    bg_fetch_fn=self.browser.bg_fetch,
+                    bg_fetch_batch_fn=self.browser.bg_fetch_batch,
+                    tab_fetch_fn=self._lazy_site_tab_fetch,
+                    max_chars=eff_max_chars,
+                )
+            return json.dumps(res, ensure_ascii=False)
+
         if req.get("runSite"):
             from fmu.headlessify import run_site_action
 
             rs = req["runSite"] if isinstance(req["runSite"], dict) else {}
             site_name = str(rs.get("site") or "")
             auto_heal = bool(rs.get("autoHeal") or rs.get("auto_heal"))
+            raw_flag = bool(rs.get("raw"))
+            raw_mc = rs.get("maxChars") if "maxChars" in rs else rs.get("max_chars")
+            if raw_mc is None:
+                eff_max_chars = 0 if raw_flag else 16000
+            else:
+                mc_int = int(raw_mc)
+                eff_max_chars = 0 if mc_int <= 0 else max(1024, mc_int)
             relogin = None
             if auto_heal:
                 from fmu.headlessify import load_adapter
@@ -5930,11 +6049,11 @@ class FasterMacUseRuntime:
                 str(rs.get("action") or ""),
                 rs.get("args") if isinstance(rs.get("args"), dict) else {},
                 pages=max(1, int(rs.get("pages") or 1)),
-                max_chars=max(1024, int(rs.get("maxChars") or rs.get("max_chars") or 16000)),
+                max_chars=eff_max_chars,
                 auto_heal=auto_heal,
                 relogin=relogin,
                 confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
-                raw=bool(rs.get("raw")),
+                raw=raw_flag,
                 adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
                 max_age_ms=int(rs.get("maxAgeMs") or rs.get("max_age_ms") or 0),
                 changes_only=bool(rs.get("changesOnly") or rs.get("changes_only")),
@@ -6153,6 +6272,38 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
                     record_perf_event({"surface": "maintenance", "op": "sweepTabs", "errors": [sanitize_error(error)]})
 
         threading.Thread(target=_maintenance_sweeper, name="fmu-tab-sweeper", daemon=True).start()
+
+        raw_parent_pid = os.environ.get("FMU_PARENT_PID", "").strip()
+        ipc_sock = getattr(ipc, "socket_path", socket_path)
+        if (
+            sys.platform != "win32"
+            and ipc_sock
+            and ipc_sock != SHARED_RUNTIME_SOCK
+            and raw_parent_pid.isdigit()
+            and int(raw_parent_pid) > 1
+        ):
+            watch_parent_pid = int(raw_parent_pid)
+
+            def _parent_watchdog() -> None:
+                import socket
+
+                while not stop_ev.wait(0.5):
+                    try:
+                        os.kill(watch_parent_pid, 0)
+                    except ProcessLookupError:
+                        stop_ev.set()
+                        try:
+                            s_wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            s_wake.settimeout(0.5)
+                            s_wake.connect(str(ipc_sock))
+                            s_wake.close()
+                        except OSError:
+                            pass
+                        return
+                    except PermissionError:
+                        pass
+
+            threading.Thread(target=_parent_watchdog, name="fmu-parent-watchdog", daemon=True).start()
 
     def _on_shutdown() -> None:
         nonlocal in_shutdown, shutdown_ran

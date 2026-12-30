@@ -144,6 +144,11 @@ def _action(group, path, hints, sample_args):
     if kind in {"cookie_to_header", "page_signer"}:
         descriptor["bindings"] = [{"header": _field(b["header"]), "cookie": _field(b["cookie"])}
                                   for b in auth.get("bindings", auth.get("csrf_bindings", []))]
+    elif kind == "header_token":
+        if auth.get("header"):
+            descriptor["header"] = _field(auth["header"])
+        if auth.get("scheme") and _IDENTIFIER.fullmatch(str(auth["scheme"])):
+            descriptor["scheme"] = str(auth["scheme"])
     request = {"method": method, "url": f"{parsed.scheme}://{parsed.netloc}{path}", "auth": descriptor}
     if "json" in first["safe_headers"].get("content-type", ""):
         request["headers"] = {"Content-Type": "application/json"}

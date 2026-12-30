@@ -1,27 +1,51 @@
-# Faster Mac Use (`fmu`) · FMU × Site2CLI × Agent Autofill
+# Faster Mac Use (`fmu`)
 
-> Building the most reliable and fastest token-saving computer-use harness for Mac — background Chrome and native macOS automation via CLI and MCP.
+> Local macOS background computer-use engine (`FMU × Site2CLI × Agent Autofill`) exposing a single `cua` MCP tool and CLI for zero-intrusion Chrome, native macOS Accessibility, zero-tab site CLIs, and opaque-handle autofill.
 
-- Reliability — Stable DOM and AX references, with 0.0 px cursor drift and zero focus changes across five local workloads.
-- Speed — Batch actions in one cua script. Median calls took 84.5 ms in headless Chromium, 137.8 ms in native apps and 540.0 ms in signed-in Chrome.
-- Token use — FMU averaged 404.3 estimated output tokens per call across all 23,186 calls in the seven-day sample ending December 13, 2026.
-- Measurements: https://github.com/lifan-builds/faster-mac-use#compare-tools
+## Quickstart
 
-## Links
-- GitHub: https://github.com/lifan-builds/faster-mac-use
-- Showcase: https://clifan.com/faster-mac-use/
-- License: AGPL-3.0-only (core engine), MIT (browser-routing skill)
-
-## Quick Start
-```bash
-uvx faster-mac-use mcp
-uvx faster-mac-use doctor
-uvx faster-mac-use extension install
+```sh
+npx skills add lifan-builds/faster-mac-use   # 4 MIT agent skills (Claude Code, Cursor, Codex, OpenClaw)
+uvx faster-mac-use mcp                       # start stdio MCP server (or: uv tool install faster-mac-use)
+fmu site install --pack starter              # install 16 bundled offline site CLIs
+fmu doctor --task web                        # verify web environment without permission prompts
 ```
 
-## Capabilities
-- Operates logged-in Chrome tabs in a dedicated background tab group without stealing mouse focus or clobbering the macOS clipboard.
-- Exposes compact accessibility-tree & DOM/CDP selectors alongside native macOS AX control (`cua` MCP server + `fmu` CLI).
-- Supports zero-tab site adapters (`fmu site`) for fast structured reads before opening a browser tab.
-- Bundles a 16-site public starter pack for offline install. The loop is `fmu site install --pack starter`, `fmu learn <url>`, then `fmu bench <site> <action>`.
-- Run `fmu update --check` to check for a release and `fmu update` to upgrade. CLI and MCP hints use the last successful check.
+MCP `mcpServers` config:
+```json
+{"mcpServers":{"faster-mac-use":{"command":"uvx","args":["faster-mac-use","mcp"]}}}
+```
+
+## 3-Stage Local macOS Pipeline
+
+1. **FMU (Background Capture & Control)**: Outbound Chrome MV3 extension bridge (`ws://127.0.0.1:19222/ext`) drives unfocused tabs in per-session `"Agent"` tab groups with 0 Chrome 144 consent modals; warm Swift `AXObserver` daemon (`/tmp/fmu-ax.sock`) + Apple Silicon `Vision.framework` OCR drive native macOS apps at `<1 ms` dirty diffs and 0 vision tokens.
+2. **Site2CLI (`fmu site` & `fmu opencli`)**: Compiles repeated read-only endpoints via `fmu learn <url>` into zero-tab adapters (T1 direct HTTP, T2 Chrome MV3 Service Worker fetch, T3 in-tab fetch), repairs drift via `fmu site heal`, benchmarks via `fmu bench`, and runs 171+ `OpenCLI` adapters through FMU's existing MV3 extension.
+3. **Agent Autofill (`--with-autofill`)**: `tab.prepareAutofill(purpose)` extracts value-free `@uid` form descriptors, OTP handoffs, and submit-button gates in 1 turn so OS Keychain secrets and zero-FDA Mac Messages / email 2FA codes never enter LLM context.
+
+## Verified Telemetry & Boundaries
+
+- **Intrusion guard**: `0.0 px` cursor drift, `0` focus steals, `0` Chrome 144 popups across 5 live workloads (50 Hz `BackgroundIntrusionGuard`).
+- **Field latency (`fmu --perf 7`, 23,186 calls, Dec 13, 2026)**: `84.5 ms` headless Chromium, `137.8 ms` native AX, `300.2 ms` HTTP site CLI (`0` tabs), `375.0 ms` zero-tab MV3 fetch, `540.0 ms` live signed-in Chrome; `404.3` avg output tokens/call; `77.5%` diff/unchanged.
+- **10-step web benchmark (`o200k_base`)**: `5,161` cumulative input tokens / `281 ms` DOM diff (`3,382` tok / `104 ms` WebMCP) vs. `23,288` tok / `1,608 ms` live `agent-browser` and `231,305` tok / `1,850 ms` `Playwright MCP`.
+- **Platform boundaries**: Native `fmu-ax` and `Vision.framework` OCR require macOS (Apple Silicon / macOS 14+ recommended) and Accessibility permission; signed-in Chrome uses the bundled unpacked MV3 extension (`~/.fmu/extension`); headless mode works without either.
+- **Updates**: Run `fmu update --check` to check releases and `fmu update` to upgrade package, skills, plugins, and extension (`--no-setup` for package only).
+
+## Documentation
+
+- [README.md](README.md): English overview, quickstart, architecture, Before vs. After proof, and client setup.
+- [README_CN.md](README_CN.md): Native Chinese overview and quickstart.
+- [docs/routes.md](docs/routes.md): Route matrix, permissions, and failure recovery (`docs/routes.zh-CN.md` in Chinese).
+- [docs/architecture_and_benchmarks.md](docs/architecture_and_benchmarks.md): Non-discoverable platform boundaries, 5-workload summary, and CAPTCHA pipeline.
+- [docs/background-demo.md](docs/background-demo.md): Split-screen background capture and paired zero-tab CLI fixture timings.
+- [benchmarks/results/latest_benchmark.md](benchmarks/results/latest_benchmark.md): Full 15-system, 5-workload token and latency matrices.
+- [benchmarks/paired/README.md](benchmarks/paired/README.md): Paired FMU vs. Cua Driver benchmarks and limits.
+- [skills/](skills/): 4 MIT-licensed agent skills (`browser-routing`, `mac-background-use`, `website-to-cli`, `zero-token-web-qa`).
+- [sites/](sites/): 16 MIT-licensed offline starter site adapters (`sites/index.json`).
+- [CHANGELOG.md](CHANGELOG.md): Release history.
+
+## Optional
+
+- Showcase & Interactive Benchmark Explorer: https://clifan.com/faster-mac-use/
+- Repository: https://github.com/lifan-builds/faster-mac-use
+- Companion Vault: https://github.com/lifan-builds/agent-autofill
+- License: [AGPL-3.0-only](LICENSE) (core engine & extension, with [ATTRIBUTION.md](ATTRIBUTION.md)); MIT (`skills/`, `sites/*.yaml`, `npm/faster-mac-use/`). Local CLI/MCP usage does not apply AGPL to proprietary code.

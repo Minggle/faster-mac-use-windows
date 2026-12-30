@@ -274,6 +274,7 @@ class ExtensionWebSocketBridge:
         self._seen_profile_ids: set[str] = set()
         self._started_mono: float = time.monotonic()
         self._first_connect_mono: float = 0.0
+        self._last_connected_mono: float = 0.0
         self._cold_wait_exhausted: bool = False
         self._last_cold_wait_s: float = 0.0
         self._route_lock = threading.Lock()
@@ -393,6 +394,12 @@ class ExtensionWebSocketBridge:
 
     def is_connected(self) -> bool:
         return self._ready_event.is_set() or self.daemon_bridge_status() is True
+
+    def had_recent_connection(self, window_s: float = 30.0) -> bool:
+        with self._client_lock:
+            if self._clients:
+                return True
+            return self._last_connected_mono > 0.0 and (time.monotonic() - self._last_connected_mono) <= float(window_s)
 
     def connected_client_count(self) -> int:
         with self._client_lock:
@@ -1044,6 +1051,7 @@ class ExtensionWebSocketBridge:
                                         self._clients.pop(other_id)
                                         other.closed = True
                             self._clients[client_id] = client
+                            self._last_connected_mono = time.monotonic()
                             self._ready_event.set()
                             self._clients_cond.notify_all()
                         for dup in stale_dups:
@@ -1151,6 +1159,7 @@ class ExtensionWebSocketBridge:
                 with self._client_lock:
                     if self._clients.get(cid) is client:
                         self._clients.pop(cid, None)
+                    self._last_connected_mono = time.monotonic()
                     if not self._clients:
                         self._ready_event.clear()
                     self._clients_cond.notify_all()
@@ -1876,6 +1885,9 @@ class ExtensionWebSocketBridge:
             return res
 
         clients = self._snapshot_clients()
+        if not clients and self.had_recent_connection(30.0):
+            self.wait_connected(timeout=1.8)
+            clients = self._snapshot_clients()
         if not clients:
             raise ConnectionError("No MV3 extension connected to WebSocket bridge")
 

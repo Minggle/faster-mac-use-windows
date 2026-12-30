@@ -61,6 +61,7 @@ import {
   handleReadGuardFetchPaused,
   shouldCaptureNetworkCandidate,
   finalizeCapturedNetworkRequest,
+  cleanupDnrSessionRules,
   handleBgFetch,
   handleBgFetchBatch
 } from "./lib/network.js";
@@ -1282,6 +1283,7 @@ function connectRelay() {
   }
 }
 
+void cleanupDnrSessionRules();
 connectRelay();
 
 export { handleRpc, scheduleReconnect, connectRelay };
