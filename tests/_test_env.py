@@ -40,6 +40,7 @@ os.environ.update(
     FMU_NO_CACHE_SYNC="1",
     FMU_NO_UPDATE_CHECK="1",
     FMU_CODESIGN_IDENTITY="-",
+    FMU_PARENT_PID=str(os.getpid()),
 )
 
 

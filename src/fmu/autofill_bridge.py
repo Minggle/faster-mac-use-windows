@@ -733,46 +733,62 @@ def _handle_targets(
     blocked.update(c["uid"].lower() for c in plan.get("submit_controls", []))
     blocked.update(uid.lower() for uid in (plan.get("confirmation_gate") or {}).get("must_confirm_before_click", []))
     candidates = []
+    blocked_candidates = []
     for row in rows:
         field = {**(row.get("locator_hints") or {}), **row}
         uid = str(field.get("uid") or field.get("field_id") or "").lower()
-        if not _UID_TOKEN_RE.fullmatch(uid) or uid in blocked or field.get("consent"):
+        if not _UID_TOKEN_RE.fullmatch(uid) or field.get("consent"):
             continue
         role_low = str(field.get("role") or "").lower()
         type_low = str(field.get("type") or "").lower()
         if (role_low in {"button", "checkbox", "radio"} or str(field.get("status") or "").lower() == "consent"
                 or type_low in {"button", "submit", "checkbox", "radio", "hidden", "file"}):
             continue
-        candidates.append({**field, "uid": uid})
+        entry = {**field, "uid": uid}
+        if uid in blocked:
+            blocked_candidates.append(entry)
+            continue
+        candidates.append(entry)
+
+    def _match_in(pool: list[dict[str, Any]], field_name: str) -> list[dict[str, Any]]:
+        if field_name == "password":
+            return [f for f in pool if (f.get("type") or "").lower() == "password"
+                    and "new-password" not in (f.get("autocomplete") or "").lower().split()]
+        if field_name == "username":
+            found = [f for f in pool if "username" in (f.get("autocomplete") or "").lower().split()
+                     and (f.get("type") or "").lower() != "password"]
+            if not found:
+                found = [f for f in pool if _is_username_field(f)]
+            if not found:
+                found = _text_inputs_before_unique_password(pool)
+            return found
+        if field_name == "code":
+            inputs = [f for f in pool if not _is_financial_descriptor(f)]
+            if otp_uid:
+                return [f for f in inputs if f["uid"] == otp_uid.lower()]
+            found = [f for f in inputs if _is_otp_descriptor(f)]
+            if not found:
+                found = [f for f in inputs if f.get("status") == "transient"]
+            return _detect_split_otp_boxes(found or inputs) or found
+        return [f for f in pool if field_name in (f.get("matched_field_ids") or [])
+                or field_name in (f.get("field_id"), f.get("name"), f.get("semantic"), f["uid"])
+                or _CARD_AUTOCOMPLETE.get(field_name) in (f.get("autocomplete") or "").split()]
 
     targets = []
     used = set()
+    allow_login_partial = set(names) == {"username", "password"}
     for name in names:
-        if name == "password":
-            matches = [f for f in candidates if (f.get("type") or "").lower() == "password"
-                       and "new-password" not in (f.get("autocomplete") or "").lower().split()]
-        elif name == "username":
-            matches = [f for f in candidates if "username" in (f.get("autocomplete") or "").lower().split()
-                       and (f.get("type") or "").lower() != "password"]
-            if not matches:
-                matches = [f for f in candidates if _is_username_field(f)]
-            if not matches:
-                matches = _text_inputs_before_unique_password(candidates)
-        elif name == "code":
-            inputs = [f for f in candidates if not _is_financial_descriptor(f)]
-            if otp_uid:
-                matches = [f for f in inputs if f["uid"] == otp_uid.lower()]
-            else:
-                matches = [f for f in inputs if _is_otp_descriptor(f)]
-                if not matches:
-                    matches = [f for f in inputs if f.get("status") == "transient"]
-                matches = _detect_split_otp_boxes(matches or inputs) or matches
-        else:
-            matches = [f for f in candidates if name in (f.get("matched_field_ids") or [])
-                       or name in (f.get("field_id"), f.get("name"), f.get("semantic"), f["uid"])
-                       or _CARD_AUTOCOMPLETE.get(name) in (f.get("autocomplete") or "").split()]
-        if len(matches) != 1 and not (name == "code" and 4 <= len(matches) <= 8
-                                     and all(f.get("maxlength") == 1 for f in matches)):
+        matches = _match_in(candidates, name)
+        is_split_otp = (
+            name == "code"
+            and 4 <= len(matches) <= 8
+            and all(f.get("maxlength") == 1 for f in matches)
+        )
+        if len(matches) > 1 and not is_split_otp:
+            raise ValueError("Missing or ambiguous autofill target")
+        if len(matches) == 0:
+            if allow_login_partial and not _match_in(blocked_candidates, name):
+                continue
             raise ValueError("Missing or ambiguous autofill target")
         for field in matches:
             uid = field["uid"]
@@ -780,4 +796,6 @@ def _handle_targets(
                 raise ValueError("Duplicate autofill target")
             used.add(uid)
             targets.append({"op": "autofill", "uid": uid, "field": name})
+    if not targets:
+        raise ValueError("Missing or ambiguous autofill target")
     return targets

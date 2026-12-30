@@ -43,7 +43,7 @@ def test_store_archive_is_complete_and_reproducible(extension):
         assert manifest["host_permissions"] == ["<all_urls>"]
         assert set(manifest["permissions"]) == {
             "tabs", "tabGroups", "scripting", "debugger", "alarms", "storage",
-            "management", "downloads", "downloads.ui",
+            "management", "downloads", "downloads.ui", "declarativeNetRequestWithHostAccess",
         }
         assert set(manifest["icons"]) == {"16", "48", "128"}
         modules = [p.relative_to(extension).as_posix() for p in (extension / "lib").glob("*.js")]

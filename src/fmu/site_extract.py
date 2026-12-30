@@ -552,3 +552,320 @@ def extract_article_markdown(html_text: str, *, base_url: str = "", max_chars: i
         "images": images[:20],
         "truncated": truncated,
     }
+
+
+# --- Declarative HTML extraction (`json_ld`, `css`, `meta`, `text`, `article`) -------------------
+
+class _HtmlNode:
+    __slots__ = ("tag", "attrs", "children", "text_parts", "parent")
+
+    def __init__(self, tag: str, attrs: dict[str, str], parent: _HtmlNode | None = None) -> None:
+        self.tag = tag
+        self.attrs = attrs
+        self.children: list[_HtmlNode] = []
+        self.text_parts: list[str] = []
+        self.parent = parent
+
+    def full_text(self) -> str:
+        parts: list[str] = []
+
+        def _collect(node: _HtmlNode) -> None:
+            if node.tag in ("script", "style", "noscript", "template"):
+                return
+            for p in node.text_parts:
+                parts.append(p)
+            for child in node.children:
+                _collect(child)
+
+        _collect(self)
+        return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+class _MiniDomBuilder(HTMLParser):
+    _VOID_TAGS = frozenset({
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    })
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _HtmlNode("document", {})
+        self.meta: dict[str, str] = {}
+        self.title = ""
+        self._stack: list[_HtmlNode] = [self.root]
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or "").strip()
+            val = (attr_map.get("content") or "").strip()
+            if key and val and key not in self.meta:
+                self.meta[key] = val
+        if t == "title":
+            self._in_title = True
+        parent = self._stack[-1]
+        node = _HtmlNode(t, attr_map, parent=parent)
+        parent.children.append(node)
+        if t not in self._VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or "").strip()
+            val = (attr_map.get("content") or "").strip()
+            if key and val and key not in self.meta:
+                self.meta[key] = val
+        parent = self._stack[-1]
+        parent.children.append(_HtmlNode(t, attr_map, parent=parent))
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+        for idx in range(len(self._stack) - 1, 0, -1):
+            if self._stack[idx].tag == t:
+                del self._stack[idx:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title and not self.title and data.strip():
+            self.title = re.sub(r"\s+", " ", data).strip()
+        if self._stack:
+            self._stack[-1].text_parts.append(data)
+
+
+_SIMPLE_SEL_RE = re.compile(
+    r"^(?P<tag>[a-zA-Z0-9_-]+|\*)?(?P<rest>(?:#[a-zA-Z0-9_-]+|\.[a-zA-Z0-9_-]+|\[[^]]+\])*)$"
+)
+_ATTR_PRED_RE = re.compile(
+    r"\[\s*([a-zA-Z0-9_:-]+)\s*(?:(=|\*=|\^=|\$=)\s*(?:\"([^\"]*)\"|'([^']*)'|([^\]\s]+)))?\s*\]"
+)
+
+
+def _match_simple_selector(node: _HtmlNode, simple: str) -> bool:
+    m = _SIMPLE_SEL_RE.fullmatch(simple.strip())
+    if not m:
+        return False
+    tag = m.group("tag")
+    if tag and tag != "*" and node.tag != tag.lower():
+        return False
+    rest = m.group("rest") or ""
+    if not rest:
+        return True
+    # Check #id and .class outside [...]
+    outside = _ATTR_PRED_RE.sub("", rest)
+    for token in re.findall(r"[#.][a-zA-Z0-9_-]+", outside):
+        if token.startswith("#"):
+            if node.attrs.get("id") != token[1:]:
+                return False
+        elif token.startswith("."):
+            classes = set(node.attrs.get("class", "").split())
+            if token[1:] not in classes:
+                return False
+    for am in _ATTR_PRED_RE.finditer(rest):
+        aname = am.group(1).lower()
+        op = am.group(2)
+        aval = am.group(3) if am.group(3) is not None else (am.group(4) if am.group(4) is not None else am.group(5))
+        if aname not in node.attrs:
+            return False
+        if op is not None and aval is not None:
+            actual = node.attrs[aname]
+            if op == "=" and actual != aval:
+                return False
+            if op == "*=" and aval not in actual:
+                return False
+            if op == "^=" and not actual.startswith(aval):
+                return False
+            if op == "$=" and not actual.endswith(aval):
+                return False
+    return True
+
+
+def _query_css_nodes(root: _HtmlNode, selector: str) -> list[_HtmlNode]:
+    """Query `_HtmlNode` tree with basic CSS selectors (tag, #id, .class, [attr], A B, A > B, comma)."""
+    all_nodes: list[_HtmlNode] = []
+
+    def _walk(n: _HtmlNode) -> None:
+        for ch in n.children:
+            all_nodes.append(ch)
+            _walk(ch)
+
+    _walk(root)
+
+    def _matches_chain(node: _HtmlNode, parts: list[tuple[str, str]]) -> bool:
+        # parts is list of (combinator_before, simple_selector) from left to right
+        if not parts:
+            return False
+        if not _match_simple_selector(node, parts[-1][1]):
+            return False
+        if len(parts) == 1:
+            return True
+        comb = parts[-1][0]
+        prev_parts = parts[:-1]
+        if comb == ">":
+            return node.parent is not None and _matches_chain(node.parent, prev_parts)
+        cur = node.parent
+        while cur is not None and cur.tag != "document":
+            if _matches_chain(cur, prev_parts):
+                return True
+            cur = cur.parent
+        return False
+
+    matched: list[_HtmlNode] = []
+    seen: set[int] = set()
+    for branch in selector.split(","):
+        branch = branch.strip()
+        if not branch:
+            continue
+        tokens = re.findall(r">|[^\s>]+", branch)
+        parts: list[tuple[str, str]] = []
+        pending_comb = " "
+        for tok in tokens:
+            if tok == ">":
+                pending_comb = ">"
+            else:
+                parts.append((pending_comb if parts else "", tok))
+                pending_comb = " "
+        if not parts:
+            continue
+        for node in all_nodes:
+            if id(node) not in seen and _matches_chain(node, parts):
+                seen.add(id(node))
+                matched.append(node)
+    return matched
+
+
+def _flatten_json_ld(items: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, list):
+            out.extend(_flatten_json_ld(item))
+        elif isinstance(item, dict):
+            if isinstance(item.get("@graph"), list):
+                out.extend(_flatten_json_ld(item["@graph"]))
+            out.append(item)
+    return out
+
+
+def _matches_json_ld_type(obj: dict[str, Any], wanted_type: str) -> bool:
+    t = obj.get("@type")
+    wl = wanted_type.strip().lower()
+    if isinstance(t, str):
+        return t.strip().lower() == wl
+    if isinstance(t, list):
+        return any(str(x).strip().lower() == wl for x in t)
+    return False
+
+
+HTML_EXTRACT_KEYS = frozenset({"json_ld", "css", "meta", "text", "article"})
+
+
+def has_html_extract_spec(extract_spec: Any) -> bool:
+    return isinstance(extract_spec, dict) and any(k in extract_spec for k in HTML_EXTRACT_KEYS)
+
+
+def extract_html_spec(html_text: str, extract_spec: dict[str, Any], *, base_url: str = "") -> Any:
+    """Declaratively extract JSON-LD, CSS selectors, meta tags, or clean text from HTML."""
+    out: dict[str, Any] = {}
+    need_dom = bool("css" in extract_spec or "meta" in extract_spec or ("text" in extract_spec and extract_spec["text"] != "article"))
+    builder: _MiniDomBuilder | None = None
+    if need_dom:
+        builder = _MiniDomBuilder()
+        builder.feed(html_text)
+        builder.close()
+
+    if "json_ld" in extract_spec and extract_spec["json_ld"]:
+        jld_spec = extract_spec["json_ld"]
+        raw_blocks = [item["data"] for item in extract_embedded_json(html_text) if item.get("source") == "json-ld"]
+        objs = _flatten_json_ld(raw_blocks)
+        if isinstance(jld_spec, str) and jld_spec.strip():
+            objs = [o for o in objs if _matches_json_ld_type(o, jld_spec)]
+        elif isinstance(jld_spec, dict):
+            want_type = str(jld_spec.get("type") or jld_spec.get("@type") or "").strip()
+            if want_type:
+                objs = [o for o in objs if _matches_json_ld_type(o, want_type)]
+            fields = [str(f) for f in (jld_spec.get("fields") or []) if f]
+            if fields:
+                projected: list[dict[str, Any]] = []
+                for o in objs:
+                    row: dict[str, Any] = {}
+                    for f in fields:
+                        cur: Any = o
+                        for part in f.split("."):
+                            cur = cur.get(part) if isinstance(cur, dict) else None
+                            if cur is None:
+                                break
+                        if cur is not None:
+                            row[f] = cur
+                    if row:
+                        projected.append(row)
+                objs = projected
+        out["json_ld"] = objs[0] if len(objs) == 1 else objs
+
+    if "meta" in extract_spec and extract_spec["meta"] and builder is not None:
+        mspec = extract_spec["meta"]
+        if mspec is True:
+            out["meta"] = dict(builder.meta)
+        elif isinstance(mspec, list):
+            out["meta"] = {str(k): builder.meta[str(k)] for k in mspec if str(k) in builder.meta}
+        elif isinstance(mspec, dict):
+            out["meta"] = {str(alias): builder.meta[str(mk)] for alias, mk in mspec.items() if str(mk) in builder.meta}
+
+    if "css" in extract_spec and extract_spec["css"] and builder is not None:
+        cspec = extract_spec["css"]
+
+        def _eval_css_entry(entry: Any) -> Any:
+            if isinstance(entry, str):
+                sel = entry.strip()
+                attr: str | None = None
+                if "@" in sel and not sel.startswith("@"):
+                    sel, attr = sel.rsplit("@", 1)
+                    sel, attr = sel.strip(), attr.strip().lower()
+                nodes = _query_css_nodes(builder.root, sel)
+                if not nodes:
+                    return None
+                return nodes[0].attrs.get(attr) if attr else nodes[0].full_text()
+            if isinstance(entry, dict):
+                sel = str(entry.get("selector") or "").strip()
+                attr = str(entry.get("attr") or "").strip().lower() or None
+                want_all = bool(entry.get("all"))
+                nodes = _query_css_nodes(builder.root, sel) if sel else []
+                vals = [n.attrs.get(attr) if attr else n.full_text() for n in nodes]
+                vals = [v for v in vals if v not in (None, "")]
+                if want_all:
+                    return vals
+                return vals[0] if vals else None
+            return None
+
+        if isinstance(cspec, str):
+            out["css"] = _eval_css_entry(cspec)
+        elif isinstance(cspec, dict):
+            out["css"] = {str(k): _eval_css_entry(v) for k, v in cspec.items()}
+
+    if "article" in extract_spec and extract_spec["article"]:
+        mc = int(extract_spec["article"].get("max_chars", 16000)) if isinstance(extract_spec["article"], dict) else 16000
+        out["article"] = extract_article_markdown(html_text, base_url=base_url, max_chars=mc)
+
+    if "text" in extract_spec and extract_spec["text"]:
+        tspec = extract_spec["text"]
+        if tspec == "article":
+            out["text"] = extract_article_markdown(html_text, base_url=base_url)
+        elif builder is not None:
+            if isinstance(tspec, dict) and tspec.get("selector"):
+                nodes = _query_css_nodes(builder.root, str(tspec["selector"]))
+                txt = "\n".join(n.full_text() for n in nodes if n.full_text())
+            else:
+                txt = builder.root.full_text()
+            if isinstance(tspec, dict) and tspec.get("max_chars"):
+                txt = txt[: int(tspec["max_chars"])]
+            out["text"] = txt
+
+    # If caller specified a single HTML extraction mode, unwrap cleanly when unambiguous
+    present_modes = [k for k in ("json_ld", "css", "meta", "text", "article") if k in out]
+    if len(present_modes) == 1:
+        return out[present_modes[0]]
+    return out

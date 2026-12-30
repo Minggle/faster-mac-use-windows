@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 310" width="920" height="310" role="img" aria-label="FMU × Site2CLI × Agent Autofill 3-Stage Local macOS Pipeline">
+  <defs>
+    <style>
+      .s{font-family:-apple-system,BlinkMacSystemFont,'Avenir Next','Helvetica Neue',sans-serif}
+      .m{font-family:'SF Mono','JetBrains Mono',Menlo,Consolas,monospace}
+      .hd{font-size:14px;font-weight:700;fill:#f0f6fc}
+      .hm{font-size:11px;font-weight:600;fill:#8ba3b8}
+      .st{font-size:15px;font-weight:700;fill:#f0f6fc}
+      .su{font-size:11.5px;font-weight:500;fill:#8ba3b8}
+      .k{font-size:11px;font-weight:600;fill:#e6f0f7}
+      .v{font-size:11.5px;fill:#9fb2c2}
+      .ar{font-size:10px;font-weight:600;fill:#8ba3b8}
+      .p{fill:#131d27;stroke:#263545;stroke-width:1}
+      .r{stroke:#223242;stroke-width:1}
+    </style>
+    <clipPath id="fc"><rect x="1" y="1" width="918" height="308" rx="10"/></clipPath>
+    <clipPath id="c1"><rect x="24" y="64" width="260" height="184" rx="6"/></clipPath>
+    <clipPath id="c2"><rect x="330" y="64" width="260" height="184" rx="6"/></clipPath>
+    <clipPath id="c3"><rect x="636" y="64" width="260" height="184" rx="6"/></clipPath>
+  </defs>
+  <g clip-path="url(#fc)">
+    <rect x="1" y="1" width="918" height="308" fill="#0d141c"/>
+    <rect x="1" y="264" width="918" height="45" fill="#101c26"/>
+    <text x="24" y="30" class="s hd">Local macOS 3-Stage Pipeline</text>
+    <text x="896" y="30" text-anchor="end" class="m hm">0.0 px cursor drift · 0 focus steals · 0 Chrome 144 modals</text>
+    <line x1="1" y1="48" x2="919" y2="48" stroke="#263545"/>
+
+    <rect x="24" y="64" width="260" height="184" rx="6" class="p"/>
+    <rect x="24" y="64" width="260" height="3" fill="#2dd4a8" clip-path="url(#c1)"/>
+    <rect x="40" y="79" width="20" height="20" rx="4" fill="#0d2f28"/>
+    <text x="50" y="93" text-anchor="middle" class="m" font-size="11" font-weight="700" fill="#2dd4a8">1</text>
+    <text x="68" y="94" class="s st">FMU</text>
+    <text x="40" y="114" class="s su">Background capture &amp; control</text>
+    <line x1="40" y1="126" x2="268" y2="126" class="r"/>
+    <text x="40" y="147" class="m k">Chrome MV3</text><text x="122" y="147" class="s v">· "Agent" tab groups</text>
+    <text x="40" y="169" class="m k">Swift AX</text><text x="122" y="169" class="s v">· &lt;1 ms dirty diffs</text>
+    <text x="40" y="191" class="m k">Vision OCR</text><text x="122" y="191" class="s v">· @u / @a / @ocr</text>
+    <line x1="40" y1="208" x2="268" y2="208" class="r"/>
+    <text x="40" y="232" class="m" font-size="11" font-weight="700" fill="#2dd4a8">84.5 ms web · 137.8 ms AX</text>
+
+    <text x="307" y="144" text-anchor="middle" class="m ar">learn</text>
+    <line x1="288" y1="156" x2="323" y2="156" stroke="#536b80" stroke-width="1.5"/>
+    <path d="M318 151.5 L325 156 L318 160.5" fill="none" stroke="#536b80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="330" y="64" width="260" height="184" rx="6" class="p"/>
+    <rect x="330" y="64" width="260" height="3" fill="#38bdf8" clip-path="url(#c2)"/>
+    <rect x="346" y="79" width="20" height="20" rx="4" fill="#0c2a42"/>
+    <text x="356" y="93" text-anchor="middle" class="m" font-size="11" font-weight="700" fill="#38bdf8">2</text>
+    <text x="374" y="94" class="s st">Site2CLI</text>
+    <text x="346" y="114" class="s su">Typed zero-tab site actions</text>
+    <line x1="346" y1="126" x2="574" y2="126" class="r"/>
+    <text x="346" y="147" class="m k">16 + 171+</text><text x="422" y="147" class="s v">· starter &amp; OpenCLI</text>
+    <text x="346" y="169" class="m k">T1 / T2</text><text x="422" y="169" class="s v">· HTTP &amp; MV3 fetch</text>
+    <text x="346" y="191" class="m k">site heal</text><text x="422" y="191" class="s v">· drift repair &amp; bench</text>
+    <line x1="346" y1="208" x2="574" y2="208" class="r"/>
+    <text x="346" y="232" class="m" font-size="11" font-weight="700" fill="#38bdf8">300.2 ms p50 · 0 tabs · ~8 tok</text>
+
+    <text x="613" y="144" text-anchor="middle" class="m ar">@uid</text>
+    <line x1="594" y1="156" x2="629" y2="156" stroke="#536b80" stroke-width="1.5"/>
+    <path d="M624 151.5 L631 156 L624 160.5" fill="none" stroke="#536b80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="636" y="64" width="260" height="184" rx="6" class="p"/>
+    <rect x="636" y="64" width="260" height="3" fill="#fb923c" clip-path="url(#c3)"/>
+    <rect x="652" y="79" width="20" height="20" rx="4" fill="#361c10"/>
+    <text x="662" y="93" text-anchor="middle" class="m" font-size="11" font-weight="700" fill="#fb923c">3</text>
+    <text x="680" y="94" class="s st">Agent Autofill</text>
+    <text x="652" y="114" class="s su">Opaque credential handles &amp; 2FA</text>
+    <line x1="652" y1="126" x2="880" y2="126" class="r"/>
+    <text x="652" y="147" class="m k">prepare</text><text x="726" y="147" class="s v">· value-free @uid map</text>
+    <text x="652" y="169" class="m k">Keychain</text><text x="726" y="169" class="s v">· secrets out of LLM</text>
+    <text x="652" y="191" class="m k">2FA / OTP</text><text x="726" y="191" class="s v">· zero-FDA + gated</text>
+    <line x1="652" y1="208" x2="880" y2="208" class="r"/>
+    <text x="652" y="232" class="m" font-size="11" font-weight="700" fill="#fb923c">1-turn fill · 0 prompt secrets</text>
+
+    <line x1="1" y1="264" x2="919" y2="264" stroke="#263545"/>
+    <text x="24" y="291" class="s" font-size="11.5" font-weight="600" fill="#8ba3b8">Single MCP tool (cua) + CLI:</text>
+    <text x="196" y="291" class="m k">uvx faster-mac-use mcp</text>
+    <text x="896" y="291" text-anchor="end" class="m" font-size="10.5" fill="#8ba3b8">100% local on macOS · AGPL-3.0 core · MIT skills &amp; sites</text>
+  </g>
+  <rect x="1" y="1" width="918" height="308" rx="10" fill="none" stroke="#263545" stroke-width="1.25"/>
+</svg>

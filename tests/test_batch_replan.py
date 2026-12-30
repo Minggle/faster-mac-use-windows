@@ -157,6 +157,8 @@ def test_concurrent_hud_and_status_stress(tmp_path):
             "FMU_MENUBAR": "1",
             "FMU_PREVIEW": "1",
         }
+        ax_stat = ax_bin.stat()
+        Path(f"{sock_path}.boot.lock").write_text(f"{ax_stat.st_mtime_ns}:{ax_stat.st_size}", encoding="utf-8")
         proc = subprocess.Popen([str(ax_bin), "--daemon", str(sock_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             for _ in range(100):
@@ -506,6 +508,8 @@ def test_option1_multi_session_fifo_popover_and_stop_resume():
             "FMU_MENUBAR": "1",
             "FMU_PREVIEW": "1",
         }
+        ax_stat = ax_bin.stat()
+        Path(f"{sock_path}.boot.lock").write_text(f"{ax_stat.st_mtime_ns}:{ax_stat.st_size}", encoding="utf-8")
         proc = subprocess.Popen([str(ax_bin), "--daemon", str(sock_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             for _ in range(100):
@@ -531,9 +535,9 @@ def test_option1_multi_session_fifo_popover_and_stop_resume():
                         out += d
                     return out.decode("utf-8", "replace")
 
-            # 1. Default-off auto-floating HUD and no watching flag
+            # 1. Default-off auto-floating HUD, no OS status item on temp socket, and no watching flag
             st0 = rpc({"statusBar": True})
-            assert "liveView=false" in st0 and "hud=false" in st0 and "popover=false" in st0, st0
+            assert "visible=false" in st0 and "liveView=false" in st0 and "hud=false" in st0 and "popover=false" in st0, st0
             assert not watch_path.exists()
 
             # 2. Left-click toggles popover and lazily writes/unlinks watching flag (NEVER pauses/stops)

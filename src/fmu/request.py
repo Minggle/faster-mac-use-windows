@@ -224,8 +224,8 @@ def visual_request(req: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def validate_execution(req: dict[str, Any], *, native: bool) -> None:
-    if req.get("observe", "diff") not in ("header", "verify", "diff"):
-        raise ValueError("observe must be header, verify or diff")
+    if req.get("observe", "diff") not in ("header", "verify", "diff", "article", "none"):
+        raise ValueError("observe must be header, verify, diff, article or none")
     if "abortOnModal" in req and not isinstance(req["abortOnModal"], bool):
         raise ValueError("abortOnModal must be boolean")
     keys = {"axLabel", "ocrText", "visualChange"} if native else {"text", "selector", "urlContains", "js"}

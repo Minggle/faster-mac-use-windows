@@ -1962,15 +1962,36 @@ final class HeldInputGuard {
     private var released: [String] = []
     private var terminating = false
     private var signals: [DispatchSourceSignal] = []
+    private var daemonSocketPath: String?
+
+    func registerDaemonSocket(_ path: String) {
+        lock.lock()
+        daemonSocketPath = path
+        lock.unlock()
+    }
+
+    private func cleanupDaemonSocket() {
+        lock.lock()
+        let path = daemonSocketPath
+        daemonSocketPath = nil
+        lock.unlock()
+        if let path = path {
+            unlink(path)
+        }
+    }
 
     func installExitHandlers() {
-        atexit { HeldInputGuard.shared.releaseAll(terminating: true) }
+        atexit {
+            HeldInputGuard.shared.releaseAll(terminating: true)
+            HeldInputGuard.shared.cleanupDaemonSocket()
+        }
         // Dispatch off the signal stack. Neither NSLock nor CoreGraphics is async-signal-safe.
         for number in [SIGINT, SIGTERM, SIGHUP] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInteractive))
             source.setEventHandler {
                 HeldInputGuard.shared.releaseAll(terminating: true)
+                HeldInputGuard.shared.cleanupDaemonSocket()
                 if #available(macOS 14.0, *) { WindowStreamPool.shared.shutdown() }
                 _exit(128 + number)
             }
@@ -5918,18 +5939,23 @@ final class MenuBarController: NSObject {
         if ProcessInfo.processInfo.environment["FMU_MENUBAR"] == "0" {
             return
         }
-        // Fixed-width (~30pt) status item so menu bar icons never shift behind the notch
-        let item = NSStatusBar.system.statusItem(withLength: 30.0)
-        self.statusItem = item
+        let attachStatusItem = shouldAttachStatusItem(socketPath: socketPath)
+        if attachStatusItem {
+            // Fixed-width (~30pt) status item so menu bar icons never shift behind the notch
+            let item = NSStatusBar.system.statusItem(withLength: 30.0)
+            self.statusItem = item
+            if let btn = item.button {
+                btn.target = self
+                btn.action = #selector(handleStatusBarClick(_:))
+                btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            }
+        } else {
+            self.statusItem = nil
+        }
         statusLock.lock()
-        _menuBarVisible = true
+        _menuBarVisible = attachStatusItem
         syncPreviewWatchingFlagLocked(force: true)
         statusLock.unlock()
-        if let btn = item.button {
-            btn.target = self
-            btn.action = #selector(handleStatusBarClick(_:))
-            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
 
         if ProcessInfo.processInfo.environment["FMU_HUD"] != "0" {
             // Persistent draggable pinned PiP panel (opt-in via liveView=true or Pin button)
@@ -7298,7 +7324,7 @@ final class MenuBarController: NSObject {
     }
 
     private func applyTitleOnMain(force: Bool) {
-        guard let btn = statusItem?.button else { return }
+        guard statusItem != nil || hudPanel != nil || popoverPanel != nil || highlightPanel != nil else { return }
         let now = CFAbsoluteTimeGetCurrent()
         statusLock.lock()
         let info = computeDisplayLocked(now: now)
@@ -7315,23 +7341,25 @@ final class MenuBarController: NSObject {
         _lastRenderedSignature = sig
         statusLock.unlock()
 
-        let shortTarget = info.target.isEmpty ? (info.surface == "web" ? "Chrome" : "macOS") : info.target
-        let img = renderMenuBarImage(
-            state: info.state,
-            appearance: btn.effectiveAppearance
-        )
-        btn.title = ""
-        btn.attributedTitle = NSAttributedString(string: "")
-        btn.image = img
-        btn.imagePosition = .imageOnly
-        btn.setAccessibilityTitle(info.plainTitle)
+        if let btn = statusItem?.button {
+            let shortTarget = info.target.isEmpty ? (info.surface == "web" ? "Chrome" : "macOS") : info.target
+            let img = renderMenuBarImage(
+                state: info.state,
+                appearance: btn.effectiveAppearance
+            )
+            btn.title = ""
+            btn.attributedTitle = NSAttributedString(string: "")
+            btn.image = img
+            btn.imagePosition = .imageOnly
+            btn.setAccessibilityTitle(info.plainTitle)
 
-        if info.state == "stopped" {
-            btn.toolTip = "Faster Mac Use (fmu) is STOPPED — Click for preview & Resume (Right-click for menu)"
-        } else if info.state == "working" {
-            btn.toolTip = "Faster Mac Use (fmu) is WORKING on \(shortTarget) (\(info.op)) — Click for live preview (Right-click for menu)"
-        } else {
-            btn.toolTip = "Faster Mac Use (fmu) is IDLE — Click for live preview (Right-click for menu)"
+            if info.state == "stopped" {
+                btn.toolTip = "Faster Mac Use (fmu) is STOPPED — Click for preview & Resume (Right-click for menu)"
+            } else if info.state == "working" {
+                btn.toolTip = "Faster Mac Use (fmu) is WORKING on \(shortTarget) (\(info.op)) — Click for live preview (Right-click for menu)"
+            } else {
+                btn.toolTip = "Faster Mac Use (fmu) is IDLE — Click for live preview (Right-click for menu)"
+            }
         }
 
         positionAndUpdateHudOnMain(info: info, spinnerPhase: phase)
@@ -9837,7 +9865,84 @@ func decodeBatchRequestOrError(_ rawData: Data) -> DecodedBatchRequest {
     return .err("Error: invalid request schema")
 }
 
-let defaultSocketPath = ProcessInfo.processInfo.environment["FMU_AX_SOCK"] ?? "/tmp/fmu-ax.sock"
+let canonicalAxSocketPath = "/tmp/fmu-ax.sock"
+let defaultSocketPath = ProcessInfo.processInfo.environment["FMU_AX_SOCK"] ?? canonicalAxSocketPath
+
+func isCanonicalAxSocket(_ socketPath: String) -> Bool {
+    let norm = (socketPath as NSString).standardizingPath
+    return norm == canonicalAxSocketPath || norm == "/private\(canonicalAxSocketPath)"
+}
+
+func shouldAttachStatusItem(socketPath: String) -> Bool {
+    let env = ProcessInfo.processInfo.environment
+    if env["FMU_MENUBAR"] == "0" || env["PYTEST_CURRENT_TEST"] != nil {
+        return false
+    }
+    return isCanonicalAxSocket(socketPath)
+}
+
+private var _daemonLockFd: Int32 = -1
+private var _parentExitWatchSource: DispatchSourceProcess?
+
+private func acquireDaemonSingletonLock(socketPath: String) -> Int32 {
+    let lockPath = "\(socketPath).lock"
+    let fd = open(lockPath, O_CREAT | O_RDWR, 0o644)
+    guard fd >= 0 else {
+        fputs("Failed to open daemon lock \(lockPath)\n", stderr)
+        exit(1)
+    }
+    var locked = false
+    for _ in 0..<25 {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            locked = true
+            break
+        }
+        if errno != EWOULDBLOCK && errno != EAGAIN {
+            break
+        }
+        usleep(20_000)
+    }
+    if !locked {
+        close(fd)
+        exit(0)
+    }
+    _ = ftruncate(fd, 0)
+    _ = lseek(fd, 0, SEEK_SET)
+    let pidLine = "\(getpid())\n"
+    _ = pidLine.withCString { ptr in
+        write(fd, ptr, strlen(ptr))
+    }
+    return fd
+}
+
+private func installParentDeathWatchdog(socketPath: String) {
+    guard !isCanonicalAxSocket(socketPath) else { return }
+    let env = ProcessInfo.processInfo.environment
+    let watchPid: pid_t
+    if let raw = env["FMU_PARENT_PID"], let parsed = Int32(raw), parsed > 1 {
+        watchPid = parsed
+    } else if env["PYTEST_CURRENT_TEST"] != nil, getppid() > 1 {
+        watchPid = getppid()
+    } else {
+        return
+    }
+    let src = DispatchSource.makeProcessSource(
+        identifier: watchPid,
+        eventMask: .exit,
+        queue: .global(qos: .utility)
+    )
+    src.setEventHandler {
+        HeldInputGuard.shared.releaseAll(terminating: true)
+        unlink(socketPath)
+        _exit(0)
+    }
+    _parentExitWatchSource = src
+    src.resume()
+    if kill(watchPid, 0) != 0 && errno == ESRCH {
+        unlink(socketPath)
+        _exit(0)
+    }
+}
 
 func trySendToDaemon(socketPath: String, payload: String, timeoutSec: Double? = nil) -> String? {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -9884,6 +9989,8 @@ func trySendToDaemon(socketPath: String, payload: String, timeoutSec: Double? = 
 
 func runDaemon(socketPath: String) -> Never {
     signal(SIGPIPE, SIG_IGN)
+    _daemonLockFd = acquireDaemonSingletonLock(socketPath: socketPath)
+    installParentDeathWatchdog(socketPath: socketPath)
     unlink(socketPath)
     let serverFd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard serverFd >= 0 else {
@@ -9911,6 +10018,7 @@ func runDaemon(socketPath: String) -> Never {
         fputs("Failed to bind/listen on \(socketPath)\n", stderr)
         exit(1)
     }
+    HeldInputGuard.shared.registerDaemonSocket(socketPath)
 
     let menuBarEnabled = ProcessInfo.processInfo.environment["FMU_MENUBAR"] != "0"
     let app = NSApplication.shared

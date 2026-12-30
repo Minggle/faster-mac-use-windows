@@ -121,11 +121,25 @@ _NOISE_PATH_SUBSTRS = (
     "/report/",
     "/beacon",
     "/telemetry",
-    "/metrics/collect",
+    "/analytics",
+    "/metrics",
     "/log/report",
+    "/logging/",
     "/consent",
     "/cookie_info",
     "/cookiebot",
+    "client_offers",
+    "signup_2",
+    "kaizen/experiments",
+    "/experiments/",
+    "/offers/",
+    "/ab_test",
+    "/abtest",
+    "/feature_flags",
+    "/feature-flags",
+    "/events/track",
+    "/rum/",
+    "/vitals",
 )
 
 _AUTO_NOISE_HOST_PREFIXES = (
@@ -159,6 +173,17 @@ _AUTO_NOISE_PATH_WORDS = (
     "pagetip",
     "newcomer",
     "collect_whitelist",
+    "client_offers",
+    "signup_2",
+    "experiments",
+    "telemetry",
+    "analytics",
+    "metrics",
+    "feature_flag",
+    "ab_test",
+    "upsell",
+    "promo_banner",
+    "marketing",
 )
 
 _SOFT_AUTH_MSG_SUBSTRS = (
@@ -1247,7 +1272,12 @@ def extract_projection(payload: Any, extract_spec: dict[str, Any] | None, args: 
 
 
 def cap_site_output(data: Any, max_chars: int = 16000) -> tuple[Any, bool]:
-    """Keep structured Site2CLI responses compact while retaining complete rows."""
+    """Keep structured Site2CLI responses compact while retaining complete rows.
+
+    Passing `max_chars <= 0` disables truncation and returns `(data, False)`.
+    """
+    if max_chars is not None and int(max_chars) <= 0:
+        return data, False
     limit = max(1024, int(max_chars))
     encoded = json.dumps(data, ensure_ascii=False)
     if len(encoded) <= limit:
@@ -1350,8 +1380,82 @@ def diff_contract(
     return diff
 
 
+_GQL_AUTH_CODES = frozenset({
+    "UNAUTHENTICATED",
+    "FORBIDDEN",
+    "UNAUTHORIZED",
+    "AUTH_REQUIRED",
+    "NOT_AUTHENTICATED",
+    "ACCESS_DENIED",
+    "SESSION_EXPIRED",
+    "INVALID_TOKEN",
+    "LOGIN_REQUIRED",
+})
+
+
+def _is_anonymous_viewer_id(val: Any) -> bool:
+    if not isinstance(val, str) or not val.strip():
+        return False
+    s = val.strip()
+    low = s.lower()
+    if low in ("anon", "anonymous", "viewer:anon", "viewer:anonymous") or low.endswith((":anon", ":anonymous")):
+        return True
+    if 8 <= len(s) <= 64 and re.fullmatch(r"[A-Za-z0-9+/=]+", s):
+        import base64
+
+        try:
+            decoded = base64.b64decode(s, validate=True).decode("utf-8", errors="strict").strip().lower()
+            if decoded in ("anon", "anonymous") or decoded.endswith((":anon", ":anonymous")):
+                return True
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return False
+
+
+def _detect_graphql_auth_error(payload: dict[str, Any]) -> str | None:
+    errors = payload.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return None
+    for err in errors:
+        if isinstance(err, dict):
+            ext = err.get("extensions") if isinstance(err.get("extensions"), dict) else {}
+            code_tokens = [
+                str(tok).upper()
+                for tok in (
+                    err.get("code"),
+                    ext.get("code"),
+                    ext.get("classification"),
+                    ext.get("errorType"),
+                    err.get("type"),
+                )
+                if tok
+            ]
+            for tok in code_tokens:
+                if tok in _GQL_AUTH_CODES or any(c in tok for c in _GQL_AUTH_CODES):
+                    msg = str(err.get("message") or tok)[:80]
+                    return f"soft auth error (GraphQL {tok}: {msg})"
+            msg_low = str(err.get("message") or "").lower()
+            for needle in (*_SOFT_AUTH_MSG_SUBSTRS, "unauthenticated", "forbidden"):
+                if needle in msg_low:
+                    return f"soft auth error (GraphQL: {str(err.get('message') or needle)[:80]})"
+        else:
+            msg_low = str(err or "").lower()
+            for needle in (*_SOFT_AUTH_MSG_SUBSTRS, "unauthenticated", "forbidden"):
+                if needle in msg_low:
+                    return f"soft auth error (GraphQL: {str(err)[:80]})"
+    data_val = payload.get("data")
+    if isinstance(data_val, dict):
+        for key in ("viewer", "me", "currentUser"):
+            v = data_val.get(key)
+            if isinstance(v, dict) and _is_anonymous_viewer_id(v.get("id")):
+                first_err = errors[0]
+                err_msg = str(first_err.get("message") if isinstance(first_err, dict) else first_err)[:80]
+                return f"soft auth error (GraphQL anonymous {key}: {err_msg})"
+    return None
+
+
 def detect_soft_api_error(payload: Any) -> str | None:
-    """Detect HTTP-200 JSON auth/error envelopes (e.g. Bilibili code=-101 or tRPC null-result) so probing escalates tiers."""
+    """Detect HTTP-200 JSON auth/error envelopes (e.g. Bilibili code=-101, GraphQL errors[], or tRPC null-result) so probing escalates tiers."""
     if isinstance(payload, list) and payload and all(isinstance(x, dict) and "result" in x for x in payload):
         if all(
             isinstance(x.get("result"), dict)
@@ -1374,6 +1478,9 @@ def detect_soft_api_error(payload: Any) -> str | None:
     if str(payload.get("status") or "").lower() in ("error", "fail", "failed", "unauthorized"):
         msg = str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()[:80]
         return f"soft API error (status={payload.get('status')}{': ' + msg if msg else ''})"
+    gql_auth = _detect_graphql_auth_error(payload)
+    if gql_auth:
+        return gql_auth
     if isinstance(payload.get("errors"), list) and payload["errors"]:
         data_val = payload.get("data")
         if not data_val or (isinstance(data_val, dict) and all(v is None for v in data_val.values())):
@@ -1994,13 +2101,14 @@ def run_site_action(
     bg_fetch_fn=None,
     tab_fetch_fn=None,
     macro_fn=None,
-    max_chars: int = 16000,
+    max_chars: int | None = None,
     max_age_ms: int = 0,
     changes_only: bool = False,
     watch_id: str = "",
     threshold: str = "",
     out_dir: Path | str | None = None,
 ) -> dict[str, Any]:
+    eff_max_chars = (0 if raw else 16000) if max_chars is None else int(max_chars)
     if adapter_path:
         ap = Path(adapter_path).expanduser()
         if not ap.is_file():
@@ -2035,7 +2143,7 @@ def run_site_action(
         cached = get_cached_snapshot(adapter["site"], action_name, current, max_age_ms=max_age_ms)
         if cached is not None:
             data = cached["data"]
-            capped, trunc = cap_site_output(data, max_chars)
+            capped, trunc = cap_site_output(data, eff_max_chars)
             return {
                 "ok": True,
                 "domain": adapter["domain"],
@@ -2047,7 +2155,7 @@ def run_site_action(
                 "ms": 0.5,
                 "data": capped,
                 "output_truncated": trunc,
-                "output_limit_chars": max_chars,
+                "output_limit_chars": eff_max_chars,
             }
 
     rows, attempts = [], []
@@ -2060,7 +2168,7 @@ def run_site_action(
             result = _run_site_action_once(
                 adapter, action_name, current, tier=tier, confirm_write=confirm_write, raw=raw,
                 bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn,
-                max_chars=max_chars, out_dir=out_dir,
+                max_chars=eff_max_chars, out_dir=out_dir,
             )
             elapsed += result.get("ms", 0)
             if result["ok"] or not auto_heal or not read:
@@ -2120,7 +2228,7 @@ def run_site_action(
             base = (1 if pagination["mode"] == "page" else 0) if start is None else int(start)
             current[key] = base + int(step)
     full_rows = rows
-    rows, output_truncated = cap_site_output(full_rows, max_chars)
+    rows, output_truncated = cap_site_output(full_rows, eff_max_chars)
     result_id = ""
     if output_truncated:
         from fmu.site_results import store_result
@@ -2131,7 +2239,7 @@ def run_site_action(
         ms=round(elapsed, 2),
         est_tokens=max(1, (len(json.dumps(rows, ensure_ascii=False)) + 3) // 4),
         output_truncated=output_truncated,
-        output_limit_chars=max_chars,
+        output_limit_chars=eff_max_chars,
     )
     if result_id:
         result["result_id"] = result_id
@@ -2303,13 +2411,21 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             if tab_fetch_fn is not None:
                 tier = "page_fetch"
 
+    # [P0-3] storage_token auth is resolved strictly inside MV3 memory (never in Python/CLI/LLM/disk)
+    storage_auth = dict(auth) if isinstance(auth, dict) and str(auth.get("kind") or "").lower() == "storage_token" else None
+    if storage_auth and tier == "http" and not bare_call:
+        tier = "mv3_fetch"
+
     def _dispatch_once() -> dict[str, Any]:
         if tier == "http":
             return execute_http_tier1(url, method=method, headers=headers, body=body)
         if tier == "mv3_fetch":
             if bg_fetch_fn is None:
                 return {"ok": False, "error": "Tier 2 mv3_fetch requires connected Chrome MV3 extension bridge"}
-            return bg_fetch_fn(url, {"method": method, "headers": headers, "body": body})
+            fetch_opts: dict[str, Any] = {"method": method, "headers": headers, "body": body}
+            if storage_auth:
+                fetch_opts["storageAuth"] = storage_auth
+            return bg_fetch_fn(url, fetch_opts)
         if tier == "page_fetch":
             if tab_fetch_fn is None:
                 return {"ok": False, "error": "Tier 3 page_fetch requires a live browser session"}
@@ -2435,12 +2551,25 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             info = _resolve_dotted(payload, path.rpartition(".")[0])
             if not (isinstance(info, dict) and info.get("hasNextPage") is False):
                 cursor = _resolve_dotted(payload, path)
-    data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
-    if data is None and payload is None:
-        data = res.get("body", "")
+    ext_spec = action.get("extract") if isinstance(action.get("extract"), dict) else {}
+    if raw:
+        data = payload if payload is not None else res.get("body", "")
+    elif payload is not None:
+        data = extract_projection(payload, ext_spec or None, merged_args)
+    else:
+        raw_body = res.get("body", "")
+        from fmu.site_extract import extract_html_spec, has_html_extract_spec
+
+        if isinstance(raw_body, str) and raw_body and has_html_extract_spec(ext_spec):
+            extracted_html = extract_html_spec(raw_body, ext_spec, base_url=url)
+            if ext_spec.get("items") or ext_spec.get("fields"):
+                data = extract_projection(extracted_html, ext_spec, merged_args)
+            else:
+                data = extracted_html
+        else:
+            data = raw_body
     # [4.1] Attach omitted-fields catalog when projection dropped fields
     other_fields: list[str] = []
-    ext_spec = action.get("extract") if isinstance(action.get("extract"), dict) else {}
     if not raw and payload is not None and ext_spec.get("fields"):
         from fmu.site_extract import list_omitted_fields
         other_fields = list_omitted_fields(payload, list(ext_spec["fields"]), items_path=str(ext_spec.get("items") or ""))
@@ -2528,7 +2657,11 @@ def run_site_batch(
                 can_ipc_batch = False
                 break
             m, u, h, b, merged = _build_request_url_and_payload(spec, item.get("args") or {})
-            prepared.append((ad, aname, {"url": u, "method": m, "headers": h, "body": b}, merged))
+            req_entry: dict[str, Any] = {"url": u, "method": m, "headers": h, "body": b}
+            req_auth = (spec.get("request") or {}).get("auth") or {}
+            if isinstance(req_auth, dict) and str(req_auth.get("kind") or "").lower() == "storage_token":
+                req_entry["storageAuth"] = dict(req_auth)
+            prepared.append((ad, aname, req_entry, merged))
         if can_ipc_batch and prepared:
             batch_res = bg_fetch_batch_fn(
                 [p[2] for p in prepared],
@@ -2536,20 +2669,49 @@ def run_site_batch(
             )
             raw_results = batch_res.get("results") or []
             out_items: list[dict[str, Any]] = []
-            for (ad, aname, _req, merged), r in zip(prepared, raw_results):
+            from fmu.site_extract import extract_html_spec, has_html_extract_spec
+
+            for (ad, aname, req_entry, merged), r in zip(prepared, raw_results):
                 spec = ad["actions"][aname]
+                ext_spec = spec.get("extract") if isinstance(spec.get("extract"), dict) else {}
                 payload = r.get("json")
-                data = extract_projection(payload, spec.get("extract"), merged) if payload is not None else r.get("body")
+                if payload is None and isinstance(r.get("body"), str) and r["body"].lstrip().startswith(("{", "[")):
+                    try:
+                        payload = json.loads(r["body"])
+                    except ValueError:
+                        payload = None
+                soft_err = r.get("softAuthError") or (detect_soft_api_error(payload) if payload is not None else None)
+                item_ok = bool(r.get("ok")) and not soft_err
+                if payload is not None:
+                    data = extract_projection(payload, ext_spec or None, merged)
+                else:
+                    raw_body = r.get("body")
+                    if isinstance(raw_body, str) and raw_body and has_html_extract_spec(ext_spec):
+                        extracted_html = extract_html_spec(raw_body, ext_spec, base_url=req_entry["url"])
+                        data = (
+                            extract_projection(extracted_html, ext_spec, merged)
+                            if (ext_spec.get("items") or ext_spec.get("fields"))
+                            else extracted_html
+                        )
+                    else:
+                        data = raw_body
                 capped_data, trunc = cap_site_output(data, max_chars)
-                out_items.append({
-                    "ok": bool(r.get("ok")),
+                row_out: dict[str, Any] = {
+                    "ok": item_ok,
                     "site": ad["site"],
                     "action": aname,
                     "tier": "mv3_fetch",
                     "status": int(r.get("status") or 0),
                     "data": capped_data,
                     "output_truncated": trunc,
-                })
+                }
+                if soft_err:
+                    row_out["error"] = soft_err
+                    if r.get("authRequired") or "auth" in str(soft_err).lower():
+                        row_out["auth_required"] = True
+                elif not item_ok and r.get("error"):
+                    row_out["error"] = r["error"]
+                out_items.append(row_out)
             return {
                 "ok": all(x["ok"] for x in out_items),
                 "count": len(out_items),
