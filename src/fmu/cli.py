@@ -755,6 +755,9 @@ Site2CLI (0-tab)
 
 Browser & Chrome
   fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
+  fmu isolated create URL              Start a background Chrome window with a disposable profile
+  fmu isolated attach ID [--goto URL]  Check or navigate the original isolated tab
+  fmu isolated keep ID | close ID      Keep for handoff or dispose of that Chrome profile
   fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
   fmu click TARGET        Click an @uid or label
   fmu fill TARGET VALUE   Fill a field by @uid or label
@@ -820,6 +823,7 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--status",
         "status",
         "--menubar",
+        "isolated",
         "autofill-plan",
         "--autofill-plan",
         "learn",
@@ -2717,6 +2721,10 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
 def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     args = ["--help"] if help_requested else sys.argv[2:]
+    if command == "isolated":
+        from fmu.isolated_chrome import run
+
+        return run(args)
     if command == "diff" and args[:1] == ["screenshot"]:
         import argparse
         from fmu.visual_diff import diff_screenshots
