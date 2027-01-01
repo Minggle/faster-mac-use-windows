@@ -22,6 +22,7 @@ from .autofill_extract import normalize_target_origin
 from .cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK, execute_via_daemon
 from .ext_bridge import _skip_summary
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
+from .browser_session import BrowserTabSession
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
 from .request import FORM_ORIGIN_KEYS, _normalize_nav_url
 from .sessions import AgentClient, CallerIdentity, peer_pid, resolve_caller
@@ -1358,7 +1359,10 @@ class TabHandle(_AnnotationActions):
                 cap = int(raw_cap)
         return self._read_value(code, cap)
 
-    def _read_value(self, code: str, cap: int | None, step: dict[str, Any] | None = None) -> Any:
+    def _read_value(
+        self, code: str, cap: int | None, step: dict[str, Any] | None = None,
+        *, text_reads: tuple[BrowserTabSession, list[str]] | None = None,
+    ) -> Any:
         self._fresh = False
         sess_cur = self.runtime._agents.get(self.agent_id)
         if sess_cur is not None:
@@ -1391,6 +1395,8 @@ class TabHandle(_AnnotationActions):
             "profile": self.profile,
             "require_extension": self.require_extension,
         }
+        if text_reads:
+            eval_kwargs["text_reads"] = text_reads
         if step:
             eval_kwargs["step_override"] = step
         if init_url is not None:
@@ -3270,6 +3276,39 @@ class CuaNamespace:
         return f"# cua agent={self.agent_id} handles=[{', '.join(items)}]"
 
 
+# Only adjacent, side-effect-free output statements. Never interpret eval JS,
+# dynamic selectors, expressions, assignments, or control flow as independent.
+_LITERAL_TEXT = re.compile(
+    r"""(?P<print>print\()?([A-Za-z_]\w*)\.textValue\((["'])([ #.a-zA-Z0-9_-]*)\3\)(?(print)\))"""
+)
+
+
+def _text_run(
+    items: list[tuple[str, str, str]], start: int, env: dict[str, Any], default_print: Any,
+) -> list[tuple[bool, str]]:
+    matches = []
+    for kind, src, _ in items[start:start + 16]:
+        match = _LITERAL_TEXT.fullmatch(src) if kind == "stmt" else None
+        if not match or (matches and match[2] != matches[0][2]):
+            break
+        if match[1] and env.get("print") is not default_print:
+            break
+        matches.append(match)
+    if len(matches) < 2:
+        return []
+    tab = env.get(matches[0][2])
+    if (type(tab) is not TabHandle or tab.mode != "headless" or tab._uninitialized
+            or tab.has_pending() or tab._guarded_next or "textValue" in vars(tab)):
+        return []
+    browser = tab.runtime.browser
+    session = browser._tabs.get(tab.tab_id)
+    if (tab.chrome_tab_id is not None or tab.require_extension or session is None
+            or session.is_extension or browser._is_cdp_chrome):
+        return []
+    values = tab._read_value("", None, text_reads=(session, [m[4] for m in matches]))
+    return [(bool(m[1]), value) for m, value in zip(matches, values, strict=True)]
+
+
 class _ConsoleProxy:
     def __init__(self, sink: list[str]) -> None:
         self._sink = sink
@@ -5050,7 +5089,8 @@ class FasterMacUseRuntime:
             last_handle: AppHandle | TabHandle | None = None
             console = _ConsoleProxy(outputs)
             sess.repl_env["__builtins__"] = _REPL_SAFE_BUILTINS
-            sess.repl_env["print"] = console.log
+            default_print = console.log
+            sess.repl_env["print"] = default_print
             sess.repl_env["console"] = console
             sess.repl_env["JSON"] = _JSON_PROXY
             sess.repl_env.setdefault("json", json)
@@ -5080,10 +5120,23 @@ class FasterMacUseRuntime:
                         outputs.append(str(val))
 
             try:
-                for kind, item_src, raw_src in exec_items:
+                consumed = 0
+                for index, (kind, item_src, raw_src) in enumerate(exec_items):
+                    if index < consumed:
+                        continue
                     stmt_allows_stopped = is_standalone_stop_control_code(item_src, allow_stop=True)
                     if not stmt_allows_stopped and is_user_stopped():
                         return USER_STOPPED_ERROR
+
+                    if ".textValue(" in item_src and index + 1 < len(exec_items):
+                        reads = _text_run(exec_items, index, sess.repl_env, default_print)
+                        if reads:
+                            consumed = index + len(reads)
+                            for printed, value in reads:
+                                (console.log if printed else _emit_expr_val)(value)
+                            if is_user_stopped():
+                                return USER_STOPPED_ERROR
+                            continue
 
                     if kind == "block":
                         try:
@@ -6266,7 +6319,15 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     runtime = FasterMacUseRuntime()
     runtime._is_mcp_stdio = False
     runtime.browser.ensure_bridge()
+    from contextlib import nullcontext
+    from fmu.peaks import Peaks
+    from fmu.telemetry import telemetry_enabled
+
     stop_ev = threading.Event()
+    peaks = Peaks() if telemetry_enabled() else None
+    if peaks:
+        threading.Thread(target=peaks.sample, args=(runtime.browser, stop_ev),
+                         name="fmu-cpu", daemon=True).start()
     shutdown_done = threading.Event()
     reply_sent = threading.Event()
     waiter_lock = threading.Lock()
@@ -6346,6 +6407,10 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
             if req.get("runtimeHandshake"):
                 from fmu import __version__
 
+                if req.get("peakReport"):
+                    report = {"windows": peaks.report() if peaks else []}
+                    conn.sendall((json.dumps(report) + "\n").encode())
+                    return
                 conn.sendall((json.dumps({"runtimeVersion": __version__, "conditionWaits": True, "formTargets": True}) + "\n").encode())
                 return
             if req.get("shutdown_daemon"):
@@ -6388,7 +6453,8 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
             token = listener_deadline.set(monotonic() + listener_timeout_s(req, include_uploads=False))
             try:
                 ident = resolve_caller(peer_pid(conn), label=str(req.get("sessionLabel") or "").strip() or None)
-                resp = runtime.execute_for_client(req, ident)
+                with peaks.request() if peaks else nullcontext():
+                    resp = runtime.execute_for_client(req, ident)
             finally:
                 listener_deadline.reset(token)
             conn.sendall((resp + "\n").encode("utf-8"))

@@ -10,6 +10,7 @@ automated latency, token-footprint, diff-efficiency, and error/escalation bottle
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -58,6 +59,7 @@ _writer_started = False
 _writer_lock = threading.Lock()
 _pruned_dirs: set[str] = set()
 _telemetry_ctx = threading.local()
+peak_counts = ContextVar("peak_counts", default=None)
 
 
 _UNSET = object()
@@ -286,6 +288,11 @@ def record_perf_event(event: dict[str, Any], *, sync: bool = False) -> None:
     if not telemetry_enabled():
         return
     try:
+        # Only fixed counters cross into the anonymous in-memory monitor.
+        counts = peak_counts.get()
+        if counts is not None:
+            for op in event.get("ops") or ():
+                counts[op if op in ("text", "eval", "waitfor", "click", "goto", "screenshot") else "other"] += 1
         now = datetime.now(timezone.utc)
         log_dir = get_log_dir()
         _prune_old_logs(log_dir)

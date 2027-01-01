@@ -799,6 +799,7 @@ Setup & Diagnostics
   fmu report-issue ...    Draft or submit a sanitized GitHub issue (--category --title --description [--confirmed-by-user] [--json])
   fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
   fmu --status [--json]   Show macOS menu bar, daemon & update status
+  fmu --peaks             Top ten CPU windows in the last five minutes (local RAM, request overlap only)
   fmu --perf [days]       Summarize recent fmu performance & error logs (~/.fmu/logs)
   fmu --perf --clear      Remove all recorded fmu session/perf logs (~/.fmu/logs/perf-*.jsonl)
   fmu --reset             Reset warm browser & macOS AX daemon state
@@ -817,6 +818,7 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
     if len(argv) >= 2 and argv[1] in (
         "mcp",
         "--mcp",
+        "--peaks",
         "--daemon",
         "daemon",
         "update",
@@ -2722,6 +2724,23 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
 def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     args = ["--help"] if help_requested else sys.argv[2:]
+    if command == "--peaks":
+        # A diagnostic must never start or upgrade a runtime.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            try:
+                conn.connect(DEFAULT_RUNTIME_SOCK)
+                conn.sendall(b'{"runtimeHandshake":true,"peakReport":true}\n')
+                with conn.makefile("r", encoding="utf-8") as response:
+                    report = json.loads(response.readline())
+            except (FileNotFoundError, ConnectionError, TimeoutError):
+                print("No reachable FMU daemon", file=sys.stderr)
+                return 1
+        if "windows" not in report:
+            print("Running daemon does not support --peaks", file=sys.stderr)
+            return 1
+        print(json.dumps(report))
+        return 0
     if command == "isolated":
         from fmu.isolated_chrome import run
 
