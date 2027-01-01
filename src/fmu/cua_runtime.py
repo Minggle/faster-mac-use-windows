@@ -765,10 +765,19 @@ class TabHandle(_AnnotationActions):
             self._initial_state = self.runtime.browser.execute_batch(init_req)
         self._fresh = True
 
+    def _check_bound_target(self) -> None:
+        # Session-only operations (close, keep, fetch, ...) must not follow a replacement.
+        if self.chrome_tab_id is not None:
+            sess = self.runtime.browser._tabs.get(self.tab_id)
+            if sess is not None:
+                self.runtime.browser._check_chrome_target(sess, self.chrome_tab_id, self.profile, self.window_id)
+
     def _ensure_initialized(self) -> None:
         if self._uninitialized:
             self._uninitialized = False
             self._initial_state = self.runtime.browser.execute_batch(dict(self._init_req))
+        else:
+            self._check_bound_target()
 
     @property
     def initial_state(self) -> str:
@@ -819,7 +828,7 @@ class TabHandle(_AnnotationActions):
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
-        elif self._uninitialized:
+        else:
             self._ensure_initialized()
 
     def _live_url(self) -> str:
@@ -1828,6 +1837,7 @@ class TabHandle(_AnnotationActions):
         return self
 
     def close(self, options: dict[str, Any] | bool | None = None, *, force: bool = False) -> str:
+        self._check_bound_target()
         self._fresh = False
         self._pending_steps.clear()
         self._pending_macros.clear()
@@ -1989,29 +1999,37 @@ class CuaNamespace:
         client, _ = self.runtime.browser.clients.lookup(self.agent_id)
         return self.runtime.browser.in_scope(tab_id, client.short_id if client is not None else None)
 
-    def _bind_existing_session(self, sess: Any) -> TabHandle:
+    def _bind_existing_session(self, sess: Any, chrome_tab_id: int | None = None) -> TabHandle:
         tid = str(sess.tab_id)
         want_mode = "extension" if sess.is_extension else "headless"
+        chrome_tid = sess._raw_page.chrome_tab_id if sess.is_extension else None
+        if chrome_tab_id is not None and chrome_tid != chrome_tab_id:
+            raise ValueError(f"Session {tid} does not match chromeTabId={chrome_tab_id}")
+        win_id = getattr(sess._raw_page, "window_id", None) if sess.is_extension else None
+        profile = sess._raw_page.profile_id if sess.is_extension else None
         existing = self.handles.get(tid)
+        # tabReplaced updates the page in place. Leave old references and queued
+        # form work pinned to the original tab, even when the session survives.
         if (
             isinstance(existing, TabHandle)
             and self.runtime.browser._tabs.get(tid) is sess
             and self.runtime.browser._is_session_alive(sess)
             and (existing.mode == want_mode or (existing.mode == "chrome" and sess.is_extension))
+            and existing.chrome_tab_id == chrome_tid
+            and existing.window_id in (None, win_id)
+            and existing.profile in (None, profile)
         ):
             return existing
-        chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None) if sess.is_extension else None
-        win_id = getattr(sess._raw_page, "window_id", None) if sess.is_extension else None
         h = TabHandle(
             self.runtime,
             tab_id=tid,
             url=None,
-            mode="extension" if sess.is_extension else "headless",
+            mode=want_mode,
             session_name=str(sess.group_name or self.runtime.browser.group_title(self.agent_id)),
             agent_id=self.agent_id,
             window_id=int(win_id) if win_id is not None else None,
             chrome_tab_id=int(chrome_tid) if chrome_tid is not None else None,
-            profile=sess._raw_page.profile_id if sess.is_extension else None,
+            profile=profile,
             reuse_existing=True,
             require_extension=bool(sess.is_extension),
         )
@@ -2113,7 +2131,7 @@ class CuaNamespace:
                     browser._check_chrome_target(b_s, chrome_tid, reuse_url=actual_url)
                 elif not _url_matches_target(b_s.last_url, actual_url):
                     continue
-                handle = self._bind_existing_session(b_s)
+                handle = self._bind_existing_session(b_s, chrome_tid)
                 if requested_origin:
                     handle._requested_origin = requested_origin
                 return handle
@@ -2350,7 +2368,7 @@ class CuaNamespace:
                 scope=self._session_scope,
             )
             if sess is not None:
-                return self._bind_existing_session(sess)
+                return self._bind_existing_session(sess, criteria)
             raise RuntimeError(
                 f"Chrome tab {int(criteria)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
             )
@@ -2381,7 +2399,7 @@ class CuaNamespace:
                     scope=self._session_scope,
                 )
                 if sess is not None:
-                    return self._bind_existing_session(sess)
+                    return self._bind_existing_session(sess, int(stripped))
                 found_num_h = self._lookup_handle_by_id(stripped)
                 if found_num_h is not None:
                     return found_num_h
@@ -2485,7 +2503,7 @@ class CuaNamespace:
                     self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id)
                     if tid is not None and tid not in (str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
                         raise ValueError(f"Conflicting session for chromeTabId={raw_ctid}")
-                    return selected(self._bind_existing_session(sess))
+                    return selected(self._bind_existing_session(sess, int(raw_ctid)))
                 raise RuntimeError(
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
                 )

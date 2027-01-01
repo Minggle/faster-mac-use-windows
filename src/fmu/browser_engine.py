@@ -1943,14 +1943,20 @@ class BrowserEngine:
         scope: str | None = None,
     ) -> BrowserTabSession | None:
         if chrome_tab_id is not None and not profile:
+            match = None
             for existing in list(self._tabs.values()):
                 if (
                     existing.is_extension
-                    and self._is_session_alive(existing)
                     and getattr(existing._raw_page, "chrome_tab_id", None) == int(chrome_tab_id)
                     and self._matches_chrome_filters(existing, None, window_id)
+                    and self._is_session_alive(existing)
                 ):
-                    return existing
+                    if match is None:
+                        match = existing
+                    elif match._raw_page.profile_id != existing._raw_page.profile_id:
+                        raise ValueError(f"ambiguous chromeTabId={chrome_tab_id}. Specify a profile.")
+            if match is not None:
+                return match
         if os.environ.get("FMU_USE_EXTENSION", "1") == "0":
             return None
         if not self._ext_bridge.is_connected():
