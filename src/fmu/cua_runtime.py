@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 from contextvars import copy_context
 from dataclasses import dataclass, field
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from .autofill_extract import normalize_target_origin
 from .cli import DEFAULT_RUNTIME_SOCK, SHARED_RUNTIME_SOCK, execute_via_daemon
 from .ext_bridge import _skip_summary
 from .browser_engine import BrowserEngine, _HAS_SCHEME_RE, _tab_request, _url_matches_target
+from .browser_session import BrowserTabSession
 from .mcp_schema import MCP_TOOL_SCHEMA as MCP_TOOL_SCHEMA
 from .platform import DesktopBackend, get_platform_backend
 from .request import FORM_ORIGIN_KEYS, _normalize_nav_url
@@ -35,14 +37,6 @@ from .stop_control import (
     is_user_stopped,
     notify_menubar_status,
 )
-
-try:
-    import tiktoken as _tiktoken
-
-    _ENC = _tiktoken.get_encoding("o200k_base")
-except Exception:
-    _ENC = None
-
 
 _TAB_FILTERS = {
     "chromeTabId", "windowId", "session", "mode", "sessionLabel", "requireExtension",
@@ -98,12 +92,27 @@ def _normalize_fetch_opts(opts: dict[str, Any] | None = None, kwargs: dict[str, 
     return spec
 
 
+@cache
+def _benchmark_encoding():
+    # A cold tiktoken cache can require a download. Never block daemon startup on it.
+    try:
+        import tiktoken
+    except ImportError:
+        return None
+    try:
+        return tiktoken.get_encoding("o200k_base")
+    except (ImportError, OSError, ValueError):
+        # Offline/proxy benchmarks use the existing character-count estimate.
+        return None
+
+
 def estimate_tokens(text: str) -> int:
     """Exact OpenAI o200k_base BPE token count."""
     if not text:
         return 0
-    if _ENC is not None:
-        return len(_ENC.encode_ordinary(text))
+    encoding = _benchmark_encoding()
+    if encoding is not None:
+        return len(encoding.encode_ordinary(text))
     return max(1, int(round(len(text) / 3.85)))
 
 
@@ -752,18 +761,35 @@ class TabHandle(_AnnotationActions):
             init_req["profile"] = str(profile)
         self._init_req = init_req
         self._requested_origin = normalize_target_origin(_normalize_nav_url(url))
-        if defer_init:
-            self._uninitialized = True
-            self._initial_state = ""
-        else:
-            self._uninitialized = False
-            self._initial_state = self.runtime.browser.execute_batch(init_req)
+        self._uninitialized = True
+        self._initial_state = ""
+        if not defer_init:
+            self._ensure_initialized()
         self._fresh = True
+
+    def _pin_chrome_id(self) -> None:
+        # Capture an ID assigned during creation before a replacement event
+        # changes the adapter, even if the caller never reads chromeTabId.
+        if self.chrome_tab_id is None and self.mode != "headless":
+            sess = self.runtime.browser._tabs.get(self.tab_id)
+            if sess is not None and sess.is_extension:
+                self.chrome_tab_id = sess._raw_page.chrome_tab_id
+                self.profile = sess._raw_page.profile_id or self.profile
+
+    def _check_bound_target(self) -> None:
+        # Session-only operations (close, keep, fetch, ...) must not follow a replacement.
+        if self.chrome_tab_id is not None:
+            sess = self.runtime.browser._tabs.get(self.tab_id)
+            if sess is not None:
+                self.runtime.browser._check_chrome_target(sess, self.chrome_tab_id, self.profile, self.window_id)
 
     def _ensure_initialized(self) -> None:
         if self._uninitialized:
             self._uninitialized = False
             self._initial_state = self.runtime.browser.execute_batch(dict(self._init_req))
+            self._pin_chrome_id()
+        else:
+            self._check_bound_target()
 
     @property
     def initial_state(self) -> str:
@@ -790,13 +816,9 @@ class TabHandle(_AnnotationActions):
             return self.chrome_tab_id
         if self._uninitialized and self.tab_id not in self.runtime.browser._tabs:
             self._ensure_initialized()
-        sess = self.runtime.browser._tabs.get(self.tab_id)
-        if sess is not None and sess.is_extension:
-            ctid = getattr(sess._raw_page, "chrome_tab_id", None)
-            if ctid is not None:
-                self.chrome_tab_id = int(ctid)
-                return self.chrome_tab_id
-        return None
+        else:
+            self._pin_chrome_id()
+        return self.chrome_tab_id
 
     def _visual(self, **options: Any) -> str:
         if options.get("dryRun"):
@@ -814,7 +836,7 @@ class TabHandle(_AnnotationActions):
             sess = self.runtime._get_agent_session(self.agent_id)
             if sess.active_outputs is not None and flushed:
                 sess.active_outputs.append(flushed)
-        elif self._uninitialized:
+        else:
             self._ensure_initialized()
 
     def _live_url(self) -> str:
@@ -1117,7 +1139,7 @@ class TabHandle(_AnnotationActions):
         result = self.runtime.browser.evaluate_value(
             code="", agent=self.agent_id, session=self.tab_id, mode=self.mode,
             session_name=self.session_name, window=self.window, window_id=self.window_id,
-            chrome_tab_id=self.chrome_tab_id, require_extension=self.require_extension,
+            chrome_tab_id=self.chrome_tab_id, profile=self.profile, require_extension=self.require_extension,
             step_override=step,
         )
         if is_user_stopped():
@@ -1220,6 +1242,7 @@ class TabHandle(_AnnotationActions):
             "window": self.window,
             "window_id": self.window_id,
             "chrome_tab_id": self.chrome_tab_id,
+            "profile": self.profile,
             "require_extension": self.require_extension,
             "step_override": {"op": "captchaStatus"},
         }
@@ -1230,6 +1253,7 @@ class TabHandle(_AnnotationActions):
         if fused_pre:
             eval_kwargs["pre_steps"] = fused_pre
         raw = self.runtime.browser.evaluate_value(**eval_kwargs)
+        self._pin_chrome_id()
         if isinstance(raw, dict):
             return raw
         if isinstance(raw, str) and raw.strip():
@@ -1338,7 +1362,10 @@ class TabHandle(_AnnotationActions):
                 cap = int(raw_cap)
         return self._read_value(code, cap)
 
-    def _read_value(self, code: str, cap: int | None, step: dict[str, Any] | None = None) -> Any:
+    def _read_value(
+        self, code: str, cap: int | None, step: dict[str, Any] | None = None,
+        *, text_reads: tuple[BrowserTabSession, list[str]] | None = None,
+    ) -> Any:
         self._fresh = False
         sess_cur = self.runtime._agents.get(self.agent_id)
         if sess_cur is not None:
@@ -1368,8 +1395,11 @@ class TabHandle(_AnnotationActions):
             "window": self.window,
             "window_id": self.window_id,
             "chrome_tab_id": self.chrome_tab_id,
+            "profile": self.profile,
             "require_extension": self.require_extension,
         }
+        if text_reads:
+            eval_kwargs["text_reads"] = text_reads
         if step:
             eval_kwargs["step_override"] = step
         if init_url is not None:
@@ -1384,6 +1414,7 @@ class TabHandle(_AnnotationActions):
             eval_kwargs["guarded"] = True
             self._guarded_next = False
         val = self.runtime.browser.evaluate_value(**eval_kwargs)
+        self._pin_chrome_id()
         if cap is not None and cap > 0 and isinstance(val, str) and len(val) > cap:
             return val[:cap]
         return val
@@ -1823,6 +1854,7 @@ class TabHandle(_AnnotationActions):
         return self
 
     def close(self, options: dict[str, Any] | bool | None = None, *, force: bool = False) -> str:
+        self._check_bound_target()
         self._fresh = False
         self._pending_steps.clear()
         self._pending_macros.clear()
@@ -1885,6 +1917,7 @@ class TabHandle(_AnnotationActions):
         eff_observe = "none" if quiet else (observe or pending_obs)
         receipt, self._autofill_receipt = self._autofill_receipt, ""
         if receipt and diff and not self.has_pending() and not (full_table or query or full_page):
+            self._check_bound_target()
             return receipt
         was_uninit = self._uninitialized
         self._uninitialized = False
@@ -1938,6 +1971,7 @@ class TabHandle(_AnnotationActions):
         _execution_options(payload, eff_observe, abortOnModal)
         out = self.runtime.browser.execute_batch(payload)
         if was_uninit:
+            self._pin_chrome_id()
             self._initial_state = out
         if self._pending_macros:
             macros = list(self._pending_macros)
@@ -1984,35 +2018,47 @@ class CuaNamespace:
         client, _ = self.runtime.browser.clients.lookup(self.agent_id)
         return self.runtime.browser.in_scope(tab_id, client.short_id if client is not None else None)
 
-    def _bind_existing_session(self, sess: Any) -> TabHandle:
+    def _bind_existing_session(self, sess: Any, chrome_tab_id: int | None = None) -> TabHandle:
         tid = str(sess.tab_id)
         want_mode = "extension" if sess.is_extension else "headless"
+        chrome_tid = sess._raw_page.chrome_tab_id if sess.is_extension else None
+        if chrome_tab_id is not None and chrome_tid != chrome_tab_id:
+            raise ValueError(f"Session {tid} does not match chromeTabId={chrome_tab_id}")
+        win_id = getattr(sess._raw_page, "window_id", None) if sess.is_extension else None
+        profile = sess._raw_page.profile_id if sess.is_extension else None
         existing = self.handles.get(tid)
+        # tabReplaced updates the page in place. Leave old references and queued
+        # form work pinned to the original tab, even when the session survives.
         if (
             isinstance(existing, TabHandle)
             and self.runtime.browser._tabs.get(tid) is sess
             and self.runtime.browser._is_session_alive(sess)
             and (existing.mode == want_mode or (existing.mode == "chrome" and sess.is_extension))
+            and existing.chrome_tab_id == chrome_tid
+            and existing.window_id in (None, win_id)
+            and existing.profile in (None, profile)
         ):
             return existing
-        chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None) if sess.is_extension else None
-        win_id = getattr(sess._raw_page, "window_id", None) if sess.is_extension else None
         h = TabHandle(
             self.runtime,
             tab_id=tid,
             url=None,
-            mode="extension" if sess.is_extension else "headless",
+            mode=want_mode,
             session_name=str(sess.group_name or self.runtime.browser.group_title(self.agent_id)),
             agent_id=self.agent_id,
             window_id=int(win_id) if win_id is not None else None,
             chrome_tab_id=int(chrome_tid) if chrome_tid is not None else None,
-            profile=sess._raw_page.profile_id if sess.is_extension else None,
+            profile=profile,
             reuse_existing=True,
             require_extension=bool(sess.is_extension),
         )
         h._requested_origin = normalize_target_origin(sess.last_url)
         self.handles[tid] = h
         return h
+
+    def _current_handle(self, handle: TabHandle) -> TabHandle:
+        sess = self.runtime.browser._tabs[handle.tab_id]
+        return self._bind_existing_session(sess) if sess.is_extension else handle
 
     def _lookup_handle_by_id(self, raw_id: str) -> TabHandle | None:
         key = str(raw_id or "").strip()
@@ -2032,7 +2078,7 @@ class CuaNamespace:
             if isinstance(h, TabHandle):
                 b_sess = self.runtime.browser._tabs.get(h.tab_id)
                 if b_sess is not None and self.runtime.browser._is_session_alive(b_sess):
-                    return h
+                    return self._current_handle(h)
 
         # 2. Cross-agent lookup in BrowserEngine._tabs (e.g. default agent inspecting `audit:t1`)
         for cand in candidates:
@@ -2108,7 +2154,7 @@ class CuaNamespace:
                     browser._check_chrome_target(b_s, chrome_tid, reuse_url=actual_url)
                 elif not _url_matches_target(b_s.last_url, actual_url):
                     continue
-                handle = self._bind_existing_session(b_s)
+                handle = self._bind_existing_session(b_s, chrome_tid)
                 if requested_origin:
                     handle._requested_origin = requested_origin
                 return handle
@@ -2315,6 +2361,7 @@ class CuaNamespace:
         if isinstance(tab_or_opts, dict):
             payload.update(tab_or_opts)
         elif isinstance(tab_or_opts, TabHandle):
+            tab_or_opts._check_bound_target()
             chrome_id = tab_or_opts.chromeTabId
             if chrome_id is not None:
                 payload.setdefault("chromeTabId", chrome_id)
@@ -2345,7 +2392,7 @@ class CuaNamespace:
                 scope=self._session_scope,
             )
             if sess is not None:
-                return self._bind_existing_session(sess)
+                return self._bind_existing_session(sess, criteria)
             self.runtime._prune_closed_tab_handles()
             raise RuntimeError(
                 f"Chrome tab {int(criteria)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
@@ -2377,7 +2424,7 @@ class CuaNamespace:
                     scope=self._session_scope,
                 )
                 if sess is not None:
-                    return self._bind_existing_session(sess)
+                    return self._bind_existing_session(sess, int(stripped))
                 self.runtime._prune_closed_tab_handles()
                 found_num_h = self._lookup_handle_by_id(stripped)
                 if found_num_h is not None:
@@ -2407,8 +2454,8 @@ class CuaNamespace:
                     for h in live_candidates:
                         b_s = self.runtime.browser._tabs.get(h.tab_id)
                         if b_s is not None and b_s.is_extension:
-                            return h
-                return live_candidates[0]
+                            return self._current_handle(h)
+                return self._current_handle(live_candidates[0])
 
             # Check other agent sessions' live tabs before attaching via MV3 bridge
             for b_tid, b_s in reversed(list(self.runtime.browser._tabs.items())):
@@ -2482,7 +2529,7 @@ class CuaNamespace:
                     self.runtime.browser._check_chrome_target(sess, int(raw_ctid), profile, win_id)
                     if tid is not None and tid not in (str(raw_ctid), sess.tab_id, sess.tab_id.removeprefix(f"{self.agent_id}:")):
                         raise ValueError(f"Conflicting session for chromeTabId={raw_ctid}")
-                    return selected(self._bind_existing_session(sess))
+                    return selected(self._bind_existing_session(sess, int(raw_ctid)))
                 self.runtime._prune_closed_tab_handles()
                 raise RuntimeError(
                     f"Chrome tab {int(raw_ctid)} not found; call cua.listTabs() to see active tabs or cua.createBrowserTab(...) to open a new tab"
@@ -2551,9 +2598,9 @@ class CuaNamespace:
                 for h in matched_handles:
                     u_val = h._live_url()
                     if u_val and u_val != "about:blank":
-                        return selected(h, u_val)
+                        return selected(self._current_handle(h), u_val)
                 if matched_handles and not want_url and not want_win:
-                    return matched_handles[0]
+                    return self._current_handle(matched_handles[0])
 
                 # Also check live sessions in the same agent scope (e.g. opened via declarative execute())
                 for b_tid, b_s in reversed(list(self.runtime.browser._tabs.items())):
@@ -2601,12 +2648,12 @@ class CuaNamespace:
                 if b_s is not None and self.runtime.browser._is_session_alive(b_s):
                     u_val = h._live_url()
                     if u_val and u_val != "about:blank":
-                        return h
+                        return self._current_handle(h)
         for h in reversed(list(self.handles.values())):
             if isinstance(h, TabHandle):
                 b_s = self.runtime.browser._tabs.get(h.tab_id)
                 if b_s is not None and self.runtime.browser._is_session_alive(b_s):
-                    return h
+                    return self._current_handle(h)
         for b_tid, b_s in reversed(list(self.runtime.browser._tabs.items())):
             if self._shares_session(b_tid) and self.runtime.browser._is_session_alive(b_s):
                 b_url = str(getattr(b_s, "last_url", "") or getattr(b_s._raw_page, "url", "") or "")
@@ -2981,6 +3028,7 @@ class CuaNamespace:
             if item is None:
                 continue
             if isinstance(item, TabHandle):
+                item._check_bound_target()
                 tab_ids.add(item.tab_id)
                 cid = item.id
                 if isinstance(cid, int) and not isinstance(cid, bool):
@@ -3168,6 +3216,7 @@ class CuaNamespace:
         if isinstance(options, dict) and (filters := _tab_filters(options)):
             source = self._autofill_reference(source)
             if isinstance(source, TabHandle):
+                source._check_bound_target()
                 source = {"session": source.tab_id}
             if source is None or isinstance(source, dict):
                 source = _tab_options(source or {}, filters)
@@ -3237,6 +3286,39 @@ class CuaNamespace:
     def getState(self) -> str:
         items = [f"{k}:{type(v).__name__}" for k, v in self.handles.items()]
         return f"# cua agent={self.agent_id} handles=[{', '.join(items)}]"
+
+
+# Only adjacent, side-effect-free output statements. Never interpret eval JS,
+# dynamic selectors, expressions, assignments, or control flow as independent.
+_LITERAL_TEXT = re.compile(
+    r"""(?P<print>print\()?([A-Za-z_]\w*)\.textValue\((["'])([ #.a-zA-Z0-9_-]*)\3\)(?(print)\))"""
+)
+
+
+def _text_run(
+    items: list[tuple[str, str, str]], start: int, env: dict[str, Any], default_print: Any,
+) -> list[tuple[bool, str]]:
+    matches = []
+    for kind, src, _ in items[start:start + 16]:
+        match = _LITERAL_TEXT.fullmatch(src) if kind == "stmt" else None
+        if not match or (matches and match[2] != matches[0][2]):
+            break
+        if match[1] and env.get("print") is not default_print:
+            break
+        matches.append(match)
+    if len(matches) < 2:
+        return []
+    tab = env.get(matches[0][2])
+    if (type(tab) is not TabHandle or tab.mode != "headless" or tab._uninitialized
+            or tab.has_pending() or tab._guarded_next or "textValue" in vars(tab)):
+        return []
+    browser = tab.runtime.browser
+    session = browser._tabs.get(tab.tab_id)
+    if (tab.chrome_tab_id is not None or tab.require_extension or session is None
+            or session.is_extension or browser._is_cdp_chrome):
+        return []
+    values = tab._read_value("", None, text_reads=(session, [m[4] for m in matches]))
+    return [(bool(m[1]), value) for m, value in zip(matches, values, strict=True)]
 
 
 class _ConsoleProxy:
@@ -5035,7 +5117,8 @@ class FasterMacUseRuntime:
             last_handle: AppHandle | TabHandle | None = None
             console = _ConsoleProxy(outputs)
             sess.repl_env["__builtins__"] = _REPL_SAFE_BUILTINS
-            sess.repl_env["print"] = console.log
+            default_print = console.log
+            sess.repl_env["print"] = default_print
             sess.repl_env["console"] = console
             sess.repl_env["JSON"] = _JSON_PROXY
             sess.repl_env.setdefault("json", json)
@@ -5065,10 +5148,23 @@ class FasterMacUseRuntime:
                         outputs.append(str(val))
 
             try:
-                for kind, item_src, raw_src in exec_items:
+                consumed = 0
+                for index, (kind, item_src, raw_src) in enumerate(exec_items):
+                    if index < consumed:
+                        continue
                     stmt_allows_stopped = is_standalone_stop_control_code(item_src, allow_stop=True)
                     if not stmt_allows_stopped and is_user_stopped():
                         return USER_STOPPED_ERROR
+
+                    if ".textValue(" in item_src and index + 1 < len(exec_items):
+                        reads = _text_run(exec_items, index, sess.repl_env, default_print)
+                        if reads:
+                            consumed = index + len(reads)
+                            for printed, value in reads:
+                                (console.log if printed else _emit_expr_val)(value)
+                            if is_user_stopped():
+                                return USER_STOPPED_ERROR
+                            continue
 
                     if kind == "block":
                         try:
@@ -6224,12 +6320,14 @@ class _DaemonStopSignal(BaseException):
 
 
 def serve_runtime_daemon(socket_path: str | None = None) -> None:
+    from contextlib import nullcontext
     import signal
     import threading
 
     backend = get_platform_backend()
     ipc = backend.make_runtime_ipc(socket_path)
     runtime_box: list[FasterMacUseRuntime] = []
+    peaks_box: list[Any] = []
     stop_ev = threading.Event()
     in_shutdown = False
     shutdown_ran = False
@@ -6252,6 +6350,21 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
         rt._is_mcp_stdio = False
         rt.browser.ensure_bridge()
         runtime_box.append(rt)
+
+        if sys.platform == "darwin":
+            from fmu.telemetry import telemetry_enabled
+
+            if telemetry_enabled():
+                from fmu.peaks import Peaks
+
+                peaks = Peaks()
+                peaks_box.append(peaks)
+                threading.Thread(
+                    target=peaks.sample,
+                    args=(rt.browser, stop_ev),
+                    name="fmu-cpu",
+                    daemon=True,
+                ).start()
 
         def _maintenance_sweeper() -> None:
             from fmu.telemetry import record_perf_event, sanitize_error
@@ -6314,9 +6427,13 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
             runtime_box[0].shutdown()
 
     def _handle_req(req: dict[str, Any], pid: int | None) -> dict[str, Any]:
+        peaks = peaks_box[0] if peaks_box else None
         if req.get("runtimeHandshake"):
             from fmu import __version__
 
+            if req.get("peakReport"):
+                report = {"windows": peaks.report() if peaks else []}
+                return {"text": json.dumps(report)}
             return {"text": json.dumps({"runtimeVersion": __version__, "conditionWaits": True, "formTargets": True})}
         from time import monotonic
         from fmu.cli import listener_timeout_s
@@ -6327,7 +6444,8 @@ def serve_runtime_daemon(socket_path: str | None = None) -> None:
         token = listener_deadline.set(monotonic() + listener_timeout_s(req, include_uploads=False))
         try:
             ident = resolve_caller(pid, label=str(req.get("sessionLabel") or "").strip() or None)
-            return {"text": runtime_box[0].execute_for_client(req, ident)}
+            with peaks.request() if peaks else nullcontext():
+                return {"text": runtime_box[0].execute_for_client(req, ident)}
         finally:
             listener_deadline.reset(token)
 

@@ -647,6 +647,88 @@ class TestMultiProfileBridge(unittest.TestCase):
             self.assertNotEqual(new.chromeTabId, tab.chromeTabId)
             self.assertEqual(new.url(), target)
 
+    def test_replaced_tab_rebinds_without_retargeting_old_handles(self) -> None:
+        first, second = self._make_two_profiles()
+        rt = FasterMacUseRuntime()
+        rt.browser._ext_bridge_inst = self.bridge
+        self.addCleanup(rt.shutdown)
+        origin = "https://fixture.invalid"
+        first.tabs[0]["url"] = origin + "/form"
+        dispatch = first._dispatch
+
+        def mv3(method, params):
+            result = dispatch(method, params)
+            if method == "executeBatch" and params.get("returnRawEval"):
+                result["rawEvalValues"] = [origin]
+            return result
+
+        first._dispatch = mv3
+        tab = rt.cua.getTab(101, profile=first.profile_id)
+        for new_id in (302, 303):
+            old, old_id = tab, tab.chromeTabId
+            self.assertIs(rt.cua.getTab(old_id), old)
+            plan = {"chromeTabId": old_id, "formDocument": "old", "documentToken": "old"}
+            if old_id == 101:
+                old.fill("#field", "pending")
+            first.tabs[0]["tabId"] = new_id
+            rt.browser._on_extension_event({
+                "type": "tabReplaced", "profileId": first.profile_id, "oldTabId": old_id, "newTabId": new_id,
+            })
+            # A replacement can arrive after lookup but before binding.
+            with mock.patch.object(rt.browser, "attach_existing_tab", return_value=rt.browser._tabs[old.tab_id]):
+                with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                    rt.cua.getTab(old_id)
+            tab = rt.cua.getTab(new_id)
+            self.assertIsNot(tab, old)
+            self.assertEqual((tab.tab_id, tab.chromeTabId, tab.profile), (old.tab_id, new_id, first.profile_id))
+            self.assertFalse(tab.has_pending())
+            self.assertEqual(tab.evalValue("location.origin"), origin)
+            self.assertIs(rt.cua.getTab(str(new_id)), tab)
+            self.assertIs(rt.cua.createBrowserTab("extension", chromeTabId=new_id, reuseExisting=True), tab)
+            self.assertEqual(old.chromeTabId, old_id)
+            with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                old.evalValue("location.origin")
+            with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                old.keep()
+            with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                old.close()
+            with mock.patch.object(rt.browser, "close_agent_tabs") as close:
+                with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                    rt.cua.closeMyTabs(tabs=[old])
+                close.assert_not_called()
+            with mock.patch.object(tab, "prepareAutofill") as prepare:
+                with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                    rt.cua.prepareAutofill(old, {"profile": first.profile_id})
+                prepare.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "tab mismatch"):
+                tab.applyAutofill(plan, {})
+            with self.assertRaisesRegex(ValueError, "document changed"):
+                tab.applyAutofill(dict(plan, chromeTabId=new_id, documentToken="other"), {})
+            with self.assertRaises(RuntimeError):
+                rt.cua.getTab(new_id, profile=second.profile_id)
+            self.assertIs(rt.cua.getTab(new_id, profile=first.profile_id, windowId=first.window_id), tab)
+
+    def test_new_extension_handle_is_pinned_before_first_id_read(self) -> None:
+        first, _ = self._make_two_profiles()
+        rt = FasterMacUseRuntime()
+        rt.browser._ext_bridge_inst = self.bridge
+        self.addCleanup(rt.shutdown)
+        url = "https://fixture.invalid/"
+        old = rt.cua.createBrowserTab("extension", url, profile=first.profile_id)
+        for new_id, selector in enumerate((old.tab_id, None, url, "fixture.invalid"), 305):
+            original = first.tabs[-1]["tabId"]
+            first.tabs[-1]["tabId"] = new_id
+            rt.browser._on_extension_event({
+                "type": "tabReplaced", "profileId": first.profile_id, "oldTabId": original, "newTabId": new_id,
+            })
+            self.assertEqual(old.chromeTabId, original)
+            with self.assertRaisesRegex(ValueError, "chromeTabId"):
+                old.evalValue("location.origin")
+            fresh = rt.cua.getTab(selector)
+            self.assertIsNot(fresh, old)
+            self.assertIs(fresh, rt.cua.getTab(new_id))
+            old = fresh
+
     def test_implicit_sessions_distinguish_same_tab_id_across_profiles(self) -> None:
         first, second = self._make_two_profiles()
         second.tabs[0]["tabId"] = 101
@@ -674,6 +756,12 @@ class TestMultiProfileBridge(unittest.TestCase):
             )
         by_window = rt.cua.getTab({"chromeTabId": 101, "windowId": second.window_id})
         self.assertEqual(by_window.profile, second.profile_id)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            rt.cua.getTab(101)
+        other = rt.cua.getTab(101, profile=first.profile_id)
+        with mock.patch.dict(rt.browser._tabs, {by_window.tab_id: rt.browser._tabs[other.tab_id]}):
+            with self.assertRaisesRegex(ValueError, "profile"):
+                by_window.evalValue("location.origin")
         self.bridge.call_rpc("listTabs", {"profile": first.profile_id})
         self.assertIs(rt.cua.getTab({"session": by_window.tab_id, "url": second.tabs[0]["url"]}), by_window)
         with self.assertRaisesRegex(ValueError, "origin"):

@@ -73,7 +73,7 @@ def client(monkeypatch):
     tab = TabHandle(rt, "t1", chrome_tab_id=10, defer_init=True)
     tab.initial_state = ""
     rt.cua.handles["t1"] = tab
-    rt.browser._tabs["t1"] = SimpleNamespace(_raw_page=page, _exec_lock=RLock(), is_extension=True)
+    rt.browser._tabs["t1"] = SimpleNamespace(tab_id="t1", _raw_page=page, _exec_lock=RLock(), is_extension=True)
     state = SimpleNamespace(
         page=page, tab=tab, rt=rt, writes=0, origin=ORIGIN, document="first", reject=False,
         plan={"target_origin": ORIGIN, "chromeTabId": 10, "documentToken": "first", "formDocument": "first",

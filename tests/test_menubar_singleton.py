@@ -21,6 +21,74 @@ from fmu import mac_engine
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_menubar_recovers_refused_socket_without_signalling_stale_pid(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sock_path = "ax.sock"
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(sock_path)
+    Path(sock_path + ".lock").write_text("12345\n")
+    monkeypatch.setenv("FMU_AX_SOCK", sock_path)
+    monkeypatch.setenv("FMU_MENUBAR", "1")
+    with (
+        mock.patch.object(mac_engine, "_resolve_ax_binary", return_value=Path(__file__)),
+        mock.patch.object(mac_engine.os, "kill", side_effect=AssertionError("stale PID")),
+        mock.patch.object(mac_engine.subprocess, "run"),
+        mock.patch.object(mac_engine.subprocess, "Popen") as spawn,
+        mock.patch.object(mac_engine, "reap_process_in_background"),
+        mock.patch.object(mac_engine.MacNativeEngine, "_can_connect", side_effect=[False, True]),
+        mock.patch.object(mac_engine, "record_perf_event") as error,
+        socket.socket(socket.AF_UNIX) as listener,
+    ):
+        def start(*args, **kwargs):
+            listener.bind(sock_path)
+            listener.listen()
+            return mock.Mock()
+
+        spawn.side_effect = start
+        with mock.patch.object(socket.socket, "recv", return_value=b"ok\n"):
+            mac_engine.notify_menubar_status("idle", sync=True)
+        spawn.assert_called_once()
+        error.assert_not_called()
+        with listener.accept()[0] as conn:
+            assert json.loads(conn.recv(4096))["statusUpdate"]["state"] == "idle"
+
+
+def test_status_update_does_not_boot_while_stopped(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FMU_STOP_FILE", "stopped")
+    Path("stopped").touch()
+    with mock.patch.object(mac_engine.MacNativeEngine, "ensure_daemon") as boot:
+        with pytest.raises(FileNotFoundError):
+            mac_engine._send_status_update_persistent(None, "ax.sock", {"state": "idle"})
+        boot.assert_not_called()
+
+
+def test_runtime_start_timeout_reaps_own_child(tmp_path, monkeypatch):
+    from fmu import cli
+
+    monkeypatch.chdir(tmp_path)
+    clock = [0.0]
+
+    def fake_monotonic():
+        clock[0] += 5.0
+        return clock[0]
+
+    with (
+        mock.patch.object(cli.subprocess, "Popen") as spawn,
+        mock.patch.object(cli.time, "sleep"),
+        mock.patch.object(cli.time, "monotonic", side_effect=fake_monotonic),
+        mock.patch("fmu.stop_control.reap_process_in_background") as reaper,
+    ):
+        child = spawn.return_value
+        child.poll.return_value = None
+        child.returncode = None
+        with pytest.raises(TimeoutError, match="DAEMON_START_TIMEOUT"):
+            cli.execute_via_daemon({"listTabs": True}, ROOT / "bin/fmu", "rt.sock")
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()
+        reaper.assert_not_called()
+
+
 def _rpc(sock_path: Path, payload: dict[str, object]) -> str:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(5.0)
@@ -211,9 +279,11 @@ def test_runtime_daemon_exits_when_parent_pid_dies() -> None:
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         daemon: subprocess.Popen[bytes] | None = None
         try:
+            # Cold startup must not wait for optional benchmark tokenizer downloads.
+            Path(tmp_dir, "tiktoken.py").write_text("raise SystemExit('unexpected tokenizer import')\n")
             env = {
                 **os.environ,
-                "PYTHONPATH": str(ROOT / "src"),
+                "PYTHONPATH": os.pathsep.join([tmp_dir, str(ROOT / "src")]),
                 "FMU_RUNTIME_SOCK": str(sock_path),
                 "FMU_BRIDGE_PORT": "0",
                 "FMU_MENUBAR": "0",

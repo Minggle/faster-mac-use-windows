@@ -1999,18 +1999,27 @@ class BrowserEngine:
     ) -> BrowserTabSession | None:
         if chrome_tab_id is not None and not profile:
             target_ctid = int(chrome_tab_id)
+            match: BrowserTabSession | None = None
+            stale_removed = False
             for existing_tid, existing in list(self._tabs.items()):
                 if (
                     existing.is_extension
                     and getattr(existing._raw_page, "chrome_tab_id", None) == target_ctid
                     and self._matches_chrome_filters(existing, None, window_id)
                 ):
-                    if self._is_session_alive(existing, check_remote=True):
-                        return existing
-                    with self._state_lock:
-                        self._tabs.pop(existing_tid, None)
-                    if self._ext_bridge.is_connected():
-                        return None
+                    if not self._is_session_alive(existing, check_remote=True):
+                        with self._state_lock:
+                            self._tabs.pop(existing_tid, None)
+                        stale_removed = True
+                        continue
+                    if match is None:
+                        match = existing
+                    elif match._raw_page.profile_id != existing._raw_page.profile_id:
+                        raise ValueError(f"ambiguous chromeTabId={chrome_tab_id}. Specify a profile.")
+            if match is not None:
+                return match
+            if stale_removed and self._ext_bridge.is_connected():
+                return None
         if os.environ.get("FMU_USE_EXTENSION", "1") == "0":
             return None
         if not self._ext_bridge.is_connected():
@@ -4633,9 +4642,11 @@ class BrowserEngine:
         window: str | None = None,
         window_id: int | None = None,
         chrome_tab_id: int | None = None,
+        profile: str | None = None,
         reuse_existing: bool = False,
         require_extension: bool = False,
         step_override: dict[str, Any] | None = None,
+        text_reads: tuple[BrowserTabSession, list[str]] | None = None,
         pre_steps: list[dict[str, Any]] | None = None,
         guarded: bool = False,
         max_chars: int | None = None,
@@ -4699,9 +4710,12 @@ class BrowserEngine:
             )
             if (
                 tab_id not in self._tabs
+                or (text_reads and self._tabs[tab_id] is not text_reads[0])
                 or not self._is_session_alive(self._tabs[tab_id])
                 or (needs_ext and not self._tabs[tab_id].is_extension)
             ):
+                if text_reads:
+                    raise ValueError(f"Session {tab_id} no longer matches the original tab")
                 sess = self._create_tab_inner(
                     url=restore_url,
                     mode=mode,
@@ -4711,6 +4725,7 @@ class BrowserEngine:
                     window=window,
                     window_id=window_id,
                     chrome_tab_id=chrome_tab_id,
+                    profile=profile,
                     reuse_existing=(reuse_existing or force_reattach),
                     require_extension=req_ext,
                     reattach=(force_reattach or (url is None and tab_id not in self._tab_last_urls)),
@@ -4718,7 +4733,7 @@ class BrowserEngine:
                 )
             else:
                 sess = self._tabs[tab_id]
-                self._check_chrome_target(sess, chrome_tab_id, reuse_url=url if reuse_existing else None)
+                self._check_chrome_target(sess, chrome_tab_id, profile, window_id, reuse_url=url if reuse_existing else None)
                 if (
                     url
                     and url != "about:blank"
@@ -4739,6 +4754,9 @@ class BrowserEngine:
                 norm_pre = [normalize_step_dict(dict(ps)) for ps in (pre_steps or []) if isinstance(ps, dict)]
                 step_item = normalize_step_dict(dict(step_override)) if step_override is not None else {"op": "eval", "code": str(code)}
                 all_steps = [*norm_pre, step_item]
+                if text_reads:
+                    all_steps = [{"op": "text", "selector": sel, "maxChars": 4000} for sel in text_reads[1]]
+                    step_item = all_steps[-1]
                 if guarded:
                     _check_guard_budget(all_steps)
                 op_name = str(step_item.get("op") or "eval").lower()
@@ -4810,6 +4828,7 @@ class BrowserEngine:
                         "agent": agent_id,
                         "steps": all_steps,
                         **({"guarded": True} if guarded else {}),
+                        **({"stopOnTextError": True} if text_reads else {}),
                         "settle": bool(norm_pre),
                         "skipSnapshot": True,
                         "returnRawEval": True,
@@ -4829,11 +4848,19 @@ class BrowserEngine:
                 raw_vals = res.get("rawEvalValues")
                 eval_outs = res.get("evalOutputs")
                 ret_val: Any = None
-                if isinstance(raw_vals, list) and raw_vals:
-                    ret_val = raw_vals[-1]
-                elif isinstance(eval_outs, list) and eval_outs:
-                    ret_val = eval_outs[-1]
-                ret_val, out_str, was_trunc = _cap_return_val(ret_val)
+                if text_reads:
+                    if errs:
+                        ops_list = ops_list[:len(raw_vals) + 1]
+                    capped = [_cap_return_val(v) for v in raw_vals]
+                    ret_val = [v for v, _, _ in capped]
+                    out_str = "".join(raw for _, raw, _ in capped)
+                    was_trunc = any(truncated for _, _, truncated in capped)
+                else:
+                    if isinstance(raw_vals, list) and raw_vals:
+                        ret_val = raw_vals[-1]
+                    elif isinstance(eval_outs, list) and eval_outs:
+                        ret_val = eval_outs[-1]
+                    ret_val, out_str, was_trunc = _cap_return_val(ret_val)
                 tm = res.get("timings") if isinstance(res.get("timings"), dict) else {}
                 exec_ms = float(tm.get("execMs") or 0.0)
                 tot_js_ms = float(tm.get("totalInPageMs") or 0.0)
@@ -4852,7 +4879,7 @@ class BrowserEngine:
                     "session": sess.tab_id,
                     "target": sanitize_url_target(sess.last_url),
                     "ops": ops_list or [op_name],
-                    "step_count": len(all_steps),
+                    "step_count": len(ops_list),
                     "els": 0,
                     "mode_out": "unchanged",
                     "out_chars": len(out_str),
@@ -4887,7 +4914,7 @@ class BrowserEngine:
             try:
                 return _run_once(False)
             except _RPC_OR_IO_ERRORS as exc:
-                if guarded:
+                if guarded or text_reads:
                     raise
                 msg = str(exc)
                 if any(
