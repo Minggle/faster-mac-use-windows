@@ -190,6 +190,10 @@ def _connect(key: str, create: bool) -> socket.socket:
 
 
 def run(argv: list[str]) -> int:
+    if argv[:1] == ["chat"]:
+        from fmu.isolated_chat import run as chat
+        return chat(argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="fmu isolated", description="Disposable full Chrome for human handoff. "
         "Idle profiles expire after 15 minutes. Keep until the original tab closes or explicit close. "
