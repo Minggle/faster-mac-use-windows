@@ -4581,6 +4581,7 @@ class BrowserEngine:
         window: str | None = None,
         window_id: int | None = None,
         chrome_tab_id: int | None = None,
+        profile: str | None = None,
         reuse_existing: bool = False,
         require_extension: bool = False,
         step_override: dict[str, Any] | None = None,
@@ -4659,6 +4660,7 @@ class BrowserEngine:
                     window=window,
                     window_id=window_id,
                     chrome_tab_id=chrome_tab_id,
+                    profile=profile,
                     reuse_existing=(reuse_existing or force_reattach),
                     require_extension=req_ext,
                     reattach=(force_reattach or (url is None and tab_id not in self._tab_last_urls)),
@@ -4666,7 +4668,7 @@ class BrowserEngine:
                 )
             else:
                 sess = self._tabs[tab_id]
-                self._check_chrome_target(sess, chrome_tab_id, reuse_url=url if reuse_existing else None)
+                self._check_chrome_target(sess, chrome_tab_id, profile, window_id, reuse_url=url if reuse_existing else None)
                 if (
                     url
                     and url != "about:blank"
