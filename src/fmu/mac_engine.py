@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 from fmu.platform.macos.desktop import (
@@ -14,11 +15,8 @@ from fmu.platform.macos.desktop import (
     MacNativeEngine,
     _atomic_copy_binary,
     _menubar_socket_path,
-    _pid_alive,
     _pkill_daemon_pattern,
-    _read_lock_pid,
     _resolve_ax_binary,
-    _terminate_and_wait_pid,
     parse_menubar_ax_trusted,
     parse_menubar_fields,
     parse_menubar_pid,
@@ -55,12 +53,9 @@ __all__ = [
     "MacNativeEngine",
     "_atomic_copy_binary",
     "_menubar_socket_path",
-    "_pid_alive",
     "_pkill_daemon_pattern",
-    "_read_lock_pid",
     "_resolve_ax_binary",
     "_send_status_update_persistent",
-    "_terminate_and_wait_pid",
     "clear_user_stop",
     "engage_user_stop",
     "get_menubar_status",
@@ -71,6 +66,7 @@ __all__ = [
     "is_standalone_stop_control_request",
     "is_user_stopped",
     "notify_menubar_status",
+    "os",
     "parse_menubar_ax_trusted",
     "parse_menubar_fields",
     "parse_menubar_pid",

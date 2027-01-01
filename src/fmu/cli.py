@@ -485,6 +485,7 @@ def execute_via_daemon(
                         stdin=subprocess.DEVNULL,
                         **backend.detached_popen_kwargs(),
                     )
+                timed_out = False
                 try:
                     # Windows cold imports/antivirus scanning can exceed 1.2s.
                     # Poll readiness, not a fixed count whose budget varies with
@@ -501,12 +502,19 @@ def execute_via_daemon(
                             )
                         time.sleep(0.025)
                     else:
+                        timed_out = True
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
                         raise TimeoutError(
                             "DAEMON_START_TIMEOUT: fmu daemon did not become ready"
                             + _boot_diagnostic(boot_log)
                         )
                 finally:
-                    if proc.returncode is None:
+                    if not timed_out and proc.returncode is None:
                         reap_process_in_background(proc, name="fmu-daemon-reaper")
                 if capability:
                     _, pid = _daemon_handshake(socket_path, capability)
@@ -866,6 +874,10 @@ Site2CLI (0-tab)
 
 Browser & Chrome
   fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
+  fmu isolated create URL              Start a background Chrome window with a disposable profile
+  fmu isolated attach ID [--goto URL]  Check or navigate the original isolated tab
+  fmu isolated chat --help             Inspect or control a kept chat using private stdin
+  fmu isolated keep ID | close ID      Keep for handoff or dispose of that Chrome profile
   fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
   fmu click TARGET        Click an @uid or label
   fmu fill TARGET VALUE   Fill a field by @uid or label
@@ -907,6 +919,7 @@ Setup & Diagnostics
   fmu report-issue ...    Draft or submit a sanitized GitHub issue (--category --title --description [--confirmed-by-user] [--json])
   fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
   fmu --status [--json]   Show macOS menu bar, daemon & update status
+  fmu --peaks             Top ten CPU windows in the last five minutes (local RAM, request overlap only)
   fmu --perf [days]       Summarize recent fmu performance & error logs (~/.fmu/logs)
   fmu --perf --clear      Remove all recorded fmu session/perf logs (~/.fmu/logs/perf-*.jsonl)
   fmu --reset             Reset warm browser & native desktop daemon state
@@ -925,6 +938,7 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
     if len(argv) >= 2 and argv[1] in (
         "mcp",
         "--mcp",
+        "--peaks",
         "--daemon",
         "daemon",
         "update",
@@ -932,6 +946,7 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--status",
         "status",
         "--menubar",
+        "isolated",
         "autofill-plan",
         "--autofill-plan",
         "learn",
@@ -2829,6 +2844,30 @@ def _run_shell(command: str, args: list[str], entry: Path) -> int:
 def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     args = ["--help"] if help_requested else sys.argv[2:]
+    if command == "--peaks":
+        if sys.platform != "darwin":
+            print("CPU peak reporting is only supported on macOS", file=sys.stderr)
+            return 1
+        # A diagnostic must never start or upgrade a runtime.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            try:
+                conn.connect(DEFAULT_RUNTIME_SOCK)
+                conn.sendall(b'{"runtimeHandshake":true,"peakReport":true}\n')
+                with conn.makefile("r", encoding="utf-8") as response:
+                    report = json.loads(response.readline())
+            except (FileNotFoundError, ConnectionError, TimeoutError):
+                print("No reachable FMU daemon", file=sys.stderr)
+                return 1
+        if "windows" not in report:
+            print("Running daemon does not support --peaks", file=sys.stderr)
+            return 1
+        print(json.dumps(report))
+        return 0
+    if command == "isolated":
+        from fmu.isolated_chrome import run
+
+        return run(sys.argv[2:])
     if command == "diff" and args[:1] == ["screenshot"]:
         import argparse
         from fmu.visual_diff import diff_screenshots

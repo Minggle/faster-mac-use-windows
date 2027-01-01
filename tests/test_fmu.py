@@ -2870,7 +2870,7 @@ global.chrome = {
             rt.shutdown()
 
     def test_ensure_daemon_strips_test_env_for_default_ax_socket(self) -> None:
-        from fmu.mac_engine import DEFAULT_SOCK, MacNativeEngine
+        from fmu.mac_engine import MacNativeEngine
 
         captured: list[dict[str, str] | None] = []
 
@@ -2888,30 +2888,24 @@ global.chrome = {
         with tempfile.TemporaryDirectory(prefix="fmu-ax-env-") as tmp:
             fake_bin = Path(tmp) / "fmu-ax"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-            marker = Path(f"{DEFAULT_SOCK}.boot.lock")
-            saved_marker = marker.read_text(encoding="utf-8") if marker.exists() else None
-            try:
-                eng = MacNativeEngine(socket_path=DEFAULT_SOCK)
-                with (
-                    mock.patch("fmu.mac_engine.LIVE_SOCK", DEFAULT_SOCK),
-                    mock.patch("fmu.mac_engine._resolve_ax_binary", return_value=fake_bin),
-                    mock.patch.object(eng, "_can_connect", side_effect=[False, True]),
-                    mock.patch("fmu.mac_engine.subprocess.run"),
-                    mock.patch("fmu.mac_engine.subprocess.Popen", side_effect=_fake_popen),
-                    mock.patch.object(Path, "unlink"),
-                    mock.patch.dict(
-                        os.environ,
-                        {"FMU_TRACE": str(Path(tmp) / "trace.jsonl")},
-                    ),
-                ):
-                    eng.ensure_daemon()
-                self.assertEqual(len(captured), 1)
-                self.assertIsNotNone(captured[0])
-                for leaked in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE"):
-                    self.assertNotIn(leaked, captured[0])
-            finally:
-                if saved_marker is not None:
-                    marker.write_text(saved_marker, encoding="utf-8")
+            sock = str(Path(tmp) / "live.sock")
+            eng = MacNativeEngine(socket_path=sock)
+            with (
+                mock.patch("fmu.mac_engine.LIVE_SOCK", sock),
+                mock.patch("fmu.mac_engine._resolve_ax_binary", return_value=fake_bin),
+                mock.patch.object(eng, "_can_connect", side_effect=[False, True]),
+                mock.patch("fmu.mac_engine.subprocess.run"),
+                mock.patch("fmu.mac_engine.subprocess.Popen", side_effect=_fake_popen),
+                mock.patch.dict(
+                    os.environ,
+                    {"FMU_TRACE": str(Path(tmp) / "trace.jsonl")},
+                ),
+            ):
+                eng.ensure_daemon()
+            self.assertEqual(len(captured), 1)
+            self.assertIsNotNone(captured[0])
+            for leaked in ("FMU_RUNTIME_SOCK", "FMU_LOG_DIR", "FMU_TRACE"):
+                self.assertNotIn(leaked, captured[0])
 
     def test_csp_host_persistence_idle_debugger_detach_and_cold_reconnect_grace(self) -> None:
         from fmu.browser_engine import BrowserEngine

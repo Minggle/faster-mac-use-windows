@@ -5106,6 +5106,10 @@ ${expr}
       } catch (err) {
         // A submit-only batch may have no preceding fill to mark it as a form.
         if (err instanceof FormValidationError && !formBatch) throw err;
+        if (req.stopOnTextError && op === "text") {
+          errors.push(`step 1 (text): ${err.message || err}`);
+          break;
+        }
         if (req.guarded && (op === "eval" || op === "evaluate")) throw err;
         errors.push(`step ${stepNum} (${op}): ${err.message || err}`);
       }

@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -176,52 +175,6 @@ def _pkill_daemon_pattern(socket_path: str) -> str:
     return rf"(^|/)fmu-ax --daemon {re.escape(socket_path)}$"
 
 
-def _read_lock_pid(lock_path: Path) -> int | None:
-    try:
-        raw = lock_path.read_text(encoding="utf-8").strip().splitlines()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    tok = raw[0].strip()
-    if tok.isdigit():
-        pid = int(tok)
-        if pid > 1 and pid != os.getpid():
-            return pid
-    return None
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def _terminate_and_wait_pid(pid: int, timeout_s: float = 2.0) -> None:
-    if not _pid_alive(pid):
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return
-        time.sleep(0.02)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        return
-    kill_deadline = time.monotonic() + 0.5
-    while time.monotonic() < kill_deadline and _pid_alive(pid):
-        time.sleep(0.02)
-
-
 def _resolve_ax_binary(
     root_dir: Path | None = None,
     cache_dir: Path | None = None,
@@ -380,7 +333,6 @@ class MacNativeEngine:
                     lock_fp.seek(0)
                     if not force_restart and self._can_connect() and lock_fp.read() == identity:
                         return False
-                    old_pid = _read_lock_pid(Path(f"{self.socket_path}.lock"))
                     if self._daemon_proc and self._daemon_proc.poll() is None:
                         self._daemon_proc.terminate()
                     subproc.run(
@@ -395,8 +347,19 @@ class MacNativeEngine:
                         except subprocess.TimeoutExpired:
                             self._daemon_proc.kill()
                             self._daemon_proc.wait(timeout=0.5)
-                    if old_pid is not None:
-                        _terminate_and_wait_pid(old_pid)
+                    # Lock text survives crashes and its PID may have been reused.
+                    # Wait for the old helper to finish unlinking its socket.
+                    if fcntl is not None:
+                        with open(f"{self.socket_path}.lock", "a+", encoding="utf-8") as owner:
+                            deadline = time.monotonic() + 2.0
+                            while True:
+                                try:
+                                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    break
+                                except BlockingIOError:
+                                    if time.monotonic() >= deadline:
+                                        raise TimeoutError("fmu-ax still owns the daemon lock")
+                                    time.sleep(0.02)
                     sock_path.unlink(missing_ok=True)
                     launchctl_bin = Path("/bin/launchctl")
                     spawn_cmd = (
@@ -430,7 +393,7 @@ class MacNativeEngine:
                         start_new_session=True,
                         close_fds=True,
                     )
-                    stop_control.reap_process_in_background(proc, name="fmu-ax-reaper")
+                    _shim_attr("reap_process_in_background", stop_control.reap_process_in_background)(proc, name="fmu-ax-reaper")
                     self._daemon_proc = proc
                     lock_fp.truncate(0)
                     lock_fp.write(identity)
