@@ -452,19 +452,22 @@ def execute_via_daemon(
                         start_new_session=True,
                         close_fds=True,
                     )
-                    try:
-                        for _ in range(334):
-                            if can_connect_runtime_daemon(socket_path):
-                                break
-                            exit_code = proc.poll()
-                            if exit_code is not None:
-                                raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
-                            time.sleep(0.015)
-                        else:
-                            raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
-                    finally:
-                        if proc.returncode is None:
-                            reap_process_in_background(proc, name="fmu-daemon-reaper")
+                    for _ in range(334):
+                        if can_connect_runtime_daemon(socket_path):
+                            break
+                        exit_code = proc.poll()
+                        if exit_code is not None:
+                            raise RuntimeError(f"DAEMON_START_EXITED: fmu daemon exited with code {exit_code} before readiness")
+                        time.sleep(0.015)
+                    else:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                        raise TimeoutError("DAEMON_START_TIMEOUT: fmu daemon did not become ready")
+                    reap_process_in_background(proc, name="fmu-daemon-reaper")
                     if capability:
                         _, pid = _daemon_handshake(socket_path, capability)
                     from fmu.telemetry import record_perf_event

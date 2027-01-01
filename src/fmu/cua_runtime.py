@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 from contextvars import copy_context
 from dataclasses import dataclass, field
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -36,14 +37,6 @@ from .mac_engine import (
     is_user_stopped,
     notify_menubar_status,
 )
-
-try:
-    import tiktoken as _tiktoken
-
-    _ENC = _tiktoken.get_encoding("o200k_base")
-except Exception:
-    _ENC = None
-
 
 _TAB_FILTERS = {
     "chromeTabId", "windowId", "session", "mode", "sessionLabel", "requireExtension",
@@ -99,12 +92,27 @@ def _normalize_fetch_opts(opts: dict[str, Any] | None = None, kwargs: dict[str, 
     return spec
 
 
+@cache
+def _benchmark_encoding():
+    # A cold tiktoken cache can require a download. Never block daemon startup on it.
+    try:
+        import tiktoken
+    except ImportError:
+        return None
+    try:
+        return tiktoken.get_encoding("o200k_base")
+    except OSError:
+        # Offline benchmarks use the existing character-count estimate.
+        return None
+
+
 def estimate_tokens(text: str) -> int:
     """Exact OpenAI o200k_base BPE token count."""
     if not text:
         return 0
-    if _ENC is not None:
-        return len(_ENC.encode_ordinary(text))
+    encoding = _benchmark_encoding()
+    if encoding is not None:
+        return len(encoding.encode_ordinary(text))
     return max(1, int(round(len(text) / 3.85)))
 
 

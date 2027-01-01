@@ -10,7 +10,6 @@ from pathlib import Path
 import queue
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import tempfile
@@ -109,6 +108,17 @@ def _menubar_socket_path() -> str:
     return os.environ.get("FMU_AX_SOCK") or DEFAULT_SOCK
 
 
+def _connect_menubar(sock_path: str) -> socket.socket:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(1.5)
+        s.connect(sock_path)
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
 def _send_status_update_persistent(
     conn: socket.socket | None,
     sock_path: str,
@@ -117,18 +127,13 @@ def _send_status_update_persistent(
     wire = (json.dumps({"statusUpdate": payload, "keepAlive": True}) + "\n").encode("utf-8")
     for attempt in range(2):
         if conn is None:
-            if not Path(sock_path).exists():
-                return None
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                s.settimeout(1.5)
-                s.connect(sock_path)
-                conn = s
-            except OSError:
-                s.close()
-                if attempt == 0:
-                    continue
-                raise
+                conn = _connect_menubar(sock_path)
+            except (FileNotFoundError, ConnectionRefusedError):
+                if is_user_stopped():
+                    raise
+                MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
+                conn = _connect_menubar(sock_path)
         try:
             conn.settimeout(1.5)
             conn.sendall(wire)
@@ -187,8 +192,6 @@ def _menubar_worker_loop() -> None:
                 pass
             conn = None
         try:
-            if conn is None and not Path(sock_path).exists():
-                MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
             conn = _send_status_update_persistent(conn, sock_path, item)
             conn_path = sock_path if conn is not None else ""
         except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
@@ -254,8 +257,6 @@ def notify_menubar_status(
         sock_path = _menubar_socket_path()
         conn: socket.socket | None = None
         try:
-            if not Path(sock_path).exists():
-                MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
             conn = _send_status_update_persistent(None, sock_path, payload)
         except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
             record_perf_event(
@@ -307,52 +308,6 @@ def _atomic_copy_binary(src: Path, dst: Path) -> None:
 
 def _pkill_daemon_pattern(socket_path: str) -> str:
     return rf"(^|/)fmu-ax --daemon {re.escape(socket_path)}$"
-
-
-def _read_lock_pid(lock_path: Path) -> int | None:
-    try:
-        raw = lock_path.read_text(encoding="utf-8").strip().splitlines()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    tok = raw[0].strip()
-    if tok.isdigit():
-        pid = int(tok)
-        if pid > 1 and pid != os.getpid():
-            return pid
-    return None
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def _terminate_and_wait_pid(pid: int, timeout_s: float = 2.0) -> None:
-    if not _pid_alive(pid):
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return
-        time.sleep(0.02)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        return
-    kill_deadline = time.monotonic() + 0.5
-    while time.monotonic() < kill_deadline and _pid_alive(pid):
-        time.sleep(0.02)
 
 
 def engage_user_stop(
@@ -639,7 +594,6 @@ class MacNativeEngine:
                 lock_fp.seek(0)
                 if not force_restart and self._can_connect() and lock_fp.read() == identity:
                     return False
-                old_pid = _read_lock_pid(Path(f"{self.socket_path}.lock"))
                 if self._daemon_proc and self._daemon_proc.poll() is None:
                     self._daemon_proc.terminate()
                 subprocess.run(
@@ -654,8 +608,18 @@ class MacNativeEngine:
                     except subprocess.TimeoutExpired:
                         self._daemon_proc.kill()
                         self._daemon_proc.wait(timeout=0.5)
-                if old_pid is not None:
-                    _terminate_and_wait_pid(old_pid)
+                # Lock text survives crashes and its PID may have been reused.
+                # Wait for the old helper to finish unlinking its socket.
+                with open(f"{self.socket_path}.lock", "a+") as owner:
+                    deadline = time.monotonic() + 2.0
+                    while True:
+                        try:
+                            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("fmu-ax still owns the daemon lock")
+                            time.sleep(0.02)
                 sock_path.unlink(missing_ok=True)
                 launchctl_bin = Path("/bin/launchctl")
                 spawn_cmd = (
